@@ -162,7 +162,8 @@ actor ReviseCoordinator {
         undoTicket = nil
 
         let settings = settingsStore.load()
-        guard settings.enabled && ReviseSettingsStore.isRuntimeEnabled else {
+        guard context.permitsAutomaticReplacement,
+              settings.enabled && ReviseSettingsStore.isRuntimeEnabled else {
             target = nil
             return
         }

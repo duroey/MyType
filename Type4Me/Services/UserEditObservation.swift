@@ -12,6 +12,9 @@ struct UserEditObservationTiming: Equatable, Sendable {
     var observationTimeout: Duration
     var resolverBudget: Duration
     var evidenceDecayHalfLifeDays: Double
+    var pollingInterval: Duration = .seconds(1)
+    var inputReadDebounce: Duration = .milliseconds(100)
+    var maximumPendingAnalyses: Int = 4
 
     static let production = Self(
         stableWindow: .milliseconds(800),

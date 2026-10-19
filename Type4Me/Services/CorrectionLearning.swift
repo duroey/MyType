@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Foundation
 import Type4MeIntelliSenseCore
 
@@ -17,6 +18,9 @@ struct TrackedInjectionContext: @unchecked Sendable {
     let sourceRecordID: String
     let modeID: UUID
     let createdAt: Date
+    /// Only exact AX value/range receipts can authorize subsequent automatic rewriting.
+    let permitsAutomaticReplacement: Bool
+    let observationReadSource: CorrectionInputReader.Source?
 
     init(
         element: AXUIElement,
@@ -31,7 +35,9 @@ struct TrackedInjectionContext: @unchecked Sendable {
         injectedText: String,
         sourceRecordID: String,
         modeID: UUID,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        permitsAutomaticReplacement: Bool = true,
+        observationReadSource: CorrectionInputReader.Source? = nil
     ) {
         self.element = element
         self.processIdentifier = processIdentifier
@@ -46,6 +52,8 @@ struct TrackedInjectionContext: @unchecked Sendable {
         self.sourceRecordID = sourceRecordID
         self.modeID = modeID
         self.createdAt = createdAt
+        self.permitsAutomaticReplacement = permitsAutomaticReplacement
+        self.observationReadSource = observationReadSource
     }
 }
 
@@ -75,7 +83,7 @@ struct TrackedInjectionResult: @unchecked Sendable {
     /// Resolves authorized tracking without blocking the recognition actor or changing completion feedback.
     ///
     /// Returns:
-    ///   A precisely verified context, or nil when the user submitted, edited or left the field.
+    ///   A same-field observation context whose separate flag controls rewrite permission.
     func resolveObservationContext() async -> TrackedInjectionContext? {
         guard !Task.isCancelled, outcome == .inserted || outcome == .inputDispatched else { return nil }
         if let context { return context }
@@ -992,7 +1000,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         var revision: UUID
         var lastVisibleChange: ContinuousClock.Instant
         let context: CorrectionObservationContext
-        let observer: AXObserver
+        let observer: AXObserver?
         let observesElementDestruction: Bool
         var options: PostInjectionLearningOptions
         let startedAt: Date
@@ -1016,12 +1024,24 @@ final class PostInjectionLearningCoordinator: NSObject {
         let comparisonText: String
     }
 
+    private struct SettledCorrectionAnalysis {
+        let observation: ActiveObservation
+        let ledger: CorrectionLearningLedger
+        let dismissed: [CorrectionCandidate]
+        let task: Task<Void, Never>
+    }
+
     private var active: ActiveObservation?
     private var pendingBeginID: UUID?
     private var timeoutTask: Task<Void, Never>?
     private var stableWindowTask: Task<Void, Never>?
     private var readRetryTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
+    private var analysisRevision: UUID?
+    private var pollingTask: Task<Void, Never>?
+    private var inputReadTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+    private var settledAnalyses: [UUID: SettledCorrectionAnalysis] = [:]
     private var pendingCorrectionCandidate: PendingCorrectionCandidate?
     private var correctionLedger: CorrectionLearningLedger?
     private var ledgerObservationID: UUID?
@@ -1058,6 +1078,7 @@ final class PostInjectionLearningCoordinator: NSObject {
     deinit {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 
     var isPanelControllerLoaded: Bool { panelController != nil }
@@ -1112,48 +1133,42 @@ final class PostInjectionLearningCoordinator: NSObject {
             recordUnavailable(context: context)
             return
         }
-        let visibleInjectedText = VisibleTextProjection.project(context.injectedText).text
+        guard let rawInjectedRange = Range(context.injectedRange, in: context.baselineValue) else {
+            recordUnavailable(context: context)
+            return
+        }
+        let visibleInjectedText = VisibleTextProjection.project(
+            String(context.baselineValue[rawInjectedRange])
+        ).text
 
         var observer: AXObserver?
         let createStatus = AXObserverCreate(context.processIdentifier, correctionAXObserverCallback, &observer)
-        guard createStatus == .success, let observer else {
-            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) createStatus=\(createStatus.rawValue) bundle=\(context.bundleIdentifier)")
-            recordUnavailable(context: context)
-            return
-        }
-
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        let addStatus = AXObserverAddNotification(
-            observer,
-            context.element,
-            kAXValueChangedNotification as CFString,
-            refcon
-        )
-        guard addStatus == .success else {
-            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) addStatus=\(addStatus.rawValue) bundle=\(context.bundleIdentifier)")
-            recordUnavailable(context: context)
-            return
+        var observesElementDestruction = false
+        if createStatus == .success, let observer {
+            let addStatus = AXObserverAddNotification(
+                observer, context.element, kAXValueChangedNotification as CFString, refcon
+            )
+            observesElementDestruction = AXObserverAddNotification(
+                observer, context.element, kAXUIElementDestroyedNotification as CFString, refcon
+            ) == .success
+            CFRunLoopAddSource(
+                CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), CFRunLoopMode.commonModes
+            )
+            if addStatus != .success {
+                DebugFileLogger.log("correction observer polling: record=\(context.sourceRecordID) addStatus=\(addStatus.rawValue)")
+            }
+        } else {
+            observer = nil
+            DebugFileLogger.log("correction observer polling: record=\(context.sourceRecordID) createStatus=\(createStatus.rawValue)")
         }
-
-        let destructionStatus = AXObserverAddNotification(
-            observer,
-            context.element,
-            kAXUIElementDestroyedNotification as CFString,
-            refcon
-        )
-
-        CFRunLoopAddSource(
-            CFRunLoopGetMain(),
-            AXObserverGetRunLoopSource(observer),
-            CFRunLoopMode.commonModes
-        )
         active = ActiveObservation(
             id: UUID(),
             revision: UUID(),
             lastVisibleChange: .now,
             context: context,
             observer: observer,
-            observesElementDestruction: destructionStatus == .success,
+            observesElementDestruction: observesElementDestruction,
             options: options,
             startedAt: Date(),
             baselineVisibleValue: baselineProjection.text,
@@ -1179,6 +1194,24 @@ final class PostInjectionLearningCoordinator: NSObject {
         dismissedCorrections = []
         DebugFileLogger.log("correction observer started: record=\(context.sourceRecordID) bundle=\(context.bundleIdentifier) injectedLength=\(context.injectedText.count)")
         Task { await UserEditObservationMetrics.shared.record(.observationStarted) }
+
+        let observationID = active?.id
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                try? await Task.sleep(for: self.timing.pollingInterval)
+                guard !Task.isCancelled, self.active?.id == observationID else { return }
+                self.captureCurrentValue(isRetry: false)
+            }
+        }
+        // Observe only that typing occurred. Key content is neither retained nor sent.
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let isSubmissionKey = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+            Task { @MainActor [weak self] in
+                guard let self, self.active?.id == observationID else { return }
+                self.scheduleInputRead(observationID: observationID, readImmediately: isSubmissionKey)
+            }
+        }
 
         timeoutTask = Task { [weak self] in
             guard let self else { return }
@@ -1226,18 +1259,13 @@ final class PostInjectionLearningCoordinator: NSObject {
         finalizeObservation(reason: .reviseStarted, hidePanel: true)
     }
 
-    /// Settles a stable correction before the next utterance reads its dictionary.
+    /// Starts due analysis without making the next recording wait for a model response.
     private func flushPendingCorrection() async {
         guard let observation = active,
               observation.lastVisibleChange.duration(to: .now) >= timing.stableWindow else { return }
-        // Own the due analysis while flushing; a delayed timer must not replace
-        // the task being awaited here before the observation is finalized.
         stableWindowTask?.cancel()
         stableWindowTask = nil
-        // The next-recording callback may run before the stable timer gets its
-        // MainActor turn. Start the due analysis instead of dropping that edit.
         if pendingCorrectionCandidate == nil { analyzeStableValue() }
-        await analysisTask?.value
         guard active?.id == observation.id, active?.revision == observation.revision else { return }
         await presentPendingCandidate(expectedText: observation.lastReliableVisibleInjectedText)
     }
@@ -1255,7 +1283,8 @@ final class PostInjectionLearningCoordinator: NSObject {
 
     private func finalizeObservation(
         reason: UserEditObservationEndReason,
-        hidePanel: Bool
+        hidePanel: Bool,
+        confirmedFocusChange: Bool = false
     ) {
         pendingBeginID = nil
         guard var observation = active else {
@@ -1265,13 +1294,18 @@ final class PostInjectionLearningCoordinator: NSObject {
         timeoutTask?.cancel()
         stableWindowTask?.cancel()
         readRetryTask?.cancel()
-        analysisTask?.cancel()
+        pollingTask?.cancel()
+        inputReadTask?.cancel()
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
         timeoutTask = nil
         stableWindowTask = nil
         readRetryTask = nil
-        analysisTask = nil
+        pollingTask = nil
+        inputReadTask = nil
 
         var effectiveReason = reason
+        var didChangeFocus = confirmedFocusChange
         // A revoked policy must not cause a final input read. The bound field
         // is read again only at a normal completion boundary.
         if [.nextRecording, .timeout, .reviseStarted].contains(reason),
@@ -1294,32 +1328,34 @@ final class PostInjectionLearningCoordinator: NSObject {
             }
         } else if [.nextRecording, .timeout, .reviseStarted].contains(reason) {
             effectiveReason = .readFailure
+            didChangeFocus = hasConfirmedFocusChange(from: observation.context)
         }
 
         if [.nextRecording, .timeout, .reviseStarted].contains(effectiveReason) {
             _ = retractSupersededLearning(for: observation)
         }
+        // Submission destroys/clears the field before a remote model can reply.
+        // Keep only the last bounded, unambiguous edit; no further field reads are allowed.
+        retainSettledAnalysis(
+            observation: observation, reason: effectiveReason, confirmedFocusChange: didChangeFocus
+        )
         // MainActor serializes this gate with notifications and analysis callbacks.
         active = nil
         pendingCorrectionCandidate = nil
 
-        AXObserverRemoveNotification(
-            observation.observer,
-            observation.context.element,
-            kAXValueChangedNotification as CFString
-        )
-        if observation.observesElementDestruction {
+        if let observer = observation.observer {
             AXObserverRemoveNotification(
-                observation.observer,
-                observation.context.element,
-                kAXUIElementDestroyedNotification as CFString
+                observer, observation.context.element, kAXValueChangedNotification as CFString
+            )
+            if observation.observesElementDestruction {
+                AXObserverRemoveNotification(
+                    observer, observation.context.element, kAXUIElementDestroyedNotification as CFString
+                )
+            }
+            CFRunLoopRemoveSource(
+                CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), CFRunLoopMode.commonModes
             )
         }
-        CFRunLoopRemoveSource(
-            CFRunLoopGetMain(),
-            AXObserverGetRunLoopSource(observation.observer),
-            CFRunLoopMode.commonModes
-        )
 
         settleHistoryAndExpression(observation: observation, reason: effectiveReason)
         Task {
@@ -1336,6 +1372,24 @@ final class PostInjectionLearningCoordinator: NSObject {
         captureCurrentValue(isRetry: false)
     }
 
+    /// Coalesces keyboard activity into a same-field read for editors with missing AX notifications.
+    ///
+    /// Args:
+    ///   observationID: The observation that owned the key event; stale events are ignored.
+    ///   readImmediately: Attempts to retain the latest snapshot when a submission key arrives.
+    private func scheduleInputRead(observationID: UUID?, readImmediately: Bool) {
+        if readImmediately || inputReadTask == nil { captureCurrentValue(isRetry: false) }
+        guard active?.id == observationID else { return }
+        inputReadTask?.cancel()
+        inputReadTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(for: self.timing.inputReadDebounce)
+            guard !Task.isCancelled, self.active?.id == observationID else { return }
+            self.inputReadTask = nil
+            self.captureCurrentValue(isRetry: false)
+        }
+    }
+
     fileprivate func accessibilityElementWasDestroyed(element: AXUIElement) {
         guard let active, CFEqual(active.context.element, element) else { return }
         finalizeObservation(reason: .elementDestroyed, hidePanel: true)
@@ -1345,6 +1399,13 @@ final class PostInjectionLearningCoordinator: NSObject {
         Task { [weak self] in
             guard let self else { return }
             let settings = await IntelliSenseSettingsStore.shared.load()
+            for (id, pending) in self.settledAnalyses {
+                if !settings.privacyPolicyAvailable
+                    || settings.isBlacklisted(bundleIdentifier: pending.observation.context.bundleIdentifier) {
+                    pending.task.cancel()
+                    self.settledAnalyses.removeValue(forKey: id)
+                }
+            }
             guard var active = self.active else { return }
             guard settings.privacyPolicyAvailable else {
                 self.finalizeObservation(reason: .settingsDisabled, hidePanel: true)
@@ -1390,7 +1451,10 @@ final class PostInjectionLearningCoordinator: NSObject {
                     "user edit observation finalized: reason=readFailure "
                         + "bundle=\(observation.context.bundleIdentifier)"
                 )
-                finalizeObservation(reason: .readFailure, hidePanel: true)
+                finalizeObservation(
+                    reason: .readFailure, hidePanel: true,
+                    confirmedFocusChange: hasConfirmedFocusChange(from: observation.context)
+                )
             }
             return
         }
@@ -1424,6 +1488,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         guard retractSupersededLearning(for: observation) else { return }
         analysisTask?.cancel()
         analysisTask = nil
+        analysisRevision = nil
         pendingCorrectionCandidate = nil
 
         stableWindowTask?.cancel()
@@ -1489,7 +1554,10 @@ final class PostInjectionLearningCoordinator: NSObject {
         _ snapshot: ObservedContentSnapshot,
         observation: ActiveObservation
     ) -> UserEditVisibleTransition {
-        UserEditVisibleStateMachine.classify(
+        // The reader already verified the same control and representation. An
+        // editor's placeholder is a cleared field, never the user's edited text.
+        if snapshot.isPlaceholder { return .valueCleared }
+        return UserEditVisibleStateMachine.classify(
             currentVisibleValue: snapshot.visibleValue,
             isPlaceholder: snapshot.isPlaceholder,
             baselineVisibleValue: observation.baselineVisibleValue,
@@ -1500,23 +1568,65 @@ final class PostInjectionLearningCoordinator: NSObject {
         )
     }
 
+    /// Identifies a known new target without interpreting an AX read error as a focus change.
+    ///
+    /// Args:
+    ///   context: Original control and process owning the observed dictation.
+    /// Returns:
+    ///   True only when a successfully resolved focus identifies a different target.
+    private func hasConfirmedFocusChange(from context: CorrectionObservationContext) -> Bool {
+        guard let current = FocusedInputResolver.resolve() else { return false }
+        return current.application.processIdentifier != context.processIdentifier
+            || current.element.map { !CFEqual($0, context.element) } == true
+    }
+
     private func analyzeStableValue() {
         guard let observation = active,
               observation.options.correctionEnabled,
               observation.latestResolution.confidence != .ambiguous,
               ledgerObservationID == observation.id,
               let original = correctionLedger?.comparisonText,
-              observation.lastReliableVisibleInjectedText != original
+              observation.lastReliableVisibleInjectedText != original,
+              analysisRevision != observation.revision
         else { return }
         let edited = observation.lastReliableVisibleInjectedText
         analysisTask?.cancel()
+        analysisRevision = observation.revision
         analysisTask = Task { [weak self] in
-            let result = await ImmediateCorrectionAnalyzer.analyze(
-                original: original,
-                edited: edited
+            let settings = await IntelliSenseSettingsStore.shared.load()
+            guard !Task.isCancelled, settings.privacyPolicyAvailable,
+                  !settings.isBlacklisted(bundleIdentifier: observation.context.bundleIdentifier) else { return }
+            let semantic = await SemanticCorrectionAnalyzer.analyze(
+                original: original, edited: edited,
+                sourceRecordID: observation.context.sourceRecordID
             )
-            guard !Task.isCancelled, let self,
-                  self.active?.id == observation.id,
+            guard !Task.isCancelled else { return }
+            let result: CorrectionDiffResult
+            let scope: CorrectionLearningScope
+            switch semantic {
+            case .evaluated(let evaluated):
+                result = evaluated
+                scope = .vocabularyOnly
+            case .unavailable:
+                let local = await ImmediateCorrectionAnalyzer.analyze(original: original, edited: edited)
+                if local == .rejected(.lowAffinity),
+                   let vocabulary = ImmediateCorrectionAnalyzer.vocabularyFallback(original: original, edited: edited) {
+                    result = vocabulary
+                    scope = .vocabularyOnly
+                } else {
+                    result = local
+                    scope = .replacementRule
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.active?.id != observation.id {
+                await self.completeSettledAnalysis(
+                    result, observation: observation, observedText: edited,
+                    comparisonText: original, learningScope: scope
+                )
+                return
+            }
+            guard self.active?.id == observation.id,
                   self.active?.revision == observation.revision,
                   self.active?.lastReliableVisibleInjectedText == edited,
                   self.correctionLedger?.comparisonText == original
@@ -1525,8 +1635,109 @@ final class PostInjectionLearningCoordinator: NSObject {
                 result,
                 observation: observation,
                 observedText: edited,
-                comparisonText: original
+                comparisonText: original,
+                learningScope: scope
             )
+            // The policy await inside presentation can race with submission. Keep
+            // ownership until either the active ledger or its settled snapshot commits.
+            if !Task.isCancelled, self.settledAnalyses[observation.id] != nil {
+                await self.completeSettledAnalysis(
+                    result, observation: observation, observedText: edited,
+                    comparisonText: original, learningScope: scope
+                )
+            } else if self.active?.id == observation.id,
+                      self.analysisRevision == observation.revision {
+                self.analysisTask = nil
+            }
+        }
+    }
+
+    /// Transfers a final same-field edit to a bounded job that survives submission.
+    ///
+    /// Args:
+    ///   observation: Last reliable snapshot, never the cleared or replacement field.
+    ///   reason: Observation boundary; revoked policy and ambiguous resets discard work.
+    ///   confirmedFocusChange: Distinguishes a known new target from a failed same-field read.
+    private func retainSettledAnalysis(
+        observation: ActiveObservation, reason: UserEditObservationEndReason,
+        confirmedFocusChange: Bool
+    ) {
+        let maySettle = [.valueCleared, .nextRecording, .timeout, .elementDestroyed,
+                         .appTerminated].contains(reason) || (reason == .readFailure && confirmedFocusChange)
+        guard maySettle, observation.options.correctionEnabled,
+              observation.latestResolution.confidence != .ambiguous,
+              observation.hasObservedVisibleChanges,
+              ledgerObservationID == observation.id,
+              let ledger = correctionLedger,
+              ledger.comparisonText != observation.lastReliableVisibleInjectedText else {
+            analysisTask?.cancel()
+            analysisTask = nil
+            analysisRevision = nil
+            return
+        }
+        active = observation
+        analyzeStableValue()
+        guard let task = analysisTask, analysisRevision == observation.revision else { return }
+        if settledAnalyses.count >= timing.maximumPendingAnalyses,
+           let oldest = settledAnalyses.min(by: {
+               $0.value.observation.startedAt < $1.value.observation.startedAt
+           }) {
+            oldest.value.task.cancel()
+            settledAnalyses.removeValue(forKey: oldest.key)
+            DebugFileLogger.log("correction analysis discarded: reason=queue_limit")
+        }
+        settledAnalyses[observation.id] = SettledCorrectionAnalysis(
+            observation: observation, ledger: ledger, dismissed: dismissedCorrections, task: task
+        )
+        analysisTask = nil
+        analysisRevision = nil
+    }
+
+    /// Commits a model result against an immutable submitted edit, with a fresh policy check.
+    ///
+    /// Args:
+    ///   result: Locally validated model decision or deterministic offline fallback.
+    ///   observation: Exact observation revision sent to the analyzer.
+    ///   observedText: Last reliable text before this field was submitted or left.
+    ///   comparisonText: Dictionary ledger checkpoint used by this request.
+    ///   learningScope: Model decisions add vocabulary without broad replacement rules.
+    private func completeSettledAnalysis(
+        _ result: CorrectionDiffResult, observation: ActiveObservation,
+        observedText: String, comparisonText: String, learningScope: CorrectionLearningScope
+    ) async {
+        let settings = await IntelliSenseSettingsStore.shared.load()
+        guard !Task.isCancelled,
+              let pending = settledAnalyses.removeValue(forKey: observation.id),
+              pending.observation.revision == observation.revision,
+              pending.observation.lastReliableVisibleInjectedText == observedText,
+              pending.ledger.comparisonText == comparisonText,
+              settings.privacyPolicyAvailable,
+              !settings.isBlacklisted(bundleIdentifier: observation.context.bundleIdentifier)
+        else { return }
+        guard case .candidate(let wrong, let corrected) = result else {
+            if case .rejected(let reason) = result {
+                DebugFileLogger.log("correction settled analysis rejected: record=\(observation.context.sourceRecordID) reason=\(reason.rawValue)")
+            }
+            return
+        }
+        let candidate = CorrectionCandidate(
+            wrongText: wrong, correctedText: corrected,
+            sourceRecordID: observation.context.sourceRecordID,
+            bundleIdentifier: observation.context.bundleIdentifier, learningScope: learningScope
+        )
+        guard !pending.dismissed.contains(where: {
+            $0.wrongText == wrong && $0.correctedText == corrected
+        }), pending.ledger.prepare(candidate, observedText: observedText) != nil else { return }
+        do {
+            guard let receipt = try learningStore.learn(candidate) else { return }
+            DebugFileLogger.log("correction learned after settlement: record=\(candidate.sourceRecordID) scope=\(learningScope.rawValue)")
+            let panel = panelController ?? CorrectionLearningPanelController()
+            panelController = panel
+            panel.showAutomaticLearning(
+                candidate: candidate, onUndo: { [weak self] in self?.undoLearning(receipt) }, onDismiss: {}
+            )
+        } catch {
+            DebugFileLogger.log("correction settled save failed: record=\(candidate.sourceRecordID) error=\(error.localizedDescription)")
         }
     }
 
@@ -1558,16 +1769,6 @@ final class PostInjectionLearningCoordinator: NSObject {
             )
             await presentPendingCandidate(expectedText: observedText)
         case .rejected(let reason):
-            if reason == .lowAffinity,
-               let vocabulary = ImmediateCorrectionAnalyzer.vocabularyFallback(
-                   original: comparisonText, edited: observedText
-               ) {
-                await stageCandidateResult(
-                    vocabulary, observation: observation, observedText: observedText,
-                    comparisonText: comparisonText, learningScope: .vocabularyOnly
-                )
-                return
-            }
             DebugFileLogger.log("correction candidate rejected: record=\(observation.context.sourceRecordID) reason=\(reason.rawValue) bundle=\(observation.context.bundleIdentifier)")
             Task {
                 await UserEditObservationMetrics.shared.record(
@@ -1602,6 +1803,9 @@ final class PostInjectionLearningCoordinator: NSObject {
         // control and discard the candidate if the user edited, undid or moved.
         guard let current = copyObservedContentSnapshot(for: active) else {
             pendingCorrectionCandidate = nil
+            if hasConfirmedFocusChange(from: active.context) {
+                finalizeObservation(reason: .readFailure, hidePanel: true, confirmedFocusChange: true)
+            }
             return
         }
         guard !current.isPlaceholder,
@@ -1742,10 +1946,11 @@ final class PostInjectionLearningCoordinator: NSObject {
 
     /// Undoes only this receipt and suppresses immediate relearning of the rejected pair.
     private func undoLearning(_ receipt: CorrectionLearningReceipt) {
-        guard correctionLedger?.entries.contains(where: { $0.receipt == receipt }) == true else { return }
         do {
             try learningStore.undo(receipt)
-            dismissedCorrections.append(receipt.candidate)
+            if active?.context.sourceRecordID == receipt.candidate.sourceRecordID {
+                dismissedCorrections.append(receipt.candidate)
+            }
             correctionLedger?.clearReceipt(receipt)
             panelController?.showUndone()
         } catch {
@@ -1840,13 +2045,19 @@ final class PostInjectionLearningCoordinator: NSObject {
         guard ![role, subrole].contains(where: {
             $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
         }) else { return nil }
-        guard let rawValue = copyStringAttribute(kAXValueAttribute as CFString, from: element) else {
-            return nil
+        let rawValue: String
+        let selectedRange: NSRange?
+        if observation.context.permitsAutomaticReplacement {
+            guard let value = copyStringAttribute(kAXValueAttribute as CFString, from: element) else { return nil }
+            rawValue = value
+            selectedRange = copyRangeAttribute(kAXSelectedTextRangeAttribute as CFString, from: element)
+        } else {
+            guard let snapshot = CorrectionInputReader.read(element: element),
+                  observation.context.observationReadSource.map({ $0 == snapshot.source }) != false else { return nil }
+            rawValue = snapshot.value
+            selectedRange = snapshot.selectedRange
         }
-        let selectedRange = copyRangeAttribute(
-            kAXSelectedTextRangeAttribute as CFString,
-            from: element
-        )
+        guard FocusedInputResolver.isCurrent(focused) else { return nil }
         let contentValue = UserEditObservedValueSanitizer.contentValue(
             rawValue,
             placeholderCandidates: observation.context.placeholderCandidates.map(Optional.some) + [

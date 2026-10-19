@@ -101,6 +101,8 @@ final class TextInjectionEngine: @unchecked Sendable {
         var selectedRange: NSRange? = nil
         var isEditable: Bool = false
         var hasFocusedElement: Bool = false
+        var isLearningSnapshotOnly: Bool = false
+        var observationReadSource: CorrectionInputReader.Source? = nil
     }
 
     /// Whether this engine should retain the dictated result or restore the
@@ -247,7 +249,7 @@ final class TextInjectionEngine: @unchecked Sendable {
             return TrackedInjectionResult(outcome: outcome, observationContext: nil)
         }
         return TrackedInjectionResult(outcome: outcome, observationContext: nil, deferredObservation: { [self] in
-            // Exact receipts belong to correction tracking, not the user's completion indicator.
+            // Observation evidence is independent of both delivery feedback and rewrite authority.
             // This closure is only resolved off-actor after the finalized event has been emitted.
             return resolveTrackedObservation(
                 before: before, focus: focus, pastedText: text,
@@ -269,7 +271,7 @@ final class TextInjectionEngine: @unchecked Sendable {
     ///   authorize: Current policy for reading this application's text.
     ///   configuration: Existing bounds for verification and individual AX calls.
     /// Returns:
-    ///   An exact insertion context, or nil with a metadata-only rejection reason.
+    ///   A same-control baseline with explicit rewrite authority, or a metadata-only rejection.
     private func resolveTrackedObservation(
         before: FocusedElementSnapshot,
         focus: FocusedInputResolver.Snapshot?,
@@ -341,6 +343,30 @@ final class TextInjectionEngine: @unchecked Sendable {
                             + "beforeLength=\(beforeLength) afterLength=\(afterLength) insertedLength=\(context.injectedRange.length)"
                     )
                     return context
+                }
+                if let compatible = CorrectionInputReader.read(
+                    element: beforeElement, configuration: configuration, deadline: deadline
+                ) {
+                    var observationSnapshot = after
+                    observationSnapshot.value = compatible.value
+                    observationSnapshot.selectedRange = compatible.selectedRange
+                    observationSnapshot.isLearningSnapshotOnly = true
+                    observationSnapshot.observationReadSource = compatible.source
+                    if let context = Self.makeObservationContext(
+                        before: before, after: observationSnapshot, pastedText: pastedText,
+                        sourceText: sourceText, sourceRecordID: sourceRecordID,
+                        modeID: modeID, outcome: .inserted, allowLearningBaseline: true
+                    ), !Task.isCancelled, authorize(before.bundleIdentifier),
+                       let finalBounds = Self.remainingReceiptConfiguration(configuration, deadline: deadline),
+                       FocusedInputResolver.isCurrent(focus, configuration: finalBounds),
+                       ProcessInfo.processInfo.systemUptime < deadline {
+                        DebugFileLogger.log(
+                            "correction context ready: record=\(sourceRecordID) bundle=\(bundle) "
+                                + "evidence=observation_only beforeLength=\(beforeLength) "
+                                + "afterLength=\(compatible.value.utf16.count) insertedLength=\(context.injectedRange.length)"
+                        )
+                        return context
+                    }
                 }
                 lastReason = "receipt_mismatch"
             } else {
@@ -580,15 +606,21 @@ final class TextInjectionEngine: @unchecked Sendable {
             guard prepareRead() else { return nil }
             let subrole = copyStringAttribute(kAXSubroleAttribute as CFString, from: element)
             guard !Self.isSecureTextRole(role: role, subrole: subrole), prepareRead() else { return nil }
-            let rawValue = Self.trackedValue(role: role, subrole: subrole) {
+            var rawValue = Self.trackedValue(role: role, subrole: subrole) {
                 copyStringAttribute(kAXValueAttribute as CFString, from: element)
             }
+            let compatible = rawValue == nil ? CorrectionInputReader.read(
+                element: element,
+                deadline: deadline ?? ProcessInfo.processInfo.systemUptime + Double(timeout)
+            ) : nil
+            if let compatible { rawValue = compatible.value }
             guard prepareRead() else { return nil }
             let placeholder = copyStringAttribute(kAXPlaceholderValueAttribute as CFString, from: element)
             guard prepareRead() else { return nil }
             let accessibilityDescription = copyStringAttribute(kAXDescriptionAttribute as CFString, from: element)
             guard prepareRead() else { return nil }
-            let selectedRange = copyRangeAttribute(kAXSelectedTextRangeAttribute as CFString, from: element)
+            let selectedRange = compatible?.selectedRange
+                ?? copyRangeAttribute(kAXSelectedTextRangeAttribute as CFString, from: element)
             var isEditable = [
                 kAXTextFieldRole as String,
                 kAXTextAreaRole as String,
@@ -625,7 +657,9 @@ final class TextInjectionEngine: @unchecked Sendable {
                 accessibilityDescription: accessibilityDescription,
                 selectedRange: selectedRange,
                 isEditable: isEditable,
-                hasFocusedElement: true
+                hasFocusedElement: true,
+                isLearningSnapshotOnly: compatible != nil,
+                observationReadSource: compatible?.source
             )
         }
     }
@@ -708,7 +742,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         return NSRange(location: range.location, length: range.length)
     }
 
-    /// Creates observation data only from one exact same-control insertion receipt.
+    /// Creates a same-control baseline while keeping rewrite authority tied to an exact receipt.
     ///
     /// Args:
     ///   before: Authorized snapshot captured before this delivery.
@@ -718,6 +752,7 @@ final class TextInjectionEngine: @unchecked Sendable {
     ///   sourceRecordID: Owning history record.
     ///   modeID: Mode used for the insertion.
     ///   outcome: Delivery outcome eligible for observation.
+    ///   allowLearningBaseline: Allows a unique post-insertion match for observation only.
     /// Returns:
     ///   A raw UTF-16 context, or nil when identity, policy, or receipt evidence fails.
     static func makeObservationContext(
@@ -727,7 +762,8 @@ final class TextInjectionEngine: @unchecked Sendable {
         sourceText: String,
         sourceRecordID: String,
         modeID: UUID,
-        outcome: InjectionOutcome
+        outcome: InjectionOutcome,
+        allowLearningBaseline: Bool = false
     ) -> CorrectionObservationContext? {
         guard outcome == .inserted,
               let before,
@@ -748,15 +784,21 @@ final class TextInjectionEngine: @unchecked Sendable {
               let beforeValue = before.value,
               let afterValue = after.value,
               !Self.isSecureTextRole(role: before.role, subrole: before.subrole),
-              !Self.isSecureTextRole(role: after.role, subrole: after.subrole),
-              let insertedRange = VerifiedInsertionReceipt.insertedRange(
+              !Self.isSecureTextRole(role: after.role, subrole: after.subrole)
+        else { return nil }
+        let exactRange = before.isLearningSnapshotOnly || after.isLearningSnapshotOnly
+            ? nil : VerifiedInsertionReceipt.insertedRange(
                   beforeValue: beforeValue,
                   afterValue: afterValue,
                   beforeSelectedRange: before.selectedRange,
                   afterSelectedRange: after.selectedRange,
                   insertedText: pastedText
               )
-        else { return nil }
+        let learningRange = allowLearningBaseline && exactRange == nil
+            ? CorrectionObservationBaseline.locate(
+                beforeValue: beforeValue, postValue: afterValue, insertedText: pastedText
+            )?.rawRange : nil
+        guard let insertedRange = exactRange ?? learningRange else { return nil }
 
         return CorrectionObservationContext(
             element: afterElement,
@@ -775,7 +817,9 @@ final class TextInjectionEngine: @unchecked Sendable {
             sourceText: sourceText,
             injectedText: pastedText,
             sourceRecordID: sourceRecordID,
-            modeID: modeID
+            modeID: modeID,
+            permitsAutomaticReplacement: exactRange != nil,
+            observationReadSource: after.observationReadSource
         )
     }
 
