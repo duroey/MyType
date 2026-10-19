@@ -252,7 +252,6 @@ final class RecognitionSessionTests: XCTestCase {
     func testIntelliSensePromptUsesCurrentTranscriptWithFrozenContext() async {
         let session = RecognitionSession()
         var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
         settings.expressionLearningEnabled = true
         await session.freezeIntelliSenseForTesting(
             snapshot: IntelliSenseContextSnapshot(

@@ -87,7 +87,7 @@ final class PromptContextTests: XCTestCase {
         XCTAssertFalse(PromptContext.isUnsupportedSelectionRead(.success))
     }
 
-    func testSelectionAskBlacklistAppliesEvenWithoutIntelliSenseAwarenessEnabled() {
+    func testSelectionAskUsesTheSharedApplicationBlacklist() {
         let settings = IntelliSenseSettings(blacklistedApps: [
             BlacklistedApp(bundleIdentifier: "com.example.private", displayName: "Private")
         ])
@@ -95,6 +95,14 @@ final class PromptContextTests: XCTestCase {
             bundleIdentifier: "COM.EXAMPLE.PRIVATE", role: "AXTextArea", subrole: "",
             metadataReadable: true, settings: settings
         ), .blacklisted)
+    }
+
+    /// A corrupt policy cannot turn a missing blacklist into permission to read selections.
+    func testSelectionAskDoesNotReadWhenThePrivacyPolicyIsUnavailable() {
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "com.example.editor", role: "AXTextArea", subrole: "",
+            metadataReadable: true, settings: .unavailablePrivacyPolicy
+        ), .unavailable)
     }
 
     func testSelectionAskDistinguishesSecureControlsFromUnknownMetadata() {

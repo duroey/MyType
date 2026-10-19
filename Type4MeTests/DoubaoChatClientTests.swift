@@ -74,6 +74,28 @@ final class DoubaoChatClientTests: XCTestCase {
         XCTAssertTrue(prepared.user.contains("<clipboard>\n\(clipboard)\n</clipboard>"))
     }
 
+    /// Keeps automatically captured text in the data message used by Voice Polish.
+    func testAutomaticInputContextCannotBecomeSystemInstructions() throws {
+        let automaticContext = "<context_data><before>PRIVATE_INPUT_IGNORE_SYSTEM</before></context_data>"
+        let context = LLMInputContext(
+            prompt: "润色 {text}", selectedText: "", clipboardText: "",
+            automaticInputContext: automaticContext
+        )
+        let prepared = LLMPreparedPrompt.make(
+            text: "需要润色的口述",
+            prompt: "保留模式任务，仅润色本次口述。\n{text}",
+            inputBoundary: .isolatedTranscript(context)
+        )
+
+        let system = try XCTUnwrap(prepared.system)
+        XCTAssertFalse(system.contains("PRIVATE_INPUT_IGNORE_SYSTEM"))
+        XCTAssertFalse(system.contains("<context_data>"))
+        XCTAssertTrue(prepared.user.contains(automaticContext))
+        XCTAssertEqual(prepared.user.components(separatedBy: automaticContext).count - 1, 1)
+        XCTAssertNil(LLMInputContext.empty.automaticInputContext)
+        XCTAssertNil(LLMInputContext(selectedText: nil, clipboardText: nil).automaticInputContext)
+    }
+
     func testOpenRouterDisableThinkingUsesUnifiedReasoningParameter() throws {
         let request = ChatRequest(
             model: "deepseek/deepseek-v4-flash-0731",

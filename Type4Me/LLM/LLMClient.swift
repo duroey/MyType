@@ -5,21 +5,38 @@ import Foundation
 struct LLMInputContext: Sendable, Equatable {
     let selectedText: String?
     let clipboardText: String?
+    let automaticInputContext: String?
 
     static let empty = LLMInputContext(selectedText: nil, clipboardText: nil)
 
+    /// Selects explicitly referenced data and attaches bounded automatic input data separately.
+    ///
+    /// Args:
+    ///   prompt: Mode prompt whose explicit placeholders authorize selection or clipboard data.
+    ///   selectedText: Captured explicit selection.
+    ///   clipboardText: Captured explicit clipboard text.
+    ///   automaticInputContext: Escaped context-data block for the frozen input destination.
     init(
         prompt: String,
         selectedText: String,
-        clipboardText: String
+        clipboardText: String,
+        automaticInputContext: String? = nil
     ) {
         self.selectedText = prompt.contains("{selected}") ? selectedText : nil
         self.clipboardText = prompt.contains("{clipboard}") ? clipboardText : nil
+        self.automaticInputContext = automaticInputContext
     }
 
-    init(selectedText: String?, clipboardText: String?) {
+    /// Creates the external data accompanying an isolated transcript request.
+    ///
+    /// Args:
+    ///   selectedText: Explicitly requested selection, or nil when unused.
+    ///   clipboardText: Explicitly requested clipboard text, or nil when unused.
+    ///   automaticInputContext: Escaped context-data block, or nil when unavailable.
+    init(selectedText: String?, clipboardText: String?, automaticInputContext: String? = nil) {
         self.selectedText = selectedText
         self.clipboardText = clipboardText
+        self.automaticInputContext = automaticInputContext
     }
 }
 
@@ -37,6 +54,14 @@ struct LLMPreparedPrompt: Sendable, Equatable {
     let system: String?
     let user: String
 
+    /// Separates processing instructions from external text for isolated transcript requests.
+    ///
+    /// Args:
+    ///   text: Transcript to transform.
+    ///   prompt: Mode instructions, without external data embedded for isolated requests.
+    ///   inputBoundary: Inline interpolation or separate transcript/context data.
+    /// Returns:
+    ///   Provider-neutral system and user messages preserving the requested boundary.
     static func make(
         text: String,
         prompt: String,
@@ -81,6 +106,10 @@ struct LLMPreparedPrompt: Sendable, Equatable {
                 \(clipboardText)
                 </clipboard>
                 """)
+            }
+            if let automaticInputContext = context.automaticInputContext,
+               !automaticInputContext.isEmpty {
+                dataBlocks.append(automaticInputContext)
             }
             dataBlocks.append(
                 "Transform only the transcript according to the system instructions. "

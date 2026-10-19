@@ -104,19 +104,22 @@ public enum IntelliSenseHistoryTraceBuilder {
     ) -> IntelliSenseHistoryTrace {
         let context = promptInput.context
         let settings = promptInput.settings
-        let awarenessAllowed = context.availability != .blacklisted
+        let awarenessAllowed = settings.privacyPolicyAvailable
+            && !settings.isBlacklisted(bundleIdentifier: context.bundleIdentifier)
+            && context.availability != .blacklisted
             && context.availability != .sensitive
+            && context.availability != .unavailable
+            && context.availability != .none
 
-        var enabledLayers: [IntelliSenseAwarenessLayer] = []
-        if settings.applicationAwarenessEnabled { enabledLayers.append(.application) }
-        if settings.contextAwarenessEnabled { enabledLayers.append(.context) }
-        if settings.expressionLearningEnabled { enabledLayers.append(.expression) }
+        var enabledLayers: [IntelliSenseAwarenessLayer] = settings.privacyPolicyAvailable
+            ? [.application, .context] : []
+        if settings.privacyPolicyAvailable, settings.expressionLearningEnabled { enabledLayers.append(.expression) }
 
         var appliedLayers: [IntelliSenseAwarenessLayer] = []
-        if settings.applicationAwarenessEnabled, awarenessAllowed {
+        if awarenessAllowed {
             appliedLayers.append(.application)
         }
-        if settings.contextAwarenessEnabled, context.availability == .full {
+        if awarenessAllowed, context.availability == .full {
             appliedLayers.append(.context)
         }
         if settings.expressionLearningEnabled,

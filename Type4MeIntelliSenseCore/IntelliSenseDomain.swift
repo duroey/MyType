@@ -47,6 +47,7 @@ public enum ContextCaptureReason: String, Codable, Sendable {
     case busy
     case cancelled
     case invalidConfiguration
+    case privacyPolicyUnavailable
 }
 
 public struct IntelliSenseContextSnapshot: Equatable, Codable, Sendable {
@@ -179,31 +180,94 @@ public struct BlacklistedApp: Codable, Equatable, Identifiable, Hashable, Sendab
 }
 
 public struct IntelliSenseSettings: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public var schemaVersion = currentSchemaVersion
-    public var applicationAwarenessEnabled = false
-    public var contextAwarenessEnabled = false
     public var correctionDetectionEnabled = false
     public var expressionLearningEnabled = false
     public var blacklistedApps: [BlacklistedApp] = []
+    /// Runtime failure state only; unavailable policy must never be persisted as an empty blacklist.
+    public private(set) var privacyPolicyAvailable = true
 
+    /// Creates learning preferences and the privacy policy for built-in input context.
+    ///
+    /// Args:
+    ///   schemaVersion: Supported persisted schema, retained for compatibility checks.
+    ///   correctionDetectionEnabled: Whether confirmed correction candidates may be observed.
+    ///   expressionLearningEnabled: Whether abstract expression preferences may be learned.
+    ///   blacklistedApps: Applications excluded from context and learning.
     public init(
         schemaVersion: Int = currentSchemaVersion,
-        applicationAwarenessEnabled: Bool = false,
-        contextAwarenessEnabled: Bool = false,
         correctionDetectionEnabled: Bool = false,
         expressionLearningEnabled: Bool = false,
         blacklistedApps: [BlacklistedApp] = []
     ) {
         self.schemaVersion = schemaVersion
-        self.applicationAwarenessEnabled = applicationAwarenessEnabled
-        self.contextAwarenessEnabled = contextAwarenessEnabled
         self.correctionDetectionEnabled = correctionDetectionEnabled
         self.expressionLearningEnabled = expressionLearningEnabled
         self.blacklistedApps = blacklistedApps
+        self.privacyPolicyAvailable = (1...Self.currentSchemaVersion).contains(schemaVersion)
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, correctionDetectionEnabled, expressionLearningEnabled, blacklistedApps
+    }
+
+    /// Reads supported policy schemas while ignoring the retired application/context switches.
+    ///
+    /// Args:
+    ///   decoder: Decoder for a supported persisted settings file.
+    /// Throws:
+    ///   A decoding error for unsupported schemas or incomplete privacy policy.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
+        guard (1...Self.currentSchemaVersion).contains(schemaVersion) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .schemaVersion,
+                in: values,
+                debugDescription: "Unsupported input-context privacy policy schema."
+            )
+        }
+        correctionDetectionEnabled = try values.decode(Bool.self, forKey: .correctionDetectionEnabled)
+        expressionLearningEnabled = try values.decode(Bool.self, forKey: .expressionLearningEnabled)
+        blacklistedApps = try values.decode([BlacklistedApp].self, forKey: .blacklistedApps)
+        privacyPolicyAvailable = true
+    }
+
+    /// Writes only durable learning and privacy preferences, never a failed runtime policy.
+    ///
+    /// Args:
+    ///   encoder: Encoder for a supported settings file.
+    /// Throws:
+    ///   An encoding error when policy is unavailable or a field cannot be encoded.
+    public func encode(to encoder: Encoder) throws {
+        guard privacyPolicyAvailable, (1...Self.currentSchemaVersion).contains(schemaVersion) else {
+            throw EncodingError.invalidValue(self, .init(
+                codingPath: encoder.codingPath,
+                debugDescription: "Unavailable input-context privacy policy cannot be persisted."
+            ))
+        }
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(schemaVersion, forKey: .schemaVersion)
+        try values.encode(correctionDetectionEnabled, forKey: .correctionDetectionEnabled)
+        try values.encode(expressionLearningEnabled, forKey: .expressionLearningEnabled)
+        try values.encode(blacklistedApps, forKey: .blacklistedApps)
+    }
+
+    /// A failed settings read disables context without inventing the missing privacy policy.
+    public static var unavailablePrivacyPolicy: Self {
+        var settings = Self()
+        settings.privacyPolicyAvailable = false
+        return settings
+    }
+
+    /// Checks whether an application is explicitly excluded from context and learning.
+    ///
+    /// Args:
+    ///   bundleIdentifier: Application identity captured for this request.
+    /// Returns:
+    ///   True when the available policy contains this application.
     public func isBlacklisted(bundleIdentifier: String?) -> Bool {
         guard let bundleIdentifier else { return false }
         return blacklistedApps.contains {
@@ -211,8 +275,16 @@ public struct IntelliSenseSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// Normalizes supported settings without turning an unavailable policy into permission to read.
+    ///
+    /// Returns:
+    ///   Current-schema settings, or the original policy marked unavailable.
     public func normalized() -> Self {
         var copy = self
+        guard privacyPolicyAvailable, (1...Self.currentSchemaVersion).contains(schemaVersion) else {
+            copy.privacyPolicyAvailable = false
+            return copy
+        }
         copy.schemaVersion = Self.currentSchemaVersion
         var seen = Set<String>()
         copy.blacklistedApps = blacklistedApps.compactMap { app in

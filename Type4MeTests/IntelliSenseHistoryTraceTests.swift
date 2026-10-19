@@ -2,10 +2,30 @@ import XCTest
 @testable import Type4MeIntelliSenseCore
 
 final class IntelliSenseHistoryTraceTests: XCTestCase {
+    /// Does not report private context or expression inputs as used when their policy was unavailable.
+    func testUnavailablePrivacyPolicyDoesNotClaimAppliedLayers() {
+        let trace = IntelliSenseHistoryTraceBuilder.build(
+            input: "本次口述",
+            finalText: "本次口述。",
+            promptInput: .init(
+                context: snapshot(
+                    appName: "Notes", category: .document, control: .multiLine,
+                    availability: .full, before: "PRIVATE_CONTEXT"
+                ),
+                settings: .unavailablePrivacyPolicy,
+                expressionProfile: nil
+            ),
+            processingResult: nil,
+            processingFailed: false
+        )
+
+        XCTAssertTrue(trace.enabledLayers.isEmpty)
+        XCTAssertTrue(trace.appliedLayers.isEmpty)
+        XCTAssertNil(trace.scene)
+    }
+
     func testSearchTraceRecordsSceneAndEffectsWithoutPersistingPrivateInputs() throws {
         var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
-        settings.contextAwarenessEnabled = true
         settings.expressionLearningEnabled = true
         let context = snapshot(
             appName: "Dia",
@@ -49,8 +69,6 @@ final class IntelliSenseHistoryTraceTests: XCTestCase {
 
     func testFullContextAndStableExpressionAreRecordedAsAppliedLayers() {
         var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
-        settings.contextAwarenessEnabled = true
         settings.expressionLearningEnabled = true
         let context = snapshot(
             appName: "Notes",
@@ -122,8 +140,6 @@ final class IntelliSenseHistoryTraceTests: XCTestCase {
 
     func testProcessingFailureDoesNotClaimEnhancedAwarenessWasApplied() {
         var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
-        settings.contextAwarenessEnabled = true
         settings.expressionLearningEnabled = true
         let trace = IntelliSenseHistoryTraceBuilder.build(
             input: "原始文本",
@@ -151,8 +167,7 @@ final class IntelliSenseHistoryTraceTests: XCTestCase {
     }
 
     func testBrowserListRestructureGetsGenericHistoryEffect() {
-        var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
+        let settings = IntelliSenseSettings()
         let context = snapshot(
             appName: "Dia",
             category: .browser,

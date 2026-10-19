@@ -79,8 +79,6 @@ final class IntelliSenseContextTests: XCTestCase {
 
     func testBlacklistStopsBeforeAccessibilityCapture() async {
         var settings = IntelliSenseSettings()
-        settings.applicationAwarenessEnabled = true
-        settings.contextAwarenessEnabled = true
         settings.blacklistedApps = [BlacklistedApp(
             bundleIdentifier: "com.example.Secret",
             displayName: "Secret"
@@ -96,5 +94,24 @@ final class IntelliSenseContextTests: XCTestCase {
         XCTAssertEqual(snapshot.availability, .blacklisted)
         XCTAssertTrue(snapshot.contextBeforeCursor.isEmpty)
         XCTAssertTrue(snapshot.contextAfterCursor.isEmpty)
+    }
+
+    /// Stops before any accessibility read when persisted privacy policy cannot be interpreted.
+    func testUnavailablePrivacyPolicyStopsBeforeAccessibilityCapture() async {
+        let captured = await IntelliSenseContextCapturer.captureBound(
+            target: TargetApplicationContext(
+                processIdentifier: getpid(),
+                bundleIdentifier: "com.example.Editor",
+                displayName: "Editor"
+            ),
+            settings: .unavailablePrivacyPolicy
+        )
+
+        XCTAssertEqual(captured.snapshot.availability, .unavailable)
+        XCTAssertEqual(captured.snapshot.captureReason, .privacyPolicyUnavailable)
+        XCTAssertTrue(captured.snapshot.contextBeforeCursor.isEmpty)
+        XCTAssertTrue(captured.snapshot.contextAfterCursor.isEmpty)
+        XCTAssertTrue(captured.snapshot.selectedText.isEmpty)
+        XCTAssertNil(captured.binding)
     }
 }

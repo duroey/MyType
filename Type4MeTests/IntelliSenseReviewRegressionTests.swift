@@ -250,8 +250,6 @@ private func reviewSnapshot(
 
 private func reviewSettings(learning: Bool = false) -> IntelliSenseSettings {
     IntelliSenseSettings(
-        applicationAwarenessEnabled: true,
-        contextAwarenessEnabled: true,
         correctionDetectionEnabled: learning,
         expressionLearningEnabled: learning
     )

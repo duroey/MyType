@@ -64,7 +64,7 @@ enum IntelliSenseContextCapturer {
     ///
     /// Args:
     ///   target: Expected application, resolved when processing begins.
-    ///   settings: Awareness and privacy policy frozen for this request.
+    ///   settings: Learning and privacy policy frozen for this request.
     ///   timeout: Optional smaller total budget.
     /// Returns:
     ///   Context only when a matching private destination binding was also captured.
@@ -80,7 +80,7 @@ enum IntelliSenseContextCapturer {
     ///
     /// Args:
     ///   target: Expected application; a changed destination is never silently adopted.
-    ///   settings: Awareness and blacklist policy for this request.
+    ///   settings: Privacy policy for the automatically captured input context.
     ///   focus: Optional exact input owner already resolved by the caller.
     ///   timeout: Caller budget, capped by the configuration's total timeout.
     /// Returns:
@@ -92,14 +92,14 @@ enum IntelliSenseContextCapturer {
         timeout: Duration? = nil
     ) async -> CapturedIntelliSenseContext {
         var base = IntelliSenseContextSnapshot.appOnly(target)
+        guard settings.privacyPolicyAvailable else {
+            base.availability = .unavailable
+            base.captureReason = .privacyPolicyUnavailable
+            return .init(snapshot: base, binding: nil)
+        }
         if settings.isBlacklisted(bundleIdentifier: target.bundleIdentifier) {
             base.availability = .blacklisted
             base.captureReason = .blacklisted
-            return .init(snapshot: base, binding: nil)
-        }
-        guard settings.applicationAwarenessEnabled || settings.contextAwarenessEnabled
-                || settings.expressionLearningEnabled || settings.correctionDetectionEnabled else {
-            base.captureReason = .disabled
             return .init(snapshot: base, binding: nil)
         }
         guard target.processIdentifier != nil else {
@@ -121,7 +121,7 @@ enum IntelliSenseContextCapturer {
         // AX and NSRunningApplication are passed only to the bounded synchronous worker.
         let original = ContextFocusReference(focus: focus)
         let result = await ContextCaptureExecutor.run(configuration: configuration, timeout: timeout) { budget in
-            captureSynchronously(target: target, settings: settings, focus: original.focus, budget: budget)
+            captureSynchronously(target: target, focus: original.focus, budget: budget)
         }
         switch result {
         case .value(let captured): return captured
@@ -135,7 +135,6 @@ enum IntelliSenseContextCapturer {
     /// Resolves metadata before any text read and rereads the bounded revision before returning.
     private static func captureSynchronously(
         target: TargetApplicationContext,
-        settings: IntelliSenseSettings,
         focus suppliedFocus: FocusedInputResolver.Snapshot?,
         budget: ContextCaptureBudget
     ) -> CapturedIntelliSenseContext {
@@ -175,9 +174,8 @@ enum IntelliSenseContextCapturer {
             focus: focus, identity: identity, selection: nil,
             revision: nil, configuration: budget.configuration
         )
-        guard settings.contextAwarenessEnabled,
-              allowsTextRead(appCategory: snapshot.appCategory, controlCategory: snapshot.controlCategory) else {
-            snapshot.captureReason = settings.contextAwarenessEnabled ? .unsupportedControl : .disabled
+        guard allowsTextRead(appCategory: snapshot.appCategory, controlCategory: snapshot.controlCategory) else {
+            snapshot.captureReason = .unsupportedControl
             return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
         }
         let selection = reader.selectedRange(from: element)

@@ -31,25 +31,7 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
                 onAdd: onAddBinding
             )
 
-            settingsGroupCard(L("感知能力", "Awareness"), icon: "sparkles") {
-                awarenessToggle(
-                    L("应用感知", "Application Awareness"),
-                    subtitle: L(
-                        "根据当前 App 和输入控件选择合适的语气、长度和格式。",
-                        "Use the current app and input control to choose tone, length, and formatting."
-                    ),
-                    keyPath: \.applicationAwarenessEnabled
-                )
-                SettingsDivider()
-                awarenessToggle(
-                    L("上下文感知", "Context Awareness"),
-                    subtitle: L(
-                        "读取光标附近的有限文字以匹配称呼、术语和语气；终端和开发工具不会读取正文。",
-                        "Read limited nearby text to match names, terms, and tone. Terminal and development text is excluded."
-                    ),
-                    keyPath: \.contextAwarenessEnabled
-                )
-                SettingsDivider()
+            settingsGroupCard(L("学习与纠错", "Learning & Corrections"), icon: "sparkles") {
                 awarenessToggle(
                     L("表达习惯感知", "Expression Learning"),
                     subtitle: L(
@@ -72,7 +54,14 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
             blacklistSection
             expressionDataSection
 
-            if let statusMessage {
+            if isLoaded, !settings.privacyPolicyAvailable {
+                Text(L(
+                    "现有设置暂时不可用，已暂停读取输入框内容。",
+                    "Your saved settings are unavailable. Reading input-field text is paused."
+                ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(TF.settingsTextSecondary)
+            } else if let statusMessage {
                 Text(statusMessage)
                     .font(.system(size: 11))
                     .foregroundStyle(TF.settingsTextSecondary)
@@ -80,9 +69,11 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
         }
         .padding(.bottom, 8)
         .opacity(isLoaded ? 1 : 0.65)
+        .disabled(!isLoaded || !settings.privacyPolicyAvailable)
         .task { await loadSettings() }
         .onDisappear {
             saveTask?.cancel()
+            guard isLoaded, settings.privacyPolicyAvailable else { return }
             let snapshot = settings
             Task { try? await IntelliSenseSettingsStore.shared.save(snapshot) }
         }

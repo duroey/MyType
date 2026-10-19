@@ -201,18 +201,19 @@ actor RecognitionSession {
     }
 
     func freezeIntelliSenseForTesting(
+        mode: ProcessingMode = .intelliSense,
         snapshot: IntelliSenseContextSnapshot,
         settings: IntelliSenseSettings,
         expressionProfile: EffectiveExpressionProfile? = nil
     ) {
         sessionGeneration &+= 1
-        currentMode = .intelliSense
-        intelliSenseStartedModeID = ProcessingMode.intelliSenseId
+        currentMode = mode
+        intelliSenseStartedModeID = mode.id
         intelliSenseRequestContext = IntelliSenseRequestContext(
             settings: settings,
             snapshot: snapshot,
             expressionProfile: expressionProfile,
-            startingModeID: ProcessingMode.intelliSenseId,
+            startingModeID: mode.id,
             generation: sessionGeneration
         )
     }
@@ -685,6 +686,8 @@ actor RecognitionSession {
 
     func processIntelliSenseForTesting(
         text: String,
+        mode: ProcessingMode = .intelliSense,
+        endingMode: ProcessingMode? = nil,
         startingSnapshot: IntelliSenseContextSnapshot,
         settings: IntelliSenseSettings,
         isAutomation: Bool = false,
@@ -698,8 +701,9 @@ actor RecognitionSession {
         currentTarget: @escaping @Sendable () -> TargetApplicationContext,
         capture: @escaping @Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot
     ) async -> IntelliSenseOutputForTesting? {
-        freezeIntelliSenseForTesting(snapshot: startingSnapshot, settings: settings)
+        freezeIntelliSenseForTesting(mode: mode, snapshot: startingSnapshot, settings: settings)
         intelliSenseSettings = settings
+        intelliSenseContextTask = Task { .init(snapshot: startingSnapshot, binding: nil) }
         targetBundleId = startingSnapshot.bundleIdentifier
         intelliSenseTarget = TargetApplicationContext(
             processIdentifier: nil,
@@ -728,8 +732,15 @@ actor RecognitionSession {
         }
         // Output only continues while its generation owns a live session, so
         // enter the state a real stop or typed submission reaches this step in.
+        if let endingMode {
+            await switchMode(to: endingMode)
+            recordingPurpose = .input(currentMode)
+        }
         state = .finishing
-        await finishTextOutput(text, generation: sessionGeneration, stopStartedAt: .now, needsLLM: true)
+        await finishTextOutput(
+            text, generation: sessionGeneration, stopStartedAt: .now,
+            needsLLM: Self.shouldRunInputModeLLM(recordingPurpose: recordingPurpose, mode: currentMode)
+        )
         return capturedTextOutputForTesting
     }
 
@@ -1256,7 +1267,7 @@ actor RecognitionSession {
         for mode in modes where mode.supportsManualInput {
             schedulePromptContextCaptureIfNeeded(for: mode, generation: generation)
         }
-        if modes.contains(where: { $0.id == ProcessingMode.intelliSenseId && $0.supportsManualInput }) {
+        if modes.contains(where: { $0.usesAutomaticInputContext && $0.supportsManualInput }) {
             let settings = await IntelliSenseSettingsStore.shared.load()
             guard sessionGeneration == generation else { return false }
             let target = TargetApplicationContext(
@@ -1265,7 +1276,8 @@ actor RecognitionSession {
                 displayName: targetApplication?.localizedName)
             intelliSenseSettings = settings
             intelliSenseTarget = target
-            intelliSenseStartedModeID = ProcessingMode.intelliSenseId
+            // The editor chooses the processing mode after freezing its original destination.
+            intelliSenseStartedModeID = nil
             intelliSenseContextTask = Task {
                 await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
             }
@@ -1281,7 +1293,11 @@ actor RecognitionSession {
         // Manual processing is independent of the selected speech provider.
         currentMode = mode
         recordingPurpose = .input(mode)
-        if mode.id != ProcessingMode.intelliSenseId { clearIntelliSenseSessionContext() }
+        if mode.usesAutomaticInputContext {
+            intelliSenseStartedModeID = mode.id
+        } else {
+            clearIntelliSenseSessionContext()
+        }
         clearTranslationSessionContext()
         if mode.id == ProcessingMode.translationModeId,
            let target = TranslationLanguage(rawValue: mode.translationTargetLanguageCode ?? TranslationLanguage.english.rawValue) {
@@ -1616,7 +1632,7 @@ actor RecognitionSession {
                     "translation start target=\(target.rawValue) generation=\(myGeneration)"
                 )
             }
-            if effectiveMode.id == ProcessingMode.intelliSenseId {
+            if effectiveMode.usesAutomaticInputContext {
                 let settings = await IntelliSenseSettingsStore.shared.load()
                 guard !Task.isCancelled,
                       sessionGeneration == myGeneration,
@@ -2149,12 +2165,10 @@ actor RecognitionSession {
         let ownerGeneration = sessionGeneration
         let resolved = ASRProviderRegistry.resolvedMode(for: mode, provider: activeProvider)
         let previousModeID = currentMode.id
-        if currentMode.id == ProcessingMode.intelliSenseId,
-           resolved.id != ProcessingMode.intelliSenseId {
+        let contextStartedModeID = intelliSenseStartedModeID ?? previousModeID
+        if !resolved.usesAutomaticInputContext {
             clearIntelliSenseSessionContext()
-        } else if currentMode.id != ProcessingMode.intelliSenseId,
-                  resolved.id == ProcessingMode.intelliSenseId {
-            clearIntelliSenseSessionContext()
+        } else if !currentMode.usesAutomaticInputContext {
             let settings = await IntelliSenseSettingsStore.shared.load()
             guard sessionGeneration == ownerGeneration else {
                 DebugFileLogger.log(
@@ -2163,8 +2177,29 @@ actor RecognitionSession {
                 return ownerGeneration
             }
             intelliSenseSettings = settings
-            intelliSenseStartedModeID = currentMode.id
-            intelliSenseCrossModeFallback = true
+            intelliSenseTarget = TargetApplicationContext(
+                processIdentifier: targetApplication?.processIdentifier,
+                bundleIdentifier: targetApplication?.bundleIdentifier,
+                displayName: targetApplication?.localizedName
+            )
+            if isAutomationTarget, let target = intelliSenseTarget {
+                intelliSenseContextTask = Task {
+                    await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
+                }
+            }
+        }
+        if resolved.usesAutomaticInputContext {
+            intelliSenseStartedModeID = contextStartedModeID
+            // Crossing into Intelli Sense still cannot start expression learning,
+            // but all text-generation modes share the same automatic context capture.
+            intelliSenseCrossModeFallback = resolved.id == ProcessingMode.intelliSenseId
+                && contextStartedModeID != ProcessingMode.intelliSenseId
+            if previousModeID != resolved.id {
+                intelliSenseRequestContext = nil
+                intelliSenseInputBinding = nil
+                intelliSenseLastProcessingResult = nil
+                intelliSenseGuardRejected = false
+            }
         }
         if previousModeID != ProcessingMode.translationModeId,
            resolved.id == ProcessingMode.translationModeId {
@@ -3005,7 +3040,7 @@ actor RecognitionSession {
         currentConfig = nil
 
         // The final transcript is available after teardown and any batch fallback.
-        let canFireLLMAtStop = providerIsStreaming && !refreshesIntelliSenseAtProcessing
+        let canFireLLMAtStop = providerIsStreaming && !refreshesInputContextAtProcessing
         var finalLLMTask: Task<TimedLLMResult, Never>?
         if needsLLM && canFireLLMAtStop {
             var finalASRText = effectiveText
@@ -3112,8 +3147,8 @@ actor RecognitionSession {
                 return
             }
 
-            if refreshesIntelliSenseAtProcessing, !cancellationSkipsLLM {
-                intelliSenseTarget = currentIntelliSenseTarget()
+            if refreshesInputContextAtProcessing, !cancellationSkipsLLM {
+                intelliSenseTarget = currentInputContextTarget()
             }
 
             // Apply snippet replacements before LLM (e.g. "我的邮箱" → actual email).
@@ -3126,7 +3161,7 @@ actor RecognitionSession {
                 ? SnippetApplication(text: finalText, appliedRules: [])
                 : applyOutputSnippets(
                     to: finalText,
-                    bundleId: refreshesIntelliSenseAtProcessing
+                    bundleId: refreshesInputContextAtProcessing
                         ? intelliSenseTarget?.bundleIdentifier : targetBundleId
                 )
             finalText = snippetApplication.text
@@ -3322,8 +3357,8 @@ actor RecognitionSession {
                 let runtime = await resolveLLMRuntime()
                 guard ownsSession(myGeneration) else { return }
                 if let runtime {
-                    if refreshesIntelliSenseAtProcessing, !cancellationSkipsLLM {
-                        await refreshIntelliSenseProcessingContext(generation: myGeneration)
+                    if refreshesInputContextAtProcessing, !cancellationSkipsLLM {
+                        await refreshInputProcessingContext(generation: myGeneration)
                         guard ownsSession(myGeneration) else { return }
                         // Recompute from the raw transcript for the final processing target.
                         // Replace the text and its provenance together, even when no rule fires.
@@ -3522,7 +3557,7 @@ actor RecognitionSession {
             let sessionSettings = intelliSenseRequestContext?.settings ?? intelliSenseSettings
             let contextAvailability = intelliSenseRequestContext?.snapshot.availability
             let isAutomation = isAutomationTarget
-            let currentFrontmostBundleId = currentIntelliSenseTarget().bundleIdentifier
+            let currentFrontmostBundleId = currentInputContextTarget().bundleIdentifier
             let effectiveTargetBundleId = (!isAutomation && currentFrontmostBundleId != nil)
                 ? currentFrontmostBundleId
                 : targetBundleId
@@ -3578,7 +3613,7 @@ actor RecognitionSession {
                     effectiveContextAvailability,
                     learningPlan,
                     shouldTrackLearning,
-                    !wasCancelled && intelliSenseDeliveryTargetMatches(generation: myGeneration)
+                    !wasCancelled && inputContextDeliveryTargetMatches(generation: myGeneration)
                         && (intelliSenseRequestContext == nil || contextBindingIsCurrentForTesting?() != false)
                 )
                 return
@@ -3624,7 +3659,7 @@ actor RecognitionSession {
                 let capturedTargetStillFocused = !requiresCapturedDeliveryTarget
                     || deliveryTarget?.isCurrent() == true
                 let contextStillCurrent = allowInjection && capturedTargetStillFocused
-                    && intelliSenseDeliveryTargetMatches(generation: myGeneration)
+                    && inputContextDeliveryTargetMatches(generation: myGeneration)
                 let expectedContextTarget = intelliSenseRequestContext?.generation == myGeneration
                     ? intelliSenseTarget : nil
                 if contextStillCurrent {
@@ -4432,13 +4467,24 @@ actor RecognitionSession {
         guard currentMode.id == ProcessingMode.formalWritingId else {
             return .inline
         }
+        let contextData = intelliSenseRequestContext.map {
+            IntelliSensePromptBuilder.contextData($0.snapshot, settings: $0.settings)
+        } ?? ""
         return .isolatedTranscript(LLMInputContext(
             prompt: currentMode.prompt,
             selectedText: promptContext.selectedText,
-            clipboardText: promptContext.clipboardText
+            clipboardText: promptContext.clipboardText,
+            automaticInputContext: contextData.isEmpty ? nil : contextData
         ))
     }
 
+    /// Adds destination context to the selected mode without replacing its processing task.
+    ///
+    /// Args:
+    ///   text: Current transcript, used by Intelli Sense's transcript-aware rules.
+    ///   ownerGeneration: Session that owns this prompt and its captured destination.
+    /// Returns:
+    ///   The mode prompt with bounded context data when available.
     private func promptForCurrentMode(
         text: String? = nil,
         ownerGeneration: Int? = nil
@@ -4448,30 +4494,24 @@ actor RecognitionSession {
         await resolvePromptContextIfNeeded(generation: generation)
         guard generation == sessionGeneration else { return mode.prompt }
 
+        let basePrompt: String
         if mode.id == ProcessingMode.translationModeId,
            let context = translationRequestContext,
            context.generation == generation {
-            return context.prompt
+            basePrompt = context.prompt
+        } else if mode.id == ProcessingMode.formalWritingId {
+            basePrompt = promptContext.expandTrustedContextVariables(mode.prompt)
+        } else {
+            basePrompt = promptContext.expandContextVariables(mode.prompt)
         }
-        guard mode.id == ProcessingMode.intelliSenseId else {
-            if mode.id == ProcessingMode.formalWritingId {
-                return promptContext.expandTrustedContextVariables(mode.prompt)
-            }
-            return promptContext.expandContextVariables(mode.prompt)
-        }
-        if intelliSenseCrossModeFallback {
-            return IntelliSensePromptBuilder.baseTemplate
-        }
-        if let context = intelliSenseRequestContext,
-           context.generation == generation {
-            return IntelliSensePromptBuilder.build(request: IntelliSenseRequest(
-                text: text ?? "",
-                context: context.snapshot,
-                settings: context.settings,
-                expressionProfile: context.expressionProfile
-            ))
+        guard mode.usesAutomaticInputContext else { return basePrompt }
+        if let context = intelliSenseRequestContext, context.generation == generation {
+            return contextualPrompt(basePrompt, mode: mode, text: text, context: context)
         }
 
+        // A prompt alone must not trigger reads; the recording/manual-input lifecycle
+        // establishes the destination and captures the context before generation.
+        guard intelliSenseSettings != nil || intelliSenseContextTask != nil else { return basePrompt }
         let settings: IntelliSenseSettings
         if let intelliSenseSettings {
             settings = intelliSenseSettings
@@ -4494,11 +4534,11 @@ actor RecognitionSession {
                 displayName: nil
             ))
         }
-        guard intelliSenseStartedModeID == ProcessingMode.intelliSenseId else {
-            return IntelliSensePromptBuilder.baseTemplate
-        }
         let expressionProfile: EffectiveExpressionProfile?
-        if settings.expressionLearningEnabled,
+        if mode.id == ProcessingMode.intelliSenseId,
+           !intelliSenseCrossModeFallback,
+           settings.privacyPolicyAvailable,
+           settings.expressionLearningEnabled,
            snapshot.availability != .blacklisted,
            snapshot.availability != .sensitive {
             expressionProfile = await ExpressionProfileStore.shared.effectiveProfile(
@@ -4510,21 +4550,47 @@ actor RecognitionSession {
             expressionProfile = nil
         }
         DebugFileLogger.log(
-            "intelli sense context app=\(snapshot.appCategory.rawValue) control=\(snapshot.controlCategory.rawValue) availability=\(snapshot.availability.rawValue) beforeLength=\(snapshot.contextBeforeCursor.count) afterLength=\(snapshot.contextAfterCursor.count) truncated=\(snapshot.wasTruncated) layers=app:\(settings.applicationAwarenessEnabled),context:\(settings.contextAwarenessEnabled),expression:\(settings.expressionLearningEnabled),correction:\(settings.correctionDetectionEnabled) profileScope=\(expressionProfile?.sourceScope ?? "none") profileDirectives=\(expressionProfile?.directives.count ?? 0)"
+            "automatic input context app=\(snapshot.appCategory.rawValue) control=\(snapshot.controlCategory.rawValue) availability=\(snapshot.availability.rawValue) beforeLength=\(snapshot.contextBeforeCursor.count) afterLength=\(snapshot.contextAfterCursor.count) truncated=\(snapshot.wasTruncated) expression=\(settings.expressionLearningEnabled) correction=\(settings.correctionDetectionEnabled) profileScope=\(expressionProfile?.sourceScope ?? "none") profileDirectives=\(expressionProfile?.directives.count ?? 0)"
         )
-        intelliSenseRequestContext = IntelliSenseRequestContext(
+        let context = IntelliSenseRequestContext(
             settings: settings,
             snapshot: snapshot,
             expressionProfile: expressionProfile,
-            startingModeID: ProcessingMode.intelliSenseId,
+            startingModeID: intelliSenseStartedModeID ?? mode.id,
             generation: generation
         )
-        return IntelliSensePromptBuilder.build(request: IntelliSenseRequest(
-            text: text ?? "",
-            context: snapshot,
-            settings: settings,
-            expressionProfile: expressionProfile
-        ))
+        intelliSenseRequestContext = context
+        return contextualPrompt(basePrompt, mode: mode, text: text, context: context)
+    }
+
+    /// Reuses bounded context data while keeping each mode's own task and output contract.
+    ///
+    /// Args:
+    ///   basePrompt: Prompt after explicit context placeholders have been resolved.
+    ///   mode: Selected processing mode; only Intelli Sense applies its scene/style rules.
+    ///   text: Current transcript for Intelli Sense's content-aware formatting.
+    ///   context: Frozen context and policy for this request.
+    /// Returns:
+    ///   A single prompt for the existing model call; this never creates another call.
+    private func contextualPrompt(
+        _ basePrompt: String, mode: ProcessingMode, text: String?,
+        context: IntelliSenseRequestContext
+    ) -> String {
+        if mode.id == ProcessingMode.intelliSenseId {
+            return IntelliSensePromptBuilder.build(request: IntelliSenseRequest(
+                text: text ?? "", context: context.snapshot, settings: context.settings,
+                expressionProfile: context.expressionProfile
+            ))
+        }
+        let supplement = IntelliSensePromptBuilder.contextInstructions(
+            context.snapshot, settings: context.settings
+        )
+        guard !supplement.isEmpty else { return basePrompt }
+        // Voice Polish keeps every external text field in the lower-priority data
+        // message. Only the normative rules accompany its system prompt.
+        let instructions = mode.id == ProcessingMode.formalWritingId
+            ? IntelliSensePromptBuilder.contextRules : supplement
+        return instructions + "\n\n# 当前处理任务\n" + basePrompt
     }
 
     private func applyOutputSnippets(to text: String, bundleId: String?) -> SnippetApplication {
@@ -4534,13 +4600,11 @@ actor RecognitionSession {
         return SnippetStorage.applyEffectiveTracking(to: text, bundleId: bundleId)
     }
 
-    private var refreshesIntelliSenseAtProcessing: Bool {
-        currentMode.id == ProcessingMode.intelliSenseId
-            && intelliSenseStartedModeID == ProcessingMode.intelliSenseId
-            && !intelliSenseCrossModeFallback && !isAutomationTarget && !isManualInput
+    private var refreshesInputContextAtProcessing: Bool {
+        currentMode.usesAutomaticInputContext && !isAutomationTarget && !isManualInput
     }
 
-    private func currentIntelliSenseTarget() -> TargetApplicationContext {
+    private func currentInputContextTarget() -> TargetApplicationContext {
         #if DEBUG
         if let targetForTesting { return targetForTesting() }
         #endif
@@ -4557,9 +4621,9 @@ actor RecognitionSession {
     ///
     /// Args:
     ///   generation: Session that owns this asynchronous read.
-    private func refreshIntelliSenseProcessingContext(generation: Int) async {
+    private func refreshInputProcessingContext(generation: Int) async {
         guard let settings = intelliSenseSettings else { return }
-        var target = currentIntelliSenseTarget()
+        var target = currentInputContextTarget()
         var captured: CapturedIntelliSenseContext
         intelliSenseInputBinding = nil
         if requiresCapturedDeliveryTarget, deliveryTarget?.isCurrent() != true {
@@ -4587,7 +4651,7 @@ actor RecognitionSession {
         guard sessionGeneration == generation, !Task.isCancelled else { return }
         // AX capture can take up to 300 ms. If the app changed meanwhile, discard
         // its text and use the new app's scene rather than chase focus or delay LLM.
-        let currentTarget = currentIntelliSenseTarget()
+        let currentTarget = currentInputContextTarget()
         if currentTarget.processIdentifier != target.processIdentifier
             || currentTarget.bundleIdentifier != target.bundleIdentifier {
             target = currentTarget
@@ -4622,11 +4686,11 @@ actor RecognitionSession {
     ///   generation: Session that is about to deliver the result.
     /// Returns:
     ///   True when no contextual request was made, or its known target still matches.
-    private func intelliSenseDeliveryTargetMatches(generation: Int) -> Bool {
+    private func inputContextDeliveryTargetMatches(generation: Int) -> Bool {
         guard let request = intelliSenseRequestContext, request.generation == generation,
-              currentMode.id == ProcessingMode.intelliSenseId else { return true }
+              currentMode.usesAutomaticInputContext else { return true }
         guard let expected = intelliSenseTarget else { return false }
-        let current = currentIntelliSenseTarget()
+        let current = currentInputContextTarget()
         // The engine checks the precise control/revision before accessing the
         // clipboard and immediately before dispatch. Avoid a third AX read here.
         return Self.matchesIntelliSenseDeliveryTarget(expected: expected, current: current)

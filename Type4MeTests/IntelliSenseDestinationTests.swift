@@ -113,7 +113,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         let result = await session.processIntelliSenseForTesting(
             text: "保留 MyAPIClient 的大小写",
             startingSnapshot: messagingSnapshot(),
-            settings: awarenessSettings(context: true),
+            settings: awarenessSettings(),
             contextBindingIsCurrent: { false },
             currentTarget: { currentTarget.value() },
             capture: { target, settings in
@@ -139,7 +139,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         let result = await session.processIntelliSenseForTesting(
             text: "明天下午讨论 MyType",
             startingSnapshot: messagingSnapshot(),
-            settings: awarenessSettings(context: true),
+            settings: awarenessSettings(),
             contextBindingIsCurrent: { true },
             currentTarget: { editor },
             capture: { target, settings in capturedSnapshot(for: target, settings: settings) }
@@ -154,7 +154,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         let result = await session.processIntelliSenseForTesting(
             text: "继续输入这一句话",
             startingSnapshot: messagingSnapshot(),
-            settings: awarenessSettings(context: true),
+            settings: awarenessSettings(),
             currentTarget: { editor },
             capture: { target, _ in .appOnly(target) }
         )
@@ -186,7 +186,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         let result = await session.processIntelliSenseForTesting(
             text: "请保留 APIClient 的大小写",
             startingSnapshot: messagingSnapshot(),
-            settings: awarenessSettings(context: true),
+            settings: awarenessSettings(),
             currentTarget: { currentTarget.value() },
             capture: { target, settings in
                 await captures.record(target)
@@ -210,7 +210,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         let chrome = target(pid: 2501, bundleID: "com.google.Chrome", name: "Chrome")
         let privateEditor = target(pid: 2502, bundleID: "com.example.secret", name: "Private Editor")
         let currentTarget = TargetBox(chrome)
-        var settings = awarenessSettings(context: true)
+        var settings = awarenessSettings()
         settings.blacklistedApps = [.init(bundleIdentifier: privateEditor.bundleIdentifier!, displayName: "Private Editor")]
         let captures = CaptureRecorder()
         let client = PromptRecordingLLMClient()
@@ -272,7 +272,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
 
     func testBlacklistedDestinationDoesNotPlaceContextOrSceneRulesInPrompt() async {
         let destination = target(pid: 2701, bundleID: "com.example.secret", name: "Private Editor")
-        var settings = awarenessSettings(context: true)
+        var settings = awarenessSettings()
         settings.blacklistedApps = [.init(bundleIdentifier: destination.bundleIdentifier!, displayName: "Private Editor")]
         let client = PromptRecordingLLMClient()
         let session = RecognitionSession()
@@ -346,10 +346,8 @@ final class IntelliSenseDestinationTests: XCTestCase {
         }
     }
 
-    private func awarenessSettings(context: Bool = false) -> IntelliSenseSettings {
+    private func awarenessSettings() -> IntelliSenseSettings {
         IntelliSenseSettings(
-            applicationAwarenessEnabled: true,
-            contextAwarenessEnabled: context,
             correctionDetectionEnabled: false,
             expressionLearningEnabled: false
         )

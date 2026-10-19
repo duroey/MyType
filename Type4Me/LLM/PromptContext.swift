@@ -141,13 +141,14 @@ struct PromptContext: Sendable {
     ///   role: Readable accessibility role.
     ///   subrole: Readable or explicitly absent subrole.
     ///   metadataReadable: Whether AX returned metadata rather than a connection failure.
-    ///   settings: Session exclusion policy; awareness toggles do not authorize implicit reads.
+    ///   settings: Session exclusion policy; an unreadable policy denies external reads.
     /// Returns:
     ///   A distinct reason for denial, or permission for explicit Selection Ask capture.
     internal static func captureAccess(
         bundleIdentifier: String?, role: String?, subrole: String?,
         metadataReadable: Bool, settings: IntelliSenseSettings
     ) -> CaptureAccess {
+        guard settings.privacyPolicyAvailable else { return .unavailable }
         if settings.isBlacklisted(bundleIdentifier: bundleIdentifier) { return .blacklisted }
         if IntelliSenseContextCapturer.isProtectedControl(role: role ?? "", subrole: subrole ?? "") {
             return .sensitive

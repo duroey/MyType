@@ -689,6 +689,15 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
             && id != Self.agentRouterModeId
     }
 
+    /// Uses nearby input text automatically when generating text for that destination.
+    ///
+    /// Returns:
+    ///   Whether this mode produces transformed text for insertion. Raw transcription
+    ///   and action/panel modes do not acquire an extra model request or context read.
+    var usesAutomaticInputContext: Bool {
+        supportsOutputFormatting && !prompt.isEmpty
+    }
+
     // MARK: - Default Custom Mode IDs (stable, for fresh installs)
     static let promptOptimizeId = UUID(uuidString: "5D0A24D4-ECE9-4C13-9FC5-F9C81BD6B1C3")!
     private static let defaultTranslateId = UUID(uuidString: "87AF4048-83C3-4306-8AF8-1E52DB7CA2F5")!
