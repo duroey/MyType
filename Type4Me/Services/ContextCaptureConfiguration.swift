@@ -5,9 +5,8 @@ struct ContextCaptureConfiguration: Codable, Equatable, Sendable {
     var totalTimeoutSeconds = 0.3
     var accessibilityTimeoutSeconds = 0.03
     var maximumConcurrentReads = 2
-    var beforeUTF16Limit = 300
-    var afterUTF16Limit = 100
-    var selectedUTF16Limit = 400
+    var beforeCharacterLimit = 5_000
+    var afterCharacterLimit = 5_000
     var maximumFallbackUTF16Length = 100_000
     var maximumPromptSelectionUTF16Length = 20_000
     var maximumPromptClipboardUTF16Length = 20_000
@@ -54,8 +53,7 @@ struct ContextCaptureConfiguration: Codable, Equatable, Sendable {
               accessibilityTimeoutSeconds.isFinite, (0.005...0.1).contains(accessibilityTimeoutSeconds),
               accessibilityTimeoutSeconds <= totalTimeoutSeconds,
               (1...2).contains(maximumConcurrentReads),
-              (1...1_000).contains(beforeUTF16Limit), (1...1_000).contains(afterUTF16Limit),
-              (1...1_000).contains(selectedUTF16Limit),
+              (1...5_000).contains(beforeCharacterLimit), (1...5_000).contains(afterCharacterLimit),
               (1...100_000).contains(maximumFallbackUTF16Length),
               (1...20_000).contains(maximumPromptSelectionUTF16Length),
               (1...20_000).contains(maximumPromptClipboardUTF16Length),

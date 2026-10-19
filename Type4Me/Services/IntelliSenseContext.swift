@@ -183,11 +183,6 @@ enum IntelliSenseContextCapturer {
             snapshot.captureReason = .selectionUnavailable
             return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
         }
-        guard selection.length <= budget.configuration.selectedUTF16Limit else {
-            snapshot.captureReason = .selectionUnavailable
-            snapshot.wasTruncated = true
-            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
-        }
         guard let revision = ContextTextRevision.read(from: element, selection: selection, budget: budget) else {
             snapshot.captureReason = .textUnavailable
             return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)

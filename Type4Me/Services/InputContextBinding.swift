@@ -105,7 +105,7 @@ struct ContextTextRevision: Equatable, Sendable {
     let wasTruncated: Bool
     var selection: CFRange { CFRange(location: selectionLocation, length: selectionLength) }
 
-    /// Reads bounded windows, filling either failed side from a size-checked value fallback.
+    /// Reads character-bounded context and the complete selection under one shared deadline.
     ///
     /// Args:
     ///   element: Exact original input control.
@@ -114,9 +114,7 @@ struct ContextTextRevision: Equatable, Sendable {
     /// Returns:
     ///   A complete bounded revision, or nil when safe sampling cannot be established.
     static func read(from element: AXUIElement, selection: CFRange, budget: ContextCaptureBudget) -> Self? {
-        guard ContextUTF16Window.valid(selection),
-              selection.length <= budget.configuration.selectedUTF16Limit,
-              !budget.expired else { return nil }
+        guard ContextUTF16Window.valid(selection), !budget.expired else { return nil }
         let reader = budget.reader
         let config = budget.configuration
         let characterCount = (reader.attribute(kAXNumberOfCharactersAttribute, from: element) as? NSNumber)
@@ -136,10 +134,10 @@ struct ContextTextRevision: Equatable, Sendable {
     ///
     /// Args:
     ///   selection: Nonnegative original selection.
-    ///   configuration: Window and whole-value fallback limits.
-    ///   characterCount: Optional AX character count; required before any whole-value fallback.
+    ///   configuration: Character windows and UTF-16 fallback limits.
+    ///   characterCount: Optional total UTF-16 length reported by AX.
     ///   stringForRange: Parameterized range reader.
-    ///   boundedValue: Whole value reader, invoked only after its size was established as safe.
+    ///   boundedValue: Whole value reader; unknown lengths are checked immediately after reading.
     ///   expired: Shared deadline check.
     /// Returns:
     ///   The complete bounded revision, or nil without incomplete context.
@@ -151,35 +149,60 @@ struct ContextTextRevision: Equatable, Sendable {
         boundedValue: () -> String?,
         expired: () -> Bool
     ) -> Self? {
-        guard ContextUTF16Window.valid(selection), selection.length <= config.selectedUTF16Limit,
+        guard ContextUTF16Window.valid(selection),
               characterCount.map({ $0 >= 0 }) ?? true, !expired() else { return nil }
         let selectedEnd = selection.location + selection.length
         if let characterCount, selectedEnd > characterCount { return nil }
-        let beforeStart = max(0, selection.location - config.beforeUTF16Limit)
-        let ranges = [
-            CFRange(location: beforeStart, length: selection.location - beforeStart),
-            CFRange(location: selection.location, length: min(selection.length, config.selectedUTF16Limit)),
-            CFRange(location: selectedEnd, length: min(config.afterUTF16Limit, characterCount.map { $0 - selectedEnd } ?? config.afterUTF16Limit)),
-        ]
-        guard ranges.allSatisfy(ContextUTF16Window.valid) else { return nil }
-        var values = ranges.map { range in
-            readWindow(range, characterCount: characterCount, stringForRange: stringForRange)
+
+        var attemptedValueRead = false
+        /// Samples a single whole-value fallback without repeating a failed or excessive read.
+        ///
+        /// Returns:
+        ///   Complete character windows and selection, or nil when the value cannot be verified.
+        func wholeValueRevision() -> Self? {
+            guard !attemptedValueRead, !expired(),
+                  characterCount.map({ $0 <= config.maximumFallbackUTF16Length }) ?? true else { return nil }
+            attemptedValueRead = true
+            guard let value = boundedValue(), !expired() else { return nil }
+            let count = value.utf16.count
+            guard count <= config.maximumFallbackUTF16Length,
+                  characterCount.map({ $0 == count }) ?? true,
+                  let range = Range(NSRange(location: selection.location, length: selection.length), in: value) else { return nil }
+            let selected = String(value[range])
+            guard selected.utf16.count == selection.length else { return nil }
+            let before = value[..<range.lowerBound]
+            let after = value[range.upperBound...]
+            let result = Self(
+                selectionLocation: selection.location, selectionLength: selection.length,
+                characterCount: count,
+                before: String(before.suffix(config.beforeCharacterLimit)), selected: selected,
+                after: String(after.prefix(config.afterCharacterLimit)),
+                wasTruncated: before.count > config.beforeCharacterLimit || after.count > config.afterCharacterLimit
+            )
+            return expired() ? nil : result
         }
-        if values.contains(where: { $0 == nil }),
-           let characterCount, characterCount <= config.maximumFallbackUTF16Length,
-           !expired(), let value = boundedValue(),
-           value.utf16.count == characterCount {
-            for index in values.indices where values[index] == nil {
-                values[index] = ContextUTF16Window.slice(value, range: ranges[index])
-            }
+
+        // A successful AXValue resolves missing total-length metadata, including a caret at EOF.
+        if characterCount == nil, let revision = wholeValueRevision() { return revision }
+        guard !expired() else { return nil }
+        guard let selected = readSelectedText(
+            selection, characterCount: characterCount, stringForRange: stringForRange, expired: expired
+        ), !expired() else {
+            return wholeValueRevision()
         }
-        guard !expired(), let before = values[0], let selected = values[1], let after = values[2],
-              selected.utf16.count == selection.length else { return nil }
+        guard let before = readCharacterWindow(
+            anchor: selection.location, before: true, availableUTF16: selection.location,
+            characterLimit: config.beforeCharacterLimit, maximumUTF16Length: config.maximumFallbackUTF16Length,
+            stringForRange: stringForRange, expired: expired
+        ), let after = readCharacterWindow(
+            anchor: selectedEnd, before: false, availableUTF16: characterCount.map { $0 - selectedEnd },
+            characterLimit: config.afterCharacterLimit, maximumUTF16Length: config.maximumFallbackUTF16Length,
+            stringForRange: stringForRange, expired: expired
+        ), !expired() else { return wholeValueRevision() }
         return Self(
             selectionLocation: selection.location, selectionLength: selection.length,
-            characterCount: characterCount, before: before, selected: selected, after: after,
-            wasTruncated: beforeStart > 0 || selection.length > config.selectedUTF16Limit
-                || characterCount.map { $0 - selectedEnd > config.afterUTF16Limit } == true
+            characterCount: characterCount, before: before.text, selected: selected, after: after.text,
+            wasTruncated: before.wasTruncated || after.wasTruncated
         )
     }
 
@@ -188,18 +211,82 @@ struct ContextTextRevision: Equatable, Sendable {
         actual.map { $0.location == expected.location && $0.length == expected.length } ?? false
     }
 
-    /// Adds one code unit of padding, then trims inward without splitting a surrogate pair.
-    private static func readWindow(
-        _ range: CFRange, characterCount: Int?, stringForRange: (CFRange) -> String?
+    /// Verifies both surrogate boundaries while retaining the entire selected range.
+    ///
+    /// Args:
+    ///   selection: Original UTF-16 selection, with no independent text-length limit.
+    ///   characterCount: Optional total UTF-16 length.
+    ///   stringForRange: Reader for the selected range plus neighboring code units.
+    ///   expired: Shared deadline check.
+    /// Returns:
+    ///   Complete selected text, or nil for a partial response or split surrogate pair.
+    private static func readSelectedText(
+        _ selection: CFRange, characterCount: Int?, stringForRange: (CFRange) -> String?, expired: () -> Bool
     ) -> String? {
-        if range.length == 0 { return "" }
-        let paddedStart = max(0, range.location - 1)
-        let end = range.location + range.length
+        guard !expired() else { return nil }
+        let start = max(0, selection.location - 1)
+        let end = selection.location + selection.length
         let paddedEnd = end == Int.max ? end : min(end + 1, characterCount ?? (end + 1))
-        let padded = CFRange(location: paddedStart, length: paddedEnd - paddedStart)
-        guard let value = stringForRange(padded), value.utf16.count == padded.length else { return nil }
-        return ContextUTF16Window.slice(
-            value, range: CFRange(location: range.location - paddedStart, length: range.length)
-        )
+        let range = CFRange(location: start, length: paddedEnd - start)
+        if range.length == 0 { return "" }
+        guard let value = stringForRange(range), !expired() else { return nil }
+        let count = value.utf16.count
+        guard count == range.length || (characterCount == nil && count < range.length) else { return nil }
+        let offset = selection.location - start
+        if selection.length == 0 {
+            let units = Array(value.utf16)
+            guard offset <= units.count else { return nil }
+            if offset > 0, offset < units.count,
+               (0xD800...0xDBFF).contains(units[offset - 1]), (0xDC00...0xDFFF).contains(units[offset]) { return nil }
+            return ""
+        }
+        guard let text = ContextUTF16Window.slice(
+                value, range: CFRange(location: selection.location - start, length: selection.length)
+              ), text.utf16.count == selection.length else { return nil }
+        return text
+    }
+
+    /// Reads from a verifiable field or line boundary before applying Swift Character limits.
+    ///
+    /// Args:
+    ///   anchor: Cursor or selection edge in UTF-16 units.
+    ///   before: Whether to retain the suffix preceding the anchor or the prefix following it.
+    ///   availableUTF16: Known distance to the field edge, or nil for an unknown trailing edge.
+    ///   characterLimit: Maximum number of complete characters to return.
+    ///   maximumUTF16Length: Finite ceiling for each nearby-text request.
+    ///   stringForRange: AX range reader; nil is a failure, never proof of an empty field.
+    ///   expired: Shared deadline check.
+    /// Returns:
+    ///   A complete character window and truncation flag, or nil when its boundary is unverified.
+    private static func readCharacterWindow(
+        anchor: Int, before: Bool, availableUTF16: Int?, characterLimit: Int, maximumUTF16Length: Int,
+        stringForRange: (CFRange) -> String?, expired: () -> Bool
+    ) -> (text: String, wasTruncated: Bool)? {
+        guard !expired() else { return nil }
+        if availableUTF16 == 0 { return ("", false) }
+        let maximumLength = min(maximumUTF16Length, availableUTF16 ?? (Int.max - anchor))
+        guard maximumLength > 0 else { return nil }
+        let range = CFRange(location: before ? anchor - maximumLength : anchor, length: maximumLength)
+        guard ContextUTF16Window.valid(range), let value = stringForRange(range), !expired() else { return nil }
+        let returnedLength = value.utf16.count
+        let clippedAtUnknownEnd = !before && availableUTF16 == nil && returnedLength < maximumLength
+        guard returnedLength == maximumLength || clippedAtUnknownEnd else { return nil }
+
+        // A one-unit short response may be an adapter dropping half a surrogate at our read cap.
+        // Without a known field edge, only a hard line boundary proves the outer grapheme is whole.
+        let reachedEdge = availableUTF16 == maximumLength
+            || (clippedAtUnknownEnd && returnedLength < maximumLength - 1)
+        var complete = value[...]
+        if !reachedEdge {
+            let scalars = value.unicodeScalars
+            let boundary = before ? scalars.firstIndex(of: "\n") : scalars.lastIndex(of: "\n")
+            guard let boundary else { return nil }
+            let afterLineFeed = scalars.index(after: boundary)
+            complete = before ? value[afterLineFeed...] : value[..<afterLineFeed]
+            // A partial source must contain the full requested window beyond the proven boundary.
+            guard complete.count >= characterLimit else { return nil }
+        }
+        let text = before ? String(complete.suffix(characterLimit)) : String(complete.prefix(characterLimit))
+        return expired() ? nil : (text, !reachedEdge || text.utf16.count < returnedLength)
     }
 }
