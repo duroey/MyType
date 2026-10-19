@@ -15,6 +15,7 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
     let onDeleteBinding: (HotkeyBinding) -> Void
     let onAddBinding: () -> Void
 
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @State private var settings = IntelliSenseSettings()
     @State private var isLoaded = false
     @State private var saveTask: Task<Void, Never>?
@@ -31,7 +32,7 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
                 onAdd: onAddBinding
             )
 
-            settingsGroupCard(L("学习与纠错", "Learning & Corrections"), icon: "sparkles") {
+            settingsGroupCard(L("表达习惯", "Expression Learning"), icon: "sparkles") {
                 awarenessToggle(
                     L("表达习惯感知", "Expression Learning"),
                     subtitle: L(
@@ -39,15 +40,6 @@ struct IntelliSenseModeDetail: View, SettingsCardHelpers {
                         "Locally observe edits after Intelli Sense output and save the last edit with its history record; only abstract style features are learned, never a natural-language profile."
                     ),
                     keyPath: \.expressionLearningEnabled
-                )
-                SettingsDivider()
-                awarenessToggle(
-                    L("纠错词检测（Beta）", "Correction Detection (Beta)"),
-                    subtitle: L(
-                        "在本地短暂观察智能感知输出后的修改，最后修改结果可保存到历史；纠错词经你确认后才加入全局生词表。",
-                        "Locally observe edits after Intelli Sense output and save the last edit with its history record; a correction joins global vocabulary only after you confirm it."
-                    ),
-                    keyPath: \.correctionDetectionEnabled
                 )
             }
 

@@ -1,5 +1,6 @@
 import XCTest
 @testable import Type4Me
+import Type4MeIntelliSenseCore
 import Type4MeReviseCore
 
 final class ReviseCoordinatorTests: XCTestCase {
@@ -20,6 +21,45 @@ final class ReviseCoordinatorTests: XCTestCase {
             try? FileManager.default.removeItem(at: tempDirectory)
         }
         try super.tearDownWithError()
+    }
+
+    /// Voice Revise can only resume the learners that the original insertion authorized.
+    func testLearningResumeDoesNotEnableExpressionForOrdinaryDictation() throws {
+        for mode in [ProcessingMode.direct, .smartDirect, .formalWriting] {
+            let plan = ReviseLearningResumePlan(
+                modeID: mode.id, correctionEnabled: true, expressionLearningEnabled: false
+            )
+            let options = try XCTUnwrap(plan.options(
+                settings: IntelliSenseSettings(expressionLearningEnabled: true),
+                targetBundleIdentifier: "com.apple.TextEdit"
+            ))
+            XCTAssertTrue(options.correctionEnabled)
+            XCTAssertFalse(options.expressionLearningEnabled)
+        }
+    }
+
+    /// Resuming a revision rechecks privacy failures and private applications.
+    func testLearningResumeRechecksPolicyAndPreservesDisabledExpression() throws {
+        let plan = ReviseLearningResumePlan(
+            modeID: ProcessingMode.intelliSenseId,
+            correctionEnabled: true,
+            expressionLearningEnabled: true
+        )
+        let options = try XCTUnwrap(plan.options(
+            settings: IntelliSenseSettings(expressionLearningEnabled: false),
+            targetBundleIdentifier: "com.apple.TextEdit"
+        ))
+        XCTAssertTrue(options.correctionEnabled)
+        XCTAssertFalse(options.expressionLearningEnabled)
+        XCTAssertNil(plan.options(
+            settings: .unavailablePrivacyPolicy, targetBundleIdentifier: "com.apple.TextEdit"
+        ))
+        XCTAssertNil(plan.options(
+            settings: IntelliSenseSettings(blacklistedApps: [
+                BlacklistedApp(bundleIdentifier: "com.apple.TextEdit", displayName: "TextEdit")
+            ]),
+            targetBundleIdentifier: "com.apple.TextEdit"
+        ))
     }
 
     func testTargetRegistrationAndPreparation() async throws {
@@ -117,10 +157,17 @@ final class ReviseCoordinatorTests: XCTestCase {
             sourceText: initial,
             injectedText: initial,
             sourceRecordID: "rec_1",
-            modeID: UUID()
+            modeID: ProcessingMode.directId
         )
 
-        await coordinator.registerTarget(context: context, sourceModeKind: .direct)
+        await coordinator.registerTarget(
+            context: context, sourceModeKind: .direct,
+            learningResumePlan: ReviseLearningResumePlan(
+                modeID: ProcessingMode.directId,
+                correctionEnabled: true,
+                expressionLearningEnabled: false
+            )
+        )
 
         let prepResult = await coordinator.prepareForRecording()
         guard case .success(let prepared) = prepResult else {
@@ -140,6 +187,11 @@ final class ReviseCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(success.afterFullValue, updated)
         XCTAssertEqual(fakeAX.currentValue, updated)
+        XCTAssertEqual(success.trackingContext?.modeID, ProcessingMode.directId)
+        XCTAssertEqual(success.trackingContext?.sourceRecordID, "rec_1")
+        XCTAssertEqual(success.trackingContext?.injectedText, updated)
+        XCTAssertEqual(prepared.learningResumePlan?.correctionEnabled, true)
+        XCTAssertEqual(prepared.learningResumePlan?.expressionLearningEnabled, false)
 
         // Test Undo
         let undoResult = await coordinator.undo()
@@ -152,10 +204,13 @@ final class ReviseCoordinatorTests: XCTestCase {
 
         // After undo, can prepare again immediately without being blocked by busy
         let nextPrep = await coordinator.prepareForRecording()
-        guard case .success = nextPrep else {
+        guard case .success(let nextPrepared) = nextPrep else {
             XCTFail("Expected prepare success after undo")
             return
         }
+        XCTAssertEqual(nextPrepared.sourceRecordID, "rec_1")
+        XCTAssertEqual(nextPrepared.learningResumePlan?.modeID, ProcessingMode.directId)
+        XCTAssertEqual(nextPrepared.learningResumePlan?.expressionLearningEnabled, false)
     }
 
     func testUndoDuringActiveTransactionClearsTransaction() async throws {

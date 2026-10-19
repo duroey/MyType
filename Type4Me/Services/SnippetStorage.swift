@@ -240,17 +240,58 @@ enum SnippetStorage {
         return result
     }
 
+    /// Reads the global dictionary without treating damaged saved rules as an empty list.
+    ///
+    /// Returns:
+    ///   Saved rules, or an empty list only when the file does not exist.
+    /// Throws:
+    ///   File-access or decoding errors that must stop automatic learning.
+    static func loadForCorrectionLearning() throws -> [(trigger: String, value: String)] {
+        try CorrectionVocabularyMutation.lock.withLock {
+            try readFileForCorrectionLearning(userFileURL)
+        }
+    }
+
     static let didChangeNotification = Notification.Name("SnippetStorageDidChange")
 
     static func save(_ snippets: [(trigger: String, value: String)]) {
         try? saveOrThrow(snippets)
     }
 
-    /// Persist global user snippets while surfacing file-system failures.
-    /// The regular Settings UI intentionally keeps its best-effort behavior.
+    /// Persists a manual global-rule edit and notifies dictionary observers.
+    ///
+    /// Args:
+    ///   snippets: The complete replacement list of global rules.
+    /// Throws:
+    ///   The underlying file-writing error without notifying observers.
     static func saveOrThrow(_ snippets: [(trigger: String, value: String)]) throws {
-        try writeFileOrThrow(snippets, to: userFileURL)
-        invalidateCache()
+        try saveOrThrow(snippets, notifyChanges: true)
+    }
+
+    /// Persists rules, optionally deferring notifications until a learning transaction commits.
+    ///
+    /// Args:
+    ///   snippets: The complete replacement list of global rules.
+    ///   notifyChanges: Whether to notify dictionary observers immediately.
+    /// Throws:
+    ///   The underlying file-writing error without notifying observers.
+    static func saveOrThrow(_ snippets: [(trigger: String, value: String)], notifyChanges: Bool) throws {
+        try CorrectionVocabularyMutation.lock.withLock {
+            let oldSnippets = notifyChanges ? readFile(userFileURL) : []
+            try writeFileOrThrow(snippets, to: userFileURL)
+            if notifyChanges {
+                CorrectionVocabularyMutation.noteManualMappingsChange(
+                    from: oldSnippets.map { CorrectionMapping(trigger: $0.trigger, replacement: $0.value) },
+                    to: snippets.map { CorrectionMapping(trigger: $0.trigger, replacement: $0.value) }
+                )
+            }
+            invalidateCache()
+        }
+        if notifyChanges { publishCorrectionLearningChange() }
+    }
+
+    /// Publishes committed dictionary changes after the learning transaction releases its lock.
+    static func publishCorrectionLearningChange() {
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 
@@ -348,10 +389,26 @@ enum SnippetStorage {
         return readFile(appSnippetFileURL(bundleId: bundleId))
     }
 
+    /// Reads app-specific rules strictly before checking an automatic correction for conflicts.
+    ///
+    /// Args:
+    ///   bundleId: The application whose manual rules take priority over learned global rules.
+    /// Returns:
+    ///   Saved app rules, or an empty list only when the file does not exist.
+    /// Throws:
+    ///   File-access or decoding errors that must stop automatic learning.
+    static func loadAppForCorrectionLearning(bundleId: String) throws -> [(trigger: String, value: String)] {
+        try CorrectionVocabularyMutation.lock.withLock {
+            try readFileForCorrectionLearning(appSnippetFileURL(bundleId: bundleId))
+        }
+    }
+
     static func saveAppSnippets(_ snippets: [(trigger: String, value: String)], bundleId: String) {
-        writeFile(snippets, to: appSnippetFileURL(bundleId: bundleId))
-        _ = appCacheLock.withLock { $0.removeValue(forKey: bundleId) }
-        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        CorrectionVocabularyMutation.lock.withLock {
+            writeFile(snippets, to: appSnippetFileURL(bundleId: bundleId))
+            _ = appCacheLock.withLock { $0.removeValue(forKey: bundleId) }
+        }
+        publishCorrectionLearningChange()
     }
 
     // MARK: - Compiled cache
@@ -500,6 +557,25 @@ enum SnippetStorage {
         guard let data = try? Data(contentsOf: url),
               let entries = try? JSONDecoder().decode([Entry].self, from: data)
         else { return [] }
+        return entries.map { (trigger: $0.trigger, value: $0.replacement) }
+    }
+
+    /// Reads rule entries while preserving failures that an automatic writer must not ignore.
+    ///
+    /// Args:
+    ///   url: The global or application-specific rule file.
+    /// Returns:
+    ///   Decoded rules, or an empty list when no saved file exists.
+    /// Throws:
+    ///   File-access and decoding errors for an existing file.
+    private static func readFileForCorrectionLearning(_ url: URL) throws -> [(trigger: String, value: String)] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        }
+        let entries = try JSONDecoder().decode([Entry].self, from: data)
         return entries.map { (trigger: $0.trigger, value: $0.replacement) }
     }
 

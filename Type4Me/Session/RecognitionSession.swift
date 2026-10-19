@@ -259,6 +259,7 @@ actor RecognitionSession {
             }
 
             let learningAllowed = baseLearningEligible
+                && intelliSenseSettings?.privacyPolicyAvailable == true
                 && intelliSenseSettings?.isBlacklisted(bundleIdentifier: bundleIdentifier) != true
 
             let reviseAllowed = isReviseActive
@@ -669,6 +670,7 @@ actor RecognitionSession {
     private var injectedLLMClient: (any LLMClient)?
     private var targetForTesting: (@Sendable () -> TargetApplicationContext)?
     private var captureContextForTesting: (@Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot)?
+    private var learningSettingsForTesting: (@Sendable () async -> IntelliSenseSettings)?
     private var contextBindingIsCurrentForTesting: (@Sendable () -> Bool)?
     private var applySnippetsForTesting: (@Sendable (String, String?) -> SnippetApplication)?
     private var capturesTextOutputForTesting = false
@@ -690,6 +692,7 @@ actor RecognitionSession {
         endingMode: ProcessingMode? = nil,
         startingSnapshot: IntelliSenseContextSnapshot,
         settings: IntelliSenseSettings,
+        currentLearningSettings: (@Sendable () async -> IntelliSenseSettings)? = nil,
         isAutomation: Bool = false,
         manualInput: Bool = false,
         cancelled: Bool = false,
@@ -719,6 +722,7 @@ actor RecognitionSession {
         isManualInput = manualInput
         targetForTesting = currentTarget
         captureContextForTesting = capture
+        learningSettingsForTesting = currentLearningSettings ?? { settings }
         contextBindingIsCurrentForTesting = contextBindingIsCurrent
         applySnippetsForTesting = applySnippets
         capturesTextOutputForTesting = true
@@ -726,6 +730,7 @@ actor RecognitionSession {
         defer {
             targetForTesting = nil
             captureContextForTesting = nil
+            learningSettingsForTesting = nil
             contextBindingIsCurrentForTesting = nil
             applySnippetsForTesting = nil
             capturesTextOutputForTesting = false
@@ -1494,9 +1499,7 @@ actor RecognitionSession {
         // callback because the claim has not reached its first suspension yet.
         onClaimed?(myGeneration)
 
-        await MainActor.run {
-            CorrectionLearningCoordinator.shared.finalizeBeforeNextRecording()
-        }
+        await CorrectionLearningCoordinator.shared.finalizeBeforeNextRecording()
         guard sessionGeneration == myGeneration else { return }
 
         guard !Task.isCancelled,
@@ -1632,7 +1635,8 @@ actor RecognitionSession {
                     "translation start target=\(target.rawValue) generation=\(myGeneration)"
                 )
             }
-            if effectiveMode.usesAutomaticInputContext {
+            if effectiveMode.usesAutomaticInputContext
+                || PostInjectionLearningCoordinator.supports(modeID: effectiveMode.id) {
                 let settings = await IntelliSenseSettingsStore.shared.load()
                 guard !Task.isCancelled,
                       sessionGeneration == myGeneration,
@@ -1653,7 +1657,7 @@ actor RecognitionSession {
                 intelliSenseStartedModeID = effectiveMode.id
                 // Interactive speech chooses its environment after ASR finishes.
                 // Automation retains the context of its pinned destination.
-                if isAutomation {
+                if isAutomation && effectiveMode.usesAutomaticInputContext {
                     intelliSenseContextTask = Task {
                         await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
                     }
@@ -2166,10 +2170,34 @@ actor RecognitionSession {
         let resolved = ASRProviderRegistry.resolvedMode(for: mode, provider: activeProvider)
         let previousModeID = currentMode.id
         let contextStartedModeID = intelliSenseStartedModeID ?? previousModeID
+        let previousSettings = intelliSenseSettings
         if !resolved.usesAutomaticInputContext {
             clearIntelliSenseSessionContext()
+            if PostInjectionLearningCoordinator.supports(modeID: resolved.id) {
+                let settings: IntelliSenseSettings
+                if let previousSettings {
+                    settings = previousSettings
+                } else {
+                    settings = await IntelliSenseSettingsStore.shared.load()
+                    guard sessionGeneration == ownerGeneration else { return ownerGeneration }
+                }
+                // Raw dictation shares the privacy/learning policy without retaining
+                // a generation-time field snapshot or initiating a context read.
+                intelliSenseSettings = settings
+                intelliSenseStartedModeID = resolved.id
+                intelliSenseTarget = TargetApplicationContext(
+                    processIdentifier: targetApplication?.processIdentifier,
+                    bundleIdentifier: targetApplication?.bundleIdentifier,
+                    displayName: targetApplication?.localizedName
+                )
+            }
         } else if !currentMode.usesAutomaticInputContext {
-            let settings = await IntelliSenseSettingsStore.shared.load()
+            let settings: IntelliSenseSettings
+            if let previousSettings {
+                settings = previousSettings
+            } else {
+                settings = await IntelliSenseSettingsStore.shared.load()
+            }
             guard sessionGeneration == ownerGeneration else {
                 DebugFileLogger.log(
                     "switchMode: stale owner ignored owner=\(ownerGeneration) active=\(sessionGeneration)"
@@ -3539,6 +3567,13 @@ actor RecognitionSession {
                 DebugFileLogger.log("stop: stale session blocked before injection")
                 return
             }
+            let sessionSettings: IntelliSenseSettings?
+            if intelliSenseSettings != nil || PostInjectionLearningCoordinator.supports(modeID: currentMode.id) {
+                sessionSettings = await latestLearningSettings()
+                guard ownsSession(myGeneration) else { return }
+            } else {
+                sessionSettings = nil
+            }
             state = .injecting
             let wasCancelled = completionIntent == .cancelled
             let retainsClipboardResult = clipboardOutputPolicy.retainsResult(
@@ -3554,7 +3589,6 @@ actor RecognitionSession {
             let engine = injectionEngine
             let recordId = UUID().uuidString
             let modeID = currentMode.id
-            let sessionSettings = intelliSenseRequestContext?.settings ?? intelliSenseSettings
             let contextAvailability = intelliSenseRequestContext?.snapshot.availability
             let isAutomation = isAutomationTarget
             let currentFrontmostBundleId = currentInputContextTarget().bundleIdentifier
@@ -3594,12 +3628,19 @@ actor RecognitionSession {
             )
             let shouldTrackLearning = !isManualInput && learningPlan.shouldTrackInjection
             let reviseSettings = ReviseSettingsStore.shared.load()
-            let authorizeTrackedCapture = Self.trackedCaptureAuthorization(
-                baseLearningEligible: baseLearningEligible,
-                intelliSenseSettings: sessionSettings,
-                isReviseActive: reviseSettings.enabled && ReviseSettingsStore.isRuntimeEnabled,
-                reviseSettings: reviseSettings
-            )
+            // The receipt is resolved after history writes. Refresh this same
+            // policy cell before that deferred AX read, rather than letting its
+            // closure retain permission from recording or delivery time.
+            let trackingPolicy = OSAllocatedUnfairLock(initialState: sessionSettings)
+            let isReviseActive = reviseSettings.enabled && ReviseSettingsStore.isRuntimeEnabled
+            let authorizeTrackedCapture: @Sendable (String?) -> Bool = { bundleIdentifier in
+                Self.trackedCaptureAuthorization(
+                    baseLearningEligible: baseLearningEligible,
+                    intelliSenseSettings: trackingPolicy.withLock { $0 },
+                    isReviseActive: isReviseActive,
+                    reviseSettings: reviseSettings
+                )(bundleIdentifier)
+            }
             let shouldTrackInjection = authorizeTrackedCapture(effectiveTargetBundleId)
 
             #if DEBUG
@@ -3750,15 +3791,21 @@ actor RecognitionSession {
             await ReviseCoordinator.shared.clearTarget()
             guard ownsSession(myGeneration) else { return }
             postInjectionTrackingTask?.cancel()
-            postInjectionTrackingTask = Task { [self, intelliSenseSettings, intelliSenseTarget,
+            postInjectionTrackingTask = Task { [self, intelliSenseTarget,
                 intelliSenseStartedModeID, intelliSenseCrossModeFallback, intelliSenseGuardRejected,
-                intelliSenseRequestContext, currentMode, isManualInput] in
+                intelliSenseRequestContext, currentMode, isManualInput, finalText] in
                 guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
+                let receiptSettings = await latestLearningSettings()
+                guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
+                trackingPolicy.withLock { $0 = receiptSettings }
+                guard authorizeTrackedCapture(currentInputContextTarget().bundleIdentifier) else { return }
                 guard let context = await injectionResult.resolveObservationContext() else { return }
                 guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
+                guard context.modeID == modeID, context.sourceRecordID == recordId,
+                      context.injectedText == finalText else { return }
                 let actualBundleID = context.bundleIdentifier
                 let actualAvailability: ContextAvailability? = {
-                    if intelliSenseSettings?.isBlacklisted(bundleIdentifier: actualBundleID) == true {
+                    if receiptSettings.isBlacklisted(bundleIdentifier: actualBundleID) {
                         return .blacklisted
                     }
                     if actualBundleID == intelliSenseTarget?.bundleIdentifier {
@@ -3767,7 +3814,7 @@ actor RecognitionSession {
                     return nil
                 }()
                 let effectiveLearningPlan = PostInjectionLearningPlan.resolve(
-                    settings: intelliSenseSettings,
+                    settings: receiptSettings,
                     modeID: currentMode.id,
                     startedModeID: intelliSenseStartedModeID,
                     isCrossModeFallback: intelliSenseCrossModeFallback,
@@ -3801,7 +3848,11 @@ actor RecognitionSession {
                 await ReviseCoordinator.shared.registerTarget(
                     context: context,
                     sourceModeKind: sourceKind,
-                    learningResumePlan: ReviseLearningResumePlan(shouldResume: effectiveShouldTrackLearning, modeID: currentMode.id)
+                    learningResumePlan: ReviseLearningResumePlan(
+                        modeID: currentMode.id,
+                        correctionEnabled: effectiveShouldTrackLearning && effectiveLearningPlan.correctionEnabled,
+                        expressionLearningEnabled: effectiveShouldTrackLearning && effectiveLearningPlan.expressionLearningEnabled
+                    )
                 )
                 guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
 
@@ -4598,6 +4649,17 @@ actor RecognitionSession {
         if let applySnippetsForTesting { return applySnippetsForTesting(text, bundleId) }
         #endif
         return SnippetStorage.applyEffectiveTracking(to: text, bundleId: bundleId)
+    }
+
+    /// Reads the current learning policy independently of the frozen generation prompt.
+    ///
+    /// Returns:
+    ///   Current privacy restrictions, or the store's fail-closed unavailable policy.
+    private func latestLearningSettings() async -> IntelliSenseSettings {
+        #if DEBUG
+        if let learningSettingsForTesting { return await learningSettingsForTesting() }
+        #endif
+        return await IntelliSenseSettingsStore.shared.load()
     }
 
     private var refreshesInputContextAtProcessing: Bool {
@@ -5802,21 +5864,16 @@ actor RecognitionSession {
                     await historyStore.insertRevision(revRecord)
                     guard sessionGeneration == myGeneration, state != .idle else { return }
 
-                    if prepared.learningResumePlan?.shouldResume == true,
+                    if let resumePlan = prepared.learningResumePlan, resumePlan.shouldResume,
                        let newContext = success.trackingContext {
-                        let category = AppContextClassifier.classify(
-                            bundleIdentifier: newContext.bundleIdentifier,
-                            appName: nil
-                        )
-                        await MainActor.run {
-                            PostInjectionLearningCoordinator.shared.begin(
-                                newContext,
-                                options: PostInjectionLearningOptions(
-                                    correctionEnabled: true,
-                                    expressionLearningEnabled: true,
-                                    appCategory: category
-                                )
-                            )
+                        let settings = await IntelliSenseSettingsStore.shared.load()
+                        guard sessionGeneration == myGeneration, state != .idle else { return }
+                        if let options = resumePlan.options(
+                            settings: settings, targetBundleIdentifier: newContext.bundleIdentifier
+                        ) {
+                            await MainActor.run {
+                                PostInjectionLearningCoordinator.shared.begin(newContext, options: options)
+                            }
                         }
                         guard sessionGeneration == myGeneration, state != .idle else { return }
                     }

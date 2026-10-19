@@ -23,7 +23,7 @@ final class AutomaticInputContextTests: XCTestCase {
             let result = await session.processIntelliSenseForTesting(
                 text: "继续讨论 MyType", mode: mode,
                 startingSnapshot: .unavailable,
-                settings: IntelliSenseSettings(correctionDetectionEnabled: true, expressionLearningEnabled: true),
+                settings: IntelliSenseSettings(expressionLearningEnabled: true),
                 currentTarget: { Self.editorTarget },
                 capture: { _, _ in
                     await captures.record()

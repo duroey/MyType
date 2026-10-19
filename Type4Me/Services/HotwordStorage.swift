@@ -111,6 +111,24 @@ enum HotwordStorage {
         return result
     }
 
+    /// Reads the complete user dictionary before an automatic learning transaction.
+    ///
+    /// Returns:
+    ///   Saved words, or an empty list only when the file does not exist.
+    /// Throws:
+    ///   File-access or decoding errors so learning cannot overwrite an unreadable dictionary.
+    static func loadForCorrectionLearning() throws -> [String] {
+        try CorrectionVocabularyMutation.lock.withLock {
+            let data: Data
+            do {
+                data = try Data(contentsOf: userFileURL)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                return []
+            }
+            return try JSONDecoder().decode([String].self, from: data)
+        }
+    }
+
     static let didChangeNotification = Notification.Name("HotwordStorageDidChange")
 
     /// Clear in-memory caches so next load re-reads from disk.
@@ -126,13 +144,39 @@ enum HotwordStorage {
         try? saveOrThrow(words)
     }
 
-    /// Persist user hotwords and surface file-system failures to callers that
-    /// need all-or-nothing behavior (for example correction learning).
+    /// Persists a manual dictionary edit and notifies its observers.
+    ///
+    /// Args:
+    ///   words: The complete replacement dictionary.
+    /// Throws:
+    ///   The underlying file-writing error without notifying observers.
     static func saveOrThrow(_ words: [String]) throws {
-        try writeFileOrThrow(words, to: userFileURL)
-        cacheLock.lock()
-        cachedUser = nil
-        cacheLock.unlock()
+        try saveOrThrow(words, notifyChanges: true)
+    }
+
+    /// Persists user hotwords, optionally deferring notifications until a transaction commits.
+    ///
+    /// Args:
+    ///   words: The complete replacement dictionary.
+    ///   notifyChanges: Whether to notify observers and synchronize recognition engines immediately.
+    /// Throws:
+    ///   The underlying file-writing error without notifying observers.
+    static func saveOrThrow(_ words: [String], notifyChanges: Bool) throws {
+        try CorrectionVocabularyMutation.lock.withLock {
+            let oldWords = notifyChanges ? readFile(userFileURL) : []
+            try writeFileOrThrow(words, to: userFileURL)
+            if notifyChanges {
+                CorrectionVocabularyMutation.noteManualHotwordsChange(from: oldWords, to: words)
+            }
+            cacheLock.lock()
+            cachedUser = nil
+            cacheLock.unlock()
+        }
+        if notifyChanges { publishCorrectionLearningChange() }
+    }
+
+    /// Publishes a committed word-list change after the learning transaction releases its lock.
+    static func publishCorrectionLearningChange() {
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
         SenseVoiceServerManager.syncHotwordsAndRestart()
         // Sync to Volcengine cloud table if configured

@@ -127,6 +127,124 @@ final class RecognitionSessionTests: XCTestCase {
         XCTAssertEqual(mode.id, ProcessingMode.directId)
     }
 
+    /// Ordinary dictation learns word corrections without adding an LLM or context request.
+    func testSharedCorrectionLearningKeepsEachModesExistingProcessingCost() async throws {
+        for mode in [ProcessingMode.direct, .smartDirect, .formalWriting] {
+            let result = await sharedLearningOutput(
+                mode: mode, settings: IntelliSenseSettings(expressionLearningEnabled: true)
+            )
+            let output = try XCTUnwrap(result.output)
+            XCTAssertTrue(output.shouldTrackLearning)
+            XCTAssertTrue(output.learningPlan.correctionEnabled)
+            XCTAssertFalse(output.learningPlan.expressionLearningEnabled)
+            XCTAssertEqual(result.modelCalls, mode.id == ProcessingMode.directId ? 0 : 1)
+            XCTAssertEqual(result.contextReads, mode.id == ProcessingMode.directId ? 0 : 1)
+            XCTAssertEqual(output.text, "学习词典测试")
+        }
+    }
+
+    /// Switching between raw and polished output retains the same private-app restriction.
+    func testSharedLearningModeSwitchPreservesFrozenPrivacyPolicy() async throws {
+        let blocked = IntelliSenseSettings(blacklistedApps: [
+            BlacklistedApp(bundleIdentifier: "com.example.learning", displayName: "Learning")
+        ])
+        for (start, end) in [
+            (ProcessingMode.direct, ProcessingMode.formalWriting),
+            (ProcessingMode.formalWriting, ProcessingMode.direct)
+        ] {
+            let allowedResult = await sharedLearningOutput(mode: start, endingMode: end)
+            let allowed = try XCTUnwrap(allowedResult.output)
+            XCTAssertTrue(allowed.learningPlan.correctionEnabled)
+            XCTAssertFalse(allowed.learningPlan.expressionLearningEnabled)
+
+            let blockedResult = await sharedLearningOutput(mode: start, endingMode: end, settings: blocked)
+            let denied = try XCTUnwrap(blockedResult.output)
+            XCTAssertFalse(denied.shouldTrackLearning)
+            XCTAssertFalse(denied.learningPlan.correctionEnabled)
+            XCTAssertEqual(blockedResult.contextReads, end.id == ProcessingMode.directId ? 0 : 1)
+        }
+    }
+
+    /// A policy revoked during processing overrides the policy captured at recording start.
+    func testSharedLearningUsesCurrentPrivacyPolicyBeforeTracking() async throws {
+        let blocked = IntelliSenseSettings(blacklistedApps: [
+            BlacklistedApp(bundleIdentifier: "com.example.learning", displayName: "Learning")
+        ])
+        for mode in [ProcessingMode.direct, .formalWriting] {
+            for currentSettings in [blocked, IntelliSenseSettings.unavailablePrivacyPolicy] {
+                let result = await sharedLearningOutput(mode: mode, currentSettings: currentSettings)
+                let output = try XCTUnwrap(result.output)
+                XCTAssertFalse(output.shouldTrackLearning)
+                XCTAssertFalse(output.learningPlan.correctionEnabled)
+            }
+        }
+    }
+
+    /// Shared learning remains disabled after cancellation and for unavailable or sensitive policy.
+    func testSharedCorrectionLearningRetainsPrivacyAndCancellationGuards() async throws {
+        for mode in [ProcessingMode.direct, .formalWriting] {
+            for (settings, availability, cancelled, manual) in [
+                (IntelliSenseSettings.unavailablePrivacyPolicy, ContextAvailability.appOnly, false, false),
+                (IntelliSenseSettings(), ContextAvailability.sensitive, false, false),
+                (IntelliSenseSettings(), ContextAvailability.blacklisted, false, false),
+                (IntelliSenseSettings(), ContextAvailability.appOnly, true, false),
+                (IntelliSenseSettings(), ContextAvailability.appOnly, false, true)
+            ] {
+                let result = await sharedLearningOutput(
+                    mode: mode, settings: settings, availability: availability,
+                    cancelled: cancelled, manual: manual
+                )
+                let output = try XCTUnwrap(result.output)
+                XCTAssertFalse(output.shouldTrackLearning)
+            }
+        }
+    }
+
+    /// Exercises the real output decision while stopping before AX, clipboard, or history writes.
+    ///
+    /// Args:
+    ///   mode: Starting speech processing mode.
+    ///   endingMode: Optional mode selected before processing.
+    ///   settings: Synthetic privacy and learning policy.
+    ///   currentSettings: Optional policy installed after the recording began.
+    ///   availability: Destination classification returned by the synthetic capturer.
+    ///   cancelled: Whether output belongs to a cancelled recording.
+    ///   manual: Whether text came from the manual editor instead of speech.
+    /// Returns:
+    ///   The output policy and counts of existing generation/context work.
+    private func sharedLearningOutput(
+        mode: ProcessingMode,
+        endingMode: ProcessingMode? = nil,
+        settings: IntelliSenseSettings = IntelliSenseSettings(),
+        currentSettings: IntelliSenseSettings? = nil,
+        availability: ContextAvailability = .appOnly,
+        cancelled: Bool = false,
+        manual: Bool = false
+    ) async -> (output: RecognitionSession.IntelliSenseOutputForTesting?, modelCalls: Int, contextReads: Int) {
+        let session = RecognitionSession()
+        let client = MockLLMProcessCounter()
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let target = TargetApplicationContext(
+            processIdentifier: 2101, bundleIdentifier: "com.example.learning", displayName: "Learning"
+        )
+        var snapshot = IntelliSenseContextSnapshot.appOnly(target)
+        snapshot.availability = availability
+        let capturedSnapshot = snapshot
+        await session.setInjectedLLMClientForTesting(client)
+        let output = await session.processIntelliSenseForTesting(
+            text: "学习词典测试", mode: mode, endingMode: endingMode,
+            startingSnapshot: capturedSnapshot, settings: settings,
+            currentLearningSettings: { currentSettings ?? settings },
+            manualInput: manual, cancelled: cancelled,
+            currentTarget: { target },
+            capture: { _, _ in
+                reads.withLock { $0 += 1 }
+                return capturedSnapshot
+            }
+        )
+        return (output, await client.processCallCount, reads.withLock { $0 })
+    }
+
     func testStopRecordingRejectsStaleExpectedGeneration() async {
         let session = RecognitionSession()
         await session.setState(.recording)
@@ -501,7 +619,6 @@ final class RecognitionSessionTests: XCTestCase {
 
     func testIntelliSenseBlacklistStopsAXReadEvenWhenT1DecisionWasEligible() {
         var settings = IntelliSenseSettings()
-        settings.correctionDetectionEnabled = true
         settings.blacklistedApps = [
             BlacklistedApp(bundleIdentifier: "com.apple.Terminal", displayName: "Terminal")
         ]
@@ -537,7 +654,6 @@ final class RecognitionSessionTests: XCTestCase {
 
     func testSwitchingFromBlacklistedAppToAllowedAppPermitsLearningCapture() {
         var settings = IntelliSenseSettings()
-        settings.correctionDetectionEnabled = true
         settings.blacklistedApps = [
             BlacklistedApp(bundleIdentifier: "com.apple.Terminal", displayName: "Terminal")
         ]
@@ -561,6 +677,19 @@ final class RecognitionSessionTests: XCTestCase {
         )
         XCTAssertFalse(authorize(nil))
         XCTAssertFalse(authorize(""))
+    }
+
+    /// A stale eligibility decision cannot authorize reading when policy could not be loaded.
+    func testLearningCaptureFailsClosedWithoutPrivacyPolicy() {
+        for settings in [Optional<IntelliSenseSettings>.none, .some(.unavailablePrivacyPolicy)] {
+            let authorize = RecognitionSession.trackedCaptureAuthorization(
+                baseLearningEligible: true,
+                intelliSenseSettings: settings,
+                isReviseActive: false,
+                reviseSettings: ReviseSettings(enabled: false)
+            )
+            XCTAssertFalse(authorize("com.example.learning"))
+        }
     }
 
     func testSessionFormattingUsesTheSelectedModeAcrossOutputKinds() throws {

@@ -62,15 +62,9 @@ actor IntelliSenseSettingsStore {
             return fallback
         }
 
-        var settings = (decoded ?? IntelliSenseSettings()).normalized()
+        let settings = (decoded ?? IntelliSenseSettings()).normalized()
         let needsLegacyMigration = !userDefaults.bool(forKey: Self.migrationDefaultsKey)
         if needsLegacyMigration || decoded?.schemaVersion != settings.schemaVersion {
-            if needsLegacyMigration, decoded == nil,
-               userDefaults.object(forKey: Self.legacyCorrectionDefaultsKey) != nil {
-                settings.correctionDetectionEnabled = userDefaults.bool(
-                    forKey: Self.legacyCorrectionDefaultsKey
-                )
-            }
             do {
                 try persist(settings)
                 userDefaults.set(true, forKey: Self.migrationDefaultsKey)
@@ -94,7 +88,7 @@ actor IntelliSenseSettingsStore {
     @discardableResult
     func save(_ settings: IntelliSenseSettings) throws -> IntelliSenseSettings {
         let normalized = settings.normalized()
-        guard normalized.privacyPolicyAvailable else {
+        guard load().privacyPolicyAvailable, normalized.privacyPolicyAvailable else {
             throw SettingsError.privacyPolicyUnavailable
         }
         try persist(normalized)

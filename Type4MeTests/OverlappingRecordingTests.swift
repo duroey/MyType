@@ -387,7 +387,7 @@ final class OverlappingRecordingTests: XCTestCase {
             await session.processIntelliSenseForTesting(
                 text: "这是上一段还没有完成润色的内容",
                 startingSnapshot: snapshot,
-                settings: IntelliSenseSettings(correctionDetectionEnabled: false, expressionLearningEnabled: false),
+                settings: IntelliSenseSettings(expressionLearningEnabled: false),
                 currentTarget: { target },
                 capture: { _, _ in snapshot }
             )

@@ -180,30 +180,28 @@ public struct BlacklistedApp: Codable, Equatable, Identifiable, Hashable, Sendab
 }
 
 public struct IntelliSenseSettings: Codable, Equatable, Sendable {
-    public static let currentSchemaVersion = 2
+    public static let currentSchemaVersion = 3
 
     public var schemaVersion = currentSchemaVersion
-    public var correctionDetectionEnabled = false
     public var expressionLearningEnabled = false
     public var blacklistedApps: [BlacklistedApp] = []
     /// Runtime failure state only; unavailable policy must never be persisted as an empty blacklist.
     public private(set) var privacyPolicyAvailable = true
+    /// Correction learning is built in and pauses only when the privacy policy cannot be read.
+    public var correctionDetectionEnabled: Bool { privacyPolicyAvailable }
 
     /// Creates learning preferences and the privacy policy for built-in input context.
     ///
     /// Args:
     ///   schemaVersion: Supported persisted schema, retained for compatibility checks.
-    ///   correctionDetectionEnabled: Whether confirmed correction candidates may be observed.
     ///   expressionLearningEnabled: Whether abstract expression preferences may be learned.
     ///   blacklistedApps: Applications excluded from context and learning.
     public init(
         schemaVersion: Int = currentSchemaVersion,
-        correctionDetectionEnabled: Bool = false,
         expressionLearningEnabled: Bool = false,
         blacklistedApps: [BlacklistedApp] = []
     ) {
         self.schemaVersion = schemaVersion
-        self.correctionDetectionEnabled = correctionDetectionEnabled
         self.expressionLearningEnabled = expressionLearningEnabled
         self.blacklistedApps = blacklistedApps
         self.privacyPolicyAvailable = (1...Self.currentSchemaVersion).contains(schemaVersion)
@@ -213,7 +211,7 @@ public struct IntelliSenseSettings: Codable, Equatable, Sendable {
         case schemaVersion, correctionDetectionEnabled, expressionLearningEnabled, blacklistedApps
     }
 
-    /// Reads supported policy schemas while ignoring the retired application/context switches.
+    /// Reads supported policy schemas and retires the optional correction-learning switch.
     ///
     /// Args:
     ///   decoder: Decoder for a supported persisted settings file.
@@ -229,13 +227,16 @@ public struct IntelliSenseSettings: Codable, Equatable, Sendable {
                 debugDescription: "Unsupported input-context privacy policy schema."
             )
         }
-        correctionDetectionEnabled = try values.decode(Bool.self, forKey: .correctionDetectionEnabled)
+        if schemaVersion < Self.currentSchemaVersion {
+            // Validate legacy files before migration, but their old switch no longer controls learning.
+            _ = try values.decode(Bool.self, forKey: .correctionDetectionEnabled)
+        }
         expressionLearningEnabled = try values.decode(Bool.self, forKey: .expressionLearningEnabled)
         blacklistedApps = try values.decode([BlacklistedApp].self, forKey: .blacklistedApps)
         privacyPolicyAvailable = true
     }
 
-    /// Writes only durable learning and privacy preferences, never a failed runtime policy.
+    /// Writes the current schema with durable expression and privacy preferences only.
     ///
     /// Args:
     ///   encoder: Encoder for a supported settings file.
@@ -249,8 +250,7 @@ public struct IntelliSenseSettings: Codable, Equatable, Sendable {
             ))
         }
         var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(schemaVersion, forKey: .schemaVersion)
-        try values.encode(correctionDetectionEnabled, forKey: .correctionDetectionEnabled)
+        try values.encode(Self.currentSchemaVersion, forKey: .schemaVersion)
         try values.encode(expressionLearningEnabled, forKey: .expressionLearningEnabled)
         try values.encode(blacklistedApps, forKey: .blacklistedApps)
     }

@@ -1,15 +1,45 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import Type4MeIntelliSenseCore
 import Type4MeReviseCore
 
 struct ReviseLearningResumePlan: Sendable {
-    let shouldResume: Bool
     let modeID: UUID
+    let correctionEnabled: Bool
+    let expressionLearningEnabled: Bool
 
-    init(shouldResume: Bool, modeID: UUID) {
-        self.shouldResume = shouldResume
-        self.modeID = modeID
+    var shouldResume: Bool {
+        correctionEnabled || expressionLearningEnabled
+    }
+
+    /// Revalidates the saved learning consumers against the current privacy policy.
+    ///
+    /// Args:
+    ///   settings: Settings freshly loaded after the revised text was delivered.
+    ///   targetBundleIdentifier: Application that owns the verified replacement.
+    /// Returns:
+    ///   Previously authorized consumers that remain permitted, or nil when blocked.
+    func options(
+        settings: IntelliSenseSettings,
+        targetBundleIdentifier: String
+    ) -> PostInjectionLearningOptions? {
+        guard shouldResume, settings.privacyPolicyAvailable,
+              !targetBundleIdentifier.isEmpty,
+              !settings.isBlacklisted(bundleIdentifier: targetBundleIdentifier),
+              PostInjectionLearningCoordinator.supports(modeID: modeID) else { return nil }
+
+        let correction = correctionEnabled && settings.correctionDetectionEnabled
+        let expression = expressionLearningEnabled && settings.expressionLearningEnabled
+            && modeID == ProcessingMode.intelliSenseId
+        guard correction || expression else { return nil }
+        return PostInjectionLearningOptions(
+            correctionEnabled: correction,
+            expressionLearningEnabled: expression,
+            appCategory: AppContextClassifier.classify(
+                bundleIdentifier: targetBundleIdentifier, appName: nil
+            )
+        )
     }
 }
 
@@ -386,7 +416,8 @@ actor ReviseCoordinator {
         self.transaction = nil
 
         switch replaceResult {
-        case .success(let success):
+        case .success(let replacement):
+            let success = Self.preservingTrackingSource(replacement, target: currentTarget)
             var updatedTarget = currentTarget
             updatedTarget.revisionGeneration += 1
             if let newContext = success.trackingContext {
@@ -474,9 +505,12 @@ actor ReviseCoordinator {
             placeholderCandidates: currentTarget.tracking.placeholderCandidates
         )
 
+        // Undo is a programmatic write, not a new user correction to learn.
+        await PostInjectionLearningCoordinator.shared.cancelObservation()
         let replaceResult = await replacementEngine.replace(req)
         switch replaceResult {
-        case .success(let success):
+        case .success(let replacement):
+            let success = Self.preservingTrackingSource(replacement, target: currentTarget)
             currentTarget.revisionGeneration += 1
             if let newContext = success.trackingContext {
                 currentTarget.tracking = newContext
@@ -501,5 +535,40 @@ actor ReviseCoordinator {
 
     func getLatestUndoTicketID() -> UUID? {
         undoTicket?.id
+    }
+
+    /// Restores the source identity omitted by the generic text-replacement engine.
+    ///
+    /// Args:
+    ///   replacement: Verified replacement value and exact inserted range.
+    ///   target: Original dictated target whose record and mode own this revision.
+    /// Returns:
+    ///   The same receipt with learning and later revisions bound to the original source.
+    private nonisolated static func preservingTrackingSource(
+        _ replacement: TrackedTextReplacementSuccess,
+        target: ReviseTarget
+    ) -> TrackedTextReplacementSuccess {
+        guard let context = replacement.trackingContext else { return replacement }
+        let tracking = TrackedInjectionContext(
+            element: context.element,
+            processIdentifier: context.processIdentifier,
+            bundleIdentifier: context.bundleIdentifier,
+            baselineValue: context.baselineValue,
+            injectedRange: context.injectedRange,
+            beforeSelectedRange: context.beforeSelectedRange,
+            afterSelectedRange: context.afterSelectedRange,
+            placeholderCandidates: context.placeholderCandidates,
+            sourceText: target.tracking.sourceText,
+            injectedText: context.injectedText,
+            sourceRecordID: target.sourceRecordID,
+            modeID: target.sourceModeID,
+            createdAt: context.createdAt
+        )
+        return TrackedTextReplacementSuccess(
+            afterFullValue: replacement.afterFullValue,
+            replacementRange: replacement.replacementRange,
+            afterSelectedRange: replacement.afterSelectedRange,
+            trackingContext: tracking
+        )
     }
 }

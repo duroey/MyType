@@ -137,6 +137,33 @@ private struct AddAppButtonAnchorKey: PreferenceKey {
     }
 }
 
+enum SharedVocabularyCopy {
+    enum Label: CaseIterable {
+        case learning
+        case hotwords
+    }
+
+    /// Renders shared dictionary guidance using the current interface language.
+    ///
+    /// Args:
+    ///   label: The guidance shown in the vocabulary settings.
+    ///   language: The interface language observed by the view.
+    /// Returns:
+    ///   Chinese or English guidance without persisting localized text.
+    static func text(_ label: Label, language: AppLanguage) -> String {
+        switch label {
+        case .learning:
+            return language == .zh
+                ? "普通听写和语音润色会自动记住可靠的改词，学到的词条可在这里管理。"
+                : "Dictation and Voice Polish automatically learn reliable word corrections. Manage learned entries here."
+        case .hotwords:
+            return language == .zh
+                ? "支持热词的识别引擎会参考这些词，提高专有词的识别准确率。"
+                : "ASR engines that support hotwords use these terms to improve recognition of specific names and terminology."
+        }
+    }
+}
+
 struct VocabularyTab: View {
 
     private enum VocabularyInputFocus: Hashable {
@@ -146,6 +173,7 @@ struct VocabularyTab: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @State private var selectedSection: VocabularySection = .hotwords
     @State private var isSearchExpanded = false
     @State private var searchQuery = ""
@@ -211,6 +239,11 @@ struct VocabularyTab: View {
                     title: L("词汇管理", "Vocabulary"),
                     description: L("热词提升识别准确率，片段替换实现语音快捷输入。", "Hotwords improve recognition accuracy. Snippets enable voice shortcuts.")
                 )
+
+                Text(SharedVocabularyCopy.text(.learning, language: currentLanguage))
+                    .font(.system(size: 11))
+                    .foregroundStyle(TF.settingsTextSecondary)
+                    .padding(.bottom, 14)
 
                 HStack(spacing: 16) {
                     vocabularySectionPicker
@@ -368,16 +401,17 @@ struct VocabularyTab: View {
     private var vocabularySectionDescription: String {
         switch selectedSection {
         case .hotwords:
-            return L(
-                "添加热词，将被上传给识别引擎被优先识别。",
-                "Added hotwords are uploaded to the ASR engine for priority recognition."
-            )
+            return SharedVocabularyCopy.text(.hotwords, language: currentLanguage)
         case .snippets:
             return L(
                 "本地执行规则，将任何文字替换成你想要的文字。",
                 "Local rules that replace any text with what you want."
             )
         }
+    }
+
+    private var currentLanguage: AppLanguage {
+        AppLanguage(rawValue: language) ?? .en
     }
 
     @ViewBuilder

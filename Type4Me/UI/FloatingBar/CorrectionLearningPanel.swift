@@ -1,20 +1,70 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-private final class CorrectionLearningPanelState: ObservableObject {
-    enum Status {
-        case candidate
-        case learned
-        case saveFailed
+enum CorrectionLearningPanelStatus: Equatable {
+    case candidate
+    case learned
+    case automaticallyLearned
+    case undone
+    case saveFailed
+    case undoFailed
+
+    var allowsUndo: Bool {
+        self == .automaticallyLearned || self == .undoFailed
     }
 
+    var isConfirmation: Bool {
+        self == .learned || self == .undone
+    }
+
+    /// Returns a status label for the currently selected app language.
+    ///
+    /// Args:
+    ///   language: Language used by the visible panel.
+    ///
+    /// Returns:
+    ///   The status label, without implying that a failed operation succeeded.
+    func title(language: AppLanguage) -> String {
+        switch self {
+        case .candidate:
+            return language == .zh
+                ? "\(AppIdentity.displayName) 发现了一次纠正"
+                : "\(AppIdentity.displayName) detected a correction"
+        case .learned: return language == .zh ? "已学习" : "Learned"
+        case .automaticallyLearned: return language == .zh ? "已记住" : "Remembered"
+        case .undone: return language == .zh ? "已撤销" : "Undone"
+        case .saveFailed: return language == .zh ? "保存失败，请重试" : "Couldn’t save. Try again"
+        case .undoFailed: return language == .zh ? "撤销失败，请重试" : "Couldn’t undo. Try again"
+        }
+    }
+
+    /// Returns the action available for this status in the chosen language.
+    ///
+    /// Args:
+    ///   language: Language used by the visible panel.
+    ///
+    /// Returns:
+    ///   An action label, or nil for a completed confirmation.
+    func actionTitle(language: AppLanguage) -> String? {
+        switch self {
+        case .candidate: return language == .zh ? "添加" : "Add"
+        case .saveFailed: return language == .zh ? "重试" : "Retry"
+        case .automaticallyLearned: return language == .zh ? "撤销" : "Undo"
+        case .undoFailed: return language == .zh ? "重试撤销" : "Retry undo"
+        case .learned, .undone: return nil
+        }
+    }
+}
+
+@MainActor
+private final class CorrectionLearningPanelState: ObservableObject {
     @Published var candidate: CorrectionCandidate?
-    @Published var status: Status = .candidate
+    @Published var status: CorrectionLearningPanelStatus = .candidate
     @Published var remainingSeconds = 12
     @Published var isPresented = false
-    var onLearn: (() -> Void)?
-    var onIgnore: (() -> Void)?
+    var onLearn: (@MainActor () -> Void)?
+    var onIgnore: (@MainActor () -> Void)?
+    var onUndo: (@MainActor () -> Void)?
 }
 
 private final class CorrectionLearningPanel: NSPanel {
@@ -72,26 +122,81 @@ final class CorrectionLearningPanelController {
     init() {
         let frame = NSRect(x: 0, y: 0, width: 500, height: 200)
         panel = CorrectionLearningPanel(contentRect: frame)
-        let hosting = NSHostingView(rootView: CorrectionLearningCardView(state: state))
+        let hosting = NSHostingView(rootView: CorrectionLearningCardView(
+            state: state,
+            onDismiss: { [weak self] in self?.dismiss() }
+        ))
         hosting.frame = frame
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
         panel.setFrame(frame, display: false)
     }
 
+    /// Presents a correction requiring explicit confirmation for legacy callers.
+    ///
+    /// Args:
+    ///   candidate: Detected correction to display.
+    ///   onLearn: Action that persists the correction.
+    ///   onIgnore: Notification after the candidate is dismissed or times out.
     func show(
         candidate: CorrectionCandidate,
         onLearn: @escaping () -> Void,
         onIgnore: @escaping () -> Void
     ) {
+        present(
+            candidate: candidate,
+            status: .candidate,
+            onLearn: onLearn,
+            onIgnore: onIgnore,
+            onUndo: nil
+        )
+    }
+
+    /// Shows a successfully saved automatic correction without stealing focus.
+    ///
+    /// Args:
+    ///   candidate: Correction already persisted by the learning service.
+    ///   onUndo: Main-actor action that reverses the saved correction. The caller
+    ///     reports its result with showUndone or showUndoFailure.
+    ///   onDismiss: Notification after this notice is closed or times out.
+    func showAutomaticLearning(
+        candidate: CorrectionCandidate,
+        onUndo: @escaping @MainActor () -> Void,
+        onDismiss: @escaping @MainActor () -> Void
+    ) {
+        present(
+            candidate: candidate,
+            status: .automaticallyLearned,
+            onLearn: nil,
+            onIgnore: onDismiss,
+            onUndo: onUndo
+        )
+    }
+
+    /// Presents one correction and resets callbacks from any previous notice.
+    ///
+    /// Args:
+    ///   candidate: Correction shown in the card.
+    ///   status: Initial state, matching the actual persistence result.
+    ///   onLearn: Optional legacy save action.
+    ///   onIgnore: Notification when the card is dismissed.
+    ///   onUndo: Optional main-actor action for a saved automatic correction.
+    private func present(
+        candidate: CorrectionCandidate,
+        status: CorrectionLearningPanelStatus,
+        onLearn: (@MainActor () -> Void)?,
+        onIgnore: @escaping @MainActor () -> Void,
+        onUndo: (@MainActor () -> Void)?
+    ) {
         generation &+= 1
         lifecycleTask?.cancel()
         state.candidate = candidate
-        state.status = .candidate
+        state.status = status
         state.remainingSeconds = 12
         state.isPresented = true
         state.onLearn = onLearn
         state.onIgnore = onIgnore
+        state.onUndo = onUndo
         panel.updateAppearance()
         panel.positionAboveFloatingBar()
         panel.alphaValue = 0
@@ -105,10 +210,25 @@ final class CorrectionLearningPanelController {
         scheduleAutoIgnore()
     }
 
+    /// Confirms a successful explicit save for legacy callers.
     func showLearned() {
-        state.status = .learned
+        showConfirmation(.learned)
+    }
+
+    /// Confirms an undo only after the caller has successfully restored storage.
+    func showUndone() {
+        showConfirmation(.undone)
+    }
+
+    /// Shows a completed operation briefly, removing all actionable callbacks.
+    ///
+    /// Args:
+    ///   status: Successful save or undo confirmation to display.
+    private func showConfirmation(_ status: CorrectionLearningPanelStatus) {
+        state.status = status
         state.onLearn = nil
         state.onIgnore = nil
+        state.onUndo = nil
         lifecycleTask?.cancel()
         lifecycleTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.2))
@@ -117,18 +237,30 @@ final class CorrectionLearningPanelController {
         }
     }
 
+    /// Keeps a failed legacy save visible with its original retry action.
     func showSaveFailure() {
         state.status = .saveFailed
+        state.onUndo = nil
         state.remainingSeconds = 12
         scheduleAutoIgnore()
     }
 
+    /// Keeps a failed undo visible with the saved correction and retry action.
+    func showUndoFailure() {
+        guard state.onUndo != nil else { return }
+        state.status = .undoFailed
+        state.remainingSeconds = 12
+        scheduleAutoIgnore()
+    }
+
+    /// Dismisses the current notice without changing the saved dictionary.
     func hide() {
         generation &+= 1
         lifecycleTask?.cancel()
         lifecycleTask = nil
         state.onLearn = nil
         state.onIgnore = nil
+        state.onUndo = nil
         state.isPresented = false
         guard panel.isVisible else { return }
         let expectedGeneration = generation
@@ -144,6 +276,14 @@ final class CorrectionLearningPanelController {
         })
     }
 
+    /// Closes the current notice and then notifies its owner on the main actor.
+    private func dismiss() {
+        let onIgnore = state.onIgnore
+        hide()
+        onIgnore?()
+    }
+
+    /// Starts the existing dismissal countdown for this presentation only.
     private func scheduleAutoIgnore() {
         lifecycleTask?.cancel()
         let expectedGeneration = generation
@@ -157,22 +297,23 @@ final class CorrectionLearningPanelController {
                 self.state.remainingSeconds = remaining
             }
             guard let self, self.generation == expectedGeneration else { return }
-            let ignore = self.state.onIgnore
-            self.hide()
-            ignore?()
+            self.dismiss()
         }
     }
 }
 
 private struct CorrectionLearningCardView: View {
     @ObservedObject var state: CorrectionLearningPanelState
+    let onDismiss: @MainActor () -> Void
+    @AppStorage("tf_language") private var languageRaw = AppLanguage.systemDefault
     @AppStorage(RecordingTheme.storageKey) private var storedTheme = RecordingTheme.defaultValue
 
     private var theme: RecordingTheme { storedTheme }
+    private var language: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .current }
 
     var body: some View {
         ZStack {
-            if let candidate = state.candidate, state.status != .learned {
+            if let candidate = state.candidate, !state.status.isConfirmation {
                 HStack(spacing: 28) {
                     Text(candidate.wrongText)
                         .strikethrough()
@@ -191,8 +332,10 @@ private struct CorrectionLearningCardView: View {
                 }
                 .font(.system(size: 20, weight: .semibold))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else if state.status == .learned {
-                Text(L("已加入个人词库", "Added to your vocabulary"))
+            } else if state.status.isConfirmation {
+                Text(state.status == .undone
+                    ? localized("已撤销本次学习", "Undid this correction")
+                    : localized("已加入个人词库", "Added to your vocabulary"))
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(primaryText)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -201,7 +344,7 @@ private struct CorrectionLearningCardView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     animatedStatusIcon
-                    Text(statusTitle)
+                    Text(state.status.title(language: language))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(primaryText)
                     Spacer()
@@ -209,23 +352,27 @@ private struct CorrectionLearningCardView: View {
 
                 Spacer()
 
-                if state.status != .learned {
+                if !state.status.isConfirmation {
                     HStack(spacing: 10) {
-                        Text(L("添加到热词和片段替换", "Add to hotwords and replacements"))
+                        Text(footerText)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(secondaryText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
 
-                        Button(L("忽略 (\(state.remainingSeconds)s)", "Ignore (\(state.remainingSeconds)s)")) {
-                            state.onIgnore?()
+                        Button(dismissTitle) {
+                            onDismiss()
                         }
                         .buttonStyle(
                             CorrectionCardButtonStyle(isPrimary: false, theme: theme, fixedWidth: 96)
                         )
 
-                        Button(state.status == .saveFailed ? L("重试", "Retry") : L("添加", "Add")) {
-                            state.onLearn?()
+                        Button(state.status.actionTitle(language: language) ?? "") {
+                            if state.status.allowsUndo {
+                                state.onUndo?()
+                            } else {
+                                state.onLearn?()
+                            }
                         }
                         .buttonStyle(CorrectionCardButtonStyle(isPrimary: true, theme: theme))
                     }
@@ -288,23 +435,41 @@ private struct CorrectionLearningCardView: View {
         }
     }
 
-    private var statusTitle: String {
-        switch state.status {
-        case .candidate:
-            return L(
-                "\(AppIdentity.displayName) 发现了一次纠正",
-                "\(AppIdentity.displayName) detected a correction"
-            )
-        case .learned: return L("已学习", "Learned")
-        case .saveFailed: return L("保存失败，请重试", "Couldn’t save. Try again")
+    /// Selects text using the observed language, including while the panel is open.
+    ///
+    /// Args:
+    ///   zh: Chinese text.
+    ///   en: English text.
+    ///
+    /// Returns:
+    ///   Text for the current language setting.
+    private func localized(_ zh: String, _ en: String) -> String {
+        language == .zh ? zh : en
+    }
+
+    private var footerText: String {
+        if state.status == .undoFailed {
+            return localized("这次纠正仍然保留", "This correction is still saved")
         }
+        if state.status.allowsUndo {
+            return localized("已保存这次纠正", "This correction has been saved")
+        }
+        return localized("添加到热词和片段替换", "Add to hotwords and replacements")
+    }
+
+    private var dismissTitle: String {
+        if state.status.allowsUndo {
+            return localized("关闭 (\(state.remainingSeconds)s)", "Close (\(state.remainingSeconds)s)")
+        }
+        return localized("忽略 (\(state.remainingSeconds)s)", "Ignore (\(state.remainingSeconds)s)")
     }
 
     private var statusIcon: String {
         switch state.status {
         case .candidate: return "sparkles"
-        case .learned: return "checkmark.circle.fill"
-        case .saveFailed: return "exclamationmark.triangle.fill"
+        case .learned, .automaticallyLearned: return "checkmark.circle.fill"
+        case .undone: return "arrow.uturn.backward.circle.fill"
+        case .saveFailed, .undoFailed: return "exclamationmark.triangle.fill"
         }
     }
 

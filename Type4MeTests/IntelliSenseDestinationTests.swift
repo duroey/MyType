@@ -348,7 +348,6 @@ final class IntelliSenseDestinationTests: XCTestCase {
 
     private func awarenessSettings() -> IntelliSenseSettings {
         IntelliSenseSettings(
-            correctionDetectionEnabled: false,
             expressionLearningEnabled: false
         )
     }

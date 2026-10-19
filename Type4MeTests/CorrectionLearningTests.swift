@@ -371,21 +371,96 @@ final class CorrectionLearningStoreTests: XCTestCase {
         )
     }
 
-    func testDeduplicatesHotwordAndUpdatesConflictingMapping() throws {
+    func testAutomaticLearningPreservesConflictingManualMapping() throws {
         let persistence = FakeCorrectionPersistence(
             hotwords: ["GHOSTTY"],
             mappings: [CorrectionMapping(trigger: "Ghosty", replacement: "Old")]
         )
         let store = CorrectionLearningStore(persistence: persistence)
-        try store.learn(candidate(wrong: "ghosty", corrected: "Ghostty"))
-
+        XCTAssertThrowsError(try store.learn(candidate(wrong: "ghosty", corrected: "Ghostty")))
         XCTAssertEqual(persistence.hotwords, ["GHOSTTY"])
         XCTAssertEqual(
             persistence.mappings,
-            [CorrectionMapping(trigger: "ghosty", replacement: "Ghostty")]
+            [CorrectionMapping(trigger: "Ghosty", replacement: "Old")]
         )
         XCTAssertEqual(persistence.hotwordSaveCount, 0)
-        XCTAssertEqual(persistence.mappingSaveCount, 1)
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+    }
+
+    func testAutomaticLearningRespectsFlexibleAndAppSpecificManualRules() throws {
+        for appSpecific in [false, true] {
+            let persistence = FakeCorrectionPersistence()
+            let rule = CorrectionMapping(trigger: "g h o s t y", replacement: "Manual")
+            if appSpecific { persistence.appMappings = [rule] }
+            else { persistence.mappings = [rule] }
+            XCTAssertThrowsError(try CorrectionLearningStore(persistence: persistence).learn(
+                candidate(wrong: "Ghosty", corrected: "Ghostty")
+            ))
+            XCTAssertTrue(persistence.hotwords.isEmpty)
+            XCTAssertEqual(persistence.mappingSaveCount, 0)
+        }
+    }
+
+    func testUndoRemovesOnlyThisLearningAndRetainsUnrelatedManualEdits() throws {
+        let persistence = FakeCorrectionPersistence(hotwords: ["Existing"])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let receipt = try XCTUnwrap(store.learn(candidate(wrong: "ghosty", corrected: "Ghostty")))
+        XCTAssertEqual(persistence.hotwords, ["Ghostty", "Existing"])
+        let manual = CorrectionMapping(trigger: "Manual", replacement: "Keep")
+        persistence.mappings.append(manual)
+        persistence.hotwords.append("Keep")
+
+        try store.undo(receipt)
+        try store.undo(receipt)
+
+        XCTAssertEqual(persistence.hotwords, ["Existing", "Keep"])
+        XCTAssertEqual(persistence.mappings, [manual])
+    }
+
+    func testUndoPreservesPreexistingWordAndManuallyChangedRule() throws {
+        let persistence = FakeCorrectionPersistence(hotwords: ["GHOSTTY"])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let receipt = try XCTUnwrap(store.learn(candidate(wrong: "ghosty", corrected: "Ghostty")))
+        persistence.mappings = [CorrectionMapping(trigger: "ghosty", replacement: "Manual")]
+
+        try store.undo(receipt)
+
+        XCTAssertEqual(persistence.hotwords, ["GHOSTTY"])
+        XCTAssertEqual(persistence.mappings, [CorrectionMapping(trigger: "ghosty", replacement: "Manual")])
+    }
+
+    func testEquivalentExistingRuleDoesNotBecomeUndoOwned() throws {
+        let persistence = FakeCorrectionPersistence(
+            hotwords: ["Ghostty"],
+            mappings: [CorrectionMapping(trigger: "Ghosty", replacement: "Ghostty")]
+        )
+        XCTAssertNil(try CorrectionLearningStore(persistence: persistence).learn(
+            candidate(wrong: "ghosty", corrected: "Ghostty")
+        ))
+        XCTAssertEqual(persistence.hotwordSaveCount, 0)
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+    }
+
+    func testManualDeleteAndReaddPreservesTheReconfirmedRule() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let receipt = try XCTUnwrap(store.learn(candidate(wrong: "ghosty", corrected: "Ghostty")))
+        persistence.manualMappingRevision = UUID()
+
+        try store.undo(receipt)
+
+        XCTAssertEqual(persistence.mappings, [CorrectionMapping(trigger: "ghosty", replacement: "Ghostty")])
+        XCTAssertEqual(persistence.hotwords, ["Ghostty"])
+    }
+
+    func testUnreadableVocabularyStopsBeforeAnyWrite() {
+        let persistence = FakeCorrectionPersistence()
+        persistence.failRead = true
+        XCTAssertThrowsError(try CorrectionLearningStore(persistence: persistence).learn(
+            candidate(wrong: "ghosty", corrected: "Ghostty")
+        ))
+        XCTAssertEqual(persistence.hotwordSaveCount, 0)
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
     }
 
     func testMappingFailureRollsBackHotwords() {
@@ -411,7 +486,6 @@ final class CorrectionLearningStoreTests: XCTestCase {
 final class CorrectionLearningEligibilityTests: XCTestCase {
     func testPostInjectionPlanGatesCrossModeAndSensitiveSessions() {
         var settings = IntelliSenseSettings()
-        settings.correctionDetectionEnabled = true
         settings.expressionLearningEnabled = true
 
         let normal = PostInjectionLearningPlan.resolve(
@@ -467,12 +541,30 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
     }
 
     @MainActor
-    func testOnlyIntelliSenseIsSupported() {
+    func testOrdinaryDictationAndPolishingShareLearning() {
         XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.intelliSenseId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.directId))
-        XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.formalWritingId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.directId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.smartDirectId))
+        XCTAssertTrue(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.formalWritingId))
         XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: ProcessingMode.translateId))
         XCTAssertFalse(CorrectionLearningCoordinator.supports(modeID: UUID()))
+    }
+
+    func testSharedModesNeverEnableExpressionLearningAndFailClosedWithoutPolicy() {
+        for modeID in [ProcessingMode.directId, ProcessingMode.smartDirectId, ProcessingMode.formalWritingId] {
+            for available in [true, false] {
+                var settings = available ? IntelliSenseSettings() : .unavailablePrivacyPolicy
+                settings.expressionLearningEnabled = true
+                let plan = PostInjectionLearningPlan.resolve(
+                    settings: settings, modeID: modeID,
+                    startedModeID: ProcessingMode.intelliSenseId,
+                    isCrossModeFallback: false, aborted: false, guardRejected: false,
+                    contextAvailability: nil, targetBundleIdentifier: "com.example.editor"
+                )
+                XCTAssertEqual(plan.correctionEnabled, available)
+                XCTAssertFalse(plan.expressionLearningEnabled)
+            }
+        }
     }
 
     func testUserEditObservationTimingMatchesDesign() {
@@ -484,12 +576,27 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
         XCTAssertEqual(timing.resolverBudget, .milliseconds(10))
         XCTAssertEqual(timing.evidenceDecayHalfLifeDays, 90)
     }
+
+    func testEditingAnotherWordDoesNotRetractACorrectLearnedWord() {
+        let baseline = "Use Typeless for my projeect."
+        XCTAssertTrue(PostInjectionLearningCoordinator.retainsLearnedWord(
+            "Typeless", learnedText: baseline, currentText: "Use Typeless for my project.",
+            budget: .seconds(1)
+        ))
+        XCTAssertFalse(PostInjectionLearningCoordinator.retainsLearnedWord(
+            "Typeless", learnedText: baseline, currentText: "Use Typeles for my projeect.",
+            budget: .seconds(1)
+        ))
+    }
 }
 
 private final class FakeCorrectionPersistence: CorrectionVocabularyPersisting {
     var hotwords: [String]
     var mappings: [CorrectionMapping]
+    var appMappings: [CorrectionMapping] = []
     var failMappingSave = false
+    var failRead = false
+    var manualMappingRevision: UUID?
     var hotwordSaveCount = 0
     var mappingSaveCount = 0
 
@@ -498,8 +605,13 @@ private final class FakeCorrectionPersistence: CorrectionVocabularyPersisting {
         self.mappings = mappings
     }
 
-    func loadHotwords() -> [String] { hotwords }
+    func loadHotwords() throws -> [String] {
+        if failRead { throw NSError(domain: "FakeCorrectionPersistence", code: 2) }
+        return hotwords
+    }
     func loadMappings() -> [CorrectionMapping] { mappings }
+    func loadAppMappings(bundleIdentifier: String) -> [CorrectionMapping] { appMappings }
+    func mappingRevision(_ trigger: String) -> UUID? { manualMappingRevision }
 
     func saveHotwords(_ words: [String]) throws {
         hotwordSaveCount += 1
