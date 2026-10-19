@@ -113,7 +113,6 @@ private enum CorrectionLearningToastLayout {
 private final class CorrectionLearningPanelState: ObservableObject {
     @Published var candidate: CorrectionCandidate?
     @Published var status: CorrectionLearningPanelStatus = .candidate
-    @Published var isPresented = false
     var onLearn: (@MainActor () -> Void)?
     var onIgnore: (@MainActor () -> Void)?
     var onUndo: (@MainActor () -> Void)?
@@ -135,7 +134,9 @@ private final class CorrectionLearningPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary]
         hidesOnDeactivate = false
         ignoresMouseEvents = false
-        animationBehavior = .utilityWindow
+        // The controller owns the one opacity transition. AppKit must not add
+        // a separate window zoom while the notice is appearing or disappearing.
+        animationBehavior = .none
         updateAppearance()
     }
 
@@ -167,6 +168,9 @@ final class CorrectionLearningPanelController {
             state: state,
             onSizeChange: { [weak self] size in self?.updateLayout(contentSize: size) }
         ))
+        // Match the recording panel: the controller owns the window size.
+        // Intrinsic hosting constraints otherwise compete with setFrame.
+        hosting.sizingOptions = []
         hosting.frame = frame
         hosting.autoresizingMask = [.width, .height]
         panel.contentView = hosting
@@ -231,21 +235,23 @@ final class CorrectionLearningPanelController {
     ) {
         generation &+= 1
         lifecycleTask?.cancel()
+        let wasVisible = panel.isVisible
         state.candidate = candidate
         state.status = status
-        state.isPresented = false
         state.onLearn = onLearn
         state.onIgnore = onIgnore
         state.onUndo = onUndo
         panel.updateAppearance()
         refreshLayout()
         panel.contentView?.layoutSubtreeIfNeeded()
-        panel.alphaValue = 0
+        panel.ignoresMouseEvents = false
+        if !wasVisible { panel.alphaValue = 0 }
         panel.orderFrontRegardless()
-        withAnimation(TF.correctionToastAnimation) { state.isPresented = true }
+        // A newer word replaces the visible notice in place. Never replay the
+        // entrance by first clearing its opacity, including during a fade-out.
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = TF.correctionToastTransitionSeconds
-            context.timingFunction = transitionTimingFunction
+            context.duration = transitionDuration(TF.correctionToastFadeInSeconds)
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1
         }
 
@@ -299,12 +305,12 @@ final class CorrectionLearningPanelController {
         state.onLearn = nil
         state.onIgnore = nil
         state.onUndo = nil
-        withAnimation(TF.correctionToastAnimation) { state.isPresented = false }
+        panel.ignoresMouseEvents = true
         guard panel.isVisible else { return }
         let expectedGeneration = generation
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = TF.correctionToastTransitionSeconds
-            context.timingFunction = transitionTimingFunction
+            context.duration = transitionDuration(TF.correctionToastFadeOutSeconds)
+            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
@@ -332,9 +338,14 @@ final class CorrectionLearningPanelController {
         }
     }
 
-    private var transitionTimingFunction: CAMediaTimingFunction {
-        let curve = TF.correctionToastCurve
-        return CAMediaTimingFunction(controlPoints: curve.0, curve.1, curve.2, curve.3)
+    /// Resolves the single window fade using the current accessibility preference.
+    ///
+    /// Args:
+    ///   duration: Normal fade duration from the shared design tokens.
+    /// Returns:
+    ///   Zero when the user has requested reduced motion, otherwise the duration.
+    private func transitionDuration(_ duration: TimeInterval) -> TimeInterval {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : duration
     }
 
     /// Sizes a newly presented notice using the current language and bar style.
@@ -355,10 +366,9 @@ final class CorrectionLearningPanelController {
         let screen = panel.isVisible ? panel.screen : FloatingBarPanel.screenUnderMouse()
         guard let screen else { return }
         let size = FloatingBarPanelLayout(contentSize: contentSize).panelSize
-        panel.setFrame(
-            FloatingBarPanel.bottomCenteredFrame(size: size, visibleFrame: screen.visibleFrame),
-            display: panel.isVisible
-        )
+        let frame = FloatingBarPanel.bottomCenteredFrame(size: size, visibleFrame: screen.visibleFrame)
+        guard frame != panel.frame else { return }
+        panel.setFrame(frame, display: panel.isVisible, animate: false)
     }
 }
 
@@ -368,7 +378,6 @@ private struct CorrectionLearningToastView: View {
     @AppStorage("tf_language") private var languageRaw = AppLanguage.systemDefault
     @AppStorage(RecordingTheme.storageKey) private var theme = RecordingTheme.defaultValue
     @AppStorage(RecordingIndicatorStyle.storageKey) private var styleRaw = RecordingIndicatorStyle.defaultValue
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var language: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .current }
     private var style: RecordingIndicatorStyle { RecordingIndicatorStyle(rawValue: styleRaw) ?? .regular }
@@ -433,8 +442,6 @@ private struct CorrectionLearningToastView: View {
                     y: TF.correctionToastShadowOffset
                 )
         }
-        .scaleEffect(state.isPresented || reduceMotion ? 1 : TF.correctionToastHiddenScale)
-        .offset(y: state.isPresented || reduceMotion ? 0 : TF.correctionToastHiddenOffset)
         .padding(TF.floatingPanelShadowInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .environment(\.colorScheme, theme == .light ? .light : .dark)

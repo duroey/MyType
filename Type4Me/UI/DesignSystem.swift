@@ -222,25 +222,17 @@ enum TF {
     // MARK: Correction Learning Toast
 
     static let correctionToastVisibleSeconds = 3.0
-    static let correctionToastTransitionSeconds = 0.2
+    static let correctionToastFadeInSeconds = 0.14
+    static let correctionToastFadeOutSeconds = 0.16
     static let correctionToastHorizontalInset: CGFloat = 12
     static let correctionToastItemGap: CGFloat = 6
     static let correctionToastFontSize: CGFloat = 12
     static let correctionToastIconSize: CGFloat = 13
-    static let correctionToastHiddenScale: CGFloat = 0.96
-    static let correctionToastHiddenOffset: CGFloat = 3
     static let correctionToastBorderWidth: CGFloat = 0.5
     static let correctionToastShadowRadius: CGFloat = 3
     static let correctionToastShadowOffset: CGFloat = 1
     static let correctionToastLightShadowOpacity = 0.14
     static let correctionToastDarkShadowOpacity = 0.20
-    /// Matches the short easing curve of the inspected Typeless recording bar.
-    static let correctionToastCurve: (Float, Float, Float, Float) = (0.05, 0.6, 0.4, 0.95)
-    static let correctionToastAnimation = Animation.timingCurve(
-        Double(correctionToastCurve.0), Double(correctionToastCurve.1),
-        Double(correctionToastCurve.2), Double(correctionToastCurve.3),
-        duration: correctionToastTransitionSeconds
-    )
 
     // MARK: Animation
 
