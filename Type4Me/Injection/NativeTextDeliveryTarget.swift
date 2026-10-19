@@ -35,6 +35,9 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     private var expectedValue: String?
     private var blocked = false
     private var focusSnapshot: FocusedInputResolver.Snapshot?
+    private let contextBinding: InputContextBinding?
+    private var hasDispatched = false
+    private(set) var contextBecameInvalid = false
 
     /// Captures only the exact focused, non-secure text control and its insertion range.
     ///
@@ -42,12 +45,21 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     ///   application: Application selected for this dictated output.
     ///   text: Text to insert once.
     ///   configuration: Limits on accessibility work and temporary text snapshots.
-    init(application: NSRunningApplication, text: String, configuration: TextDeliveryConfiguration) {
+    ///   focus: The original input identity, if already resolved by the caller.
+    ///   contextBinding: Context revision that must still match before the first write.
+    init(
+        application: NSRunningApplication,
+        text: String,
+        configuration: TextDeliveryConfiguration,
+        focus: FocusedInputResolver.Snapshot? = nil,
+        contextBinding: InputContextBinding? = nil
+    ) {
         self.application = application
         self.text = text
         self.configuration = configuration
+        self.contextBinding = contextBinding
         defer { logTargetDiagnostics() }
-        focusSnapshot = FocusedInputResolver.resolve(configuration: configuration)
+        focusSnapshot = contextBinding?.focus ?? focus ?? FocusedInputResolver.resolve(configuration: configuration)
         guard focusSnapshot?.application.processIdentifier == application.processIdentifier,
               ownsKeyboardFocus() else {
             blocked = true
@@ -158,11 +170,14 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         let deadline = ProcessInfo.processInfo.systemUptime + configuration.maximumMenuSearchSeconds
         guard let menuBar = elementAttribute(kAXMenuBarAttribute as CFString, from: appElement),
               let paste = findPaste(in: menuBar, deadline: deadline),
-              isCurrent(), ProcessInfo.processInfo.systemUptime < deadline, shouldDispatch()
+              isCurrent(), ProcessInfo.processInfo.systemUptime < deadline,
+              contextPermitsFirstDispatch(), shouldDispatch()
         else { return .unavailable }
         let result = AXUIElementPerformAction(paste, kAXPressAction as CFString)
         // A timeout or other ambiguous result may already have inserted text. Do not retry.
-        return result == .actionUnsupported ? .unavailable : .dispatched
+        let attempt: TextDeliveryAttempt = result == .actionUnsupported ? .unavailable : .dispatched
+        hasDispatched = attempt.mayHaveDispatched
+        return attempt
     }
 
     /// Replaces the original selection only when its field, value and range remain unchanged.
@@ -179,10 +194,12 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         DebugFileLogger.log("injection: directAX capability result=\(capabilityResult.rawValue) selectedTextSettable=\(settable.boolValue)")
         guard capabilityResult == .success,
               settable.boolValue, boundedValue(of: element) == beforeValue,
-              selectedRange(of: element) == beforeRange, focusEvidence().permitsControlAccess, shouldDispatch()
+              selectedRange(of: element) == beforeRange, focusEvidence().permitsControlAccess,
+              contextPermitsFirstDispatch(), shouldDispatch()
         else { return .unavailable }
         let result = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString)
         let attempt = Self.classifyAXWrite(result)
+        hasDispatched = attempt.mayHaveDispatched
         DebugFileLogger.log("injection: directAX write result=\(result.rawValue) dispatch=\(attempt)")
         return attempt
     }
@@ -213,7 +230,8 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     ///   Whether all events were sent, delivery stopped partway, or nothing was sent.
     func insertUsingUnicode(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
         guard !text.isEmpty, Self.permitsUnicodeEvents(text), text.utf16.count <= configuration.maximumValueUTF16Length,
-              CGPreflightPostEventAccess(), isCurrent(), shouldDispatch() else { return .unavailable }
+              CGPreflightPostEventAccess(), isCurrent(), contextPermitsFirstDispatch(),
+              shouldDispatch() else { return .unavailable }
         var sentChunks = 0
         let chunks = Self.unicodeChunks(text, maximumUTF16Length: configuration.unicodeChunkUTF16Length)
         var stopReason = "complete"
@@ -241,6 +259,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
                 return sentChunks > 0 ? .partiallyDispatched : .unavailable
             }
             // Pin queued events to the original process so a later application switch cannot receive them.
+            hasDispatched = true
             down.postToPid(application.processIdentifier)
             up.postToPid(application.processIdentifier)
             sentChunks += 1
@@ -307,9 +326,26 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         keyUp.flags = .maskCommand
         TextInjectionEngine.markAsSyntheticInput(keyDown)
         TextInjectionEngine.markAsSyntheticInput(keyUp)
-        guard ownsKeyboardFocus(), shouldDispatch() else { return false }
+        guard ownsKeyboardFocus(), contextPermitsFirstDispatch(), shouldDispatch() else { return false }
+        hasDispatched = true
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+        return true
+    }
+
+    /// Checks the generation-time revision only before any action may have written text.
+    ///
+    /// Returns:
+    ///   True for ordinary delivery or an unchanged context; receipts use the new value.
+    private func contextPermitsFirstDispatch() -> Bool {
+        guard !hasDispatched, let contextBinding else { return true }
+        guard contextBinding.isCurrent() else {
+            // No action was sent. Stop all remaining routes instead of retrying
+            // the same stale result through another injection mechanism.
+            contextBecameInvalid = true
+            blocked = true
+            return false
+        }
         return true
     }
 

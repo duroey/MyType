@@ -668,6 +668,7 @@ actor RecognitionSession {
     private var injectedLLMClient: (any LLMClient)?
     private var targetForTesting: (@Sendable () -> TargetApplicationContext)?
     private var captureContextForTesting: (@Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot)?
+    private var contextBindingIsCurrentForTesting: (@Sendable () -> Bool)?
     private var applySnippetsForTesting: (@Sendable (String, String?) -> SnippetApplication)?
     private var capturesTextOutputForTesting = false
 
@@ -677,7 +678,8 @@ actor RecognitionSession {
         snippets: SnippetApplication?,
         contextAvailability: ContextAvailability?,
         learningPlan: PostInjectionLearningPlan,
-        shouldTrackLearning: Bool
+        shouldTrackLearning: Bool,
+        deliveryAllowed: Bool
     )
     private var capturedTextOutputForTesting: IntelliSenseOutputForTesting?
 
@@ -692,6 +694,7 @@ actor RecognitionSession {
         applySnippets: @escaping @Sendable (String, String?) -> SnippetApplication = { text, _ in
             SnippetApplication(text: text, appliedRules: [])
         },
+        contextBindingIsCurrent: @escaping @Sendable () -> Bool = { true },
         currentTarget: @escaping @Sendable () -> TargetApplicationContext,
         capture: @escaping @Sendable (TargetApplicationContext, IntelliSenseSettings) async -> IntelliSenseContextSnapshot
     ) async -> IntelliSenseOutputForTesting? {
@@ -712,12 +715,14 @@ actor RecognitionSession {
         isManualInput = manualInput
         targetForTesting = currentTarget
         captureContextForTesting = capture
+        contextBindingIsCurrentForTesting = contextBindingIsCurrent
         applySnippetsForTesting = applySnippets
         capturesTextOutputForTesting = true
         capturedTextOutputForTesting = nil
         defer {
             targetForTesting = nil
             captureContextForTesting = nil
+            contextBindingIsCurrentForTesting = nil
             applySnippetsForTesting = nil
             capturesTextOutputForTesting = false
         }
@@ -900,6 +905,9 @@ actor RecognitionSession {
         )
 
         let task = Task.detached {
+            // Resolve before waiting for an older temporary-copy restoration so
+            // that this request cannot silently follow focus into a newer field.
+            guard let expectedTarget = FocusedInputResolver.resolve() else { return PromptContext.empty }
             let previousResult = await previousTask?.value
             let base: PromptContext
             if previousPending?.generation == generation, let previousResult {
@@ -909,7 +917,7 @@ actor RecognitionSession {
             }
 
             let captureStartedAt = ContinuousClock.now
-            let addition = await PromptContext.capture(requirements: missing)
+            let addition = await PromptContext.capture(requirements: missing, expectedTarget: expectedTarget)
             DebugFileLogger.log(
                 "prompt context capture completed requirements=\(missing.logDescription) "
                     + "duration=\(ContinuousClock.now - captureStartedAt)"
@@ -974,7 +982,9 @@ actor RecognitionSession {
         let generation: Int
     }
 
-    private var intelliSenseContextTask: Task<IntelliSenseContextSnapshot, Never>?
+    private var intelliSenseContextTask: Task<CapturedIntelliSenseContext, Never>?
+    /// Private input identity/revision; never serialized into prompts or history.
+    private var intelliSenseInputBinding: InputContextBinding?
     private var intelliSenseRequestContext: IntelliSenseRequestContext?
     private var intelliSenseSettings: IntelliSenseSettings?
     private var intelliSenseTarget: TargetApplicationContext?
@@ -1257,7 +1267,7 @@ actor RecognitionSession {
             intelliSenseTarget = target
             intelliSenseStartedModeID = ProcessingMode.intelliSenseId
             intelliSenseContextTask = Task {
-                await IntelliSenseContextCapturer.capture(target: target, settings: settings)
+                await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
             }
         }
         await resolvePromptContextIfNeeded(generation: generation)
@@ -1629,7 +1639,7 @@ actor RecognitionSession {
                 // Automation retains the context of its pinned destination.
                 if isAutomation {
                     intelliSenseContextTask = Task {
-                        await IntelliSenseContextCapturer.capture(target: target, settings: settings)
+                        await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
                     }
                 }
             }
@@ -3567,7 +3577,9 @@ actor RecognitionSession {
                     historySnippetApplication,
                     effectiveContextAvailability,
                     learningPlan,
-                    shouldTrackLearning
+                    shouldTrackLearning,
+                    !wasCancelled && intelliSenseDeliveryTargetMatches(generation: myGeneration)
+                        && (intelliSenseRequestContext == nil || contextBindingIsCurrentForTesting?() != false)
                 )
                 return
             }
@@ -3611,7 +3623,11 @@ actor RecognitionSession {
                 }
                 let capturedTargetStillFocused = !requiresCapturedDeliveryTarget
                     || deliveryTarget?.isCurrent() == true
-                if allowInjection && capturedTargetStillFocused {
+                let contextStillCurrent = allowInjection && capturedTargetStillFocused
+                    && intelliSenseDeliveryTargetMatches(generation: myGeneration)
+                let expectedContextTarget = intelliSenseRequestContext?.generation == myGeneration
+                    ? intelliSenseTarget : nil
+                if contextStillCurrent {
                     DebugFileLogger.log(injectLog)
                     if shouldTrackInjection {
                         injectionResult = engine.injectTracked(
@@ -3619,20 +3635,24 @@ actor RecognitionSession {
                             sourceText: rawText,
                             sourceRecordID: recordId,
                             modeID: modeID,
-                            shouldCaptureApp: authorizeTrackedCapture
+                            shouldCaptureApp: authorizeTrackedCapture,
+                            contextBinding: intelliSenseInputBinding,
+                            expectedTarget: expectedContextTarget
                         )
                     } else {
                         injectionResult = TrackedInjectionResult(
-                            outcome: engine.inject(finalText),
+                            outcome: engine.inject(
+                                finalText, contextBinding: intelliSenseInputBinding, expectedTarget: expectedContextTarget
+                            ),
                             observationContext: nil
                         )
                     }
                 } else {
                     // Keep failed delivery in MyType history, without replacing the user's clipboard.
-                    let reason = plan == .failSafeClipboard ? "target terminated" : "target focus unconfirmed"
+                    let reason = plan == .failSafeClipboard ? "target terminated" : "target or context changed"
                     DebugFileLogger.log("stop: \(reason); retained in history, input skipped")
                     injectionResult = TrackedInjectionResult(
-                        outcome: .notInserted,
+                        outcome: TextInjectionEngine.deliveryOutcome(.inputTargetChanged),
                         observationContext: nil
                     )
                 }
@@ -4461,8 +4481,10 @@ actor RecognitionSession {
         }
         let snapshot: IntelliSenseContextSnapshot
         if let task = intelliSenseContextTask {
-            snapshot = await task.value
+            let captured = await task.value
             guard generation == sessionGeneration else { return mode.prompt }
+            snapshot = captured.snapshot
+            intelliSenseInputBinding = captured.binding
         } else if let target = intelliSenseTarget {
             snapshot = .appOnly(target)
         } else {
@@ -4531,52 +4553,102 @@ actor RecognitionSession {
         )
     }
 
+    /// Freezes the destination and its bounded context immediately before generation.
+    ///
+    /// Args:
+    ///   generation: Session that owns this asynchronous read.
     private func refreshIntelliSenseProcessingContext(generation: Int) async {
         guard let settings = intelliSenseSettings else { return }
         var target = currentIntelliSenseTarget()
-        var snapshot: IntelliSenseContextSnapshot
+        var captured: CapturedIntelliSenseContext
+        intelliSenseInputBinding = nil
         if requiresCapturedDeliveryTarget, deliveryTarget?.isCurrent() != true {
             // Never inspect the new foreground field on behalf of an older queued segment.
-            snapshot = .appOnly(target)
+            var snapshot = IntelliSenseContextSnapshot.appOnly(target)
+            snapshot.captureReason = .targetChanged
+            captured = CapturedIntelliSenseContext(snapshot: snapshot, binding: nil)
             intelliSenseContextTask?.cancel()
             intelliSenseTarget = target
-            intelliSenseContextTask = Task { snapshot }
+            intelliSenseContextTask = Task { captured }
             intelliSenseRequestContext = nil
             return
         }
         #if DEBUG
         if let captureContextForTesting {
-            snapshot = await captureContextForTesting(target, settings)
+            captured = CapturedIntelliSenseContext(
+                snapshot: await captureContextForTesting(target, settings), binding: nil
+            )
         } else {
-            snapshot = await IntelliSenseContextCapturer.capture(target: target, settings: settings)
+            captured = await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
         }
         #else
-        snapshot = await IntelliSenseContextCapturer.capture(target: target, settings: settings)
+        captured = await IntelliSenseContextCapturer.captureBound(target: target, settings: settings)
         #endif
-        guard sessionGeneration == generation else { return }
+        guard sessionGeneration == generation, !Task.isCancelled else { return }
         // AX capture can take up to 300 ms. If the app changed meanwhile, discard
         // its text and use the new app's scene rather than chase focus or delay LLM.
         let currentTarget = currentIntelliSenseTarget()
         if currentTarget.processIdentifier != target.processIdentifier
             || currentTarget.bundleIdentifier != target.bundleIdentifier {
             target = currentTarget
-            snapshot = .appOnly(target)
+            var snapshot = IntelliSenseContextSnapshot.appOnly(target)
+            snapshot.captureReason = .targetChanged
             if settings.isBlacklisted(bundleIdentifier: target.bundleIdentifier) {
                 snapshot.availability = .blacklisted
+                snapshot.captureReason = .blacklisted
             }
+            captured = CapturedIntelliSenseContext(snapshot: snapshot, binding: nil)
+        } else if requiresCapturedDeliveryTarget, deliveryTarget?.isCurrent() != true {
+            var snapshot = IntelliSenseContextSnapshot.appOnly(target)
+            snapshot.captureReason = .targetChanged
+            captured = CapturedIntelliSenseContext(snapshot: snapshot, binding: nil)
         }
         intelliSenseContextTask?.cancel()
         intelliSenseTarget = target
-        intelliSenseContextTask = Task { snapshot }
+        intelliSenseInputBinding = captured.binding
+        intelliSenseContextTask = Task { captured }
         intelliSenseRequestContext = nil
         intelliSenseLastProcessingResult = nil
         intelliSenseGuardRejected = false
-        DebugFileLogger.log("intelli sense processing context refreshed bundle=\(target.bundleIdentifier ?? "none")")
+        DebugFileLogger.log(
+            "intelli sense processing context refreshed bundle=\(target.bundleIdentifier ?? "none") "
+                + "reason=\(captured.snapshot.captureReason?.rawValue ?? "unknown") bound=\(captured.binding != nil)"
+        )
+    }
+
+    /// Checks the generation-time owner without retargeting or regenerating output.
+    ///
+    /// Args:
+    ///   generation: Session that is about to deliver the result.
+    /// Returns:
+    ///   True when no contextual request was made, or its known target still matches.
+    private func intelliSenseDeliveryTargetMatches(generation: Int) -> Bool {
+        guard let request = intelliSenseRequestContext, request.generation == generation,
+              currentMode.id == ProcessingMode.intelliSenseId else { return true }
+        guard let expected = intelliSenseTarget else { return false }
+        let current = currentIntelliSenseTarget()
+        // The engine checks the precise control/revision before accessing the
+        // clipboard and immediately before dispatch. Avoid a third AX read here.
+        return Self.matchesIntelliSenseDeliveryTarget(expected: expected, current: current)
+    }
+
+    /// Compares process identity even when two running applications share a bundle identifier.
+    ///
+    /// Args:
+    ///   expected: Target chosen for generation.
+    ///   current: Current keyboard owner, or the separately revalidated queued owner.
+    /// Returns:
+    ///   Whether the available application identities agree; absent identity fails closed.
+    nonisolated static func matchesIntelliSenseDeliveryTarget(
+        expected: TargetApplicationContext, current: TargetApplicationContext
+    ) -> Bool {
+        expected.matchesDeliveryTarget(current)
     }
 
     private func clearIntelliSenseSessionContext() {
         intelliSenseContextTask?.cancel()
         intelliSenseContextTask = nil
+        intelliSenseInputBinding = nil
         intelliSenseRequestContext = nil
         intelliSenseSettings = nil
         intelliSenseTarget = nil
@@ -4816,7 +4888,7 @@ actor RecognitionSession {
         if let frozen = intelliSenseRequestContext?.snapshot {
             snapshot = frozen
         } else if let task = intelliSenseContextTask {
-            snapshot = await task.value
+            snapshot = await task.value.snapshot
         } else if let target = intelliSenseTarget {
             snapshot = .appOnly(target)
         } else {

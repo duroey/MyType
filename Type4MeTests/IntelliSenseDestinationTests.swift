@@ -32,6 +32,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
         XCTAssertTrue(result?.trace?.contains("WeChat") == true)
         XCTAssertTrue(result?.trace?.contains("messaging") == true)
         XCTAssertFalse(result?.trace?.contains("ChatGPT") == true)
+        XCTAssertEqual(result?.deliveryAllowed, true)
     }
 
     func testProcessingRefreshesWeChatSnapshotToChatGPTBeforePromptAndTrace() async {
@@ -94,15 +95,16 @@ final class IntelliSenseDestinationTests: XCTestCase {
         XCTAssertFalse(prompts[0].contains("当前是开发工具"))
         XCTAssertTrue(result?.trace?.contains("Chrome") == true)
         XCTAssertFalse(result?.trace?.contains("ChatGPT") == true)
+        XCTAssertEqual(result?.deliveryAllowed, false)
     }
 
-    func testSameAppCursorActivityCannotCauseASecondContextReadOrLLMRequest() async {
+    func testChangedInputRevisionBlocksDeliveryWithoutAnotherCaptureOrLLMRequest() async {
         let chatGPT = target(pid: 2301, bundleID: "com.openai.codex", name: "ChatGPT")
         let currentTarget = TargetBox(chatGPT)
         let captures = CaptureRecorder()
         let client = PromptRecordingLLMClient { _ in
-            // Cursor movement has no place in this policy: the production seam
-            // deliberately has no AX focus or selection observation after dispatch.
+            // The same app may expose a different field, selection, or text revision.
+            // Revalidation rejects delivery without regenerating the answer.
             currentTarget.set(chatGPT)
         }
         let session = RecognitionSession()
@@ -112,6 +114,7 @@ final class IntelliSenseDestinationTests: XCTestCase {
             text: "保留 MyAPIClient 的大小写",
             startingSnapshot: messagingSnapshot(),
             settings: awarenessSettings(context: true),
+            contextBindingIsCurrent: { false },
             currentTarget: { currentTarget.value() },
             capture: { target, settings in
                 await captures.record(target)
@@ -126,6 +129,49 @@ final class IntelliSenseDestinationTests: XCTestCase {
         XCTAssertEqual(capturedTargets, [chatGPT])
         XCTAssertEqual(prompts.count, 1)
         XCTAssertTrue(result?.trace?.contains("ChatGPT") == true)
+        XCTAssertEqual(result?.deliveryAllowed, false)
+    }
+
+    func testUnchangedInputRevisionAllowsContextualDelivery() async {
+        let editor = target(pid: 2302, bundleID: "com.example.editor", name: "Editor")
+        let session = RecognitionSession()
+        await session.setInjectedLLMClientForTesting(PromptRecordingLLMClient())
+        let result = await session.processIntelliSenseForTesting(
+            text: "明天下午讨论 MyType",
+            startingSnapshot: messagingSnapshot(),
+            settings: awarenessSettings(context: true),
+            contextBindingIsCurrent: { true },
+            currentTarget: { editor },
+            capture: { target, settings in capturedSnapshot(for: target, settings: settings) }
+        )
+        XCTAssertEqual(result?.deliveryAllowed, true)
+    }
+
+    func testMissingAXContextStillAllowsOrdinaryDeliveryToTheSameApp() async {
+        let editor = target(pid: 2303, bundleID: "com.example.opaque", name: "Opaque Editor")
+        let session = RecognitionSession()
+        await session.setInjectedLLMClientForTesting(PromptRecordingLLMClient())
+        let result = await session.processIntelliSenseForTesting(
+            text: "继续输入这一句话",
+            startingSnapshot: messagingSnapshot(),
+            settings: awarenessSettings(context: true),
+            currentTarget: { editor },
+            capture: { target, _ in .appOnly(target) }
+        )
+        XCTAssertEqual(result?.deliveryAllowed, true)
+    }
+
+    func testProcessingTargetIdentityRejectsAnotherProcessAndUnknownOwner() {
+        let expected = target(pid: 2304, bundleID: "com.example.editor", name: "Editor")
+        XCTAssertTrue(RecognitionSession.matchesIntelliSenseDeliveryTarget(expected: expected, current: expected))
+        XCTAssertFalse(RecognitionSession.matchesIntelliSenseDeliveryTarget(
+            expected: expected,
+            current: target(pid: 2305, bundleID: "com.example.editor", name: "Editor")
+        ))
+        XCTAssertFalse(RecognitionSession.matchesIntelliSenseDeliveryTarget(
+            expected: expected,
+            current: TargetApplicationContext(processIdentifier: nil, bundleIdentifier: nil, displayName: nil)
+        ))
     }
 
     func testCaptureThatFinishesAfterAppSwitchUsesCurrentAppOnlySnapshotWithoutRetry() async {

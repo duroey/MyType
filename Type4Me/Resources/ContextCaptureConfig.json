@@ -1,0 +1,15 @@
+{
+  "totalTimeoutSeconds": 0.3,
+  "accessibilityTimeoutSeconds": 0.03,
+  "maximumConcurrentReads": 2,
+  "beforeUTF16Limit": 300,
+  "afterUTF16Limit": 100,
+  "selectedUTF16Limit": 400,
+  "maximumFallbackUTF16Length": 100000,
+  "maximumPromptSelectionUTF16Length": 20000,
+  "maximumPromptClipboardUTF16Length": 20000,
+  "temporaryCopyTimeoutSeconds": 0.25,
+  "temporaryCopyPollIntervalSeconds": 0.025,
+  "maximumTemporaryPasteboardItems": 8,
+  "maximumTemporaryPasteboardBytes": 1000000
+}

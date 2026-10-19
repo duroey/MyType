@@ -297,7 +297,8 @@ public enum IntelliSenseOutputValidator {
     ) -> Bool {
         let inputTokens = ProtectedFactExtractor.tokens(in: input)
         let outputTokens = ProtectedFactExtractor.tokens(in: output)
-        let contextText = (context?.contextBeforeCursor ?? "") + "\n" + (context?.contextAfterCursor ?? "")
+        let contextText = [context?.contextBeforeCursor, context?.selectedText, context?.contextAfterCursor]
+            .compactMap { $0 }.joined(separator: "\n")
         let contextTokens = ProtectedFactExtractor.tokens(in: contextText)
         let additions = outputTokens.filter { token in
             !inputTokens.contains(where: { $0.caseInsensitiveCompare(token) == .orderedSame })
@@ -333,7 +334,8 @@ public enum IntelliSenseOutputValidator {
         output: String,
         context: IntelliSenseContextSnapshot
     ) -> Bool {
-        let contextText = context.contextBeforeCursor + "\n" + context.contextAfterCursor
+        let contextText = [context.contextBeforeCursor, context.selectedText, context.contextAfterCursor]
+            .joined(separator: "\n")
         let terms = ProtectedFactExtractor.tokens(in: contextText)
         return terms.contains { term in !contains(token: term, in: input) && contains(token: term, in: output) }
     }

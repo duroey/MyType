@@ -1,13 +1,26 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import os
 import Type4MeIntelliSenseCore
 
 struct TargetApplicationContext: Equatable, Sendable {
     let processIdentifier: pid_t?
     let bundleIdentifier: String?
     let displayName: String?
+
+    /// Checks the known process and bundle identity without treating missing identity as a match.
+    ///
+    /// Args:
+    ///   current: Keyboard owner resolved for the pending delivery.
+    /// Returns:
+    ///   True only when every available application identifier agrees.
+    func matchesDeliveryTarget(_ current: Self) -> Bool {
+        if let processIdentifier, current.processIdentifier != processIdentifier { return false }
+        if let bundleIdentifier {
+            return current.bundleIdentifier?.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+        }
+        return processIdentifier != nil && current.processIdentifier == processIdentifier
+    }
 }
 
 extension IntelliSenseContextSnapshot {
@@ -47,121 +60,225 @@ enum IntelliSenseSensitiveTextScanner {
 }
 
 enum IntelliSenseContextCapturer {
-    private static let beforeLimit = 300
-    private static let afterLimit = 100
-    private static let maximumFallbackValueLength = 100_000
-
+    /// Retains the previous snapshot API for callers that do not deliver contextual output.
+    ///
+    /// Args:
+    ///   target: Expected application, resolved when processing begins.
+    ///   settings: Awareness and privacy policy frozen for this request.
+    ///   timeout: Optional smaller total budget.
+    /// Returns:
+    ///   Context only when a matching private destination binding was also captured.
     static func capture(
         target: TargetApplicationContext,
         settings: IntelliSenseSettings,
         timeout: Duration = .milliseconds(300)
     ) async -> IntelliSenseContextSnapshot {
+        await captureBound(target: target, settings: settings, timeout: timeout).snapshot
+    }
+
+    /// Captures context and the exact input destination under one bounded read operation.
+    ///
+    /// Args:
+    ///   target: Expected application; a changed destination is never silently adopted.
+    ///   settings: Awareness and blacklist policy for this request.
+    ///   focus: Optional exact input owner already resolved by the caller.
+    ///   timeout: Caller budget, capped by the configuration's total timeout.
+    /// Returns:
+    ///   A snapshot with its in-memory binding, or a text-free degraded snapshot.
+    static func captureBound(
+        target: TargetApplicationContext,
+        settings: IntelliSenseSettings,
+        focus: FocusedInputResolver.Snapshot? = nil,
+        timeout: Duration? = nil
+    ) async -> CapturedIntelliSenseContext {
         var base = IntelliSenseContextSnapshot.appOnly(target)
         if settings.isBlacklisted(bundleIdentifier: target.bundleIdentifier) {
             base.availability = .blacklisted
-            return base
+            base.captureReason = .blacklisted
+            return .init(snapshot: base, binding: nil)
         }
-        guard settings.applicationAwarenessEnabled
-                || settings.contextAwarenessEnabled
-                || settings.expressionLearningEnabled
-                || settings.correctionDetectionEnabled,
-              let pid = target.processIdentifier,
-              AXIsProcessTrusted()
-        else { return base }
-
-        return await withCheckedContinuation { continuation in
-            let finished = OSAllocatedUnfairLock(initialState: false)
-            Task.detached {
-                let result = captureSynchronously(target: target, pid: pid, settings: settings)
-                if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                    continuation.resume(returning: result)
-                }
-            }
-            Task.detached {
-                try? await Task.sleep(for: timeout)
-                if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                    continuation.resume(returning: base)
-                }
-            }
+        guard settings.applicationAwarenessEnabled || settings.contextAwarenessEnabled
+                || settings.expressionLearningEnabled || settings.correctionDetectionEnabled else {
+            base.captureReason = .disabled
+            return .init(snapshot: base, binding: nil)
         }
+        guard target.processIdentifier != nil else {
+            base.captureReason = .targetUnavailable
+            return .init(snapshot: base, binding: nil)
+        }
+        guard AXIsProcessTrusted() else {
+            base.captureReason = .permissionDenied
+            return .init(snapshot: base, binding: nil)
+        }
+        let configuration: ContextCaptureConfiguration
+        do {
+            configuration = try .bundled()
+        } catch {
+            DebugFileLogger.log("context capture: unavailable because configuration could not be loaded: \(error)")
+            base.captureReason = .invalidConfiguration
+            return .init(snapshot: base, binding: nil)
+        }
+        // AX and NSRunningApplication are passed only to the bounded synchronous worker.
+        let original = ContextFocusReference(focus: focus)
+        let result = await ContextCaptureExecutor.run(configuration: configuration, timeout: timeout) { budget in
+            captureSynchronously(target: target, settings: settings, focus: original.focus, budget: budget)
+        }
+        switch result {
+        case .value(let captured): return captured
+        case .timedOut: base.captureReason = .timeout
+        case .busy: base.captureReason = .busy
+        case .cancelled: base.captureReason = .cancelled
+        }
+        return .init(snapshot: base, binding: nil)
     }
 
+    /// Resolves metadata before any text read and rereads the bounded revision before returning.
     private static func captureSynchronously(
         target: TargetApplicationContext,
-        pid: pid_t,
-        settings: IntelliSenseSettings
-    ) -> IntelliSenseContextSnapshot {
+        settings: IntelliSenseSettings,
+        focus suppliedFocus: FocusedInputResolver.Snapshot?,
+        budget: ContextCaptureBudget
+    ) -> CapturedIntelliSenseContext {
         var snapshot = IntelliSenseContextSnapshot.appOnly(target)
-        let application = AXUIElementCreateApplication(pid)
-        guard let element = copyElementAttribute(application, kAXFocusedUIElementAttribute) else {
-            return snapshot
+        guard !budget.expired,
+              let focus = suppliedFocus ?? FocusedInputResolver.resolve(configuration: budget.focusConfiguration),
+              focus.application.processIdentifier == target.processIdentifier,
+              target.bundleIdentifier.map({ $0.caseInsensitiveCompare(focus.application.bundleIdentifier ?? "") == .orderedSame }) ?? true,
+              FocusedInputResolver.isCurrent(focus, configuration: budget.focusConfiguration),
+              let element = focus.element else {
+            snapshot.captureReason = .targetUnavailable
+            return .init(snapshot: snapshot, binding: nil)
         }
-
-        let role = copyStringAttribute(element, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttribute(element, kAXSubroleAttribute) ?? ""
-        if subrole.localizedCaseInsensitiveContains("secure") {
+        let reader = budget.reader
+        guard let role = reader.string(kAXRoleAttribute, from: element),
+              let subrole = readOptionalSubrole(from: element, reader: reader) else {
+            snapshot.captureReason = .unsupportedControl
+            return .init(snapshot: snapshot, binding: nil)
+        }
+        if isProtectedControl(role: role, subrole: subrole) {
             snapshot.availability = .sensitive
-            return snapshot
+            snapshot.captureReason = .protectedControl
+            return .init(snapshot: snapshot, binding: nil)
         }
-
         snapshot.controlCategory = classifyControl(
-            role: role,
-            subrole: subrole,
-            title: copyStringAttribute(element, kAXTitleAttribute),
-            description: copyStringAttribute(element, kAXDescriptionAttribute),
-            identifier: copyStringAttribute(element, kAXIdentifierAttribute),
-            placeholder: copyStringAttribute(element, kAXPlaceholderValueAttribute),
-            help: copyStringAttribute(element, kAXHelpAttribute),
+            role: role, subrole: subrole,
+            title: reader.string(kAXTitleAttribute, from: element),
+            description: reader.string(kAXDescriptionAttribute, from: element),
+            identifier: reader.string(kAXIdentifierAttribute, from: element),
+            placeholder: reader.string(kAXPlaceholderValueAttribute, from: element),
+            help: reader.string(kAXHelpAttribute, from: element),
             appCategory: snapshot.appCategory
         )
         snapshot.availability = .appAndControl
-
+        let identity = ContextInputIdentity.read(from: element, reader: reader)
+        let metadataBinding = InputContextBinding(
+            focus: focus, identity: identity, selection: nil,
+            revision: nil, configuration: budget.configuration
+        )
         guard settings.contextAwarenessEnabled,
-              snapshot.appCategory != .terminal,
-              snapshot.appCategory != .development,
-              let selectedRange = copySelectedRange(element)
-        else { return snapshot }
-
-        let beforeStart = max(0, selectedRange.location - beforeLimit)
-        let beforeRange = CFRange(
-            location: beforeStart,
-            length: selectedRange.location - beforeStart
-        )
-        let afterRange = CFRange(
-            location: selectedRange.location + selectedRange.length,
-            length: afterLimit
-        )
-
-        var before = copyStringForRange(element, range: beforeRange)
-        var after = copyStringForRange(element, range: afterRange)
-        if before == nil && after == nil,
-           let value = copyStringAttribute(element, kAXValueAttribute),
-           value.utf16.count <= maximumFallbackValueLength {
-            let nsValue = value as NSString
-            let cursor = min(max(0, selectedRange.location), nsValue.length)
-            let start = max(0, cursor - beforeLimit)
-            before = nsValue.substring(with: NSRange(location: start, length: cursor - start))
-            let afterStart = min(nsValue.length, cursor + selectedRange.length)
-            after = nsValue.substring(with: NSRange(
-                location: afterStart,
-                length: min(afterLimit, nsValue.length - afterStart)
-            ))
-            snapshot.wasTruncated = nsValue.length > beforeLimit + afterLimit
+              allowsTextRead(appCategory: snapshot.appCategory, controlCategory: snapshot.controlCategory) else {
+            snapshot.captureReason = settings.contextAwarenessEnabled ? .unsupportedControl : .disabled
+            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
         }
-
-        let beforeText = sanitize(before ?? "")
-        let afterText = sanitize(after ?? "")
-        let combined = beforeText + afterText
-        guard !IntelliSenseSensitiveTextScanner.containsSensitiveContent(combined) else {
+        let selection = reader.selectedRange(from: element)
+        guard let selection else {
+            snapshot.captureReason = .selectionUnavailable
+            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
+        }
+        guard selection.length <= budget.configuration.selectedUTF16Limit else {
+            snapshot.captureReason = .selectionUnavailable
+            snapshot.wasTruncated = true
+            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
+        }
+        guard let revision = ContextTextRevision.read(from: element, selection: selection, budget: budget) else {
+            snapshot.captureReason = .textUnavailable
+            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
+        }
+        let before = sanitize(revision.before)
+        let selected = sanitize(revision.selected)
+        let after = sanitize(revision.after)
+        guard !IntelliSenseSensitiveTextScanner.containsSensitiveContent(before + selected + after) else {
             snapshot.availability = .sensitive
-            return snapshot
+            snapshot.captureReason = .sensitiveContent
+            return .init(snapshot: snapshot, binding: nil)
         }
-        snapshot.contextBeforeCursor = beforeText
-        snapshot.contextAfterCursor = afterText
-        snapshot.availability = combined.isEmpty ? .appAndControl : .full
-        return snapshot
+        guard !before.isEmpty || !selected.isEmpty || !after.isEmpty else {
+            snapshot.captureReason = .captured
+            return verifiedMetadata(snapshot, binding: metadataBinding, budget: budget)
+        }
+        let binding = InputContextBinding(
+            focus: focus, identity: identity, selection: selection,
+            revision: revision, configuration: budget.configuration
+        )
+        guard binding.matches(using: budget, recheckText: true) else {
+            // A torn read must not leave text in a prompt after its destination proof failed.
+            snapshot.captureReason = budget.expired ? .timeout : .targetChanged
+            snapshot.controlCategory = .unknown
+            snapshot.availability = .appOnly
+            return .init(snapshot: snapshot, binding: nil)
+        }
+        snapshot.contextBeforeCursor = before
+        snapshot.selectedText = selected
+        snapshot.contextAfterCursor = after
+        snapshot.wasTruncated = revision.wasTruncated
+        snapshot.availability = .full
+        snapshot.captureReason = .captured
+        return .init(snapshot: snapshot, binding: binding)
     }
 
+    /// Checks a metadata-only destination without reading its text or changing ordinary input.
+    private static func verifiedMetadata(
+        _ snapshot: IntelliSenseContextSnapshot, binding: InputContextBinding, budget: ContextCaptureBudget
+    ) -> CapturedIntelliSenseContext {
+        guard binding.matches(using: budget, recheckText: false) else {
+            var degraded = snapshot
+            degraded.captureReason = budget.expired ? .timeout : .targetChanged
+            degraded.controlCategory = .unknown
+            degraded.availability = .appOnly
+            return .init(snapshot: degraded, binding: nil)
+        }
+        return .init(snapshot: snapshot, binding: binding)
+    }
+
+    /// Distinguishes an absent optional subrole from a failed protection metadata read.
+    static func readOptionalSubrole(from element: AXUIElement, reader: ContextAXReader) -> String? {
+        let result = reader.readAttribute(kAXSubroleAttribute, from: element)
+        switch result.status {
+        case .success: return result.value as? String ?? ""
+        case .attributeUnsupported, .noValue: return ""
+        default: return nil
+        }
+    }
+
+    /// Refuses protected controls before requesting descriptions, selected text, or values.
+    static func isProtectedControl(role: String, subrole: String) -> Bool {
+        [role, subrole].contains {
+            $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
+        }
+    }
+
+    /// Allows only classified text inputs; development tools require explicit chat metadata.
+    static func allowsTextRead(appCategory: ApplicationCategory, controlCategory: InputControlCategory) -> Bool {
+        guard appCategory != .terminal else { return false }
+        switch controlCategory {
+        case .singleLine, .multiLine, .search, .title: return true
+        case .code, .terminal, .unknown: return false
+        }
+    }
+
+    /// Classifies the focused control from accessibility metadata without reading its contents.
+    ///
+    /// Args:
+    ///   role: Accessibility role.
+    ///   subrole: Accessibility subrole.
+    ///   title: Optional control title.
+    ///   description: Optional control description.
+    ///   identifier: Optional semantic identifier.
+    ///   placeholder: Optional placeholder text.
+    ///   help: Optional accessibility help.
+    ///   appCategory: Broad application category used only as a conservative default.
+    /// Returns:
+    ///   A control category; unmarked editors in development applications remain code.
     static func classifyControl(
         role: String,
         subrole: String,
@@ -173,70 +290,38 @@ enum IntelliSenseContextCapturer {
         appCategory: ApplicationCategory
     ) -> InputControlCategory {
         let combined = [role, subrole, title, description, identifier, placeholder, help]
-            .compactMap { $0 }
-            .joined(separator: " ")
-            .lowercased()
-        if appCategory == .terminal { return .terminal }
-        if appCategory == .development { return .code }
+            .compactMap { $0 }.joined(separator: " ").lowercased()
+        if appCategory == .terminal || combined.contains("terminal") || combined.contains("终端") { return .terminal }
+        if isProtectedControl(role: role, subrole: subrole) { return .unknown }
+        let textRole = ["axtextarea", "axtextfield", "axcombobox", "axsearchfield"].contains(role.lowercased())
+        if appCategory == .development {
+            let codeMarkers = ["code editor", "source editor", "source code", "monaco-editor", "代码编辑", "源码"]
+            if codeMarkers.contains(where: combined.contains) { return .code }
+            let chatMarkers = [
+                "chat input", "chat-input", "chat_input", "chatinput", "chattextbox", "chat composer", "chat-composer",
+                "message input", "message-input", "message composer", "message-composer", "prompt input", "prompt-input",
+                "ask codex", "message codex", "message claude", "ask copilot", "ask anything", "ask a follow-up",
+                "ask a followup", "聊天输入", "消息输入", "输入消息", "发送消息", "向 codex", "向 claude",
+            ]
+            return textRole && chatMarkers.contains(where: combined.contains) ? .multiLine : .code
+        }
+        guard textRole else { return .unknown }
         if combined.contains("search") || combined.contains("搜索") { return .search }
         if combined.contains("title") { return .title }
         if combined.contains("textarea") || combined.contains("text area") { return .multiLine }
-        if combined.contains("textfield") || combined.contains("text field") { return .singleLine }
+        if combined.contains("textfield") || combined.contains("text field") || role == "AXComboBox" { return .singleLine }
         return .unknown
     }
 
-    private static func copyElementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID()
-        else { return nil }
-        return unsafeBitCast(value, to: AXUIElement.self)
-    }
-
-    private static func copyStringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
-            return nil
-        }
-        return value as? String
-    }
-
-    private static func copySelectedRange(_ element: AXUIElement) -> CFRange? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            kAXSelectedTextRangeAttribute as CFString,
-            &value
-        ) == .success,
-        let value,
-        CFGetTypeID(value) == AXValueGetTypeID()
-        else { return nil }
-        let axValue = unsafeBitCast(value, to: AXValue.self)
-        guard
-        AXValueGetType(axValue) == .cfRange
-        else { return nil }
-        var range = CFRange()
-        return AXValueGetValue(axValue, .cfRange, &range) ? range : nil
-    }
-
-    private static func copyStringForRange(_ element: AXUIElement, range: CFRange) -> String? {
-        guard range.location >= 0, range.length > 0 else { return nil }
-        var mutableRange = range
-        guard let parameter = AXValueCreate(.cfRange, &mutableRange) else { return nil }
-        var value: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(
-            element,
-            kAXStringForRangeParameterizedAttribute as CFString,
-            parameter,
-            &value
-        ) == .success else { return nil }
-        return value as? String
-    }
-
+    /// Removes control characters while retaining normal multiline input and indentation.
     private static func sanitize(_ text: String) -> String {
         String(text.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0) || $0 == "\n" || $0 == "\t"
         })
     }
+}
+
+/// Transfers an immutable focus snapshot to the bounded worker without exposing it to serialization.
+private struct ContextFocusReference: @unchecked Sendable {
+    let focus: FocusedInputResolver.Snapshot?
 }

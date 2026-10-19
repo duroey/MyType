@@ -1,4 +1,5 @@
 import XCTest
+import Type4MeIntelliSenseCore
 @testable import Type4Me
 
 final class PromptContextTests: XCTestCase {
@@ -45,11 +46,107 @@ final class PromptContextTests: XCTestCase {
     }
 
     func testEmptyAXSelectionDoesNotFallBackToCommandCopy() {
-        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(axSelectedText: ""))
+        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: "", selectionRange: NSRange(location: 2, length: 0),
+            selectionUnavailable: false, targetIsCurrent: true, budgetExpired: false
+        ))
     }
 
-    func testUnavailableAXSelectionFallsBackToCommandCopy() {
-        XCTAssertTrue(PromptContext.shouldUseTemporaryCopy(axSelectedText: nil))
+    func testUnsupportedAXSelectionRequiresAnUnchangedNonemptySelectionBeforeCopy() {
+        XCTAssertTrue(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: nil, selectionRange: NSRange(location: 2, length: 8),
+            selectionUnavailable: true, targetIsCurrent: true, budgetExpired: false
+        ))
+        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: nil, selectionRange: nil,
+            selectionUnavailable: true, targetIsCurrent: true, budgetExpired: false
+        ))
+        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: nil, selectionRange: NSRange(location: 2, length: 8),
+            selectionUnavailable: true, targetIsCurrent: false, budgetExpired: false
+        ))
+    }
+
+    func testTimedOutAXReadCannotTriggerCopyEvenWhenTheSelectionWasKnown() {
+        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: nil, selectionRange: NSRange(location: 0, length: 8),
+            selectionUnavailable: false, targetIsCurrent: true, budgetExpired: false
+        ))
+        XCTAssertFalse(PromptContext.shouldUseTemporaryCopy(
+            axSelectedText: nil, selectionRange: NSRange(location: 0, length: 8),
+            selectionUnavailable: true, targetIsCurrent: true, budgetExpired: true
+        ))
+    }
+
+    func testSelectionReadFallbackAcceptsParameterizedUnsupportedButRejectsIPCFailure() {
+        XCTAssertTrue(PromptContext.isUnsupportedSelectionRead(.attributeUnsupported))
+        XCTAssertTrue(PromptContext.isUnsupportedSelectionRead(.parameterizedAttributeUnsupported))
+        XCTAssertTrue(PromptContext.isUnsupportedSelectionRead(.noValue))
+        XCTAssertFalse(PromptContext.isUnsupportedSelectionRead(.cannotComplete))
+        XCTAssertFalse(PromptContext.isUnsupportedSelectionRead(.invalidUIElement))
+        XCTAssertFalse(PromptContext.isUnsupportedSelectionRead(.success))
+    }
+
+    func testSelectionAskBlacklistAppliesEvenWithoutIntelliSenseAwarenessEnabled() {
+        let settings = IntelliSenseSettings(blacklistedApps: [
+            BlacklistedApp(bundleIdentifier: "com.example.private", displayName: "Private")
+        ])
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "COM.EXAMPLE.PRIVATE", role: "AXTextArea", subrole: "",
+            metadataReadable: true, settings: settings
+        ), .blacklisted)
+    }
+
+    func testSelectionAskDistinguishesSecureControlsFromUnknownMetadata() {
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "com.example.editor", role: "AXTextField", subrole: "AXSecureTextField",
+            metadataReadable: true, settings: IntelliSenseSettings()
+        ), .sensitive)
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "com.example.editor", role: nil, subrole: nil,
+            metadataReadable: false, settings: IntelliSenseSettings()
+        ), .unavailable)
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: nil, role: "AXTextArea", subrole: "",
+            metadataReadable: true, settings: IntelliSenseSettings()
+        ), .unavailable)
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "com.example.editor", role: "AXGroup", subrole: "",
+            metadataReadable: true, settings: IntelliSenseSettings()
+        ), .unavailable)
+    }
+
+    func testSelectionAskAllowsAnExplicitSelectionInAWebDocument() {
+        XCTAssertEqual(PromptContext.captureAccess(
+            bundleIdentifier: "com.example.browser", role: "AXWebArea", subrole: "",
+            metadataReadable: true, settings: IntelliSenseSettings()
+        ), .allowed)
+    }
+
+    func testPromptContextRejectsSensitiveAndOversizedFieldsWithoutTruncatingSecrets() {
+        XCTAssertEqual(PromptContext.filteredText("password: example", maximumUTF16Length: 100), "")
+        XCTAssertEqual(PromptContext.filteredText("api_key = example", maximumUTF16Length: 100), "")
+        XCTAssertEqual(PromptContext.filteredText("public selection", maximumUTF16Length: 8), "")
+        XCTAssertEqual(PromptContext.filteredText("public selection", maximumUTF16Length: 100), "public selection")
+    }
+
+    func testTemporaryCopyDoesNotRestoreOverAnotherClipboardGeneration() {
+        XCTAssertTrue(PromptContext.shouldRestoreTemporaryCopy(
+            previousChangeCount: 8, copiedChangeCount: 9, currentChangeCount: 9,
+            selectionStillMatches: true
+        ))
+        XCTAssertFalse(PromptContext.shouldRestoreTemporaryCopy(
+            previousChangeCount: 8, copiedChangeCount: 9, currentChangeCount: 10,
+            selectionStillMatches: true
+        ))
+        XCTAssertFalse(PromptContext.shouldRestoreTemporaryCopy(
+            previousChangeCount: 8, copiedChangeCount: 10, currentChangeCount: 10,
+            selectionStillMatches: true
+        ))
+        XCTAssertFalse(PromptContext.shouldRestoreTemporaryCopy(
+            previousChangeCount: 8, copiedChangeCount: 9, currentChangeCount: 9,
+            selectionStillMatches: false
+        ))
     }
 
     func testExpandContextVariables_replacesSelected() {

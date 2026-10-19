@@ -60,15 +60,26 @@ final class TextInjectionEngine: @unchecked Sendable {
         return textView
     }
 
-    /// Inserts `text` at the selection of Type4Me's own focused text view.
-    /// Returns `false` without side effects when no such view exists.
-    static func insertIntoOwnFocusedTextView(_ text: String) -> Bool {
+    /// Inserts at the app's own focused text view after the final main-thread context check.
+    ///
+    /// Args:
+    ///   text: Final text to insert.
+    ///   contextBinding: Optional original input identity and contextual revision.
+    /// Returns:
+    ///   False without editing when focus or the contextual revision no longer matches.
+    static func insertIntoOwnFocusedTextView(
+        _ text: String, contextBinding: InputContextBinding? = nil
+    ) -> Bool {
         let insert: @MainActor () -> Bool = {
             guard let textView = ownEditableTextView(
                 isAppActive: NSApp.isActive,
                 firstResponder: NSApp.keyWindow?.firstResponder
             ) else { return false }
-            textView.insertText(text, replacementRange: textView.selectedRange())
+            let range = textView.selectedRange()
+            guard contextBinding?.isCurrent() != false,
+                  NSApp.keyWindow?.firstResponder === textView,
+                  textView.selectedRange() == range else { return false }
+            textView.insertText(text, replacementRange: range)
             return true
         }
         if Thread.isMainThread {
@@ -95,10 +106,22 @@ final class TextInjectionEngine: @unchecked Sendable {
     /// Whether this engine should retain the dictated result or restore the
     /// clipboard that existed before injection.
     var clipboardRetention: ClipboardRetention = .restoreOriginal
-    /// Injects text once and returns a verified or explicitly unconfirmed outcome.
-    func inject(_ text: String) -> InjectionOutcome {
+    /// Injects text once, retaining any input identity used to generate it.
+    ///
+    /// Args:
+    ///   text: Final text for this delivery.
+    ///   contextBinding: Optional control and revision frozen before generation.
+    ///   expectedTarget: Generation-time app identity, even when AX context was unavailable.
+    /// Returns:
+    ///   A verified, explicitly unconfirmed, or rejected delivery outcome.
+    func inject(
+        _ text: String, contextBinding: InputContextBinding? = nil,
+        expectedTarget: TargetApplicationContext? = nil
+    ) -> InjectionOutcome {
         guard !text.isEmpty else { return .inserted }
-        return deliverText(text, trackingMetadata: nil).outcome
+        return deliverText(
+            text, trackingMetadata: nil, contextBinding: contextBinding, expectedTarget: expectedTarget
+        ).outcome
     }
 
     /// Inject text while capturing enough Accessibility context to observe a
@@ -108,7 +131,9 @@ final class TextInjectionEngine: @unchecked Sendable {
         sourceText: String,
         sourceRecordID: String,
         modeID: UUID,
-        shouldCaptureApp: @escaping @Sendable (String?) -> Bool
+        shouldCaptureApp: @escaping @Sendable (String?) -> Bool,
+        contextBinding: InputContextBinding? = nil,
+        expectedTarget: TargetApplicationContext? = nil
     ) -> TrackedInjectionResult {
         guard !text.isEmpty else {
             return TrackedInjectionResult(outcome: .inserted, observationContext: nil)
@@ -120,7 +145,9 @@ final class TextInjectionEngine: @unchecked Sendable {
                 sourceRecordID: sourceRecordID,
                 modeID: modeID
             ),
-            authorizeCapture: shouldCaptureApp
+            authorizeCapture: shouldCaptureApp,
+            contextBinding: contextBinding,
+            expectedTarget: expectedTarget
         )
     }
 
@@ -136,10 +163,28 @@ final class TextInjectionEngine: @unchecked Sendable {
     private func deliverText(
         _ text: String,
         trackingMetadata: (sourceText: String, sourceRecordID: String, modeID: UUID)?,
-        authorizeCapture: @escaping (String?) -> Bool = { _ in false }
+        authorizeCapture: @escaping (String?) -> Bool = { _ in false },
+        contextBinding: InputContextBinding? = nil,
+        expectedTarget: TargetApplicationContext? = nil
     ) -> TrackedInjectionResult {
         let shouldRestoreClipboard = Self.shouldRestoreClipboard(retention: clipboardRetention)
-        let frontmost = FocusedInputResolver.currentApplication()
+        // Reject a stale generated result before touching the clipboard or reading
+        // learning snapshots. An unreadable context supplies no binding.
+        guard contextBinding?.isCurrent() != false else {
+            return TrackedInjectionResult(
+                outcome: Self.deliveryOutcome(.inputTargetChanged), observationContext: nil
+            )
+        }
+        let focus = contextBinding?.focus ?? FocusedInputResolver.resolve()
+        let frontmost = focus?.application
+        if let expectedTarget, !expectedTarget.matchesDeliveryTarget(TargetApplicationContext(
+            processIdentifier: frontmost?.processIdentifier,
+            bundleIdentifier: frontmost?.bundleIdentifier, displayName: frontmost?.localizedName
+        )) {
+            return TrackedInjectionResult(
+                outcome: Self.deliveryOutcome(.inputTargetChanged), observationContext: nil
+            )
+        }
         let deliveryTarget = Self.resolveDeliveryTarget(frontmost: frontmost)
         guard case .app(let application) = deliveryTarget else {
             // Type4Me itself is frontmost (e.g. Settings → About → Report an Issue).
@@ -147,7 +192,7 @@ final class TextInjectionEngine: @unchecked Sendable {
             // Cmd+V, so we never paste into another app and never touch the clipboard.
             if Self.mayInsertIntoOwnApp(targetPID: frontmost?.processIdentifier,
                                        ownPID: ProcessInfo.processInfo.processIdentifier),
-               Self.insertIntoOwnFocusedTextView(text) {
+               Self.insertIntoOwnFocusedTextView(text, contextBinding: contextBinding) {
                 if !shouldRestoreClipboard {
                     copyToClipboard(text, transient: false)
                 }
@@ -170,14 +215,17 @@ final class TextInjectionEngine: @unchecked Sendable {
             )
         }
         let before = trackingMetadata != nil
-            ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture)
+            ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus)
             : nil
 
-        let target = NativeTextDeliveryTarget(application: application, text: text, configuration: configuration)
+        let target = NativeTextDeliveryTarget(
+            application: application, text: text, configuration: configuration,
+            focus: focus, contextBinding: contextBinding
+        )
         let result = shouldRestoreClipboard
             ? ClipboardFreeDeliveryTransaction(configuration: configuration).deliver(to: target)
             : ClipboardDeliveryTransaction(configuration: configuration).deliver(text, to: target, restoreOriginal: false)
-        let outcome = Self.deliveryOutcome(result)
+        let outcome = Self.deliveryOutcome(target.contextBecameInvalid ? .inputTargetChanged : result)
         DebugFileLogger.log("injection: delivery result=\(result)")
 
         guard let metadata = trackingMetadata, before != nil,
@@ -190,7 +238,9 @@ final class TextInjectionEngine: @unchecked Sendable {
             guard ClipboardFreeDeliveryTransaction(configuration: configuration).verifyInsertion(to: target),
                   !Task.isCancelled else { return nil }
             // Read only the focused element; never search another field after the user has moved on.
-            let after = captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture)
+            let after = captureFocusedElementSnapshot(
+                isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus
+            )
             guard !Task.isCancelled, target.observation() == .inserted else { return nil }
             return makeObservationContext(
                 before: before, after: after, pastedText: text,
@@ -255,8 +305,18 @@ final class TextInjectionEngine: @unchecked Sendable {
 
     private func captureFocusedElementSnapshot(
         isPrePaste: Bool,
-        authorize: (String?) -> Bool
+        authorize: (String?) -> Bool,
+        expectedFocus: FocusedInputResolver.Snapshot? = nil
     ) -> FocusedElementSnapshot? {
+        if let expectedFocus {
+            guard authorize(expectedFocus.application.bundleIdentifier),
+                  FocusedInputResolver.isCurrent(expectedFocus),
+                  let element = expectedFocus.element else { return nil }
+            let snapshot = snapshotFromElement(element, authorize: authorize, timeout: 0.05)
+            guard FocusedInputResolver.isCurrent(expectedFocus),
+                  snapshot?.processIdentifier == expectedFocus.application.processIdentifier else { return nil }
+            return snapshot
+        }
         let frontmostApp = FocusedInputResolver.currentApplication()
         let frontmostBundleID = frontmostApp?.bundleIdentifier
         return Self.authorizedSnapshot(

@@ -30,6 +30,25 @@ public enum ContextAvailability: String, Codable, Sendable {
     case sensitive
 }
 
+/// Machine-readable capture outcomes; these values contain no application text.
+public enum ContextCaptureReason: String, Codable, Sendable {
+    case captured
+    case disabled
+    case blacklisted
+    case permissionDenied
+    case targetUnavailable
+    case targetChanged
+    case protectedControl
+    case unsupportedControl
+    case selectionUnavailable
+    case textUnavailable
+    case sensitiveContent
+    case timeout
+    case busy
+    case cancelled
+    case invalidConfiguration
+}
+
 public struct IntelliSenseContextSnapshot: Equatable, Codable, Sendable {
     public var bundleIdentifier: String?
     public var appName: String?
@@ -37,8 +56,10 @@ public struct IntelliSenseContextSnapshot: Equatable, Codable, Sendable {
     public var controlCategory: InputControlCategory
     public var contextBeforeCursor: String
     public var contextAfterCursor: String
+    public var selectedText: String
     public var availability: ContextAvailability
     public var wasTruncated: Bool
+    public var captureReason: ContextCaptureReason?
 
     public init(
         bundleIdentifier: String?,
@@ -48,7 +69,9 @@ public struct IntelliSenseContextSnapshot: Equatable, Codable, Sendable {
         contextBeforeCursor: String,
         contextAfterCursor: String,
         availability: ContextAvailability,
-        wasTruncated: Bool
+        wasTruncated: Bool,
+        selectedText: String = "",
+        captureReason: ContextCaptureReason? = nil
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.appName = appName
@@ -56,8 +79,35 @@ public struct IntelliSenseContextSnapshot: Equatable, Codable, Sendable {
         self.controlCategory = controlCategory
         self.contextBeforeCursor = contextBeforeCursor
         self.contextAfterCursor = contextAfterCursor
+        self.selectedText = selectedText
         self.availability = availability
         self.wasTruncated = wasTruncated
+        self.captureReason = captureReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bundleIdentifier, appName, appCategory, controlCategory
+        case contextBeforeCursor, contextAfterCursor, selectedText, availability, wasTruncated, captureReason
+    }
+
+    /// Reads older saved snapshots without treating newly added selection metadata as required.
+    ///
+    /// Args:
+    ///   decoder: Decoder for a current or earlier snapshot representation.
+    /// Throws:
+    ///   A decoding error for malformed existing fields.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        bundleIdentifier = try values.decodeIfPresent(String.self, forKey: .bundleIdentifier)
+        appName = try values.decodeIfPresent(String.self, forKey: .appName)
+        appCategory = try values.decode(ApplicationCategory.self, forKey: .appCategory)
+        controlCategory = try values.decode(InputControlCategory.self, forKey: .controlCategory)
+        contextBeforeCursor = try values.decode(String.self, forKey: .contextBeforeCursor)
+        contextAfterCursor = try values.decode(String.self, forKey: .contextAfterCursor)
+        selectedText = try values.decodeIfPresent(String.self, forKey: .selectedText) ?? ""
+        availability = try values.decode(ContextAvailability.self, forKey: .availability)
+        wasTruncated = try values.decode(Bool.self, forKey: .wasTruncated)
+        captureReason = try values.decodeIfPresent(ContextCaptureReason.self, forKey: .captureReason)
     }
 
     public static let unavailable = Self(
