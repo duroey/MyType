@@ -228,26 +228,153 @@ final class TextInjectionEngine: @unchecked Sendable {
         let outcome = Self.deliveryOutcome(target.contextBecameInvalid ? .inputTargetChanged : result)
         DebugFileLogger.log("injection: delivery result=\(result)")
 
-        guard let metadata = trackingMetadata, before != nil,
-              outcome == .inserted || outcome == .inputDispatched else {
+        guard let metadata = trackingMetadata else {
+            return TrackedInjectionResult(outcome: outcome, observationContext: nil)
+        }
+        guard let before, before.value != nil, before.element != nil,
+              before.hasFocusedElement, before.isEditable else {
+            DebugFileLogger.log(
+                "correction context skipped: reason=before_snapshot_missing record=\(metadata.sourceRecordID) "
+                    + "bundle=\(application.bundleIdentifier ?? "unknown") insertedLength=\(text.utf16.count)"
+            )
+            return TrackedInjectionResult(outcome: outcome, observationContext: nil)
+        }
+        guard outcome == .inserted || outcome == .inputDispatched else {
+            DebugFileLogger.log(
+                "correction context skipped: reason=delivery_not_confirmable record=\(metadata.sourceRecordID) "
+                    + "bundle=\(application.bundleIdentifier ?? "unknown")"
+            )
             return TrackedInjectionResult(outcome: outcome, observationContext: nil)
         }
         return TrackedInjectionResult(outcome: outcome, observationContext: nil, deferredObservation: { [self] in
             // Exact receipts belong to correction tracking, not the user's completion indicator.
             // This closure is only resolved off-actor after the finalized event has been emitted.
-            guard ClipboardFreeDeliveryTransaction(configuration: configuration).verifyInsertion(to: target),
-                  !Task.isCancelled else { return nil }
-            // Read only the focused element; never search another field after the user has moved on.
-            let after = captureFocusedElementSnapshot(
-                isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus
-            )
-            guard !Task.isCancelled, target.observation() == .inserted else { return nil }
-            return makeObservationContext(
-                before: before, after: after, pastedText: text,
+            return resolveTrackedObservation(
+                before: before, focus: focus, pastedText: text,
                 sourceText: metadata.sourceText, sourceRecordID: metadata.sourceRecordID,
-                modeID: metadata.modeID, outcome: .inserted
+                modeID: metadata.modeID, authorize: authorizeCapture, configuration: configuration
             )
         })
+    }
+
+    /// Verifies one after-snapshot and uses that same value to begin edit observation.
+    ///
+    /// Args:
+    ///   before: Original authorized input value and selection captured before dispatch.
+    ///   focus: Original focused control; no replacement field is searched.
+    ///   pastedText: Exact text already dispatched once.
+    ///   sourceText: Original recognition result retained by history.
+    ///   sourceRecordID: History identity used only as diagnostic metadata.
+    ///   modeID: Processing mode attached to this insertion.
+    ///   authorize: Current policy for reading this application's text.
+    ///   configuration: Existing bounds for verification and individual AX calls.
+    /// Returns:
+    ///   An exact insertion context, or nil with a metadata-only rejection reason.
+    private func resolveTrackedObservation(
+        before: FocusedElementSnapshot,
+        focus: FocusedInputResolver.Snapshot?,
+        pastedText: String,
+        sourceText: String,
+        sourceRecordID: String,
+        modeID: UUID,
+        authorize: (String?) -> Bool,
+        configuration: TextDeliveryConfiguration
+    ) -> CorrectionObservationContext? {
+        let bundle = before.bundleIdentifier ?? "unknown"
+        let beforeLength = before.value?.utf16.count ?? 0
+        guard let focus, let beforeElement = before.element,
+              focus.element.map({ CFEqual($0, beforeElement) }) == true,
+              focus.application.processIdentifier == before.processIdentifier,
+              beforeLength <= configuration.maximumValueUTF16Length,
+              pastedText.utf16.count <= configuration.maximumValueUTF16Length else {
+            DebugFileLogger.log(
+                "correction context skipped: reason=before_snapshot_unverifiable record=\(sourceRecordID) "
+                    + "bundle=\(bundle) beforeLength=\(beforeLength)"
+            )
+            return nil
+        }
+
+        let deadline = ProcessInfo.processInfo.systemUptime + configuration.verificationTimeoutSeconds
+        defer {
+            // A near-deadline read must not leave the subsequent observer using a tiny AX timeout.
+            AXUIElementSetMessagingTimeout(beforeElement, Float(configuration.accessibilityTimeoutSeconds))
+        }
+        var lastReason = "after_read_failed"
+        var afterLength = 0
+        while !Task.isCancelled,
+              let readConfiguration = Self.remainingReceiptConfiguration(configuration, deadline: deadline) {
+            guard authorize(before.bundleIdentifier),
+                  FocusedInputResolver.isCurrent(focus, configuration: readConfiguration) else {
+                lastReason = "target_or_policy_changed"
+                break
+            }
+            let after = snapshotFromElement(
+                beforeElement, authorize: authorize,
+                timeout: Float(configuration.accessibilityTimeoutSeconds), deadline: deadline
+            )
+            guard !Task.isCancelled,
+                  let finalConfiguration = Self.remainingReceiptConfiguration(configuration, deadline: deadline) else { break }
+            guard FocusedInputResolver.isCurrent(focus, configuration: finalConfiguration) else {
+                lastReason = "target_changed"
+                break
+            }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+
+            if let after, let afterValue = after.value {
+                afterLength = afterValue.utf16.count
+                guard after.processIdentifier == before.processIdentifier,
+                      after.bundleIdentifier == before.bundleIdentifier else {
+                    lastReason = "target_changed"
+                    break
+                }
+                guard afterLength <= configuration.maximumValueUTF16Length else {
+                    lastReason = "after_value_limit"
+                    break
+                }
+                if let context = Self.makeObservationContext(
+                    before: before, after: after, pastedText: pastedText,
+                    sourceText: sourceText, sourceRecordID: sourceRecordID,
+                    modeID: modeID, outcome: .inserted
+                ), !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline {
+                    DebugFileLogger.log(
+                        "correction context ready: record=\(sourceRecordID) bundle=\(bundle) "
+                            + "beforeLength=\(beforeLength) afterLength=\(afterLength) insertedLength=\(context.injectedRange.length)"
+                    )
+                    return context
+                }
+                lastReason = "receipt_mismatch"
+            } else {
+                lastReason = "after_read_failed"
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            Thread.sleep(forTimeInterval: min(configuration.verificationPollIntervalSeconds, remaining))
+        }
+        let reason = Task.isCancelled ? "cancelled" : lastReason
+        let timedOut = ProcessInfo.processInfo.systemUptime >= deadline
+        DebugFileLogger.log(
+            "correction context skipped: reason=\(reason) timedOut=\(timedOut) record=\(sourceRecordID) "
+                + "bundle=\(bundle) beforeLength=\(beforeLength) afterLength=\(afterLength)"
+        )
+        return nil
+    }
+
+    /// Restricts each focus check to the remaining shared receipt deadline.
+    ///
+    /// Args:
+    ///   configuration: Normal delivery limits.
+    ///   deadline: Monotonic end of this optional verification operation.
+    /// Returns:
+    ///   Bounded read limits, or nil once the overall verification period ends.
+    private static func remainingReceiptConfiguration(
+        _ configuration: TextDeliveryConfiguration, deadline: TimeInterval
+    ) -> TextDeliveryConfiguration? {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { return nil }
+        var bounded = configuration
+        bounded.accessibilityTimeoutSeconds = min(configuration.accessibilityTimeoutSeconds, remaining)
+        bounded.maximumFocusResolutionSeconds = min(configuration.maximumFocusResolutionSeconds, remaining)
+        return bounded
     }
 
     static func shouldRestoreClipboard(retention: ClipboardRetention) -> Bool {
@@ -425,10 +552,19 @@ final class TextInjectionEngine: @unchecked Sendable {
     private func snapshotFromElement(
         _ element: AXUIElement,
         authorize: (String?) -> Bool,
-        timeout: Float = 0.05
+        timeout: Float = 0.05,
+        deadline: TimeInterval? = nil
     ) -> FocusedElementSnapshot? {
-        AXUIElementSetMessagingTimeout(element, timeout)
+        /// Keeps every attribute read within the shared optional receipt deadline.
+        func prepareRead() -> Bool {
+            guard !Task.isCancelled else { return false }
+            let remaining = deadline.map { $0 - ProcessInfo.processInfo.systemUptime } ?? Double(timeout)
+            guard remaining > 0 else { return false }
+            AXUIElementSetMessagingTimeout(element, Float(min(Double(timeout), remaining)))
+            return true
+        }
 
+        guard prepareRead() else { return nil }
         var processIdentifier: pid_t = 0
         let pidStatus = AXUIElementGetPid(element, &processIdentifier)
         let actualBundleID = Self.resolveElementBundleIdentifier(
@@ -439,23 +575,44 @@ final class TextInjectionEngine: @unchecked Sendable {
             bundleIdentifier: actualBundleID,
             authorize: authorize
         ) {
+            guard prepareRead() else { return nil }
             let role = copyStringAttribute(kAXRoleAttribute as CFString, from: element)
+            guard prepareRead() else { return nil }
             let subrole = copyStringAttribute(kAXSubroleAttribute as CFString, from: element)
-            let value = Self.trackedValue(role: role, subrole: subrole) {
+            guard !Self.isSecureTextRole(role: role, subrole: subrole), prepareRead() else { return nil }
+            let rawValue = Self.trackedValue(role: role, subrole: subrole) {
                 copyStringAttribute(kAXValueAttribute as CFString, from: element)
             }
+            guard prepareRead() else { return nil }
             let placeholder = copyStringAttribute(kAXPlaceholderValueAttribute as CFString, from: element)
+            guard prepareRead() else { return nil }
             let accessibilityDescription = copyStringAttribute(kAXDescriptionAttribute as CFString, from: element)
+            guard prepareRead() else { return nil }
             let selectedRange = copyRangeAttribute(kAXSelectedTextRangeAttribute as CFString, from: element)
-            let isEditable =
-                isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: element)
-                || isAttributeSettable(kAXValueAttribute as CFString, on: element)
-                || [
+            var isEditable = [
                 kAXTextFieldRole as String,
                 kAXTextAreaRole as String,
                 kAXComboBoxRole as String,
                 "AXSearchField",
             ].contains(role)
+            if !isEditable {
+                guard prepareRead() else { return nil }
+                isEditable = isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: element)
+                if !isEditable {
+                    guard prepareRead() else { return nil }
+                    isEditable = isAttributeSettable(kAXValueAttribute as CFString, on: element)
+                }
+            }
+            guard prepareRead() else { return nil }
+            let value = rawValue.map { rawValue in
+                // Preserve raw boundary offsets and real whitespace. Only a nonempty
+                // placeholder label is treated as an empty field for insertion proof.
+                guard !VisibleTextProjection.project(rawValue).text
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return rawValue }
+                return UserEditObservedValueSanitizer.contentValue(
+                    rawValue, placeholderCandidates: [placeholder, accessibilityDescription]
+                )
+            }
 
             return FocusedElementSnapshot(
                 element: element,
@@ -551,7 +708,19 @@ final class TextInjectionEngine: @unchecked Sendable {
         return NSRange(location: range.location, length: range.length)
     }
 
-    private func makeObservationContext(
+    /// Creates observation data only from one exact same-control insertion receipt.
+    ///
+    /// Args:
+    ///   before: Authorized snapshot captured before this delivery.
+    ///   after: Same-control snapshot used for receipt verification.
+    ///   pastedText: Text originally dispatched by MyType.
+    ///   sourceText: Original recognition result for the history record.
+    ///   sourceRecordID: Owning history record.
+    ///   modeID: Mode used for the insertion.
+    ///   outcome: Delivery outcome eligible for observation.
+    /// Returns:
+    ///   A raw UTF-16 context, or nil when identity, policy, or receipt evidence fails.
+    static func makeObservationContext(
         before: FocusedElementSnapshot?,
         after: FocusedElementSnapshot?,
         pastedText: String,
@@ -571,15 +740,21 @@ final class TextInjectionEngine: @unchecked Sendable {
               let afterElement = after.element,
               CFEqual(beforeElement, afterElement),
               let processIdentifier = after.processIdentifier,
+              processIdentifier > 0,
+              before.processIdentifier == processIdentifier,
               let bundleIdentifier = after.bundleIdentifier,
+              !bundleIdentifier.isEmpty,
+              before.bundleIdentifier == bundleIdentifier,
               let beforeValue = before.value,
               let afterValue = after.value,
+              !Self.isSecureTextRole(role: before.role, subrole: before.subrole),
               !Self.isSecureTextRole(role: after.role, subrole: after.subrole),
-              let insertedRange = inferInsertedRange(
+              let insertedRange = VerifiedInsertionReceipt.insertedRange(
                   beforeValue: beforeValue,
                   afterValue: afterValue,
-                  selectedRange: before.selectedRange,
-                  pastedText: pastedText
+                  beforeSelectedRange: before.selectedRange,
+                  afterSelectedRange: after.selectedRange,
+                  insertedText: pastedText
               )
         else { return nil }
 
@@ -647,45 +822,4 @@ final class TextInjectionEngine: @unchecked Sendable {
             .contains { $0.contains("secure") || $0.contains("password") }
     }
 
-    private func inferInsertedRange(
-        beforeValue: String,
-        afterValue: String,
-        selectedRange: NSRange?,
-        pastedText: String
-    ) -> NSRange? {
-        let beforeNSString = beforeValue as NSString
-        let afterNSString = afterValue as NSString
-        let pastedLength = (pastedText as NSString).length
-
-        if let selectedRange,
-           NSMaxRange(selectedRange) <= beforeNSString.length {
-            let expected = beforeNSString.replacingCharacters(in: selectedRange, with: pastedText)
-            if expected == afterValue {
-                return NSRange(location: selectedRange.location, length: pastedLength)
-            }
-        }
-
-        var prefixLength = 0
-        let sharedLength = min(beforeNSString.length, afterNSString.length)
-        while prefixLength < sharedLength,
-              beforeNSString.character(at: prefixLength) == afterNSString.character(at: prefixLength) {
-            prefixLength += 1
-        }
-
-        var suffixLength = 0
-        while suffixLength < beforeNSString.length - prefixLength,
-              suffixLength < afterNSString.length - prefixLength,
-              beforeNSString.character(at: beforeNSString.length - suffixLength - 1)
-                == afterNSString.character(at: afterNSString.length - suffixLength - 1) {
-            suffixLength += 1
-        }
-
-        let changedAfterLength = afterNSString.length - prefixLength - suffixLength
-        guard changedAfterLength == pastedLength else { return nil }
-        let changedAfter = afterNSString.substring(
-            with: NSRange(location: prefixLength, length: changedAfterLength)
-        )
-        guard changedAfter == pastedText else { return nil }
-        return NSRange(location: prefixLength, length: pastedLength)
-    }
 }

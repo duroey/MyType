@@ -3642,6 +3642,10 @@ actor RecognitionSession {
                 )(bundleIdentifier)
             }
             let shouldTrackInjection = authorizeTrackedCapture(effectiveTargetBundleId)
+            DebugFileLogger.log(
+                "correction tracking planned: record=\(recordId) bundle=\(effectiveTargetBundleId ?? "unknown") "
+                    + "learning=\(shouldTrackLearning) capture=\(shouldTrackInjection) baseEligible=\(baseLearningEligible)"
+            )
 
             #if DEBUG
             if capturesTextOutputForTesting {
@@ -3798,11 +3802,26 @@ actor RecognitionSession {
                 let receiptSettings = await latestLearningSettings()
                 guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
                 trackingPolicy.withLock { $0 = receiptSettings }
-                guard authorizeTrackedCapture(currentInputContextTarget().bundleIdentifier) else { return }
-                guard let context = await injectionResult.resolveObservationContext() else { return }
+                guard authorizeTrackedCapture(currentInputContextTarget().bundleIdentifier) else {
+                    DebugFileLogger.log("correction tracking skipped: record=\(recordId) reason=currentTargetNotAuthorized")
+                    return
+                }
+                guard let context = await injectionResult.resolveObservationContext() else {
+                    guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
+                    DebugFileLogger.log("correction tracking skipped: record=\(recordId) reason=unverifiedInsertion")
+                    if shouldTrackLearning {
+                        _ = await historyStore.updateUserEditObservation(
+                            recordID: recordId, text: nil, status: .unavailable, observedAt: nil
+                        )
+                    }
+                    return
+                }
                 guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
                 guard context.modeID == modeID, context.sourceRecordID == recordId,
-                      context.injectedText == finalText else { return }
+                      context.injectedText == finalText else {
+                    DebugFileLogger.log("correction tracking skipped: record=\(recordId) reason=receiptIdentityMismatch")
+                    return
+                }
                 let actualBundleID = context.bundleIdentifier
                 let actualAvailability: ContextAvailability? = {
                     if receiptSettings.isBlacklisted(bundleIdentifier: actualBundleID) {
@@ -3834,6 +3853,9 @@ actor RecognitionSession {
                     )
                 }()
                 let effectiveShouldTrackLearning = !isManualInput && effectiveLearningPlan.shouldTrackInjection
+                if !effectiveShouldTrackLearning {
+                    DebugFileLogger.log("correction tracking skipped: record=\(recordId) reason=learningPlanUnavailable bundle=\(actualBundleID)")
+                }
 
                 let sourceKind: ReviseSourceModeKind
                 if currentMode.id == ProcessingMode.intelliSenseId {

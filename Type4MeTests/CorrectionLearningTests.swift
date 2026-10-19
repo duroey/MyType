@@ -35,6 +35,61 @@ final class CorrectionDiffAnalyzerTests: XCTestCase {
         }
     }
 
+    func testLatinCapitalizationStopsAtChineseAndEmojiBoundaries() async {
+        for (original, edited) in [
+            ("我的typeless", "我的Typeless"),
+            ("typeless输入", "Typeless输入"),
+            ("使用typeless输入", "使用Typeless输入"),
+            ("🙂typeless👩‍💻", "🙂Typeless👩‍💻"),
+        ] {
+            let direct = CorrectionDiffAnalyzer.analyze(
+                baseline: original,
+                injectedRange: NSRange(original.startIndex..<original.endIndex, in: original),
+                current: edited
+            )
+            XCTAssertEqual(direct, .candidate(wrongText: "typeless", correctedText: "Typeless"))
+            let immediate = await ImmediateCorrectionAnalyzer.analyze(
+                original: original, edited: edited, confirmedMappings: []
+            )
+            XCTAssertEqual(immediate, .candidate(wrongText: "typeless", correctedText: "Typeless"))
+        }
+    }
+
+    func testLatinEdgeSpellingCorrectionCanTouchChineseBoundary() {
+        for (wrong, corrected) in [
+            ("ypeless", "typeless"),
+            ("typele", "typeles"),
+            ("typeles", "typeless"),
+            ("typelessx", "typeless"),
+            ("xtypeless", "typeless"),
+        ] {
+            let original = "🙂使用\(wrong)输入"
+            let edited = "🙂使用\(corrected)输入"
+            let result = CorrectionDiffAnalyzer.analyze(
+                baseline: original,
+                injectedRange: NSRange(original.startIndex..<original.endIndex, in: original),
+                current: edited
+            )
+            XCTAssertEqual(result, .candidate(wrongText: wrong, correctedText: corrected))
+        }
+    }
+
+    func testCompleteLatinWordInsertionAndDeletionBetweenChineseRemainRejected() {
+        for (original, edited) in [
+            ("开始输入", "开始typeless输入"),
+            ("开始typeless输入", "开始输入"),
+            ("🙂开始输入👩‍💻", "🙂开始typeless输入👩‍💻"),
+            ("🙂开始typeless输入👩‍💻", "🙂开始输入👩‍💻"),
+        ] {
+            let result = CorrectionDiffAnalyzer.analyze(
+                baseline: original,
+                injectedRange: NSRange(original.startIndex..<original.endIndex, in: original),
+                current: edited
+            )
+            XCTAssertEqual(result, .rejected(.pureInsertionOrDeletion))
+        }
+    }
+
     func testSpaceCorrectionExpandsToWords() throws {
         let baseline = "Use Open AI here"
         let result = CorrectionDiffAnalyzer.analyze(
@@ -380,6 +435,42 @@ private extension Optional where Wrapped == [ChineseTokenSpan] {
 }
 
 final class CorrectionLearningStoreTests: XCTestCase {
+    /// A distant spelling can teach the corrected hotword without a global replacement.
+    func testVocabularyOnlyLearningPreservesExistingMappingsAndCanBeUndone() throws {
+        let manual = CorrectionMapping(trigger: "tablets", replacement: "平板电脑")
+        let persistence = FakeCorrectionPersistence(mappings: [manual])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let word = CorrectionCandidate(
+            wrongText: "tablets", correctedText: "typeless", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+
+        let receipt = try XCTUnwrap(store.learn(word))
+        XCTAssertEqual(persistence.hotwords, ["typeless"])
+        XCTAssertEqual(persistence.mappings, [manual])
+        XCTAssertNil(receipt.addedMapping)
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+
+        try store.undo(receipt)
+        XCTAssertTrue(persistence.hotwords.isEmpty)
+        XCTAssertEqual(persistence.mappings, [manual])
+    }
+
+    /// Repeating a known word does not manufacture a replacement or undo ownership.
+    func testKnownVocabularyOnlyCandidateHasNoNewReceipt() throws {
+        let persistence = FakeCorrectionPersistence(hotwords: ["typeless"])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let word = CorrectionCandidate(
+            wrongText: "tablets", correctedText: "typeless", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+
+        XCTAssertNil(try store.learn(word))
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        XCTAssertEqual(persistence.hotwordSaveCount, 0)
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+    }
+
     func testLearnsHotwordAndMappingTogether() throws {
         let persistence = FakeCorrectionPersistence()
         let store = CorrectionLearningStore(persistence: persistence)
@@ -730,6 +821,80 @@ final class CorrectionLearningLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.entries.first?.receipt, receipt)
         XCTAssertEqual(persistence.mappings, [CorrectionMapping(trigger: "ghosty", replacement: "Ghostty")])
         XCTAssertEqual(ledger.comparisonText, "Use ghosty and Ghostty.")
+    }
+
+    func testDifferentWrongWordsShareVocabularyOwnershipUntilBothAreReverted() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "Use tablets and tadless.")
+        let first = CorrectionCandidate(
+            wrongText: "tablets", correctedText: "typeless", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+        let firstEntry = try XCTUnwrap(ledger.prepare(first, observedText: "Use typeless and tadless."))
+        ledger.record(firstEntry, receipt: try store.learn(first))
+        let second = CorrectionCandidate(
+            wrongText: "tadless", correctedText: "typeless", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+        let secondEntry = try XCTUnwrap(ledger.prepare(second, observedText: "Use typeless and typeless."))
+        ledger.record(secondEntry, receipt: try store.learn(second))
+        let firstOwned = try XCTUnwrap(ledger.entries.first)
+
+        XCTAssertTrue(ledger.transferReceipt(from: firstOwned, excluding: [firstEntry.id]))
+        ledger.remove(firstEntry.id)
+        XCTAssertEqual(persistence.hotwords, ["typeless"])
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        let remaining = try XCTUnwrap(ledger.entries.first?.receipt)
+        XCTAssertEqual(remaining.candidate, second)
+        XCTAssertEqual(remaining.addedHotword, "typeless")
+        XCTAssertNil(remaining.addedMapping)
+
+        try store.undo(remaining)
+        ledger.remove(secondEntry.id)
+        XCTAssertTrue(persistence.hotwords.isEmpty)
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        XCTAssertTrue(ledger.entries.isEmpty)
+    }
+
+    func testVocabularyOwnershipMergesWithMappingReceiptAndPreservesManualRevision() throws {
+        for manuallyReconfirmed in [false, true] {
+            let persistence = FakeCorrectionPersistence()
+            let store = CorrectionLearningStore(persistence: persistence)
+            var ledger = CorrectionLearningLedger(originalText: "Use tablets and typeles.")
+            persistence.manualMappingRevision = UUID()
+            let vocabulary = CorrectionCandidate(
+                wrongText: "tablets", correctedText: "typeless", sourceRecordID: "record",
+                bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+            )
+            let first = try XCTUnwrap(ledger.prepare(vocabulary, observedText: "Use typeless and typeles."))
+            let vocabularyReceipt = try XCTUnwrap(store.learn(vocabulary))
+            ledger.record(first, receipt: vocabularyReceipt)
+            let mappingRevision = UUID()
+            persistence.manualMappingRevision = mappingRevision
+            let spelling = candidate(wrong: "typeles", corrected: "typeless")
+            let second = try XCTUnwrap(ledger.prepare(spelling, observedText: "Use typeless and typeless."))
+            let mappingReceipt = try XCTUnwrap(store.learn(spelling))
+            ledger.record(second, receipt: mappingReceipt)
+            let firstOwned = try XCTUnwrap(ledger.entries.first)
+
+            XCTAssertTrue(ledger.transferReceipt(from: firstOwned, excluding: [first.id]))
+            ledger.remove(first.id)
+            let merged = try XCTUnwrap(ledger.entries.first?.receipt)
+            XCTAssertEqual(merged.candidate, spelling)
+            XCTAssertEqual(merged.addedHotword, vocabularyReceipt.addedHotword)
+            XCTAssertEqual(merged.hotwordRevision, vocabularyReceipt.hotwordRevision)
+            XCTAssertEqual(merged.addedMapping, mappingReceipt.addedMapping)
+            XCTAssertEqual(merged.mappingRevision, mappingRevision)
+            if manuallyReconfirmed { persistence.manualMappingRevision = UUID() }
+
+            try store.undo(merged)
+            ledger.remove(second.id)
+            XCTAssertEqual(persistence.hotwords, manuallyReconfirmed ? ["typeless"] : [])
+            XCTAssertEqual(persistence.mappings, manuallyReconfirmed
+                ? [CorrectionMapping(trigger: "typeles", replacement: "typeless")] : [])
+            XCTAssertTrue(ledger.entries.isEmpty)
+        }
     }
 
     private func twoCorrections() throws -> CorrectionLearningLedger {

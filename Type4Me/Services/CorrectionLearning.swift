@@ -93,11 +93,36 @@ struct TrackedInjectionResult: @unchecked Sendable {
     }
 }
 
+enum CorrectionLearningScope: String, Sendable {
+    case replacementRule
+    case vocabularyOnly
+}
+
 struct CorrectionCandidate: Equatable, Sendable {
     let wrongText: String
     let correctedText: String
     let sourceRecordID: String
     let bundleIdentifier: String
+    let learningScope: CorrectionLearningScope
+
+    /// Describes a verified edit and the amount of learning its evidence supports.
+    ///
+    /// Args:
+    ///   wrongText: The word originally injected by dictation.
+    ///   correctedText: The user's stable replacement in that same span.
+    ///   sourceRecordID: History record that owns the injected text.
+    ///   bundleIdentifier: Application containing the observed field.
+    ///   learningScope: Whether to save a replacement rule or only the corrected vocabulary.
+    init(
+        wrongText: String, correctedText: String, sourceRecordID: String,
+        bundleIdentifier: String, learningScope: CorrectionLearningScope = .replacementRule
+    ) {
+        self.wrongText = wrongText
+        self.correctedText = correctedText
+        self.sourceRecordID = sourceRecordID
+        self.bundleIdentifier = bundleIdentifier
+        self.learningScope = learningScope
+    }
 }
 
 enum CorrectionDiffRejection: String, Equatable, Sendable {
@@ -202,16 +227,16 @@ enum CorrectionDiffAnalyzer {
                 adjacentCharacter(in: new, at: hunk.newEnd),
             ].compactMap { $0 }
             // A one-sided diff is valid only when it edits the interior or edge
-            // of an existing Latin/technical token. Adding/removing a whole
-            // word necessarily includes a hard boundary and stays rejected.
+            // of an existing Latin/technical token. Han text is a boundary,
+            // not a reason to reject an edit beside a surviving Latin letter.
+            // Inserting/removing a whole word has no surviving Latin neighbor.
             let changesTokenInterior = !changedCharacters.isEmpty
                 && changedCharacters.allSatisfy(isTechnicalTokenCharacter)
                 && neighbors.contains(where: isLatinTokenCharacter)
             let mergesOrSplitsTechnicalToken = !changedCharacters.isEmpty
                 && changedCharacters.allSatisfy(\.isWhitespace)
                 && neighbors.filter(isLatinTokenCharacter).count >= 2
-            guard changesTokenInterior || mergesOrSplitsTechnicalToken,
-                  !neighbors.contains(where: isCJK)
+            guard changesTokenInterior || mergesOrSplitsTechnicalToken
             else { return .rejected(.pureInsertionOrDeletion) }
         }
 
@@ -376,9 +401,16 @@ enum CorrectionDiffAnalyzer {
         return characters[index]
     }
 
+    /// Expands a word only within its script-specific lexical boundary.
+    ///
+    /// Args:
+    ///   character: An unchanged character next to the edited span.
+    ///   cjkMode: Whether the caller explicitly requests Han expansion.
+    /// Returns:
+    ///   True for the selected script; adjacent Han and emoji stop Latin expansion.
     private static func shouldExpand(over character: Character, cjkMode: Bool) -> Bool {
         if cjkMode { return isCJK(character) }
-        return character.isLetter || character.isNumber || character == "_"
+        return isLatinTokenCharacter(character) || character == "_"
     }
 
     private static func isLearnableCharacter(_ character: Character) -> Bool {
@@ -389,9 +421,10 @@ enum CorrectionDiffAnalyzer {
         isLatinTokenCharacter(character) || ".-_+#".contains(character)
     }
 
+    /// Identifies ASCII letters and digits without treating Han as Latin letters.
     private static func isLatinTokenCharacter(_ character: Character) -> Bool {
-        character.isNumber || character.unicodeScalars.allSatisfy { scalar in
-            scalar.value < 128 && CharacterSet.letters.contains(scalar)
+        character.unicodeScalars.allSatisfy { scalar in
+            scalar.value < 128 && CharacterSet.alphanumerics.contains(scalar)
         }
     }
 
@@ -701,11 +734,23 @@ struct CorrectionLearningLedger {
         guard let receipt = entry.receipt,
               let index = entries.firstIndex(where: {
                   !retractedIDs.contains($0.id)
-                      && CorrectionVocabularyMutation.mappingKey($0.candidate.wrongText)
-                          == CorrectionVocabularyMutation.mappingKey(entry.candidate.wrongText)
                       && $0.candidate.correctedText == entry.candidate.correctedText
+                      && (receipt.addedMapping == nil
+                          || CorrectionVocabularyMutation.mappingKey($0.candidate.wrongText)
+                              == CorrectionVocabularyMutation.mappingKey(entry.candidate.wrongText))
               }) else { return false }
-        if entries[index].receipt == nil { entries[index].receipt = receipt }
+        let existing = entries[index].receipt
+        // A hotword can be supported by different misspellings. Its ownership
+        // and revision travel independently from an existing replacement rule.
+        entries[index].receipt = CorrectionLearningReceipt(
+            candidate: entries[index].candidate,
+            addedHotword: existing?.addedHotword ?? receipt.addedHotword,
+            addedMapping: existing?.addedMapping ?? receipt.addedMapping,
+            hotwordRevision: existing?.addedHotword != nil
+                ? existing?.hotwordRevision : receipt.hotwordRevision,
+            mappingRevision: existing?.addedMapping != nil
+                ? existing?.mappingRevision : receipt.mappingRevision
+        )
         return true
     }
 
@@ -775,7 +820,7 @@ struct CorrectionLearningStore {
         guard !key.isEmpty, !candidate.correctedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CorrectionLearningStoreError.invalidCandidate
         }
-        guard !(oldMappings + appMappings).contains(where: {
+        guard candidate.learningScope == .vocabularyOnly || !(oldMappings + appMappings).contains(where: {
                   Self.triggerKey($0.trigger) == key && $0.replacement != candidate.correctedText
               }) else { throw CorrectionLearningStoreError.conflictsWithExistingRule }
         var newHotwords = oldHotwords
@@ -787,7 +832,8 @@ struct CorrectionLearningStore {
         var newMappings = oldMappings
         var addedMapping: CorrectionMapping?
         // An app-specific manual rule is not promoted to a global automatic rule.
-        if !(oldMappings + appMappings).contains(where: { Self.triggerKey($0.trigger) == key }) {
+        if candidate.learningScope == .replacementRule,
+           !(oldMappings + appMappings).contains(where: { Self.triggerKey($0.trigger) == key }) {
             let mapping = CorrectionMapping(trigger: candidate.wrongText, replacement: candidate.correctedText)
             addedMapping = mapping
             newMappings.append(mapping)
@@ -822,8 +868,10 @@ struct CorrectionLearningStore {
         var newMappings = oldMappings
         let key = Self.triggerKey(receipt.candidate.wrongText)
         let matchingRules = oldMappings.filter { Self.triggerKey($0.trigger) == key }
-        let ruleWasChanged = matchingRules.contains { $0 != receipt.addedMapping }
-            || persistence.mappingRevision(receipt.candidate.wrongText) != receipt.mappingRevision
+        let ruleWasChanged = receipt.addedMapping != nil && (
+            matchingRules.contains { $0 != receipt.addedMapping }
+                || persistence.mappingRevision(receipt.candidate.wrongText) != receipt.mappingRevision
+        )
         if !ruleWasChanged, let owned = receipt.addedMapping, let index = newMappings.firstIndex(of: owned) {
             newMappings.remove(at: index)
         }
@@ -1031,7 +1079,11 @@ final class PostInjectionLearningCoordinator: NSObject {
             guard let self, self.pendingBeginID == requestID else { return }
             self.pendingBeginID = nil
             guard settings.privacyPolicyAvailable,
-                  !settings.isBlacklisted(bundleIdentifier: context.bundleIdentifier) else { return }
+                  !settings.isBlacklisted(bundleIdentifier: context.bundleIdentifier) else {
+                DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) reason=policyChanged bundle=\(context.bundleIdentifier)")
+                self.recordUnavailable(context: context)
+                return
+            }
             var permitted = options
             permitted.expressionLearningEnabled = permitted.expressionLearningEnabled
                 && settings.expressionLearningEnabled
@@ -1047,12 +1099,16 @@ final class PostInjectionLearningCoordinator: NSObject {
     ) {
         guard Self.supports(modeID: context.modeID),
               options.correctionEnabled || options.expressionLearningEnabled
-        else { return }
+        else {
+            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) reason=unsupportedLearningPlan bundle=\(context.bundleIdentifier)")
+            return
+        }
 
         let baselineProjection = VisibleTextProjection.project(context.baselineValue)
         guard let visibleInjectedRange = baselineProjection.projectedRange(
             from: context.injectedRange
         ) else {
+            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) reason=invalidProjectedRange bundle=\(context.bundleIdentifier)")
             recordUnavailable(context: context)
             return
         }
@@ -1061,7 +1117,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         var observer: AXObserver?
         let createStatus = AXObserverCreate(context.processIdentifier, correctionAXObserverCallback, &observer)
         guard createStatus == .success, let observer else {
-            DebugFileLogger.log("correction observer skipped: create status=\(createStatus.rawValue) bundle=\(context.bundleIdentifier)")
+            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) createStatus=\(createStatus.rawValue) bundle=\(context.bundleIdentifier)")
             recordUnavailable(context: context)
             return
         }
@@ -1074,7 +1130,7 @@ final class PostInjectionLearningCoordinator: NSObject {
             refcon
         )
         guard addStatus == .success else {
-            DebugFileLogger.log("correction observer skipped: add status=\(addStatus.rawValue) bundle=\(context.bundleIdentifier)")
+            DebugFileLogger.log("correction observer skipped: record=\(context.sourceRecordID) addStatus=\(addStatus.rawValue) bundle=\(context.bundleIdentifier)")
             recordUnavailable(context: context)
             return
         }
@@ -1121,7 +1177,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         correctionLedger = CorrectionLearningLedger(originalText: visibleInjectedText)
         ledgerObservationID = active?.id
         dismissedCorrections = []
-        DebugFileLogger.log("correction observer started: bundle=\(context.bundleIdentifier) injectedLength=\(context.injectedText.count)")
+        DebugFileLogger.log("correction observer started: record=\(context.sourceRecordID) bundle=\(context.bundleIdentifier) injectedLength=\(context.injectedText.count)")
         Task { await UserEditObservationMetrics.shared.record(.observationStarted) }
 
         timeoutTask = Task { [weak self] in
@@ -1478,7 +1534,8 @@ final class PostInjectionLearningCoordinator: NSObject {
         _ result: CorrectionDiffResult,
         observation: ActiveObservation,
         observedText: String,
-        comparisonText: String
+        comparisonText: String,
+        learningScope: CorrectionLearningScope = .replacementRule
     ) async {
         switch result {
         case .candidate(let wrongText, let correctedText):
@@ -1486,9 +1543,12 @@ final class PostInjectionLearningCoordinator: NSObject {
                 wrongText: wrongText,
                 correctedText: correctedText,
                 sourceRecordID: observation.context.sourceRecordID,
-                bundleIdentifier: observation.context.bundleIdentifier
+                bundleIdentifier: observation.context.bundleIdentifier,
+                learningScope: learningScope
             )
-            guard !dismissedCorrections.contains(candidate) else { return }
+            guard !dismissedCorrections.contains(where: {
+                $0.wrongText == candidate.wrongText && $0.correctedText == candidate.correctedText
+            }) else { return }
             pendingCorrectionCandidate = PendingCorrectionCandidate(
                 observationID: observation.id,
                 revision: observation.revision,
@@ -1498,7 +1558,17 @@ final class PostInjectionLearningCoordinator: NSObject {
             )
             await presentPendingCandidate(expectedText: observedText)
         case .rejected(let reason):
-            DebugFileLogger.log("correction candidate rejected: reason=\(reason.rawValue) bundle=\(observation.context.bundleIdentifier)")
+            if reason == .lowAffinity,
+               let vocabulary = ImmediateCorrectionAnalyzer.vocabularyFallback(
+                   original: comparisonText, edited: observedText
+               ) {
+                await stageCandidateResult(
+                    vocabulary, observation: observation, observedText: observedText,
+                    comparisonText: comparisonText, learningScope: .vocabularyOnly
+                )
+                return
+            }
+            DebugFileLogger.log("correction candidate rejected: record=\(observation.context.sourceRecordID) reason=\(reason.rawValue) bundle=\(observation.context.bundleIdentifier)")
             Task {
                 await UserEditObservationMetrics.shared.record(
                     .candidateRejected,
@@ -1599,11 +1669,14 @@ final class PostInjectionLearningCoordinator: NSObject {
         do {
             let receipt = try learningStore.learn(candidate)
             correctionLedger?.record(entry, receipt: receipt)
-            guard let receipt else { return }
+            guard let receipt else {
+                DebugFileLogger.log("correction already known: record=\(candidate.sourceRecordID) scope=\(candidate.learningScope.rawValue) bundle=\(candidate.bundleIdentifier)")
+                return
+            }
             Task { await UserEditObservationMetrics.shared.record(.candidateAccepted) }
             let elapsed = observation.lastVisibleChange.duration(to: .now).components
             let elapsedMilliseconds = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
-            DebugFileLogger.log("correction learned: elapsedMs=\(elapsedMilliseconds) bundle=\(candidate.bundleIdentifier)")
+            DebugFileLogger.log("correction learned: record=\(candidate.sourceRecordID) scope=\(candidate.learningScope.rawValue) elapsedMs=\(elapsedMilliseconds) bundle=\(candidate.bundleIdentifier)")
             let panel = panelController ?? CorrectionLearningPanelController()
             panelController = panel
             panel.showAutomaticLearning(

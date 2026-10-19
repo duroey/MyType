@@ -1,6 +1,26 @@
 import Foundation
 
 enum ImmediateCorrectionAnalyzer {
+    /// Keeps a stable Latin word edit useful when spelling alone cannot prove an ASR substitution.
+    ///
+    /// Args:
+    ///   original: The precisely anchored dictated span before the edit.
+    ///   edited: Its stable, observed contents after the user changed a word.
+    ///
+    /// Returns:
+    ///   A vocabulary-only candidate after a low-affinity rejection. The caller must not
+    ///   turn this fallback into a global replacement rule.
+    static func vocabularyFallback(original: String, edited: String) -> CorrectionDiffResult? {
+        guard UserEditClassifier.classify(original: original, edited: edited) == .lexicalCorrection,
+              case .candidate(let wrong, let corrected) = CorrectionDiffAnalyzer.analyze(
+                  baseline: original,
+                  injectedRange: NSRange(original.startIndex..<original.endIndex, in: original),
+                  current: edited
+              ), isLatinTechnicalToken(wrong), isLatinTechnicalToken(corrected)
+        else { return nil }
+        return .candidate(wrongText: wrong, correctedText: corrected)
+    }
+
     static func analyze(
         original: String,
         edited: String,
