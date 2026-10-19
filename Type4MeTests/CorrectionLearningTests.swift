@@ -116,6 +116,27 @@ final class CorrectionDiffAnalyzerTests: XCTestCase {
         XCTAssertEqual(segmenterCallCount, 1)
     }
 
+    func testImmediateTechnicalSpellingLearnsCapitalizationAndInternalSpace() async {
+        for (wrong, corrected) in [("claude", "Claude"), ("Open AI", "OpenAI")] {
+            let result = await ImmediateCorrectionAnalyzer.analyze(
+                original: "Use \(wrong) today", edited: "Use \(corrected) today", confirmedMappings: []
+            )
+            XCTAssertEqual(result, .candidate(wrongText: wrong, correctedText: corrected))
+        }
+    }
+
+    func testImmediateSpellingExceptionStillRejectsSentenceStyleAndUnrelatedWords() async {
+        for (original, edited) in [
+            ("hello.", "hello!"), ("好的", "好的！"), ("use apple", "use Microsoft"),
+            ("use foo-bar", "use foo bar"), ("use foo.bar", "use foobar"),
+        ] {
+            let result = await ImmediateCorrectionAnalyzer.analyze(
+                original: original, edited: edited, confirmedMappings: []
+            )
+            if case .candidate = result { XCTFail("A style or semantic edit must not become a word correction") }
+        }
+    }
+
     func testImmediateMixedScriptCorrectionRejectsDisputedChineseBoundary() async {
         let result = await ImmediateCorrectionAnalyzer.analyze(
             original: "明天早上还要跟杰瑞开会",
@@ -571,7 +592,6 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
         let timing = UserEditObservationTiming.production
         XCTAssertEqual(timing.observationTimeout, .seconds(60))
         XCTAssertEqual(timing.stableWindow, .milliseconds(800))
-        XCTAssertEqual(timing.candidatePresentationDelay, .seconds(4))
         XCTAssertEqual(timing.readRetryDelay, .milliseconds(100))
         XCTAssertEqual(timing.resolverBudget, .milliseconds(10))
         XCTAssertEqual(timing.evidenceDecayHalfLifeDays, 90)
@@ -587,6 +607,142 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
             "Typeless", learnedText: baseline, currentText: "Use Typeles for my projeect.",
             budget: .seconds(1)
         ))
+    }
+}
+
+final class CorrectionLearningLedgerTests: XCTestCase {
+    func testSecondCorrectionUsesAlreadyLearnedWordAsComparisonBaseline() throws {
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
+        let first = candidate(wrong: "ghosty", corrected: "Ghostty")
+        let firstEntry = try XCTUnwrap(ledger.prepare(first, observedText: "Use Ghostty for my projeect."))
+        ledger.record(firstEntry, receipt: nil)
+
+        XCTAssertEqual(ledger.comparisonText, "Use Ghostty for my projeect.")
+        let result = CorrectionDiffAnalyzer.analyze(
+            baseline: ledger.comparisonText,
+            injectedRange: NSRange(ledger.comparisonText.startIndex..<ledger.comparisonText.endIndex, in: ledger.comparisonText),
+            current: "Use Ghostty for my project."
+        )
+        XCTAssertEqual(result, .candidate(wrongText: "projeect", correctedText: "project"))
+        let second = try XCTUnwrap(ledger.prepare(candidate(wrong: "projeect", corrected: "project"), observedText: "Use Ghostty for my project."))
+        ledger.record(second, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, "Use Ghostty for my project.")
+        XCTAssertEqual(ledger.entries.count, 2)
+    }
+
+    func testRevertingOneWordKeepsOtherCorrectionAndCannotLearnInverse() throws {
+        var ledger = try twoCorrections()
+        let current = "Use ghosty for my project."
+        let retracted = ledger.supersededEntries(currentText: current, budget: .seconds(1))
+        XCTAssertEqual(retracted.map(\.candidate.wrongText), ["ghosty"])
+        for entry in retracted { ledger.remove(entry.id) }
+
+        XCTAssertEqual(ledger.comparisonText, current)
+        XCTAssertEqual(ledger.entries.map(\.candidate.correctedText), ["project"])
+        XCTAssertEqual(CorrectionDiffAnalyzer.analyze(
+            baseline: ledger.comparisonText,
+            injectedRange: NSRange(location: 0, length: (current as NSString).length), current: current
+        ), .rejected(.unchanged))
+    }
+
+    func testReeditingLearnedWordComparesAgainstOriginalMisspelling() throws {
+        var ledger = try twoCorrections()
+        let current = "Use GHOSTTY for my project."
+        for entry in ledger.supersededEntries(currentText: current, budget: .seconds(1)) { ledger.remove(entry.id) }
+        XCTAssertEqual(ledger.comparisonText, "Use ghosty for my project.")
+        let replacement = try XCTUnwrap(ledger.prepare(candidate(wrong: "ghosty", corrected: "GHOSTTY"), observedText: current))
+        ledger.record(replacement, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, current)
+    }
+
+    func testPreparingOneWordDoesNotAcceptAdditionalEditsOrOverlappingReplacement() throws {
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
+        XCTAssertNil(ledger.prepare(candidate(wrong: "ghosty", corrected: "Ghostty"), observedText: "Use Ghostty for my project."))
+        let entry = try XCTUnwrap(ledger.prepare(candidate(wrong: "ghosty", corrected: "Ghostty"), observedText: "Use Ghostty for my projeect."))
+        ledger.record(entry, receipt: nil)
+        XCTAssertNil(ledger.prepare(candidate(wrong: "Ghostty", corrected: "GHOSTTY"), observedText: "Use GHOSTTY for my projeect."))
+    }
+
+    func testRepeatedWordAndUTF16RangesStayAttachedToTheCorrectOccurrence() throws {
+        var ledger = CorrectionLearningLedger(originalText: "🙂 ghosty and ghosty for projeect")
+        let entry = try XCTUnwrap(ledger.prepare(candidate(wrong: "ghosty", corrected: "Ghostty"), observedText: "🙂 ghosty and Ghostty for projeect"))
+        ledger.record(entry, receipt: nil)
+        XCTAssertEqual((ledger.originalText as NSString).substring(with: entry.originalRange), "ghosty")
+        XCTAssertEqual(ledger.supersededEntries(currentText: "🙂 other and Ghostty for projeect", budget: .seconds(1)).count, 0)
+        XCTAssertEqual(ledger.supersededEntries(currentText: "🙂 ghosty and ghosty for projeect", budget: .seconds(1)).map(\.id), [entry.id])
+    }
+
+    func testUndoingOneReceiptDoesNotEraseTheComparisonCheckpoint() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
+        let first = candidate(wrong: "ghosty", corrected: "Ghostty")
+        let entry = try XCTUnwrap(ledger.prepare(first, observedText: "Use Ghostty for my projeect."))
+        let receipt = try XCTUnwrap(store.learn(first))
+        ledger.record(entry, receipt: receipt)
+        try store.undo(receipt)
+        ledger.clearReceipt(receipt)
+
+        XCTAssertEqual(ledger.comparisonText, "Use Ghostty for my projeect.")
+        XCTAssertNil(ledger.entries.first?.receipt)
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        XCTAssertNotNil(ledger.prepare(candidate(wrong: "projeect", corrected: "project"), observedText: "Use Ghostty for my project."))
+    }
+
+    func testRevertingFirstCorrectionUndoesOnlyItsReceipt() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
+        let first = candidate(wrong: "ghosty", corrected: "Ghostty")
+        let firstEntry = try XCTUnwrap(ledger.prepare(first, observedText: "Use Ghostty for my projeect."))
+        ledger.record(firstEntry, receipt: try store.learn(first))
+        let second = candidate(wrong: "projeect", corrected: "project")
+        let secondEntry = try XCTUnwrap(ledger.prepare(second, observedText: "Use Ghostty for my project."))
+        ledger.record(secondEntry, receipt: try store.learn(second))
+
+        for entry in ledger.supersededEntries(currentText: "Use ghosty for my project.", budget: .seconds(1)) {
+            if let receipt = entry.receipt { try store.undo(receipt) }
+            ledger.remove(entry.id)
+        }
+
+        XCTAssertEqual(persistence.mappings, [CorrectionMapping(trigger: "projeect", replacement: "project")])
+        XCTAssertEqual(persistence.hotwords, ["project"])
+        XCTAssertEqual(ledger.entries.map(\.candidate), [second])
+        XCTAssertNotNil(ledger.entries.first?.receipt)
+    }
+
+    func testRemainingOccurrenceRetainsOwnershipOfSharedDictionaryRule() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty and ghosty.")
+        let word = candidate(wrong: "ghosty", corrected: "Ghostty")
+        let first = try XCTUnwrap(ledger.prepare(word, observedText: "Use Ghostty and ghosty."))
+        let receipt = try XCTUnwrap(store.learn(word))
+        ledger.record(first, receipt: receipt)
+        let second = try XCTUnwrap(ledger.prepare(word, observedText: "Use Ghostty and Ghostty."))
+        ledger.record(second, receipt: try store.learn(word))
+        let retracted = ledger.supersededEntries(currentText: "Use ghosty and Ghostty.", budget: .seconds(1))
+
+        XCTAssertEqual(retracted.map(\.id), [first.id])
+        XCTAssertTrue(ledger.transferReceipt(from: try XCTUnwrap(retracted.first), excluding: Set(retracted.map(\.id))))
+        ledger.remove(first.id)
+
+        XCTAssertEqual(ledger.entries.first?.receipt, receipt)
+        XCTAssertEqual(persistence.mappings, [CorrectionMapping(trigger: "ghosty", replacement: "Ghostty")])
+        XCTAssertEqual(ledger.comparisonText, "Use ghosty and Ghostty.")
+    }
+
+    private func twoCorrections() throws -> CorrectionLearningLedger {
+        var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
+        let first = try XCTUnwrap(ledger.prepare(candidate(wrong: "ghosty", corrected: "Ghostty"), observedText: "Use Ghostty for my projeect."))
+        ledger.record(first, receipt: nil)
+        let second = try XCTUnwrap(ledger.prepare(candidate(wrong: "projeect", corrected: "project"), observedText: "Use Ghostty for my project."))
+        ledger.record(second, receipt: nil)
+        return ledger
+    }
+
+    private func candidate(wrong: String, corrected: String) -> CorrectionCandidate {
+        CorrectionCandidate(wrongText: wrong, correctedText: corrected, sourceRecordID: "record", bundleIdentifier: "com.example.editor")
     }
 }
 

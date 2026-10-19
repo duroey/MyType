@@ -54,13 +54,65 @@ enum CorrectionLearningPanelStatus: Equatable {
         case .learned, .undone: return nil
         }
     }
+
+    /// Builds the single-line notice without presenting a failed save as learned.
+    ///
+    /// Args:
+    ///   correctedText: The full spelling saved by the learning service.
+    ///   language: Language currently selected in the app.
+    ///
+    /// Returns:
+    ///   A localized message; the view truncates only its visual presentation.
+    func message(correctedText: String, language: AppLanguage) -> String {
+        let label = title(language: language)
+        switch self {
+        case .candidate, .learned, .automaticallyLearned, .undone:
+            return correctedText.isEmpty ? label : "\(label) \(correctedText)"
+        case .saveFailed, .undoFailed:
+            return label
+        }
+    }
+}
+
+private enum CorrectionLearningToastLayout {
+    /// Measures one line within the existing recording bar's size limits.
+    ///
+    /// Args:
+    ///   status: The operation's actual persistence state.
+    ///   correctedText: The full spelling to display.
+    ///   language: Current app language.
+    ///   style: Current recording bar style.
+    ///
+    /// Returns:
+    ///   The capsule size, excluding the shared floating-panel shadow margin.
+    static func contentSize(
+        status: CorrectionLearningPanelStatus,
+        correctedText: String,
+        language: AppLanguage,
+        style: RecordingIndicatorStyle
+    ) -> NSSize {
+        let message = status.message(correctedText: correctedText, language: language)
+        let textWidth = (message as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: TF.correctionToastFontSize, weight: .medium),
+        ]).width
+        let actionWidth = status.actionTitle(language: language).map {
+            ($0 as NSString).size(withAttributes: [
+                .font: NSFont.systemFont(ofSize: TF.correctionToastFontSize, weight: .semibold),
+            ]).width + TF.correctionToastItemGap * 3
+        } ?? 0
+        let width = TF.correctionToastHorizontalInset * 2
+            + TF.correctionToastIconSize + TF.correctionToastItemGap + textWidth + actionWidth
+        return NSSize(
+            width: min(TF.barWidth, max(TF.barWidthCompact, ceil(width))),
+            height: style == .compact ? TF.compactIndicatorHeight : TF.barHeight
+        )
+    }
 }
 
 @MainActor
 private final class CorrectionLearningPanelState: ObservableObject {
     @Published var candidate: CorrectionCandidate?
     @Published var status: CorrectionLearningPanelStatus = .candidate
-    @Published var remainingSeconds = 12
     @Published var isPresented = false
     var onLearn: (@MainActor () -> Void)?
     var onIgnore: (@MainActor () -> Void)?
@@ -76,19 +128,18 @@ private final class CorrectionLearningPanel: NSPanel {
             defer: false
         )
         isFloatingPanel = true
-        level = .floating
+        level = .popUpMenu
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        hasShadow = false
+        collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary]
         hidesOnDeactivate = false
         ignoresMouseEvents = false
         animationBehavior = .utilityWindow
         updateAppearance()
     }
 
-    // Mirrors FloatingBarPanel's lookup rather than sharing one, so this file
-    // stays clear of the recording-theme refactor in flight on PR #288.
+    /// Applies the user's current recording-bar appearance without taking focus.
     func updateAppearance() {
         let themeRaw = UserDefaults.standard.string(forKey: RecordingTheme.storageKey)
             ?? RecordingTheme.defaultValue.rawValue
@@ -99,17 +150,6 @@ private final class CorrectionLearningPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func positionAboveFloatingBar() {
-        let mouseLocation = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        guard let screen else { return }
-        let visible = screen.visibleFrame
-        let x = visible.midX - frame.width / 2
-        let y = visible.origin.y + TF.barBottomOffset + TF.barHeight + 18
-        setFrameOrigin(NSPoint(x: x, y: y))
-    }
 }
 
 @MainActor
@@ -120,11 +160,12 @@ final class CorrectionLearningPanelController {
     private var generation = 0
 
     init() {
-        let frame = NSRect(x: 0, y: 0, width: 500, height: 200)
+        let size = FloatingBarPanelLayout.fallback(for: .regular).panelSize
+        let frame = NSRect(origin: .zero, size: size)
         panel = CorrectionLearningPanel(contentRect: frame)
-        let hosting = NSHostingView(rootView: CorrectionLearningCardView(
+        let hosting = NSHostingView(rootView: CorrectionLearningToastView(
             state: state,
-            onDismiss: { [weak self] in self?.dismiss() }
+            onSizeChange: { [weak self] size in self?.updateLayout(contentSize: size) }
         ))
         hosting.frame = frame
         hosting.autoresizingMask = [.width, .height]
@@ -176,10 +217,10 @@ final class CorrectionLearningPanelController {
     /// Presents one correction and resets callbacks from any previous notice.
     ///
     /// Args:
-    ///   candidate: Correction shown in the card.
+    ///   candidate: Correction shown in the notice.
     ///   status: Initial state, matching the actual persistence result.
     ///   onLearn: Optional legacy save action.
-    ///   onIgnore: Notification when the card is dismissed.
+    ///   onIgnore: Notification when the notice is dismissed.
     ///   onUndo: Optional main-actor action for a saved automatic correction.
     private func present(
         candidate: CorrectionCandidate,
@@ -192,22 +233,23 @@ final class CorrectionLearningPanelController {
         lifecycleTask?.cancel()
         state.candidate = candidate
         state.status = status
-        state.remainingSeconds = 12
-        state.isPresented = true
+        state.isPresented = false
         state.onLearn = onLearn
         state.onIgnore = onIgnore
         state.onUndo = onUndo
         panel.updateAppearance()
-        panel.positionAboveFloatingBar()
+        refreshLayout()
+        panel.contentView?.layoutSubtreeIfNeeded()
         panel.alphaValue = 0
         panel.orderFrontRegardless()
+        withAnimation(TF.correctionToastAnimation) { state.isPresented = true }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            context.duration = TF.correctionToastTransitionSeconds
+            context.timingFunction = transitionTimingFunction
             panel.animator().alphaValue = 1
         }
 
-        scheduleAutoIgnore()
+        scheduleDismissal()
     }
 
     /// Confirms a successful explicit save for legacy callers.
@@ -229,28 +271,24 @@ final class CorrectionLearningPanelController {
         state.onLearn = nil
         state.onIgnore = nil
         state.onUndo = nil
-        lifecycleTask?.cancel()
-        lifecycleTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled else { return }
-            self?.hide()
-        }
+        refreshLayout()
+        scheduleDismissal()
     }
 
     /// Keeps a failed legacy save visible with its original retry action.
     func showSaveFailure() {
         state.status = .saveFailed
         state.onUndo = nil
-        state.remainingSeconds = 12
-        scheduleAutoIgnore()
+        refreshLayout()
+        scheduleDismissal()
     }
 
     /// Keeps a failed undo visible with the saved correction and retry action.
     func showUndoFailure() {
         guard state.onUndo != nil else { return }
         state.status = .undoFailed
-        state.remainingSeconds = 12
-        scheduleAutoIgnore()
+        refreshLayout()
+        scheduleDismissal()
     }
 
     /// Dismisses the current notice without changing the saved dictionary.
@@ -261,12 +299,12 @@ final class CorrectionLearningPanelController {
         state.onLearn = nil
         state.onIgnore = nil
         state.onUndo = nil
-        state.isPresented = false
+        withAnimation(TF.correctionToastAnimation) { state.isPresented = false }
         guard panel.isVisible else { return }
         let expectedGeneration = generation
         NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            context.duration = TF.correctionToastTransitionSeconds
+            context.timingFunction = transitionTimingFunction
             panel.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
@@ -283,185 +321,124 @@ final class CorrectionLearningPanelController {
         onIgnore?()
     }
 
-    /// Starts the existing dismissal countdown for this presentation only.
-    private func scheduleAutoIgnore() {
+    /// Removes this presentation after three seconds without a visible countdown.
+    private func scheduleDismissal() {
         lifecycleTask?.cancel()
         let expectedGeneration = generation
         lifecycleTask = Task { [weak self] in
-            for remaining in stride(from: 11, through: 0, by: -1) {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled,
-                      let self,
-                      self.generation == expectedGeneration
-                else { return }
-                self.state.remainingSeconds = remaining
-            }
-            guard let self, self.generation == expectedGeneration else { return }
+            try? await Task.sleep(for: .seconds(TF.correctionToastVisibleSeconds))
+            guard !Task.isCancelled, let self, self.generation == expectedGeneration else { return }
             self.dismiss()
         }
     }
-}
 
-private struct CorrectionLearningCardView: View {
-    @ObservedObject var state: CorrectionLearningPanelState
-    let onDismiss: @MainActor () -> Void
-    @AppStorage("tf_language") private var languageRaw = AppLanguage.systemDefault
-    @AppStorage(RecordingTheme.storageKey) private var storedTheme = RecordingTheme.defaultValue
-
-    private var theme: RecordingTheme { storedTheme }
-    private var language: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .current }
-
-    var body: some View {
-        ZStack {
-            if let candidate = state.candidate, !state.status.isConfirmation {
-                HStack(spacing: 28) {
-                    Text(candidate.wrongText)
-                        .strikethrough()
-                        .foregroundStyle(secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 165, alignment: .trailing)
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(primaryText)
-                    Text(candidate.correctedText)
-                        .foregroundStyle(primaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: 165, alignment: .leading)
-                }
-                .font(.system(size: 20, weight: .semibold))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            } else if state.status.isConfirmation {
-                Text(state.status == .undone
-                    ? localized("已撤销本次学习", "Undid this correction")
-                    : localized("已加入个人词库", "Added to your vocabulary"))
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(primaryText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-            }
-
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    animatedStatusIcon
-                    Text(state.status.title(language: language))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(primaryText)
-                    Spacer()
-                }
-
-                Spacer()
-
-                if !state.status.isConfirmation {
-                    HStack(spacing: 10) {
-                        Text(footerText)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(secondaryText)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-
-                        Button(dismissTitle) {
-                            onDismiss()
-                        }
-                        .buttonStyle(
-                            CorrectionCardButtonStyle(isPrimary: false, theme: theme, fixedWidth: 96)
-                        )
-
-                        Button(state.status.actionTitle(language: language) ?? "") {
-                            if state.status.allowsUndo {
-                                state.onUndo?()
-                            } else {
-                                state.onLearn?()
-                            }
-                        }
-                        .buttonStyle(CorrectionCardButtonStyle(isPrimary: true, theme: theme))
-                    }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 18)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(cardFill)
-                .overlay {
-                    // The dark card separates itself from any host window by
-                    // luminance alone; the light one needs a rim or it dissolves
-                    // into a white page underneath.
-                    if theme == .light {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(TF.floatingBorderLight, lineWidth: 0.5)
-                    }
-                }
-        )
-        .padding(6)
-        .environment(\.colorScheme, theme == .light ? .light : .dark)
+    private var transitionTimingFunction: CAMediaTimingFunction {
+        let curve = TF.correctionToastCurve
+        return CAMediaTimingFunction(controlPoints: curve.0, curve.1, curve.2, curve.3)
     }
 
-    private var cardFill: Color {
-        theme == .light
-            ? TF.floatingBackgroundLight.opacity(0.98)
-            : Color(red: 0.095, green: 0.095, blue: 0.095).opacity(0.98)
+    /// Sizes a newly presented notice using the current language and bar style.
+    private func refreshLayout() {
+        updateLayout(contentSize: CorrectionLearningToastLayout.contentSize(
+            status: state.status,
+            correctedText: state.candidate?.correctedText ?? "",
+            language: .current,
+            style: .current()
+        ))
     }
 
-    private var primaryText: Color {
-        theme == .light ? TF.floatingTextLight : Color(red: 1, green: 1, blue: 1)
-    }
-
-    private var secondaryText: Color {
-        theme == .light
-            ? TF.floatingTextSecondaryLight
-            : Color(red: 138 / 255, green: 138 / 255, blue: 138 / 255)
-    }
-
-    @ViewBuilder
-    private var animatedStatusIcon: some View {
-        if #available(macOS 15.0, *), state.status == .candidate {
-            Image(systemName: "sparkles")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(primaryText)
-                .symbolEffect(.breathe, options: .repeating, isActive: state.isPresented)
-        } else {
-            Image(systemName: state.status == .candidate ? "sparkles" : statusIcon)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(primaryText)
-                .symbolEffect(
-                    .pulse,
-                    options: .repeating,
-                    isActive: state.isPresented && state.status == .candidate
-                )
-        }
-    }
-
-    /// Selects text using the observed language, including while the panel is open.
+    /// Keeps the notice on the same baseline as the normal dictation capsule.
     ///
     /// Args:
-    ///   zh: Chinese text.
-    ///   en: English text.
-    ///
-    /// Returns:
-    ///   Text for the current language setting.
-    private func localized(_ zh: String, _ en: String) -> String {
-        language == .zh ? zh : en
+    ///   contentSize: Measured capsule size, before the standard shadow margin.
+    private func updateLayout(contentSize: NSSize) {
+        let screen = panel.isVisible ? panel.screen : FloatingBarPanel.screenUnderMouse()
+        guard let screen else { return }
+        let size = FloatingBarPanelLayout(contentSize: contentSize).panelSize
+        panel.setFrame(
+            FloatingBarPanel.bottomCenteredFrame(size: size, visibleFrame: screen.visibleFrame),
+            display: panel.isVisible
+        )
+    }
+}
+
+private struct CorrectionLearningToastView: View {
+    @ObservedObject var state: CorrectionLearningPanelState
+    let onSizeChange: @MainActor (NSSize) -> Void
+    @AppStorage("tf_language") private var languageRaw = AppLanguage.systemDefault
+    @AppStorage(RecordingTheme.storageKey) private var theme = RecordingTheme.defaultValue
+    @AppStorage(RecordingIndicatorStyle.storageKey) private var styleRaw = RecordingIndicatorStyle.defaultValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var language: AppLanguage { AppLanguage(rawValue: languageRaw) ?? .current }
+    private var style: RecordingIndicatorStyle { RecordingIndicatorStyle(rawValue: styleRaw) ?? .regular }
+    private var message: String {
+        state.status.message(correctedText: state.candidate?.correctedText ?? "", language: language)
+    }
+    private var contentSize: NSSize {
+        CorrectionLearningToastLayout.contentSize(
+            status: state.status,
+            correctedText: state.candidate?.correctedText ?? "",
+            language: language,
+            style: style
+        )
     }
 
-    private var footerText: String {
-        if state.status == .undoFailed {
-            return localized("这次纠正仍然保留", "This correction is still saved")
+    var body: some View {
+        HStack(spacing: TF.correctionToastItemGap) {
+            Image(systemName: statusIcon)
+                .font(.system(size: TF.correctionToastIconSize, weight: .semibold))
+                .frame(width: TF.correctionToastIconSize)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.system(size: TF.correctionToastFontSize, weight: .medium))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(message)
+                .accessibilityLabel(message)
+            if let action = state.status.actionTitle(language: language) {
+                Button(action) {
+                    if state.status.allowsUndo {
+                        state.onUndo?()
+                    } else {
+                        state.onLearn?()
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: TF.correctionToastFontSize, weight: .semibold))
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, TF.correctionToastItemGap)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
         }
-        if state.status.allowsUndo {
-            return localized("已保存这次纠正", "This correction has been saved")
+        .foregroundStyle(theme == .light ? TF.floatingTextLight : TF.floatingText)
+        .padding(.horizontal, TF.correctionToastHorizontalInset)
+        .frame(width: contentSize.width, height: contentSize.height)
+        .background {
+            Capsule()
+                .fill(theme == .light ? TF.floatingBackgroundLight : TF.floatingBackground)
+                .overlay {
+                    Capsule().strokeBorder(
+                        theme == .light ? TF.floatingBorderLight : TF.floatingBorder,
+                        lineWidth: TF.correctionToastBorderWidth
+                    )
+                }
+                .shadow(
+                    color: .black.opacity(theme == .light
+                        ? TF.correctionToastLightShadowOpacity
+                        : TF.correctionToastDarkShadowOpacity),
+                    radius: TF.correctionToastShadowRadius,
+                    y: TF.correctionToastShadowOffset
+                )
         }
-        return localized("添加到热词和片段替换", "Add to hotwords and replacements")
-    }
-
-    private var dismissTitle: String {
-        if state.status.allowsUndo {
-            return localized("关闭 (\(state.remainingSeconds)s)", "Close (\(state.remainingSeconds)s)")
-        }
-        return localized("忽略 (\(state.remainingSeconds)s)", "Ignore (\(state.remainingSeconds)s)")
+        .scaleEffect(state.isPresented || reduceMotion ? 1 : TF.correctionToastHiddenScale)
+        .offset(y: state.isPresented || reduceMotion ? 0 : TF.correctionToastHiddenOffset)
+        .padding(TF.floatingPanelShadowInset)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .environment(\.colorScheme, theme == .light ? .light : .dark)
+        .onChange(of: contentSize) { _, size in onSizeChange(size) }
     }
 
     private var statusIcon: String {
@@ -470,50 +447,6 @@ private struct CorrectionLearningCardView: View {
         case .learned, .automaticallyLearned: return "checkmark.circle.fill"
         case .undone: return "arrow.uturn.backward.circle.fill"
         case .saveFailed, .undoFailed: return "exclamationmark.triangle.fill"
-        }
-    }
-
-}
-
-private struct CorrectionCardButtonStyle: ButtonStyle {
-    let isPrimary: Bool
-    var theme: RecordingTheme = .dark
-    var fixedWidth: CGFloat? = nil
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(labelColor)
-            .padding(.horizontal, fixedWidth == nil ? 14 : 0)
-            .frame(width: fixedWidth, height: 34)
-            .background(
-                Capsule().fill(fillColor(isPressed: configuration.isPressed))
-            )
-    }
-
-    /// The primary button is the card's one high-contrast element, so it stays
-    /// inverted against the card fill in both themes.
-    private var labelColor: Color {
-        switch (theme, isPrimary) {
-        case (.dark, true): Color.black
-        case (.dark, false): Color.white
-        case (.light, true): Color.white
-        case (.light, false): TF.floatingTextLight
-        }
-    }
-
-    private func fillColor(isPressed: Bool) -> Color {
-        switch (theme, isPrimary) {
-        case (.dark, true):
-            TF.floatingControlLight.opacity(isPressed ? 0.78 : 1)
-        case (.dark, false):
-            TF.floatingControl.opacity(isPressed ? 0.76 : 1)
-        case (.light, true):
-            TF.floatingTextLight.opacity(isPressed ? 0.78 : 1)
-        // The light secondary fill is a wash over the card rather than an opaque
-        // capsule, so pressing has to deepen it instead of fading it out.
-        case (.light, false):
-            Color.black.opacity(isPressed ? 0.13 : 0.07)
         }
     }
 }

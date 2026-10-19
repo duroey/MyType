@@ -8,7 +8,6 @@ enum UserEditObservationFormat {
 
 struct UserEditObservationTiming: Equatable, Sendable {
     var stableWindow: Duration
-    var candidatePresentationDelay: Duration
     var readRetryDelay: Duration
     var observationTimeout: Duration
     var resolverBudget: Duration
@@ -16,7 +15,6 @@ struct UserEditObservationTiming: Equatable, Sendable {
 
     static let production = Self(
         stableWindow: .milliseconds(800),
-        candidatePresentationDelay: .seconds(4),
         readRetryDelay: .milliseconds(100),
         observationTimeout: .seconds(60),
         resolverBudget: .milliseconds(10),

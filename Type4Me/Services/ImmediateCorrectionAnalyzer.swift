@@ -14,7 +14,10 @@ enum ImmediateCorrectionAnalyzer {
         )
         let classification = UserEditClassifier.classify(original: original, edited: edited)
         if case .candidate(let wrong, let corrected) = direct {
-            guard classification == .lexicalCorrection else {
+            let technicalSpelling = classification == .expressionEdit
+                && isLatinTechnicalToken(wrong) && isLatinTechnicalToken(corrected)
+                && normalizedSpelling(wrong) == normalizedSpelling(corrected)
+            guard classification == .lexicalCorrection || technicalSpelling else {
                 return .rejected(classification == .sensitive ? .sensitiveContent : .invalidCandidate)
             }
             if let mixedBoundary = mixedScriptBoundary(
@@ -149,6 +152,16 @@ enum ImmediateCorrectionAnalyzer {
                 $0.value < 128 && CharacterSet.letters.contains($0)
             }
         }
+    }
+
+    /// Recognizes technical spelling changes without admitting sentence-style edits.
+    ///
+    /// Args:
+    ///   text: One token that already passed the technical boundary validator.
+    /// Returns:
+    ///   Its spelling with case and internal whitespace normalized; punctuation stays intact.
+    private static func normalizedSpelling(_ text: String) -> String {
+        text.filter { !$0.isWhitespace }.lowercased()
     }
 
     private static func hasHighCorrectionAffinity(

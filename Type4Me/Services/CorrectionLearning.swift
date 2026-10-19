@@ -593,6 +593,142 @@ struct CorrectionLearningReceipt: Equatable, Sendable {
     let mappingRevision: UUID?
 }
 
+/// Keeps independent word corrections anchored to the original dictated span.
+struct CorrectionLearningLedger {
+    struct Entry: Identifiable {
+        let id: UUID
+        let candidate: CorrectionCandidate
+        let originalRange: NSRange
+        let learnedText: String
+        let learnedRange: NSRange
+        var receipt: CorrectionLearningReceipt?
+    }
+
+    let originalText: String
+    private(set) var entries: [Entry] = []
+
+    /// Rebuilds the comparison checkpoint without moving the injection boundary.
+    var comparisonText: String {
+        let text = NSMutableString(string: originalText)
+        for entry in entries.sorted(by: { $0.originalRange.location > $1.originalRange.location }) {
+            text.replaceCharacters(in: entry.originalRange, with: entry.candidate.correctedText)
+        }
+        return text as String
+    }
+
+    /// Verifies the exact single replacement before a dictionary write.
+    ///
+    /// Args:
+    ///   candidate: The word pair accepted by the lexical analyzer.
+    ///   observedText: The current, reliably resolved dictated span.
+    /// Returns:
+    ///   Original and observed anchors, or nil for additional or overlapping edits.
+    func prepare(_ candidate: CorrectionCandidate, observedText: String) -> Entry? {
+        let baseline = comparisonText
+        guard !candidate.wrongText.isEmpty,
+              candidate.wrongText != candidate.correctedText,
+              let replacement = Self.exactReplacementRange(candidate, baseline: baseline, edited: observedText)
+        else { return nil }
+        var offset = 0
+        for entry in entries.sorted(by: { $0.originalRange.location < $1.originalRange.location }) {
+            let updatedRange = NSRange(
+                location: entry.originalRange.location + offset,
+                length: (entry.candidate.correctedText as NSString).length
+            )
+            if NSMaxRange(replacement) <= updatedRange.location { break }
+            guard replacement.location >= NSMaxRange(updatedRange) else { return nil }
+            offset += updatedRange.length - entry.originalRange.length
+        }
+        let originalRange = NSRange(location: replacement.location - offset, length: replacement.length)
+        guard let range = Range(originalRange, in: originalText),
+              String(originalText[range]) == candidate.wrongText else { return nil }
+        return Entry(
+            id: UUID(), candidate: candidate, originalRange: originalRange,
+            learnedText: observedText,
+            learnedRange: NSRange(location: replacement.location, length: (candidate.correctedText as NSString).length),
+            receipt: nil
+        )
+    }
+
+    /// Commits a verified checkpoint, including an equivalent pre-existing rule.
+    ///
+    /// Args:
+    ///   entry: The plan prepared synchronously before persisting.
+    ///   receipt: Ownership of new dictionary entries; nil for an existing rule.
+    mutating func record(_ entry: Entry, receipt: CorrectionLearningReceipt?) {
+        var recorded = entry
+        recorded.receipt = receipt
+        entries.append(recorded)
+    }
+
+    /// Finds saved words that no longer occupy their exact learned spans.
+    ///
+    /// Args:
+    ///   currentText: The current, reliably resolved dictated span.
+    ///   budget: Maximum anchor resolution time per learned word.
+    /// Returns:
+    ///   Entries to retract before analyzing any further correction.
+    func supersededEntries(currentText: String, budget: Duration) -> [Entry] {
+        entries.filter { entry in
+            let resolution = InjectedTextResolver.resolve(
+                baseline: entry.learnedText, injectedRange: entry.learnedRange,
+                current: currentText, budget: budget
+            )
+            return resolution.confidence == .ambiguous || resolution.text != entry.candidate.correctedText
+        }
+    }
+
+    /// Removes one checkpoint so a textual undo compares against its original word.
+    mutating func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
+    }
+
+    /// Keeps the checkpoint after dictionary undo without retaining write ownership.
+    mutating func clearReceipt(_ receipt: CorrectionLearningReceipt) {
+        for index in entries.indices where entries[index].receipt == receipt {
+            entries[index].receipt = nil
+        }
+    }
+
+    /// Keeps a shared rule owned while another occurrence still supports it.
+    ///
+    /// Args:
+    ///   entry: A superseded occurrence that owns dictionary entries.
+    ///   retractedIDs: Every occurrence being retracted in the current snapshot.
+    /// Returns:
+    ///   True when ownership was transferred and the dictionary must be retained.
+    mutating func transferReceipt(from entry: Entry, excluding retractedIDs: Set<UUID>) -> Bool {
+        guard let receipt = entry.receipt,
+              let index = entries.firstIndex(where: {
+                  !retractedIDs.contains($0.id)
+                      && CorrectionVocabularyMutation.mappingKey($0.candidate.wrongText)
+                          == CorrectionVocabularyMutation.mappingKey(entry.candidate.wrongText)
+                      && $0.candidate.correctedText == entry.candidate.correctedText
+              }) else { return false }
+        if entries[index].receipt == nil { entries[index].receipt = receipt }
+        return true
+    }
+
+    /// Finds the one occurrence whose replacement reproduces the complete span.
+    private static func exactReplacementRange(
+        _ candidate: CorrectionCandidate, baseline: String, edited: String
+    ) -> NSRange? {
+        var searchStart = baseline.startIndex
+        var found: NSRange?
+        while searchStart < baseline.endIndex,
+              let range = baseline.range(of: candidate.wrongText, range: searchStart..<baseline.endIndex) {
+            var replaced = baseline
+            replaced.replaceSubrange(range, with: candidate.correctedText)
+            if replaced == edited {
+                guard found == nil else { return nil }
+                found = NSRange(range, in: baseline)
+            }
+            searchStart = range.upperBound
+        }
+        return found
+    }
+}
+
 enum CorrectionLearningStoreError: Error {
     case invalidCandidate
     case conflictsWithExistingRule
@@ -829,12 +965,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         let revision: UUID
         let candidate: CorrectionCandidate
         let observedText: String
-    }
-
-    private struct AppliedCorrectionLearning {
-        let observationID: UUID
-        let observedText: String
-        let receipt: CorrectionLearningReceipt
+        let comparisonText: String
     }
 
     private var active: ActiveObservation?
@@ -842,10 +973,10 @@ final class PostInjectionLearningCoordinator: NSObject {
     private var timeoutTask: Task<Void, Never>?
     private var stableWindowTask: Task<Void, Never>?
     private var readRetryTask: Task<Void, Never>?
-    private var candidatePresentationTask: Task<Void, Never>?
+    private var analysisTask: Task<Void, Never>?
     private var pendingCorrectionCandidate: PendingCorrectionCandidate?
-    private var handledCorrectionCandidate: CorrectionCandidate?
-    private var appliedCorrectionLearning: AppliedCorrectionLearning?
+    private var correctionLedger: CorrectionLearningLedger?
+    private var ledgerObservationID: UUID?
     private var dismissedCorrections: [CorrectionCandidate] = []
     /// Keep the panel truly lazy. `cancelObservation()` runs at the start of
     /// every recording, including when correction learning is disabled; using
@@ -986,9 +1117,9 @@ final class PostInjectionLearningCoordinator: NSObject {
             hasObservedVisibleChanges: false,
             lastSelectedRange: context.afterSelectedRange
         )
-        handledCorrectionCandidate = nil
         pendingCorrectionCandidate = nil
-        appliedCorrectionLearning = nil
+        correctionLedger = CorrectionLearningLedger(originalText: visibleInjectedText)
+        ledgerObservationID = active?.id
         dismissedCorrections = []
         DebugFileLogger.log("correction observer started: bundle=\(context.bundleIdentifier) injectedLength=\(context.injectedText.count)")
         Task { await UserEditObservationMetrics.shared.record(.observationStarted) }
@@ -1001,7 +1132,7 @@ final class PostInjectionLearningCoordinator: NSObject {
             guard !Task.isCancelled else { return }
             self.finalizeObservation(
                 reason: .timeout,
-                hidePanel: self.handledCorrectionCandidate == nil
+                hidePanel: self.correctionLedger?.entries.contains(where: { $0.receipt != nil }) != true
             )
         }
         captureCurrentValue(isRetry: false)
@@ -1043,6 +1174,15 @@ final class PostInjectionLearningCoordinator: NSObject {
     private func flushPendingCorrection() async {
         guard let observation = active,
               observation.lastVisibleChange.duration(to: .now) >= timing.stableWindow else { return }
+        // Own the due analysis while flushing; a delayed timer must not replace
+        // the task being awaited here before the observation is finalized.
+        stableWindowTask?.cancel()
+        stableWindowTask = nil
+        // The next-recording callback may run before the stable timer gets its
+        // MainActor turn. Start the due analysis instead of dropping that edit.
+        if pendingCorrectionCandidate == nil { analyzeStableValue() }
+        await analysisTask?.value
+        guard active?.id == observation.id, active?.revision == observation.revision else { return }
         await presentPendingCandidate(expectedText: observation.lastReliableVisibleInjectedText)
     }
 
@@ -1069,11 +1209,11 @@ final class PostInjectionLearningCoordinator: NSObject {
         timeoutTask?.cancel()
         stableWindowTask?.cancel()
         readRetryTask?.cancel()
-        candidatePresentationTask?.cancel()
+        analysisTask?.cancel()
         timeoutTask = nil
         stableWindowTask = nil
         readRetryTask = nil
-        candidatePresentationTask = nil
+        analysisTask = nil
 
         var effectiveReason = reason
         // A revoked policy must not cause a final input read. The bound field
@@ -1132,7 +1272,6 @@ final class PostInjectionLearningCoordinator: NSObject {
                 reason: effectiveReason.rawValue
             )
         }
-        handledCorrectionCandidate = nil
         if hidePanel { panelController?.hide() }
     }
 
@@ -1227,30 +1366,16 @@ final class PostInjectionLearningCoordinator: NSObject {
         active = observation
 
         guard retractSupersededLearning(for: observation) else { return }
-        if appliedCorrectionLearning == nil {
-            handledCorrectionCandidate = nil
-            panelController?.hide()
-        }
-
-        candidatePresentationTask?.cancel()
-        candidatePresentationTask = nil
+        analysisTask?.cancel()
+        analysisTask = nil
         pendingCorrectionCandidate = nil
-        if observation.latestResolution.confidence != .ambiguous,
-           observation.lastReliableVisibleInjectedText != observation.visibleInjectedText {
-            let expectedText = observation.lastReliableVisibleInjectedText
-            candidatePresentationTask = Task { [weak self] in
-                guard let self else { return }
-                try? await Task.sleep(for: self.timing.candidatePresentationDelay)
-                guard !Task.isCancelled else { return }
-                await self.presentPendingCandidate(expectedText: expectedText)
-            }
-        }
 
         stableWindowTask?.cancel()
         stableWindowTask = Task { [weak self] in
             guard let self else { return }
             try? await Task.sleep(for: self.timing.stableWindow)
-            guard !Task.isCancelled, let active = self.active else { return }
+            guard !Task.isCancelled, let active = self.active,
+                  active.id == observation.id, active.revision == observation.revision else { return }
             guard let current = self.copyObservedContentSnapshot(for: active) else {
                 self.captureCurrentValue(isRetry: false)
                 return
@@ -1323,25 +1448,28 @@ final class PostInjectionLearningCoordinator: NSObject {
         guard let observation = active,
               observation.options.correctionEnabled,
               observation.latestResolution.confidence != .ambiguous,
-              handledCorrectionCandidate == nil,
-              observation.lastReliableVisibleInjectedText != observation.visibleInjectedText
+              ledgerObservationID == observation.id,
+              let original = correctionLedger?.comparisonText,
+              observation.lastReliableVisibleInjectedText != original
         else { return }
-        let original = observation.visibleInjectedText
         let edited = observation.lastReliableVisibleInjectedText
-        Task { [weak self] in
+        analysisTask?.cancel()
+        analysisTask = Task { [weak self] in
             let result = await ImmediateCorrectionAnalyzer.analyze(
                 original: original,
                 edited: edited
             )
-            guard let self,
+            guard !Task.isCancelled, let self,
                   self.active?.id == observation.id,
                   self.active?.revision == observation.revision,
-                  self.active?.lastReliableVisibleInjectedText == edited
+                  self.active?.lastReliableVisibleInjectedText == edited,
+                  self.correctionLedger?.comparisonText == original
             else { return }
-            self.stageCandidateResult(
+            await self.stageCandidateResult(
                 result,
                 observation: observation,
-                observedText: edited
+                observedText: edited,
+                comparisonText: original
             )
         }
     }
@@ -1349,9 +1477,9 @@ final class PostInjectionLearningCoordinator: NSObject {
     private func stageCandidateResult(
         _ result: CorrectionDiffResult,
         observation: ActiveObservation,
-        observedText: String
-    ) {
-        guard handledCorrectionCandidate == nil else { return }
+        observedText: String,
+        comparisonText: String
+    ) async {
         switch result {
         case .candidate(let wrongText, let correctedText):
             let candidate = CorrectionCandidate(
@@ -1365,11 +1493,10 @@ final class PostInjectionLearningCoordinator: NSObject {
                 observationID: observation.id,
                 revision: observation.revision,
                 candidate: candidate,
-                observedText: observedText
+                observedText: observedText,
+                comparisonText: comparisonText
             )
-            if observation.lastVisibleChange.duration(to: .now) >= timing.candidatePresentationDelay {
-                Task { [weak self] in await self?.presentPendingCandidate(expectedText: observedText) }
-            }
+            await presentPendingCandidate(expectedText: observedText)
         case .rejected(let reason):
             DebugFileLogger.log("correction candidate rejected: reason=\(reason.rawValue) bundle=\(observation.context.bundleIdentifier)")
             Task {
@@ -1382,7 +1509,6 @@ final class PostInjectionLearningCoordinator: NSObject {
     }
 
     private func presentPendingCandidate(expectedText: String) async {
-        candidatePresentationTask = nil
         guard let observationID = active?.id, pendingCorrectionCandidate != nil else { return }
         let settings = await IntelliSenseSettingsStore.shared.load()
         guard self.active?.id == observationID else { return }
@@ -1391,29 +1517,32 @@ final class PostInjectionLearningCoordinator: NSObject {
             finalizeObservation(reason: .settingsDisabled, hidePanel: true)
             return
         }
-        guard handledCorrectionCandidate == nil,
-              let active,
+        guard !Task.isCancelled, let active,
               active.options.correctionEnabled,
               active.latestResolution.confidence != .ambiguous,
               active.lastReliableVisibleInjectedText == expectedText,
               let pending = pendingCorrectionCandidate,
               pending.observationID == active.id,
               pending.revision == active.revision,
-              pending.observedText == expectedText
+              pending.observedText == expectedText,
+              correctionLedger?.comparisonText == pending.comparisonText
         else { return }
 
         // Notifications can lag behind a pending save. Re-read the same focused
         // control and discard the candidate if the user edited, undid or moved.
-        guard let current = copyObservedContentSnapshot(for: active),
-              !current.isPlaceholder,
+        guard let current = copyObservedContentSnapshot(for: active) else {
+            pendingCorrectionCandidate = nil
+            return
+        }
+        guard !current.isPlaceholder,
               current.visibleValue == active.lastVisibleFullValue else {
             pendingCorrectionCandidate = nil
+            captureCurrentValue(isRetry: false)
             return
         }
 
         let candidate = pending.candidate
         pendingCorrectionCandidate = nil
-        handledCorrectionCandidate = candidate
         Task { await UserEditObservationMetrics.shared.record(.candidateDetected) }
         learn(candidate, observation: active, observedText: expectedText)
     }
@@ -1465,12 +1594,16 @@ final class PostInjectionLearningCoordinator: NSObject {
 
     /// Persists a verified word correction and offers an undo without another mode choice.
     private func learn(_ candidate: CorrectionCandidate, observation: ActiveObservation, observedText: String) {
+        guard ledgerObservationID == observation.id,
+              let entry = correctionLedger?.prepare(candidate, observedText: observedText) else { return }
         do {
-            guard let receipt = try learningStore.learn(candidate) else { return }
-            appliedCorrectionLearning = AppliedCorrectionLearning(
-                observationID: observation.id, observedText: observedText, receipt: receipt
-            )
+            let receipt = try learningStore.learn(candidate)
+            correctionLedger?.record(entry, receipt: receipt)
+            guard let receipt else { return }
             Task { await UserEditObservationMetrics.shared.record(.candidateAccepted) }
+            let elapsed = observation.lastVisibleChange.duration(to: .now).components
+            let elapsedMilliseconds = elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
+            DebugFileLogger.log("correction learned: elapsedMs=\(elapsedMilliseconds) bundle=\(candidate.bundleIdentifier)")
             let panel = panelController ?? CorrectionLearningPanelController()
             panelController = panel
             panel.showAutomaticLearning(
@@ -1488,24 +1621,28 @@ final class PostInjectionLearningCoordinator: NSObject {
     /// Returns:
     ///   False if a storage failure prevents retracting it; no replacement is learned then.
     private func retractSupersededLearning(for observation: ActiveObservation) -> Bool {
-        guard let applied = appliedCorrectionLearning,
-              applied.observationID == observation.id else { return true }
-        if observation.latestResolution.confidence != .ambiguous,
-           Self.retainsLearnedWord(
-               applied.receipt.candidate.correctedText,
-               learnedText: applied.observedText,
-               currentText: observation.lastReliableVisibleInjectedText,
-               budget: timing.resolverBudget
-           ) { return true }
-        do {
-            try learningStore.undo(applied.receipt)
-            appliedCorrectionLearning = nil
-            return true
-        } catch {
-            DebugFileLogger.log("automatic correction retraction failed: \(error.localizedDescription)")
-            panelController?.showUndoFailure()
-            return false
+        guard ledgerObservationID == observation.id, let ledger = correctionLedger else { return true }
+        let superseded = observation.latestResolution.confidence == .ambiguous
+            ? ledger.entries
+            : ledger.supersededEntries(
+                currentText: observation.lastReliableVisibleInjectedText, budget: timing.resolverBudget
+            )
+        let retractedIDs = Set(superseded.map(\.id))
+        for entry in superseded {
+            do {
+                if let receipt = entry.receipt,
+                   correctionLedger?.transferReceipt(from: entry, excluding: retractedIDs) != true {
+                    try learningStore.undo(receipt)
+                }
+                correctionLedger?.remove(entry.id)
+                panelController?.hide()
+            } catch {
+                DebugFileLogger.log("automatic correction retraction failed: \(error.localizedDescription)")
+                panelController?.showUndoFailure()
+                return false
+            }
         }
+        return true
     }
 
     /// Keeps a learned word when only another part of the dictated span was edited.
@@ -1532,11 +1669,11 @@ final class PostInjectionLearningCoordinator: NSObject {
 
     /// Undoes only this receipt and suppresses immediate relearning of the rejected pair.
     private func undoLearning(_ receipt: CorrectionLearningReceipt) {
-        guard appliedCorrectionLearning?.receipt == receipt else { return }
+        guard correctionLedger?.entries.contains(where: { $0.receipt == receipt }) == true else { return }
         do {
             try learningStore.undo(receipt)
             dismissedCorrections.append(receipt.candidate)
-            appliedCorrectionLearning = nil
+            correctionLedger?.clearReceipt(receipt)
             panelController?.showUndone()
         } catch {
             DebugFileLogger.log("correction learning undo failed: \(error.localizedDescription)")
@@ -1551,9 +1688,10 @@ final class PostInjectionLearningCoordinator: NSObject {
             injectedText: active.visibleInjectedText,
             currentValue: finalValue
         ) else { return }
-        if let candidate = handledCorrectionCandidate,
-           let range = styleValue.range(of: candidate.correctedText) {
-            styleValue.replaceSubrange(range, with: candidate.wrongText)
+        for entry in correctionLedger?.entries ?? [] {
+            if let range = styleValue.range(of: entry.candidate.correctedText) {
+                styleValue.replaceSubrange(range, with: entry.candidate.wrongText)
+            }
         }
         let observation = ExpressionObservation(
             sessionID: active.context.sourceRecordID,

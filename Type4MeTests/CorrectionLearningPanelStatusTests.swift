@@ -2,6 +2,26 @@ import XCTest
 @testable import Type4Me
 
 final class CorrectionLearningPanelStatusTests: XCTestCase {
+    /// Keeps the one-line toast bilingual while retaining the complete spelling.
+    func testNoticeIncludesLearnedWordInBothLanguages() {
+        let status = CorrectionLearningPanelStatus.automaticallyLearned
+        XCTAssertEqual(status.message(correctedText: "Claude Code", language: .zh), "已记住 Claude Code")
+        XCTAssertEqual(status.message(correctedText: "Claude Code", language: .en), "Remembered Claude Code")
+        XCTAssertEqual(status.message(correctedText: "Claude Code", language: .zh), "已记住 Claude Code")
+    }
+
+    /// A failed operation must not use the saved-word wording of a success toast.
+    func testFailedOperationsUseTheirActualStatusInBothLanguages() {
+        for status in [CorrectionLearningPanelStatus.saveFailed, .undoFailed] {
+            for language in [AppLanguage.zh, .en] {
+                XCTAssertEqual(
+                    status.message(correctedText: "Claude Code", language: language),
+                    status.title(language: language)
+                )
+            }
+        }
+    }
+
     /// Checks that an automatic save offers undo without a second confirmation.
     func testAutomaticLearningOffersLocalizedUndo() {
         let status = CorrectionLearningPanelStatus.automaticallyLearned
