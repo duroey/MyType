@@ -121,6 +121,17 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.barPhase, .hidden)
     }
 
+    /// A normal empty processing result still ends the active presentation.
+    func testEmptyProcessingResultHidesActiveProcessing() {
+        let appState = AppState()
+        appState.barPhase = .processing
+
+        appState.showProcessingResult("")
+
+        XCTAssertEqual(appState.barPhase, .hidden)
+        XCTAssertTrue(appState.stopRecordingForCompletedASREvent())
+    }
+
     func testShowRecoveryDisplaysPartialTextAndStatus() {
         let appState = AppState()
 
@@ -754,19 +765,60 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.discarded.completionMessage)
     }
 
-    func testSuppressedCancellationHidesProcessingUntilItFinalizes() {
+    /// Cancellation feedback stays visible while background finalization finishes.
+    func testSuppressedCancellationShowsFeedbackWithoutHidingPanel() {
         let appState = AppState()
         appState.barPhase = .recording
+        var hideCount = 0
+        appState.onHidePanel = { hideCount += 1 }
 
         appState.stopRecording(suppressProcessingUI: true)
 
-        XCTAssertEqual(appState.barPhase, .hidden)
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackMessage, L("已取消", "Cancelled"))
         XCTAssertNil(appState.processingLabelOverride)
+        XCTAssertEqual(hideCount, 0)
 
         appState.finalize(text: "原始识别", outcome: .copiedToClipboard)
 
         XCTAssertEqual(appState.barPhase, .done)
-        XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.copiedToClipboard.completionMessage)
+        XCTAssertEqual(appState.feedbackMessage, L("已取消", "Cancelled"))
+        XCTAssertEqual(hideCount, 0)
+    }
+
+    /// A late result cannot reopen cancellation feedback after it has faded out.
+    func testSuppressedCancellationDoesNotReopenAfterFeedbackDismissed() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.stopRecording(suppressProcessingUI: true)
+        appState.barPhase = .hidden
+        var showCount = 0
+        appState.onShowPanel = { showCount += 1 }
+
+        appState.showProcessingResult("")
+        XCTAssertTrue(appState.stopRecordingForCompletedASREvent())
+        appState.finalize(text: "原始识别", outcome: .discarded)
+
+        XCTAssertEqual(appState.barPhase, .hidden)
+        XCTAssertEqual(showCount, 0)
+    }
+
+    /// Buffered cancellation emits an empty result before its completed event.
+    func testSuppressedCancellationIgnoresLateEmptyResultAndFinalization() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        var hideCount = 0
+        appState.onHidePanel = { hideCount += 1 }
+        appState.stopRecording(suppressProcessingUI: true)
+
+        appState.showProcessingResult("")
+        let canReleaseSessionGates = appState.stopRecordingForCompletedASREvent()
+        appState.finalize(text: "", outcome: .discarded)
+
+        XCTAssertTrue(canReleaseSessionGates)
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackMessage, L("已取消", "Cancelled"))
+        XCTAssertEqual(hideCount, 0)
     }
 
     func testFinalizeWithLLMFailureShowsWarningAndFallbackMessage() {

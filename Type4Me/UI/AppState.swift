@@ -1498,10 +1498,6 @@ final class AppState {
     var processingLabelOverride: String?
     var processingFinishTime: Date?
     var pinsTranscriptPopup = false
-    /// When a cancelled raw/no-copy session still needs ASR finalization for
-    /// history or clipboard output, keep its post-recording work out of the
-    /// floating bar. The final event may reveal a short completion message.
-    private var awaitsSuppressedCancellationFinalization = false
     /// A non-session notice (for example, a microphone change) must never
     /// replace recording or processing UI. Keep only the newest notice until
     /// the current floating-bar lifecycle has finished.
@@ -1564,7 +1560,6 @@ final class AppState {
         captureRecordingMetadata()
         activityKind = .standard
         latestReviseUndoTicketID = nil
-        awaitsSuppressedCancellationFinalization = false
         segments = []
         audioLevel.current = 0
         recordingStartDate = nil
@@ -1581,7 +1576,6 @@ final class AppState {
         captureRecordingMetadata()
         activityKind = .revise
         latestReviseUndoTicketID = nil
-        awaitsSuppressedCancellationFinalization = false
         segments = []
         audioLevel.current = 0
         recordingStartDate = nil
@@ -1616,14 +1610,15 @@ final class AppState {
         onUpdatePanelLayout?()
     }
 
+    /// Ends recording presentation or acknowledges cancellation immediately.
+    ///
+    /// Args:
+    ///   suppressProcessingUI: Whether cancelled-session finalization should
+    ///     continue in the background after brief cancellation feedback.
     func stopRecording(suppressProcessingUI: Bool = false) {
         if suppressProcessingUI {
             guard barPhase == .recording || barPhase == .processing else { return }
-            awaitsSuppressedCancellationFinalization = true
-            processingFinishTime = nil
-            processingLabelOverride = nil
-            barPhase = .hidden
-            onHidePanel?()
+            showCancelled()
             return
         }
 
@@ -1685,7 +1680,15 @@ final class AppState {
         }
     }
 
+    /// Updates active processing without interrupting completed feedback.
+    ///
+    /// Args:
+    ///   result: The recognized or processed text; an empty active result ends
+    ///     the recording presentation.
     func showProcessingResult(_ result: String) {
+        // Cancelled recordings can emit an empty result while cleaning up.
+        // Their feedback and hide timer already own the presentation lifetime.
+        guard barPhase != .done && barPhase != .hidden else { return }
         if result.isEmpty {
             cancel()
             return
@@ -1717,17 +1720,12 @@ final class AppState {
     }
 
     func finalize(text: String, outcome: InjectionOutcome, llmFailed: Bool = false) {
-        // Only accept finalization while the bar is in processing state.
-        // A suppressed raw/no-copy cancellation can also finalize from .hidden.
-        // A stale event from a previous session is still rejected because a
-        // new recording clears `awaitsSuppressedCancellationFinalization`.
-        let shouldRevealSuppressedFinalization = barPhase == .hidden
-            && awaitsSuppressedCancellationFinalization
-        guard barPhase == .processing || shouldRevealSuppressedFinalization else {
+        // Cancellation is acknowledged before ASR/history cleanup finishes.
+        // Its late result must neither restart feedback nor reopen the panel.
+        guard barPhase == .processing else {
             DebugFileLogger.log("finalize: ignored (barPhase=\(barPhase))")
             return
         }
-        awaitsSuppressedCancellationFinalization = false
         guard !text.isEmpty else {
             cancel()
             return
@@ -1764,9 +1762,6 @@ final class AppState {
                 showDone(message: outcome.completionMessage)
             }
         }
-        if shouldRevealSuppressedFinalization {
-            onShowPanel?()
-        }
     }
 
     func showError(_ message: String) {
@@ -1794,7 +1789,6 @@ final class AppState {
     func cancel() {
         activityKind = .standard
         latestReviseUndoTicketID = nil
-        awaitsSuppressedCancellationFinalization = false
         barPhase = .hidden
         segments = []
         audioLevel.current = 0
@@ -1887,10 +1881,16 @@ final class AppState {
         onReviseUndo?(ticketID)
     }
 
+    /// Shrinks the visible recording into brief feedback without hiding first.
+    ///
+    /// Background session finalization does not own this feedback's lifetime.
     func showCancelled() {
         activityKind = .standard
         latestReviseUndoTicketID = nil
         feedbackMessage = L("已取消", "Cancelled")
+        feedbackKind = .standard
+        processingFinishTime = nil
+        processingLabelOverride = nil
         audioLevel.current = 0
         recordingStartDate = nil
         pinsTranscriptPopup = false
