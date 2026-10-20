@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 enum TextDeliveryObservation: Equatable { case inserted, unchanged, unavailable, changed, selectionChanged, targetChanged }
 enum TextDeliveryAttempt: Equatable {
@@ -23,7 +24,6 @@ protocol TextDeliveryTarget {
     func isCurrent() -> Bool
     func observation() -> TextDeliveryObservation
     func pasteUsingMenu(shouldDispatch: () -> Bool) -> TextDeliveryAttempt
-    func insertDirectly(shouldDispatch: () -> Bool) -> TextDeliveryAttempt
     func pasteUsingShortcut(shouldDispatch: () -> Bool) -> Bool
 }
 
@@ -43,6 +43,9 @@ struct TextDeliveryConfiguration: Codable, Sendable {
     var maximumFocusResolutionSeconds = 0.2
     var minimumFloatingWindowDimension = 48.0
     var focusWindowMatchTolerance = 1.0
+    var maximumClipboardSnapshotBytes = 16_777_216
+    var maximumClipboardSnapshotItems = 64
+    var clipboardSnapshotTimeoutSeconds = 0.3
 
     /// Loads bounded delivery timings from the application resource, or development defaults.
     static func bundled(in bundle: Bundle = .main) throws -> Self {
@@ -62,6 +65,9 @@ struct TextDeliveryConfiguration: Codable, Sendable {
               value.maximumFocusResolutionSeconds.isFinite, (0.05...0.5).contains(value.maximumFocusResolutionSeconds),
               value.minimumFloatingWindowDimension.isFinite, (16...256).contains(value.minimumFloatingWindowDimension),
               value.focusWindowMatchTolerance.isFinite, (0...4).contains(value.focusWindowMatchTolerance),
+              (1...67_108_864).contains(value.maximumClipboardSnapshotBytes),
+              (1...256).contains(value.maximumClipboardSnapshotItems),
+              value.clipboardSnapshotTimeoutSeconds.isFinite, (0.05...1).contains(value.clipboardSnapshotTimeoutSeconds),
               (1...1_000_000).contains(value.maximumValueUTF16Length),
               (1...256).contains(value.maximumMenuNodes), (1...6).contains(value.maximumMenuDepth)
         else { throw CocoaError(.coderInvalidValue) }
@@ -76,7 +82,7 @@ struct TextDeliveryClipboardReceipt {
 
 protocol TextDeliveryClipboard {
     func capture() -> ClipboardSnapshot
-    func write(_ text: String, transient: Bool) -> TextDeliveryClipboardReceipt?
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt?
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int)
 }
@@ -84,21 +90,33 @@ protocol TextDeliveryClipboard {
 final class SystemTextDeliveryClipboard: TextDeliveryClipboard {
     private static let deliveryIdentifierType = NSPasteboard.PasteboardType("com.mytype.text-delivery-id")
     let pasteboard: NSPasteboard
+    private let configuration: TextDeliveryConfiguration
 
     /// Uses a supplied pasteboard so isolated checks never touch the user's clipboard.
-    init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
-    /// Captures only safe text formats for an eventual verified restoration.
-    func capture() -> ClipboardSnapshot { ClipboardSnapshot.capture(from: pasteboard) }
+    init(pasteboard: NSPasteboard = .general, configuration: TextDeliveryConfiguration = .init()) {
+        self.pasteboard = pasteboard
+        self.configuration = configuration
+    }
+    /// Captures all available formats, rejecting incomplete or oversized snapshots.
+    func capture() -> ClipboardSnapshot { ClipboardSnapshot.capture(from: pasteboard, configuration: configuration) }
 
     /// Publishes text and its transient marker together, then verifies the stored text.
-    func write(_ text: String, transient: Bool) -> TextDeliveryClipboardReceipt? {
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot? = nil) -> TextDeliveryClipboardReceipt? {
         let item = NSPasteboardItem()
         let identifier = UUID().uuidString
         guard item.setString(text, forType: .string),
               item.setString(identifier, forType: Self.deliveryIdentifierType) else { return nil }
         if transient { PasteboardHistoryPolicy.markTransient(item) }
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects([item]) else { return nil }
+        if let snapshot {
+            guard snapshot.isComplete, pasteboard.changeCount == snapshot.changeCount else { return nil }
+        }
+        let clearedGeneration = pasteboard.clearContents()
+        guard pasteboard.writeObjects([item]) else {
+            if let snapshot {
+                snapshot.restore(to: pasteboard, expectedChangeCount: clearedGeneration)
+            }
+            return nil
+        }
         let receipt = TextDeliveryClipboardReceipt(changeCount: pasteboard.changeCount, identifier: identifier)
         return owns(text, receipt: receipt) ? receipt : nil
     }
@@ -131,18 +149,30 @@ final class ClipboardDeliveryTransaction {
         self.wait = wait
     }
 
-    /// Sends text once and restores old content only after the destination confirms insertion.
+    /// Sends once, then restores a temporary clipboard after a receipt or the bounded settle period.
     ///
     /// Args:
     ///   text: Final dictated text to publish.
     ///   target: Original application and focused input control.
-    ///   restoreOriginal: Whether verified delivery should restore the prior clipboard.
+    ///   restoreOriginal: Whether every exit should restore this operation's clipboard write.
+    ///   onDispatch: Reports dispatch immediately; clipboard cleanup continues on the delivery lane.
     /// Returns:
     ///   An observed result; posting an event alone never counts as inserted.
-    func deliver(_ text: String, to target: TextDeliveryTarget, restoreOriginal: Bool) -> TextDeliveryResult {
+    func deliver(
+        _ text: String, to target: TextDeliveryTarget, restoreOriginal: Bool,
+        onDispatch: ((TextDeliveryResult) -> Void)? = nil
+    ) -> TextDeliveryResult {
+        let unavailableResult: TextDeliveryResult = restoreOriginal ? .notDelivered : .clipboardOnly
+        guard target.isCurrent() else { return .notDelivered }
         let snapshot = restoreOriginal ? clipboard.capture() : nil
-        guard let receipt = clipboard.write(text, transient: restoreOriginal) else { return .clipboardWriteFailed }
+        guard snapshot?.isComplete != false else { return .notDelivered }
+        guard let receipt = clipboard.write(text, transient: restoreOriginal, restoring: snapshot) else { return .clipboardWriteFailed }
         let ownsClipboard = { self.clipboard.owns(text, receipt: receipt) }
+        defer {
+            if let snapshot, ownsClipboard() {
+                clipboard.restore(snapshot, changeCount: receipt.changeCount)
+            }
+        }
         let shouldDispatch = {
             guard target.isCurrent(), ownsClipboard() else { return false }
             switch target.observation() {
@@ -153,25 +183,26 @@ final class ClipboardDeliveryTransaction {
         wait(configuration.pasteboardSettleSeconds)
         guard shouldDispatch() else {
             DebugFileLogger.log("injection: preflight blocked current=\(target.isCurrent()) observation=\(target.observation()) ownsClipboard=\(ownsClipboard())")
-            return ownsClipboard() ? .clipboardOnly : .clipboardChanged
+            return ownsClipboard() ? unavailableResult : .clipboardChanged
         }
 
         // The proven system event path must run before AX actions that may report success but do nothing.
         // Fall through only when no action was sent. Unconfirmed dispatch is never a retry signal.
         var route = "systemShortcut"
-        var dispatched = target.pasteUsingShortcut(shouldDispatch: shouldDispatch)
-        if !dispatched {
-            guard shouldDispatch() else { return ownsClipboard() ? .clipboardOnly : .clipboardChanged }
+        var dispatch: TextDeliveryAttempt = target.pasteUsingShortcut(shouldDispatch: shouldDispatch) ? .dispatched : .unavailable
+        if !dispatch.mayHaveDispatched {
+            guard shouldDispatch() else { return ownsClipboard() ? unavailableResult : .clipboardChanged }
             route = "nativeMenu"
-            dispatched = target.pasteUsingMenu(shouldDispatch: shouldDispatch).mayHaveDispatched
+            dispatch = target.pasteUsingMenu(shouldDispatch: shouldDispatch)
         }
-        if !dispatched {
-            guard shouldDispatch() else { return ownsClipboard() ? .clipboardOnly : .clipboardChanged }
-            route = "directAX"
-            dispatched = target.insertDirectly(shouldDispatch: shouldDispatch).mayHaveDispatched
-        }
-        guard dispatched else { return ownsClipboard() ? .clipboardOnly : .clipboardChanged }
+        guard dispatch.mayHaveDispatched else { return ownsClipboard() ? unavailableResult : .clipboardChanged }
         DebugFileLogger.log("injection: dispatched route=\(route)")
+        let dispatchResult: TextDeliveryResult = switch dispatch {
+        case .dispatched: .inputDispatched
+        case .partiallyDispatched: .inputPartiallyDispatched
+        default: .inputAttempted
+        }
+        onDispatch?(dispatchResult)
 
         let deadline = ProcessInfo.processInfo.systemUptime + configuration.verificationTimeoutSeconds
         let maximumPolls = Int(ceil(configuration.verificationTimeoutSeconds / configuration.verificationPollIntervalSeconds))
@@ -179,18 +210,94 @@ final class ClipboardDeliveryTransaction {
             let observation = target.observation()
             switch observation {
             case .inserted:
-                if let snapshot, ownsClipboard() { clipboard.restore(snapshot, changeCount: receipt.changeCount) }
                 return .inserted
-            case .unchanged:
-                guard attempt < maximumPolls, ProcessInfo.processInfo.systemUptime < deadline else { break }
-                wait(configuration.verificationPollIntervalSeconds)
-                continue
-            case .unavailable, .changed, .selectionChanged, .targetChanged:
-                DebugFileLogger.log("injection: unconfirmed route=\(route) observation=\(observation)")
-                break
+            default: break
             }
-            break
+            guard ownsClipboard() else { return .clipboardChanged }
+            guard attempt < maximumPolls, ProcessInfo.processInfo.systemUptime < deadline else { break }
+            wait(configuration.verificationPollIntervalSeconds)
         }
-        return ownsClipboard() ? .pasteAttempted : .clipboardChanged
+        return restoreOriginal ? dispatchResult : .pasteAttempted
+    }
+}
+
+/// Serializes final input and temporary clipboard cleanup without delaying dispatch feedback.
+final class TextDeliveryCoordinator {
+    private static let sharedQueue = DispatchQueue(label: "com.mytype.text-delivery", qos: .userInitiated)
+    private let queue: DispatchQueue
+    private let clipboard: TextDeliveryClipboard
+    private let configuration: TextDeliveryConfiguration
+    private let wait: (TimeInterval) -> Void
+
+    /// Supplies one delivery lane and replaceable clipboard/timing for isolated tests.
+    ///
+    /// Args:
+    ///   clipboard: Clipboard implementation, defaulting to the system pasteboard.
+    ///   configuration: Existing delivery timing and snapshot bounds.
+    ///   queue: Serial lane; production instances share one lane.
+    ///   wait: Wait implementation used only during pasteboard settling.
+    init(
+        clipboard: TextDeliveryClipboard? = nil, configuration: TextDeliveryConfiguration = .init(),
+        queue: DispatchQueue = TextDeliveryCoordinator.sharedQueue,
+        wait: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) {
+        self.clipboard = clipboard ?? SystemTextDeliveryClipboard(configuration: configuration)
+        self.configuration = configuration
+        self.queue = queue
+        self.wait = wait
+    }
+
+    /// Selects paste for line breaks; text length does not select a different input route.
+    ///
+    /// Args:
+    ///   text: Final dictated text.
+    /// Returns:
+    ///   Whether the text contains a line separator.
+    static func requiresPaste(_ text: String) -> Bool {
+        text.rangeOfCharacter(from: .newlines) != nil
+    }
+
+    /// Returns after dispatch while the lane finishes restoring a temporary clipboard.
+    ///
+    /// Args:
+    ///   text: Text to deliver once.
+    ///   retainResult: Explicit user preference to keep a normal result on the clipboard.
+    ///   prepareTarget: Captures the original destination's current value after prior delivery cleanup.
+    /// Returns:
+    ///   Dispatch or preflight failure. Call from the recognition worker, never the main thread.
+    func deliver(
+        _ text: String, retainResult: Bool,
+        prepareTarget: @escaping () -> (TextDeliveryTarget & ClipboardFreeTextDeliveryTarget)
+    ) -> TextDeliveryResult {
+        // Focus resolution may synchronously consult AppKit on the main thread.
+        guard !Thread.isMainThread else { return .notDelivered }
+        let ready = DispatchSemaphore(value: 0)
+        let result = OSAllocatedUnfairLock<TextDeliveryResult?>(initialState: nil)
+        let publish: (TextDeliveryResult) -> Void = { value in
+            let first = result.withLock { stored in
+                guard stored == nil else { return false }
+                stored = value
+                return true
+            }
+            if first { ready.signal() }
+        }
+        queue.async { [self] in
+            let target = prepareTarget()
+            if Self.requiresPaste(text) {
+                publish(ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
+                    .deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: publish))
+            } else {
+                let outcome = ClipboardFreeDeliveryTransaction(configuration: configuration).deliver(to: target)
+                if retainResult, outcome == .inputDispatched {
+                    guard clipboard.write(text, transient: false, restoring: nil) != nil else {
+                        publish(.clipboardWriteFailed)
+                        return
+                    }
+                }
+                publish(outcome)
+            }
+        }
+        ready.wait()
+        return result.withLock { $0 ?? .notDelivered }
     }
 }

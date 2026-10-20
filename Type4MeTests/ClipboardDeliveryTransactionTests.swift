@@ -22,18 +22,18 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         XCTAssertEqual(target.menuCount + target.directCount, 0)
     }
 
-    /// A delayed editor must still read this dictation, never the restored old clipboard.
-    func testDelayedOpaquePasteKeepsNewText() {
+    /// An opaque paste has a bounded lifetime and cannot leave dictated text on the clipboard.
+    func testOpaquePasteRestoresAfterBoundedSettle() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         var received: String?
         target.shortcut = { true }
         let delivery = ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
         let result = delivery.deliver("新的语音", to: target, restoreOriginal: true)
-        // The receiver consumes the queued event only after the sender has returned.
+        // The bounded cleanup has completed when this synchronous transaction returns.
         received = board.pasteboard.string(forType: .string)
-        XCTAssertEqual(received, "新的语音")
-        XCTAssertEqual(result, .pasteAttempted)
+        XCTAssertEqual(received, "old clipboard")
+        XCTAssertEqual(result, .inputDispatched)
         XCTAssertEqual(target.shortcutCount, 1)
     }
 
@@ -56,8 +56,8 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
 
-    /// Direct insertion is available when the application has no accessible Paste menu.
-    func testDirectInsertionFallbackDoesNotSendShortcut() {
+    /// An unavailable paste route never falls through to direct AX writing.
+    func testUnavailablePasteDoesNotUseDirectInsertion() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         var inserted = false
@@ -66,7 +66,8 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         target.observe = { inserted ? .inserted : .unchanged }
         let result = ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
             .deliver("new", to: target, restoreOriginal: true)
-        XCTAssertEqual(result, .inserted)
+        XCTAssertEqual(result, .notDelivered)
+        XCTAssertEqual(target.directCount, 0)
         XCTAssertEqual(target.shortcutCount, 1)
         XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
@@ -92,7 +93,7 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
     }
 
     /// Unconfirmed delivery must not trigger a second method and duplicate a late first write.
-    func testUnconfirmedMenuDoesNotFallThroughOrRestore() {
+    func testUnconfirmedMenuDoesNotFallThroughAndRestoresClipboard() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         target.shortcut = { false }
@@ -100,10 +101,10 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         target.observe = { .unchanged }
         let result = ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
             .deliver("new", to: target, restoreOriginal: true)
-        XCTAssertEqual(result, .pasteAttempted)
+        XCTAssertEqual(result, .inputDispatched)
         XCTAssertEqual(target.directCount, 0)
         XCTAssertEqual(target.shortcutCount, 1)
-        XCTAssertEqual(board.pasteboard.string(forType: .string), "new")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
 
     /// Shared attempt states must not turn an uncertain or partial menu action into a second write.
@@ -114,7 +115,8 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
             target.shortcut = { false }
             target.menu = { attempt }
             XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
-                .deliver("new", to: target, restoreOriginal: true), .pasteAttempted)
+                .deliver("new", to: target, restoreOriginal: true),
+                attempt == .uncertain ? .inputAttempted : .inputPartiallyDispatched)
             XCTAssertEqual(target.menuCount, 1)
             XCTAssertEqual(target.directCount, 0)
         }
@@ -161,16 +163,16 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         XCTAssertEqual(backing.pasteboard.string(forType: .string), "old clipboard")
     }
 
-    /// A focus change before sending retains a recoverable result without typing elsewhere.
-    func testFocusChangeBeforeDispatchKeepsNewTextWithoutSending() {
+    /// A focus change before sending preserves the original clipboard.
+    func testFocusChangeBeforeDispatchKeepsOriginalClipboard() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         target.current = false
         let result = ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
             .deliver("new", to: target, restoreOriginal: true)
-        XCTAssertEqual(result, .clipboardOnly)
+        XCTAssertEqual(result, .notDelivered)
         XCTAssertEqual(target.menuCount + target.directCount + target.shortcutCount, 0)
-        XCTAssertEqual(board.pasteboard.string(forType: .string), "new")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
 
     /// An explicit retain policy also keeps results after verified delivery.
@@ -205,32 +207,32 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         let target = StubDeliveryTarget()
         target.observe = { .changed }
         XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
-            .deliver("new", to: target, restoreOriginal: true), .clipboardOnly)
+            .deliver("new", to: target, restoreOriginal: true), .notDelivered)
         XCTAssertEqual(target.menuCount + target.directCount + target.shortcutCount, 0)
     }
 
-    /// Partial or ambiguous insertion preserves recovery text rather than sending it twice.
-    func testPartialInsertionNeverRetriesOrRestores() {
+    /// A changed field does not cause a duplicate send or leave temporary clipboard text.
+    func testPartialInsertionNeverRetriesAndRestoresClipboard() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         var sent = false
         target.shortcut = { sent = true; return true }
         target.observe = { sent ? .changed : .unchanged }
         XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
-            .deliver("new", to: target, restoreOriginal: true), .pasteAttempted)
+            .deliver("new", to: target, restoreOriginal: true), .inputDispatched)
         XCTAssertEqual(target.directCount + target.menuCount, 0)
         XCTAssertEqual(target.shortcutCount, 1)
-        XCTAssertEqual(board.pasteboard.string(forType: .string), "new")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
 
-    /// Unsupported input methods leave the current dictation available for a manual paste.
-    func testAllMethodsUnavailableLeaveClipboardResult() {
+    /// Unsupported paste actions preserve the original clipboard.
+    func testAllMethodsUnavailableRestoreClipboard() {
         let board = isolatedClipboard()
         let target = StubDeliveryTarget()
         target.shortcut = { false }
         XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
-            .deliver("new", to: target, restoreOriginal: true), .clipboardOnly)
-        XCTAssertEqual(board.pasteboard.string(forType: .string), "new")
+            .deliver("new", to: target, restoreOriginal: true), .notDelivered)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "old clipboard")
     }
 
     /// Tests use private pasteboards and never replace the user's system clipboard.
@@ -365,7 +367,7 @@ private final class StubDeliveryTarget: TextDeliveryTarget {
 private struct RejectingDeliveryClipboard: TextDeliveryClipboard {
     let backing: SystemTextDeliveryClipboard
     func capture() -> ClipboardSnapshot { backing.capture() }
-    func write(_ text: String, transient: Bool) -> TextDeliveryClipboardReceipt? { nil }
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? { nil }
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { backing.owns(text, receipt: receipt) }
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { backing.restore(snapshot, changeCount: changeCount) }
 }
@@ -374,8 +376,8 @@ private struct RejectingDeliveryClipboard: TextDeliveryClipboard {
 private struct SameTextRaceClipboard: TextDeliveryClipboard {
     let backing: SystemTextDeliveryClipboard
     func capture() -> ClipboardSnapshot { backing.capture() }
-    func write(_ text: String, transient: Bool) -> TextDeliveryClipboardReceipt? {
-        let receipt = backing.write(text, transient: transient)
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? {
+        let receipt = backing.write(text, transient: transient, restoring: snapshot)
         _ = backing.write(text, transient: false)
         return receipt
     }

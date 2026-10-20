@@ -1,0 +1,336 @@
+import AppKit
+import XCTest
+@testable import Type4Me
+
+final class SimplifiedTextDeliveryTests: XCTestCase {
+    /// An unavailable keyboard route must not silently switch to AX writing.
+    func testKeyboardFailureDoesNotWriteWithAccessibility() {
+        let target = SimpleDeliveryTarget()
+        target.unicodeResult = .unavailable
+        XCTAssertEqual(ClipboardFreeDeliveryTransaction().deliver(to: target), .notDelivered)
+        XCTAssertEqual(target.unicodeCalls, 1)
+        XCTAssertEqual(target.directCalls, 0)
+    }
+
+    /// Unavailable paste actions restore the clipboard without attempting an AX write.
+    func testUnavailablePasteRestoresClipboardWithoutDirectWrite() {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.shortcut = { false }
+        let result = ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
+            .deliver("first\nsecond", to: target, restoreOriginal: true)
+        XCTAssertEqual(result, .notDelivered)
+        XCTAssertEqual(target.directCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    /// A plain-text paste must preserve the original image, rich text and file URL.
+    func testTemporaryPastePreservesNonTextClipboardFormats() {
+        let board = isolatedClipboard()
+        let item = NSPasteboardItem()
+        let formats: [NSPasteboard.PasteboardType: Data] = [
+            .png: Data([137, 80, 78, 71]),
+            .rtf: Data("{\\rtf1 original}".utf8),
+            .fileURL: Data("file:///tmp/original.png".utf8)
+        ]
+        for (type, data) in formats { item.setData(data, forType: type) }
+        board.pasteboard.clearContents()
+        XCTAssertTrue(board.pasteboard.writeObjects([item]))
+        let target = SimpleDeliveryTarget()
+        var received: String?
+        target.shortcut = {
+            received = board.pasteboard.string(forType: .string)
+            return true
+        }
+        target.observe = { received != nil ? .inserted : .unchanged }
+        XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
+            .deliver("first\nsecond", to: target, restoreOriginal: true), .inserted)
+        XCTAssertEqual(received, "first\nsecond")
+        for (type, data) in formats {
+            XCTAssertEqual(board.pasteboard.data(forType: type), data)
+        }
+    }
+
+    /// A target change must leave the original clipboard untouched.
+    func testChangedTargetDoesNotLeaveDictationOnClipboard() {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.current = false
+        XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
+            .deliver("first\nsecond", to: target, restoreOriginal: true), .notDelivered)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+        XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+    }
+
+    /// Single-line length never selects paste; every standard line separator does.
+    func testRoutingDependsOnLineBreaksRatherThanLength() {
+        XCTAssertFalse(TextDeliveryCoordinator.requiresPaste(String(repeating: "长文本😀", count: 2_000)))
+        for separator in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            XCTAssertTrue(TextDeliveryCoordinator.requiresPaste("first\(separator)second"))
+        }
+    }
+
+    /// The integrated single-line path neither pastes nor changes the user's clipboard.
+    func testSingleLineUsesKeyboardAndPreservesClipboard() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.single-line")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver(String(repeating: "长文本😀", count: 2_000), retainResult: false) { target }
+        }.value
+        queue.sync {}
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(target.unicodeCalls, 1)
+        XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    /// Keeping a result is independent of how its text is inserted.
+    func testExplicitCopyPreferenceStillUsesKeyboardForSingleLine() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.single-line-retained")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver("hello", retainResult: true) { target }
+        }.value
+        queue.sync {}
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(target.unicodeCalls, 1)
+        XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "hello")
+    }
+
+    /// Dispatch feedback is available while cleanup is deliberately paused in the background.
+    func testMultilineFeedbackDoesNotWaitForClipboardRestoration() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.multiline-feedback")
+        let releaseCleanup = DispatchSemaphore(value: 0)
+        var cleanupPaused = false
+        var cleanupTimedOut = false
+        var received: String?
+        target.shortcut = {
+            received = board.pasteboard.string(forType: .string)
+            return true
+        }
+        target.observe = { target.shortcutCalls > 0 ? .unavailable : .unchanged }
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in
+            if target.shortcutCalls > 0, !cleanupPaused {
+                cleanupPaused = true
+                cleanupTimedOut = releaseCleanup.wait(timeout: .now() + 2) == .timedOut
+            }
+        })
+        let result = await Task.detached {
+            delivery.deliver("first\nsecond", retainResult: false) { target }
+        }.value
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(received, "first\nsecond")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "first\nsecond")
+        releaseCleanup.signal()
+        queue.sync {}
+        XCTAssertFalse(cleanupTimedOut)
+        XCTAssertEqual(target.unicodeCalls + target.directCalls, 0)
+        XCTAssertEqual(target.shortcutCalls, 1)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    /// The next dictation cannot snapshot the previous dictation's temporary clipboard.
+    func testConsecutiveMultilineDeliveriesShareTheCleanupLane() async {
+        let board = isolatedClipboard()
+        let first = SimpleDeliveryTarget()
+        let second = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.multiline-consecutive")
+        let releaseCleanup = DispatchSemaphore(value: 0)
+        var didPause = false
+        var cleanupTimedOut = false
+        var received: [String] = []
+        first.shortcut = {
+            received.append(board.pasteboard.string(forType: .string) ?? "")
+            return true
+        }
+        second.shortcut = {
+            received.append(board.pasteboard.string(forType: .string) ?? "")
+            return true
+        }
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in
+            if first.shortcutCalls > 0, !didPause {
+                didPause = true
+                cleanupTimedOut = releaseCleanup.wait(timeout: .now() + 2) == .timedOut
+            }
+        })
+        let firstResult = await Task.detached {
+            delivery.deliver("first\nmessage", retainResult: false) { first }
+        }.value
+        let secondResult = Task.detached {
+            delivery.deliver("second\nmessage", retainResult: false) { second }
+        }
+        XCTAssertEqual(firstResult, .inputDispatched)
+        XCTAssertEqual(second.shortcutCalls, 0)
+        releaseCleanup.signal()
+        let result = await secondResult.value
+        queue.sync {}
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertFalse(cleanupTimedOut)
+        XCTAssertEqual(received, ["first\nmessage", "second\nmessage"])
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    /// Submitting text and copying something new after dispatch cannot be undone by cleanup.
+    func testEnterAndNewCopyAfterDispatchKeepNormalFeedbackAndNewClipboard() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.multiline-submitted")
+        target.shortcut = {
+            _ = board.write("user copy", transient: false)
+            return true
+        }
+        target.observe = { target.shortcutCalls > 0 ? .changed : .unchanged }
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver("first\nsecond", retainResult: false) { target }
+        }.value
+        queue.sync {}
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertFalse(TextInjectionEngine.deliveryOutcome(result).requiresAttention)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "user copy")
+        XCTAssertEqual(target.shortcutCalls, 1)
+    }
+
+    /// Refusing an incomplete snapshot must happen before replacing any clipboard contents.
+    func testOversizedSnapshotDoesNotChangeClipboardOrDispatch() {
+        let backing = isolatedClipboard()
+        var configuration = TextDeliveryConfiguration()
+        configuration.maximumClipboardSnapshotBytes = 2
+        let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: configuration)
+        let target = SimpleDeliveryTarget()
+        XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
+            .deliver("first\nsecond", to: target, restoreOriginal: true), .notDelivered)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+        XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+    }
+
+    /// A later target snapshots the field after the earlier paste has actually changed it.
+    func testQueuedTargetCapturesContentAfterPreviousPaste() async {
+        let board = isolatedClipboard()
+        let queue = DispatchQueue(label: "MyType.tests.delayed-paste")
+        let deliveryLane = DispatchSpecificKey<Bool>()
+        queue.setSpecific(key: deliveryLane, value: true)
+        let releaseFirstPaste = DispatchSemaphore(value: 0)
+        var field = "original field"
+        var firstDispatched = false
+        var firstConsumed = false
+        var cleanupTimedOut = false
+        var secondBaseline: String?
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in
+            if firstDispatched, !firstConsumed {
+                cleanupTimedOut = releaseFirstPaste.wait(timeout: .now() + 2) == .timedOut
+                field += "first\nmessage"
+                firstConsumed = true
+            }
+        })
+        let firstResult = await Task.detached {
+            delivery.deliver("first\nmessage", retainResult: false) {
+                XCTAssertEqual(DispatchQueue.getSpecific(key: deliveryLane), true)
+                let target = SimpleDeliveryTarget()
+                let baseline = field
+                target.observe = { field == baseline ? .unchanged : .inserted }
+                target.shortcut = {
+                    firstDispatched = true
+                    return true
+                }
+                return target
+            }
+        }.value
+        let secondResult = Task.detached {
+            delivery.deliver("second\nmessage", retainResult: false) {
+                XCTAssertEqual(DispatchQueue.getSpecific(key: deliveryLane), true)
+                let target = SimpleDeliveryTarget()
+                let baseline = field
+                secondBaseline = baseline
+                target.observe = {
+                    if field == baseline { return .unchanged }
+                    return field == baseline + "second\nmessage" ? .inserted : .changed
+                }
+                target.shortcut = {
+                    field += board.pasteboard.string(forType: .string) ?? ""
+                    return true
+                }
+                return target
+            }
+        }
+        XCTAssertEqual(firstResult, .inputDispatched)
+        releaseFirstPaste.signal()
+        let result = await secondResult.value
+        queue.sync {}
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertFalse(cleanupTimedOut)
+        XCTAssertEqual(secondBaseline, "original fieldfirst\nmessage")
+        XCTAssertEqual(field, "original fieldfirst\nmessagesecond\nmessage")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    /// A stalled lazy provider times out, rejects overlapping reads, then releases its capacity.
+    func testClipboardReaderTimeoutDoesNotQueueMoreWork() {
+        let queue = DispatchQueue(label: "MyType.tests.clipboard-reader")
+        let reader = ClipboardSnapshotReader(queue: queue)
+        let releaseProvider = DispatchSemaphore(value: 0)
+        let expected = ClipboardSnapshot(items: [], changeCount: 42)
+        let first = reader.read(timeout: 0.05) {
+            _ = releaseProvider.wait(timeout: .now() + 2)
+            return expected
+        }
+        XCTAssertFalse(first.isComplete)
+        let overlapping = reader.read(timeout: 0.05) {
+            XCTFail("A busy reader must not enqueue another provider call")
+            return expected
+        }
+        XCTAssertFalse(overlapping.isComplete)
+        releaseProvider.signal()
+        queue.sync {}
+        let fresh = reader.read(timeout: 1) { expected }
+        XCTAssertTrue(fresh.isComplete)
+        XCTAssertEqual(fresh.changeCount, 42)
+    }
+
+    /// Creates a private board; these tests never access the user's clipboard.
+    ///
+    /// Returns:
+    ///   A clipboard fixture released after the test.
+    private func isolatedClipboard() -> SystemTextDeliveryClipboard {
+        let board = NSPasteboard(name: .init("MyType.simple-delivery.\(UUID().uuidString)"))
+        let clipboard = SystemTextDeliveryClipboard(pasteboard: board)
+        XCTAssertNotNil(clipboard.write("original", transient: false))
+        addTeardownBlock { board.releaseGlobally() }
+        return clipboard
+    }
+}
+
+private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliveryTarget {
+    var current = true
+    var unicodeResult: TextDeliveryAttempt = .dispatched
+    var unicodeCalls = 0
+    var directCalls = 0
+    var shortcutCalls = 0
+    var shortcut: () -> Bool = { true }
+    var observe: () -> TextDeliveryObservation = { .unchanged }
+
+    func isCurrent() -> Bool { current }
+    func observation() -> TextDeliveryObservation { observe() }
+    func insertUsingUnicode(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
+        guard shouldDispatch() else { return .unavailable }
+        unicodeCalls += 1
+        return unicodeResult
+    }
+    func insertDirectly(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
+        directCalls += 1
+        return .dispatched
+    }
+    func pasteUsingShortcut(shouldDispatch: () -> Bool) -> Bool {
+        guard shouldDispatch() else { return false }
+        shortcutCalls += 1
+        return shortcut()
+    }
+    func pasteUsingMenu(shouldDispatch: () -> Bool) -> TextDeliveryAttempt { .unavailable }
+}

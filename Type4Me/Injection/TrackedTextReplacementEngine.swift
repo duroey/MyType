@@ -180,6 +180,10 @@ final class TrackedTextReplacementEngine: Sendable {
             // Transient paste
             let savedClipboard = ClipboardSnapshot.capture()
             let pb = NSPasteboard.general
+            guard savedClipboard.isComplete, pb.changeCount == savedClipboard.changeCount else {
+                restoreOriginalSelection()
+                return .failure(.partialFailure)
+            }
             pb.clearContents()
             pb.setString(request.replacementText, forType: .string)
             pb.setData(Data(), forType: PasteboardHistoryPolicy.transientType)

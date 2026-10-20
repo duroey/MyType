@@ -3584,8 +3584,8 @@ actor RecognitionSession {
                 : .restoreOriginal
 
             // Keep injection actor-serialized. This operation intentionally blocks
-            // session transitions for its short paste/restore window so reset cannot
-            // overtake it and leave an old detached paste running in a newer session.
+            // session transitions until the input is dispatched. Clipboard restoration
+            // continues on the shared delivery lane before another result can use it.
             let engine = injectionEngine
             let recordId = UUID().uuidString
             let modeID = currentMode.id
@@ -3667,7 +3667,7 @@ actor RecognitionSession {
 
             let targetApp = targetApplication
             let manualInputHasNoTarget = isManualInput && targetApp == nil
-            let injectLog = "stop: injecting method=\(retainsClipboardResult ? "clipboard" : "text-events") len=\(finalText.count) +\(ContinuousClock.now - stopT0)"
+            let injectLog = "stop: injecting method=\(TextDeliveryCoordinator.requiresPaste(finalText) ? "clipboard" : "text-events") len=\(finalText.count) +\(ContinuousClock.now - stopT0)"
             let injectionResult: TrackedInjectionResult
             if wasCancelled, retainsClipboardResult {
                 let copied = engine.copyToClipboard(finalText)

@@ -98,26 +98,22 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
     func testCompletionDoesNotReadOrWaitAfterDispatch() {
         for afterSend in [TextDeliveryObservation.unchanged, .selectionChanged, .changed,
                           .unavailable, .targetChanged, .inserted] {
-            for useDirect in [false, true] {
-                let target = StubClipboardFreeTarget()
-                if useDirect { target.directResult = .dispatched }
-                else { target.unicodeResult = .dispatched }
-                var postSendReads = 0
-                var waits = 0
-                target.observe = {
-                    let sent = useDirect ? target.directCalls > 0 : target.unicodeCalls > 0
-                    guard sent else { return .unchanged }
-                    postSendReads += 1
-                    return afterSend
-                }
-                let result = ClipboardFreeDeliveryTransaction(wait: { _ in waits += 1 }).deliver(to: target)
-                XCTAssertEqual(result, .inputDispatched)
-                XCTAssertFalse(TextInjectionEngine.deliveryOutcome(result).requiresAttention)
-                XCTAssertEqual(postSendReads, 0)
-                XCTAssertEqual(waits, 0)
-                XCTAssertEqual(target.unicodeCalls, 1)
-                XCTAssertEqual(target.directCalls, useDirect ? 1 : 0)
+            let target = StubClipboardFreeTarget()
+            target.unicodeResult = .dispatched
+            var postSendReads = 0
+            var waits = 0
+            target.observe = {
+                guard target.unicodeCalls > 0 else { return .unchanged }
+                postSendReads += 1
+                return afterSend
             }
+            let result = ClipboardFreeDeliveryTransaction(wait: { _ in waits += 1 }).deliver(to: target)
+            XCTAssertEqual(result, .inputDispatched)
+            XCTAssertFalse(TextInjectionEngine.deliveryOutcome(result).requiresAttention)
+            XCTAssertEqual(postSendReads, 0)
+            XCTAssertEqual(waits, 0)
+            XCTAssertEqual(target.unicodeCalls, 1)
+            XCTAssertEqual(target.directCalls, 0)
         }
     }
 
@@ -161,25 +157,21 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
             else { UserDefaults.standard.removeObject(forKey: "tf_language") }
         }
         for observation in [TextDeliveryObservation.changed, .unavailable] {
-            for useDirect in [false, true] {
-                let target = StubClipboardFreeTarget()
-                if useDirect { target.directResult = .dispatched }
-                else { target.unicodeResult = .dispatched }
-                target.observe = {
-                    let sent = useDirect ? target.directCalls > 0 : target.unicodeCalls > 0
-                    return sent ? observation : .unchanged
-                }
-                let result = ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target)
-                let outcome = TextInjectionEngine.deliveryOutcome(result)
-                XCTAssertNotEqual(outcome, .inserted)
-                XCTAssertFalse(outcome.requiresAttention)
-                UserDefaults.standard.set("zh", forKey: "tf_language")
-                XCTAssertEqual(outcome.completionMessage, "已完成")
-                UserDefaults.standard.set("en", forKey: "tf_language")
-                XCTAssertEqual(outcome.completionMessage, "Done")
-                XCTAssertEqual(target.unicodeCalls, 1)
-                XCTAssertEqual(target.directCalls, useDirect ? 1 : 0)
+            let target = StubClipboardFreeTarget()
+            target.unicodeResult = .dispatched
+            target.observe = {
+                return target.unicodeCalls > 0 ? observation : .unchanged
             }
+            let result = ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target)
+            let outcome = TextInjectionEngine.deliveryOutcome(result)
+            XCTAssertNotEqual(outcome, .inserted)
+            XCTAssertFalse(outcome.requiresAttention)
+            UserDefaults.standard.set("zh", forKey: "tf_language")
+            XCTAssertEqual(outcome.completionMessage, "已完成")
+            UserDefaults.standard.set("en", forKey: "tf_language")
+            XCTAssertEqual(outcome.completionMessage, "Done")
+            XCTAssertEqual(target.unicodeCalls, 1)
+            XCTAssertEqual(target.directCalls, 0)
         }
     }
 
@@ -218,14 +210,14 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
         XCTAssertEqual(target.directCalls, 0)
     }
 
-    /// An unavailable event source can use AX, but an ambiguous write is never repeated.
-    func testDirectFallbackRequiresNoPriorDispatch() {
+    /// An unavailable keyboard event source no longer writes via AX.
+    func testUnavailableKeyboardDoesNotUseDirectFallback() {
         let target = StubClipboardFreeTarget()
         target.directResult = .dispatched
         target.observe = { target.directCalls > 0 ? .inserted : .unchanged }
-        XCTAssertEqual(ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target), .inputDispatched)
+        XCTAssertEqual(ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target), .notDelivered)
         XCTAssertEqual(target.unicodeCalls, 1)
-        XCTAssertEqual(target.directCalls, 1)
+        XCTAssertEqual(target.directCalls, 0)
     }
 
     /// A changed target must not receive any event or automatic clipboard fallback.
@@ -273,27 +265,27 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
         XCTAssertEqual(target.directCalls, 0)
     }
 
-    /// A late AX timeout may already have applied its write, so uncertainty must survive receipt polling.
-    func testAmbiguousDirectWriteDoesNotClaimSuccessOrRetry() {
+    /// An ambiguous keyboard attempt cannot trigger a second input method.
+    func testAmbiguousKeyboardDispatchDoesNotClaimSuccessOrRetry() {
         for (observation, expected) in [(TextDeliveryObservation.unavailable, TextDeliveryResult.inputAttempted),
                                          (.changed, .inputAttempted)] {
             let target = StubClipboardFreeTarget()
-            target.directResult = .uncertain
-            target.observe = { target.directCalls > 0 ? observation : .unchanged }
+            target.unicodeResult = .uncertain
+            target.observe = { target.unicodeCalls > 0 ? observation : .unchanged }
             let result = ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target)
             XCTAssertEqual(result, expected)
             XCTAssertTrue(TextInjectionEngine.deliveryOutcome(result).requiresAttention)
             XCTAssertEqual(target.unicodeCalls, 1)
-            XCTAssertEqual(target.directCalls, 1)
+            XCTAssertEqual(target.directCalls, 0)
         }
     }
 
     /// An explicit rejection is observable and cannot become a dispatched or completed result.
-    func testRejectedDirectWriteRemainsRejected() {
+    func testRejectedKeyboardAttemptRemainsRejected() {
         let target = StubClipboardFreeTarget()
-        target.directResult = .rejected
+        target.unicodeResult = .rejected
         XCTAssertEqual(ClipboardFreeDeliveryTransaction(wait: { _ in }).deliver(to: target), .inputRejected)
-        XCTAssertEqual(target.directCalls, 1)
+        XCTAssertEqual(target.directCalls, 0)
         XCTAssertTrue(TextInjectionEngine.deliveryOutcome(.inputRejected).requiresAttention)
     }
 
@@ -314,7 +306,7 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
     /// Optional verification can still confirm delayed rendering without another write.
     func testDelayedReceiptConfirmsTrackingWithoutChangingCompletion() {
         let target = StubClipboardFreeTarget()
-        target.directResult = .dispatched
+        target.unicodeResult = .dispatched
         var waited = false
         target.observe = { waited ? .inserted : .unchanged }
         let transaction = ClipboardFreeDeliveryTransaction(wait: { _ in waited = true })
@@ -324,7 +316,7 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
         XCTAssertTrue(transaction.verifyInsertion(to: target))
         XCTAssertEqual(result, .inputDispatched)
         XCTAssertEqual(target.unicodeCalls, 1)
-        XCTAssertEqual(target.directCalls, 1)
+        XCTAssertEqual(target.directCalls, 0)
     }
 
     /// An editor can expose intermediate text before the queued input is fully rendered.
@@ -398,7 +390,7 @@ final class ClipboardFreeDeliveryTests: XCTestCase {
     }
 
     /// Keyboard control text must never submit a command or move focus as a fallback.
-    func testControlTextRequiresDirectInsertion() {
+    func testControlTextIsNotSentAsKeyboardEvents() {
         XCTAssertFalse(NativeTextDeliveryTarget.permitsUnicodeEvents("first\nsecond"))
         XCTAssertFalse(NativeTextDeliveryTarget.permitsUnicodeEvents("first\tsecond"))
         XCTAssertFalse(NativeTextDeliveryTarget.permitsUnicodeEvents("first\rsecond"))

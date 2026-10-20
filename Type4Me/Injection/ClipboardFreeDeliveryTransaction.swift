@@ -5,7 +5,6 @@ protocol ClipboardFreeTextDeliveryTarget {
     func isCurrent() -> Bool
     func observation() -> TextDeliveryObservation
     func insertUsingUnicode(shouldDispatch: () -> Bool) -> TextDeliveryAttempt
-    func insertDirectly(shouldDispatch: () -> Bool) -> TextDeliveryAttempt
 }
 
 final class ClipboardFreeDeliveryTransaction {
@@ -42,16 +41,8 @@ final class ClipboardFreeDeliveryTransaction {
             DebugFileLogger.log("injection: clipboard-free preflight blocked observation=\(observation)")
             return target.isCurrent() ? .notDelivered : .inputTargetChanged
         }
-        var route = "unicode"
-        var dispatch = target.insertUsingUnicode(shouldDispatch: shouldDispatch)
-        if !dispatch.mayHaveDispatched {
-            guard shouldDispatch() else {
-                return target.isCurrent() ? .notDelivered : .inputTargetChanged
-            }
-            route = "directAX"
-            dispatch = target.insertDirectly(shouldDispatch: shouldDispatch)
-        }
-        DebugFileLogger.log("injection: clipboard-free route=\(route) dispatch=\(dispatch)")
+        let dispatch = target.insertUsingUnicode(shouldDispatch: shouldDispatch)
+        DebugFileLogger.log("injection: clipboard-free route=unicode dispatch=\(dispatch)")
         switch dispatch {
         case .dispatched: return .inputDispatched
         case .partiallyDispatched: return .inputPartiallyDispatched

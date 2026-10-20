@@ -21,7 +21,7 @@ final class TextInjectionEngine: @unchecked Sendable {
     enum ClipboardRetention: Sendable, Equatable {
         /// Keep the dictated result in the system clipboard after the paste attempt.
         case retainResult
-        /// Preserve every clipboard format by using text events without accessing it.
+        /// Keep the user's clipboard; multiline input borrows it only for the paste.
         case restoreOriginal
     }
     typealias ClipboardSnapshot = Type4Me.ClipboardSnapshot
@@ -216,18 +216,23 @@ final class TextInjectionEngine: @unchecked Sendable {
                 outcome: .notInserted, observationContext: nil
             )
         }
-        let before = trackingMetadata != nil
-            ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus)
-            : nil
-
-        let target = NativeTextDeliveryTarget(
-            application: application, text: text, configuration: configuration,
-            focus: focus, contextBinding: contextBinding
-        )
-        let result = shouldRestoreClipboard
-            ? ClipboardFreeDeliveryTransaction(configuration: configuration).deliver(to: target)
-            : ClipboardDeliveryTransaction(configuration: configuration).deliver(text, to: target, restoreOriginal: false)
-        let outcome = Self.deliveryOutcome(target.contextBecameInvalid ? .inputTargetChanged : result)
+        var before: FocusedElementSnapshot?
+        var target: NativeTextDeliveryTarget?
+        let result = TextDeliveryCoordinator(configuration: configuration)
+            .deliver(text, retainResult: !shouldRestoreClipboard) { [self] in
+                // Keep the original focus identity, but capture content after the previous paste.
+                // The coordinator finishes this preparation before returning a dispatch result.
+                before = trackingMetadata != nil
+                    ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus)
+                    : nil
+                let preparedTarget = NativeTextDeliveryTarget(
+                    application: application, text: text, configuration: configuration,
+                    focus: focus, contextBinding: contextBinding
+                )
+                target = preparedTarget
+                return preparedTarget
+            }
+        let outcome = Self.deliveryOutcome(target?.contextBecameInvalid == true ? .inputTargetChanged : result)
         DebugFileLogger.log("injection: delivery result=\(result)")
 
         guard let metadata = trackingMetadata else {

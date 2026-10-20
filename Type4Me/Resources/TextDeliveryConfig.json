@@ -13,5 +13,8 @@
   "maximumFocusWindowCandidates": 16,
   "maximumFocusResolutionSeconds": 0.2,
   "minimumFloatingWindowDimension": 48.0,
-  "focusWindowMatchTolerance": 1.0
+  "focusWindowMatchTolerance": 1.0,
+  "maximumClipboardSnapshotBytes": 16777216,
+  "maximumClipboardSnapshotItems": 64,
+  "clipboardSnapshotTimeoutSeconds": 0.3
 }
