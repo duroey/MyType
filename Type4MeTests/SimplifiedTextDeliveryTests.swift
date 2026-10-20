@@ -3,6 +3,138 @@ import XCTest
 @testable import Type4Me
 
 final class SimplifiedTextDeliveryTests: XCTestCase {
+    /// Failed or incomplete keyboard delivery retains the full result for manual paste.
+    func testKeyboardFailureCopiesResultForManualPaste() async {
+        for attempt in [TextDeliveryAttempt.unavailable, .rejected, .uncertain, .partiallyDispatched] {
+            let board = isolatedClipboard()
+            let target = SimpleDeliveryTarget()
+            target.unicodeResult = attempt
+            let queue = DispatchQueue(label: "MyType.tests.failed-keyboard")
+            let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+            let result = await Task.detached {
+                delivery.deliver("本次没有完整输入的文字", retainResult: false) { target }
+            }.value
+            queue.sync {}
+            XCTAssertEqual(result, .clipboardOnly)
+            XCTAssertEqual(board.pasteboard.string(forType: .string), "本次没有完整输入的文字")
+            XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
+            XCTAssertEqual(target.unicodeCalls, 1)
+            XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+        }
+    }
+
+    /// Missing input focus copies both single-line and multiline results without sending input.
+    func testMissingTargetCopiesWithoutDispatch() async {
+        for text in ["没有输入框", "没有输入框\n第二行"] {
+            let board = isolatedClipboard()
+            let target = SimpleDeliveryTarget()
+            target.current = false
+            let queue = DispatchQueue(label: "MyType.tests.missing-input")
+            let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+            let result = await Task.detached {
+                delivery.deliver(text, retainResult: false) { target }
+            }.value
+            queue.sync {}
+            XCTAssertEqual(result, .clipboardOnly)
+            XCTAssertEqual(board.pasteboard.string(forType: .string), text)
+            XCTAssertEqual(target.unicodeCalls + target.shortcutCalls + target.directCalls, 0)
+        }
+    }
+
+    /// Failed paste cleanup cannot overwrite the result retained for manual paste.
+    func testFailedPasteKeepsResultAfterTemporaryClipboardCleanup() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.shortcut = { false }
+        let queue = DispatchQueue(label: "MyType.tests.failed-paste")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver("第一行\n第二行", retainResult: false) { target }
+        }.value
+        queue.sync {}
+        XCTAssertEqual(result, .clipboardOnly)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "第一行\n第二行")
+        XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
+        XCTAssertEqual(target.unicodeCalls + target.directCalls, 0)
+    }
+
+    /// A focused button or page without editing evidence must not qualify as an editor.
+    func testNonInputControlsDoNotQualifyForAutomaticDelivery() {
+        for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXStaticText", "AXWindow",
+                     "AXWebArea", "AXGroup", "AXScrollArea"] {
+            XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+                role: role, subrole: nil, isEnabled: true, isEditable: nil
+            ), .blocked)
+        }
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: nil, subrole: nil, isEnabled: nil, isEditable: nil, metadataReadable: false
+        ), .blocked)
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: "AXButton", subrole: nil, isEnabled: true, isEditable: true
+        ), .blocked)
+    }
+
+    /// Text controls need no AXEditable flag; custom editors need positive editing evidence.
+    func testEditableControlsRetainAutomaticDelivery() {
+        for role in ["AXTextArea", "AXTextField", "AXComboBox", "AXSearchField"] {
+            XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+                role: role, subrole: nil, isEnabled: true, isEditable: nil
+            ), .verifiableText)
+        }
+        for role in ["AXGroup", "AXWebArea"] {
+            XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+                role: role, subrole: nil, isEnabled: true, isEditable: true
+            ), .opaque)
+        }
+    }
+
+    /// A failed clipboard write must not tell the user that a manual copy is ready.
+    func testClipboardFallbackWriteFailureIsReported() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.current = false
+        let queue = DispatchQueue(label: "MyType.tests.failed-copy")
+        let delivery = TextDeliveryCoordinator(
+            clipboard: RejectingRecoveryClipboard(base: board), queue: queue, wait: { _ in }
+        )
+        let result = await Task.detached {
+            delivery.deliver("待复制内容", retainResult: false) { target }
+        }.value
+        XCTAssertEqual(result, .clipboardWriteFailed)
+        XCTAssertTrue(TextInjectionEngine.deliveryOutcome(result).requiresAttention)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+        XCTAssertEqual(target.unicodeCalls + target.shortcutCalls, 0)
+    }
+
+    /// Early preflight failures wait behind an earlier paste before keeping the fallback.
+    func testManualCopyWaitsForEarlierPasteCleanup() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.manual-copy-order")
+        let releaseCleanup = DispatchSemaphore(value: 0)
+        var paused = false
+        var cleanupTimedOut = false
+        target.observe = { target.shortcutCalls > 0 ? .unavailable : .unchanged }
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in
+            if target.shortcutCalls > 0, !paused {
+                paused = true
+                cleanupTimedOut = releaseCleanup.wait(timeout: .now() + 2) == .timedOut
+            }
+        })
+        let first = await Task.detached {
+            delivery.deliver("上一段\n待粘贴", retainResult: false) { target }
+        }.value
+        XCTAssertEqual(first, .inputDispatched)
+        let fallback = Task.detached { delivery.copyForManualPaste("下一段找不到输入框") }
+        releaseCleanup.signal()
+        let result = await fallback.value
+        queue.sync {}
+        XCTAssertEqual(result, .clipboardOnly)
+        XCTAssertFalse(cleanupTimedOut)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "下一段找不到输入框")
+        XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
+    }
+
     /// An unavailable keyboard route must not silently switch to AX writing.
     func testKeyboardFailureDoesNotWriteWithAccessibility() {
         let target = SimpleDeliveryTarget()
@@ -333,4 +465,14 @@ private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextD
         return shortcut()
     }
     func pasteUsingMenu(shouldDispatch: () -> Bool) -> TextDeliveryAttempt { .unavailable }
+}
+
+/// Isolates a failed OS clipboard write while keeping snapshot and ownership behavior real.
+private struct RejectingRecoveryClipboard: TextDeliveryClipboard {
+    let base: SystemTextDeliveryClipboard
+
+    func capture() -> ClipboardSnapshot { base.capture() }
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? { nil }
+    func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { base.owns(text, receipt: receipt) }
+    func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { base.restore(snapshot, changeCount: changeCount) }
 }

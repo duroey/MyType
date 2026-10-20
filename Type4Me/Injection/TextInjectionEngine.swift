@@ -21,7 +21,7 @@ final class TextInjectionEngine: @unchecked Sendable {
     enum ClipboardRetention: Sendable, Equatable {
         /// Keep the dictated result in the system clipboard after the paste attempt.
         case retainResult
-        /// Keep the user's clipboard; multiline input borrows it only for the paste.
+        /// Keep the clipboard on successful input; failed input is copied for manual recovery.
         case restoreOriginal
     }
     typealias ClipboardSnapshot = Type4Me.ClipboardSnapshot
@@ -105,8 +105,8 @@ final class TextInjectionEngine: @unchecked Sendable {
         var observationReadSource: CorrectionInputReader.Source? = nil
     }
 
-    /// Whether this engine should retain the dictated result or restore the
-    /// clipboard that existed before injection.
+    /// Whether successful input retains the result or restores the previous clipboard.
+    /// Failed automatic input always attempts to retain the result for manual paste.
     var clipboardRetention: ClipboardRetention = .restoreOriginal
     /// Injects text once, retaining any input identity used to generate it.
     ///
@@ -161,6 +161,16 @@ final class TextInjectionEngine: @unchecked Sendable {
         return succeeded
     }
 
+    /// Preserves failed dictation for manual paste after earlier clipboard cleanup.
+    ///
+    /// Args:
+    ///   text: Complete result that could not be automatically entered.
+    /// Returns:
+    ///   A verified copy or an error leaving history as recovery. Call from the recognition worker.
+    func copyForManualPaste(_ text: String) -> InjectionOutcome {
+        Self.deliveryOutcome(TextDeliveryCoordinator().copyForManualPaste(text))
+    }
+
     /// Delivers to the original input, with optional authorized correction-learning snapshots.
     private func deliverText(
         _ text: String,
@@ -170,11 +180,11 @@ final class TextInjectionEngine: @unchecked Sendable {
         expectedTarget: TargetApplicationContext? = nil
     ) -> TrackedInjectionResult {
         let shouldRestoreClipboard = Self.shouldRestoreClipboard(retention: clipboardRetention)
-        // Reject a stale generated result before touching the clipboard or reading
-        // learning snapshots. An unreadable context supplies no binding.
+        // Reject a stale generated result before input or learning reads.
+        // Keep it on the clipboard so the user chooses where to paste it.
         guard contextBinding?.isCurrent() != false else {
             return TrackedInjectionResult(
-                outcome: Self.deliveryOutcome(.inputTargetChanged), observationContext: nil
+                outcome: copyForManualPaste(text), observationContext: nil
             )
         }
         let focus = contextBinding?.focus ?? FocusedInputResolver.resolve()
@@ -184,7 +194,7 @@ final class TextInjectionEngine: @unchecked Sendable {
             bundleIdentifier: frontmost?.bundleIdentifier, displayName: frontmost?.localizedName
         )) {
             return TrackedInjectionResult(
-                outcome: Self.deliveryOutcome(.inputTargetChanged), observationContext: nil
+                outcome: copyForManualPaste(text), observationContext: nil
             )
         }
         let deliveryTarget = Self.resolveDeliveryTarget(frontmost: frontmost)
@@ -201,9 +211,9 @@ final class TextInjectionEngine: @unchecked Sendable {
                 DebugFileLogger.log("injection: inserted into Type4Me's own focused text view")
                 return TrackedInjectionResult(outcome: .inserted, observationContext: nil)
             }
-            DebugFileLogger.log("injection: no valid input target; text remains in MyType history")
+            DebugFileLogger.log("injection: no valid input target; preparing manual-paste fallback")
             return TrackedInjectionResult(
-                outcome: .notInserted,
+                outcome: copyForManualPaste(text),
                 observationContext: nil
             )
         }
@@ -213,7 +223,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         catch {
             DebugFileLogger.log("injection: invalid delivery configuration; automatic delivery skipped")
             return TrackedInjectionResult(
-                outcome: .notInserted, observationContext: nil
+                outcome: copyForManualPaste(text), observationContext: nil
             )
         }
         var before: FocusedElementSnapshot?
@@ -232,8 +242,8 @@ final class TextInjectionEngine: @unchecked Sendable {
                 target = preparedTarget
                 return preparedTarget
             }
-        let outcome = Self.deliveryOutcome(target?.contextBecameInvalid == true ? .inputTargetChanged : result)
-        DebugFileLogger.log("injection: delivery result=\(result)")
+        let outcome = Self.deliveryOutcome(result)
+        DebugFileLogger.log("injection: delivery result=\(result) contextChanged=\(target?.contextBecameInvalid == true)")
 
         guard let metadata = trackingMetadata else {
             return TrackedInjectionResult(outcome: outcome, observationContext: nil)

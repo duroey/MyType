@@ -257,6 +257,43 @@ final class TextDeliveryCoordinator {
         text.rangeOfCharacter(from: .newlines) != nil
     }
 
+    /// Keeps a failed result after any earlier temporary clipboard has been restored.
+    ///
+    /// Args:
+    ///   text: Complete result to make available for manual paste.
+    /// Returns:
+    ///   A verified copy or a copy failure. Call from the recognition worker.
+    func copyForManualPaste(_ text: String) -> TextDeliveryResult {
+        guard !Thread.isMainThread, !text.isEmpty else { return .clipboardWriteFailed }
+        return queue.sync { retainForManualPaste(text) }
+    }
+
+    /// Writes a permanent copy on the delivery lane, without sending another input action.
+    ///
+    /// Args:
+    ///   text: Complete result, including any portion already dispatched.
+    /// Returns:
+    ///   Success only when the new clipboard contents have been verified.
+    private func retainForManualPaste(_ text: String) -> TextDeliveryResult {
+        clipboard.write(text, transient: false, restoring: nil) != nil ? .clipboardOnly : .clipboardWriteFailed
+    }
+
+    /// Converts a failed delivery into a manual-paste fallback on the same serial lane.
+    ///
+    /// Args:
+    ///   outcome: Result after the delivery transaction has finished its cleanup.
+    ///   text: Complete result retained when automatic input did not finish.
+    /// Returns:
+    ///   The completed delivery or the verified clipboard fallback.
+    private func recoverFailure(_ outcome: TextDeliveryResult, text: String) -> TextDeliveryResult {
+        switch outcome {
+        case .inserted, .inputDispatched, .clipboardOnly, .pasteAttempted:
+            return outcome
+        default:
+            return retainForManualPaste(text)
+        }
+    }
+
     /// Returns after dispatch while the lane finishes restoring a temporary clipboard.
     ///
     /// Args:
@@ -264,7 +301,7 @@ final class TextDeliveryCoordinator {
     ///   retainResult: Explicit user preference to keep a normal result on the clipboard.
     ///   prepareTarget: Captures the original destination's current value after prior delivery cleanup.
     /// Returns:
-    ///   Dispatch or preflight failure. Call from the recognition worker, never the main thread.
+    ///   Dispatch completion or a verified manual-paste fallback. Call from the recognition worker.
     func deliver(
         _ text: String, retainResult: Bool,
         prepareTarget: @escaping () -> (TextDeliveryTarget & ClipboardFreeTextDeliveryTarget)
@@ -284,8 +321,15 @@ final class TextDeliveryCoordinator {
         queue.async { [self] in
             let target = prepareTarget()
             if Self.requiresPaste(text) {
-                publish(ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
-                    .deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: publish))
+                let outcome = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
+                    .deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: { dispatch in
+                        if dispatch == .inputDispatched { publish(dispatch) }
+                    })
+                // A completed send already returned to the user. Its later cleanup
+                // must not overwrite a newer clipboard or change that feedback.
+                if result.withLock({ $0 == nil }) {
+                    publish(recoverFailure(outcome, text: text))
+                }
             } else {
                 let outcome = ClipboardFreeDeliveryTransaction(configuration: configuration).deliver(to: target)
                 if retainResult, outcome == .inputDispatched {
@@ -294,7 +338,7 @@ final class TextDeliveryCoordinator {
                         return
                     }
                 }
-                publish(outcome)
+                publish(recoverFailure(outcome, text: text))
             }
         }
         ready.wait()

@@ -13,8 +13,8 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     enum FocusEvidence {
         case matched, unknown, changed, blocked
 
-        /// Missing AX metadata does not prohibit normal paste into the same foreground app.
-        var permitsSystemPaste: Bool { self == .matched || self == .unknown }
+        /// A foreground application alone is not evidence of an editable input destination.
+        var permitsSystemPaste: Bool { self == .matched }
 
         /// Reading or writing a cached control requires positive evidence of its current focus.
         var permitsControlAccess: Bool { self == .matched }
@@ -69,7 +69,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         case .otherApplication:
             blocked = true
         case .unavailable:
-            break
+            blocked = true
         case .element(let element):
             focusedElement = element
             let access = controlAccess(of: element)
@@ -364,7 +364,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
             setTimeout(on: element)
             return .element(element)
         }
-        // Only ordinary frontmost fallback may tolerate missing AX metadata.
+        // Recheck the ordinary foreground fallback for a concrete focused control.
         guard current.proof == .frontmostFallback else { return .otherApplication }
         let system = AXUIElementCreateSystemWide()
         setTimeout(on: system)
@@ -378,7 +378,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         return pid == application.processIdentifier ? .element(element) : .otherApplication
     }
 
-    /// Classifies metadata before reading values, leaving opaque editors eligible for native paste.
+    /// Classifies metadata before reading values, requiring editing evidence for opaque controls.
     private func controlAccess(of element: AXUIElement) -> ControlAccess {
         let role = attribute(kAXRoleAttribute as CFString, from: element) as? String
         var subroleValue: CFTypeRef?
@@ -393,27 +393,31 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         )
     }
 
-    /// Separates explicitly forbidden controls from opaque editors without reading their text.
+    /// Requires an input role or explicit editing evidence without reading the control's text.
     ///
     /// Args:
     ///   role: Accessibility role, if exposed.
     ///   subrole: Accessibility subrole, checked for secure fields before allowing value reads.
     ///   isEnabled: Explicit enabled state; missing metadata does not establish a prohibition.
-    ///   isEditable: Explicit editable state; false prohibits automatic delivery.
+    ///   isEditable: False blocks all controls; true is required for a custom input role.
     ///   metadataReadable: Whether role and security metadata could be read reliably.
     /// Returns:
-    ///   Blocked, opaque native-paste-only, or eligible for temporary text verification.
+    ///   Blocked, an opaque editor, or eligible for temporary text verification.
     static func controlAccess(
         role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?, metadataReadable: Bool = true
     ) -> ControlAccess {
         guard ![role, subrole].compactMap({ $0 }).contains(where: {
             $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
         }), isEnabled != false, isEditable != false else { return .blocked }
-        guard metadataReadable, let role,
-              [kAXTextFieldRole as String, kAXTextAreaRole as String,
-               kAXComboBoxRole as String, "AXSearchField"].contains(role)
-        else { return .opaque }
-        return .verifiableText
+        guard let role, ![
+            "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem",
+            "AXLink", "AXStaticText", "AXImage", "AXWindow"
+        ].contains(role) else { return .blocked }
+        if [kAXTextFieldRole as String, kAXTextAreaRole as String,
+            kAXComboBoxRole as String, "AXSearchField"].contains(role) {
+            return metadataReadable ? .verifiableText : .opaque
+        }
+        return isEditable == true ? .opaque : .blocked
     }
 
     /// Reads a short-lived value only after the control passes the secure-field check.

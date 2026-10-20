@@ -3728,11 +3728,11 @@ actor RecognitionSession {
                         )
                     }
                 } else {
-                    // Keep failed delivery in MyType history, without replacing the user's clipboard.
+                    // A failed input keeps the complete result ready for the user's manual paste.
                     let reason = plan == .failSafeClipboard ? "target terminated" : "target or context changed"
-                    DebugFileLogger.log("stop: \(reason); retained in history, input skipped")
+                    DebugFileLogger.log("stop: \(reason); input skipped, preparing manual-paste fallback")
                     injectionResult = TrackedInjectionResult(
-                        outcome: TextInjectionEngine.deliveryOutcome(.inputTargetChanged),
+                        outcome: engine.copyForManualPaste(finalText),
                         observationContext: nil
                     )
                 }

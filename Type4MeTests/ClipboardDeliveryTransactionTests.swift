@@ -268,9 +268,9 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
 }
 
 final class NativeTextDeliveryPolicyTests: XCTestCase {
-    /// Missing AX focus evidence allows system paste but cannot authorize cached-control access.
-    func testUnknownFocusDoesNotBlockSystemPasteOrAuthorizeAXReadWrite() {
-        XCTAssertTrue(NativeTextDeliveryTarget.FocusEvidence.unknown.permitsSystemPaste)
+    /// Missing focus evidence cannot authorize either system input or cached-control access.
+    func testUnknownFocusBlocksInputAndControlAccess() {
+        XCTAssertFalse(NativeTextDeliveryTarget.FocusEvidence.unknown.permitsSystemPaste)
         XCTAssertFalse(NativeTextDeliveryTarget.FocusEvidence.unknown.permitsControlAccess)
         XCTAssertTrue(NativeTextDeliveryTarget.FocusEvidence.matched.permitsControlAccess)
         XCTAssertFalse(NativeTextDeliveryTarget.FocusEvidence.changed.permitsSystemPaste)
@@ -286,10 +286,12 @@ final class NativeTextDeliveryPolicyTests: XCTestCase {
         XCTAssertFalse(NativeTextDeliveryTarget.isStandardPasteMenuItem(role: "AXMenuItem", isEnabled: false, title: "Paste"))
     }
 
-    /// Opaque custom editors remain usable without exposing their contents to verification.
-    func testUnknownRolesAreOpaqueAndSecureControlsAreBlocked() {
+    /// Custom editors require editing evidence while secure controls remain blocked.
+    func testOpaqueEditorsRequireEditingEvidenceAndSecureControlsAreBlocked() {
         XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(role: "AXGroup", subrole: nil,
-            isEnabled: true, isEditable: nil), .opaque)
+            isEnabled: true, isEditable: nil), .blocked)
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(role: "AXGroup", subrole: nil,
+            isEnabled: true, isEditable: true), .opaque)
         XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(role: "AXTextField", subrole: "AXSecureTextField",
             isEnabled: true, isEditable: true), .blocked)
         XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(role: "AXTextArea", subrole: nil,
