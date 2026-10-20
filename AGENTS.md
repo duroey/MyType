@@ -82,9 +82,10 @@ swift build -c release
 
 The built binary is at `.build/release/Type4Me`.
 
-- “本地部署”“装一下”“给我体验”等请求默认授权按正式应用流程打包，备份后替换 `/Applications/Type4Me.app`。保留 `com.type4me.app`、登录钥匙串中的 Developer ID Application 签名（Team `T98LK79X2K`）及 designated requirement，完成构建、签名与安装完整性检查后交给用户体验。仅在用户明确要求 Dev 版时使用独立 Dev app。
+- “本地部署”“装一下”“给我体验”等请求默认授权按正式 MyType 应用流程打包并替换 `/Applications/MyType.app`。按用户已明确的备份要求执行；未指定时先备份。保留 `com.mytype.app`、当前安装版的签名身份及 designated requirement，完成构建、签名与安装完整性检查后交给用户体验。仅在用户明确要求 Dev 版时使用独立 Dev app。
 - 本地 UI 迭代的测试和实际体验默认交给用户。除非用户明确要求，不自行运行测试套件、操作界面测试、切换设置或启动录音；仅完成必要的编译、签名、备份和安装完整性检查。用户提供的截图和体验反馈是下一轮调整依据。
-- Use `$type4me-deploy` and the current production packaging flow; default to `pure` + universal. Explicit Dev-only requests use `scripts/dev-run.sh`.
+- 本地打包直接使用 `scripts/package-app.sh`，设置 `APP_FLAVOR=mytype`、`VARIANT=pure`、`ARCH=universal` 和递增的 `APP_BUILD`。按下方 Build Variants 规则处理编译 marker，并在打包后恢复；`package-app.sh` 的 `VARIANT` 参数不会自动切换这些 marker。需要 DMG 时使用 `scripts/build-dmg.sh`；明确要求 Dev 版时使用 `scripts/dev-run.sh`。
+- 打包脚本不负责安装或启动。替换前检查候选应用的标识、版本、架构、签名及 designated requirement，等当前录音结束后再安装；启动后核对实际运行路径、版本与启动日志。
 - Local deployment does not authorize GitHub publication or the archived `official` subscription variant.
 
 ## Build Variants
