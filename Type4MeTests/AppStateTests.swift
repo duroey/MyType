@@ -690,6 +690,59 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackMessage, "输入设备已切换至 AirPods Pro")
     }
 
+    /// Verifies that passive focus waiting does not postpone a device notice.
+    func testTransientNotificationAppearsDuringFocusWaiting() {
+        let appState = AppState()
+        appState.showFocusWaiting()
+
+        appState.showTransientNotification("Input device switched to USB microphone")
+
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackMessage, "Input device switched to USB microphone")
+    }
+
+    /// Verifies that an expired device notice cannot reappear after a later recording.
+    func testExpiredTransientNotificationIsDiscarded() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        var showCount = 0
+        appState.onShowPanel = { showCount += 1 }
+
+        appState.showTransientNotification("输入设备已切换至 USB 麦克风", delay: .zero)
+        appState.cancel()
+
+        XCTAssertEqual(appState.barPhase, .hidden)
+        XCTAssertEqual(showCount, 0)
+    }
+
+    /// Verifies that a repeated visible notice is not queued for a second appearance.
+    func testVisibleTransientNotificationIsNotQueuedAgain() {
+        let appState = AppState()
+        var showCount = 0
+        appState.onShowPanel = { showCount += 1 }
+
+        appState.showTransientNotification("输入设备已切换至 USB 麦克风")
+        appState.showTransientNotification("输入设备已切换至 USB 麦克风")
+        appState.cancel()
+
+        XCTAssertEqual(appState.barPhase, .hidden)
+        XCTAssertEqual(showCount, 1)
+    }
+
+    /// Verifies that an immediate new notice also retires a previously deferred notice.
+    func testCurrentTransientNotificationReplacesPendingNotice() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.showTransientNotification("Input device switched to built-in microphone")
+        appState.showFocusWaiting()
+
+        appState.showTransientNotification("Input device switched to USB microphone")
+        XCTAssertEqual(appState.feedbackMessage, "Input device switched to USB microphone")
+        appState.cancel()
+
+        XCTAssertEqual(appState.barPhase, .hidden)
+    }
+
     func testReconcileCurrentModeKeepsSupportedCustomModeForQuickOnlyProvider() {
         let appState = AppState()
         let customMode = ProcessingMode(

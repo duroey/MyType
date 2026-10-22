@@ -439,16 +439,35 @@ final class AudioInputDeviceMonitor {
 
     private let queue = DispatchQueue(label: "com.type4me.audio.input-devices", qos: .utility)
     private let lock = NSLock()
+    private let notificationCenter: NotificationCenter
     private var started = false
-    private var cachedDevices: [AudioInputDevice] = []
-    private var cachedSystemDefaultInput: AudioInputDevice?
+    private var cachedSnapshot = Snapshot(devices: [], systemDefaultInput: nil)
+    private var notificationPending = false
 
     struct Snapshot {
         let devices: [AudioInputDevice]
         let systemDefaultInput: AudioInputDevice?
+
+        /// Compares input state without treating enumeration order as a device change.
+        ///
+        /// Args:
+        ///   other: The snapshot to compare with this snapshot.
+        ///
+        /// Returns:
+        ///   Whether the available inputs and system default are unchanged.
+        func isEquivalent(to other: Snapshot) -> Bool {
+            systemDefaultInput == other.systemDefaultInput
+                && devices.sorted { $0.uid < $1.uid } == other.devices.sorted { $0.uid < $1.uid }
+        }
     }
 
-    private init() {}
+    /// Creates a monitor with an isolated notification center when needed.
+    ///
+    /// Args:
+    ///   notificationCenter: Receives input changes after the cache is updated.
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
+    }
 
     func start() {
         guard !started else { return }
@@ -462,29 +481,65 @@ final class AudioInputDeviceMonitor {
         currentSnapshot().devices
     }
 
+    /// Returns one consistent cached device list and default input under the cache lock.
     func currentSnapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
-        return Snapshot(
-            devices: cachedDevices,
-            systemDefaultInput: cachedSystemDefaultInput
-        )
+        return cachedSnapshot
     }
 
+    /// Updates both input lists and publishes meaningful changes from every refresh path.
+    ///
+    /// Args:
+    ///   devices: Currently available input devices.
+    ///   systemDefaultInput: Current system input, or nil when unavailable.
     func replaceCachedDevices(
         _ devices: [AudioInputDevice],
         systemDefaultInput: AudioInputDevice?
     ) {
-        lock.lock()
-        cachedDevices = devices
-        cachedSystemDefaultInput = systemDefaultInput
-        lock.unlock()
+        updateCachedSnapshot { _ in
+            Snapshot(devices: devices, systemDefaultInput: systemDefaultInput)
+        }
     }
 
+    /// Updates discovery results while retaining the latest known system default.
+    ///
+    /// Args:
+    ///   devices: Inputs reported by a settings refresh or AVFoundation callback.
     func replaceCachedDevices(_ devices: [AudioInputDevice]) {
+        updateCachedSnapshot { current in
+            Snapshot(devices: devices, systemDefaultInput: current.systemDefaultInput)
+        }
+    }
+
+    /// Atomically updates the cache and coalesces notifications on the main queue.
+    ///
+    /// Args:
+    ///   update: Produces the next snapshot while the cache lock is held.
+    private func updateCachedSnapshot(_ update: (Snapshot) -> Snapshot) {
         lock.lock()
-        cachedDevices = devices
+        let next = update(cachedSnapshot)
+        guard !cachedSnapshot.isEquivalent(to: next) else {
+            lock.unlock()
+            return
+        }
+        cachedSnapshot = next
+        guard !notificationPending else {
+            lock.unlock()
+            return
+        }
+        notificationPending = true
         lock.unlock()
+
+        // Every reader sees the new cache before the notification. Synchronous
+        // refreshes must also update the app's effective-device baseline; otherwise
+        // an unrelated CoreAudio callback can announce an old switch minutes later.
+        DispatchQueue.main.async { [self] in
+            lock.lock()
+            notificationPending = false
+            lock.unlock()
+            notificationCenter.post(name: .audioInputDevicesDidChange, object: nil)
+        }
     }
 
     private func addListener(selector: AudioObjectPropertySelector) {
@@ -510,12 +565,8 @@ final class AudioInputDeviceMonitor {
         return devices
     }
 
+    /// Refreshes on the audio event queue using the same change detection as UI refreshes.
     private func refreshAsynchronously() {
-        let devices = AudioInputDeviceDiscovery.availableInputDevices()
-        let systemDefaultInput = AudioInputDeviceDiscovery.systemDefaultInputDevice()
-        replaceCachedDevices(devices, systemDefaultInput: systemDefaultInput)
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .audioInputDevicesDidChange, object: nil)
-        }
+        refreshSynchronously()
     }
 }
