@@ -237,7 +237,7 @@ final class AgentIndexService {
     static let shared = AgentIndexService()
     private(set) var status = Status()
     var searchMayBeIncomplete: Bool { status.searchMayBeIncomplete }
-    /// Only a verified helper and owned local embedding runtime may receive semantic queries.
+    /// Only a verified helper and verified local embedding runtime may receive semantic queries.
     var semanticSearchAvailable: Bool {
         configuredForSemantics && semanticBackendAvailable && readinessVerified && helperIsAlive
             && AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady

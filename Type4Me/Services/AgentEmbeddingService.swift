@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import Observation
 
-/// Detects optional local software and supervises only the Ollama process MyType starts.
+/// Detects local software, reuses verified local runtimes, and supervises only its own child.
 @MainActor
 @Observable
 final class AgentEmbeddingService {
@@ -19,6 +19,9 @@ final class AgentEmbeddingService {
         var startupProbeIntervalSeconds: Double = 0.5
         var shutdownTimeoutSeconds: Double = 5
         var maximumLaunchAttempts = 3
+        var maximumInspectedProcesses = 4096
+        var maximumInspectedDescriptors = 4096
+        var maximumProcessArgumentBytes = 262_144
         var downloadRequestTimeoutSeconds: Double = 120
         var downloadResourceTimeoutSeconds: Double = 1800
         var maximumResponseBytes = 1_048_576
@@ -41,6 +44,9 @@ final class AgentEmbeddingService {
                 && startupProbeIntervalSeconds > 0 && startupProbeIntervalSeconds <= 2
                 && shutdownTimeoutSeconds > 0 && shutdownTimeoutSeconds <= 10
                 && (1...3).contains(maximumLaunchAttempts)
+                && (128...16_384).contains(maximumInspectedProcesses)
+                && (128...16_384).contains(maximumInspectedDescriptors)
+                && (4096...1_048_576).contains(maximumProcessArgumentBytes)
                 && downloadRequestTimeoutSeconds > 0 && downloadRequestTimeoutSeconds <= 180
                 && downloadResourceTimeoutSeconds >= downloadRequestTimeoutSeconds
                 && downloadResourceTimeoutSeconds <= 3600
@@ -125,15 +131,23 @@ final class AgentEmbeddingService {
     @ObservationIgnored private var child: Process?
     @ObservationIgnored private var retiringChild: Process?
     @ObservationIgnored private var identity: AgentIndexProcessIdentity?
+    @ObservationIgnored private var borrowedIdentity: AgentIndexProcessIdentity?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var attempts = 0
     @ObservationIgnored private var probing = false
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var downloadSession: URLSession?
 
-    var isReady: Bool { phase == .ready && child?.isRunning == true && AgentSemanticSearchPreference.isEnabled }
+    var isReady: Bool { phase == .ready && runtimeIsAlive && AgentSemanticSearchPreference.isEnabled }
     var isDownloading: Bool { phase == .downloading || downloadTask != nil }
     var approximateModelBytes: Int64 { configuration?.approximateModelBytes ?? Configuration().approximateModelBytes }
+
+    /// Retains readiness only while the verified process generation still exists.
+    private var runtimeIsAlive: Bool {
+        if let borrowedIdentity { return AgentIndexProcessIdentity.read(pid: borrowedIdentity.pid) == borrowedIdentity }
+        guard let identity, child?.isRunning == true else { return false }
+        return AgentIndexProcessIdentity.read(pid: identity.pid) == identity
+    }
 
     /// Resolves paths without starting software, writing preferences or reading conversations.
     private init() {
@@ -324,7 +338,7 @@ final class AgentEmbeddingService {
         }
     }
 
-    /// Launches a local-only runtime and refuses listeners not owned by this service.
+    /// Reuses a verified local-only runtime or launches a child when the port is free.
     ///
     /// Args:
     ///   configuration: Bounded local transport configuration.
@@ -335,7 +349,7 @@ final class AgentEmbeddingService {
     ///   Error: Port conflict, startup failure or cancellation.
     private func startRuntime(_ configuration: Configuration, models: URL, owner: Int) async throws {
         try requireOwner(owner)
-        if child?.isRunning == true, runningModels == models { return }
+        if runtimeIsAlive, runningModels == models { return }
         terminateOwnedRuntime()
         let shutdownClock = ContinuousClock()
         let shutdownDeadline = shutdownClock.now.advanced(by: .seconds(configuration.shutdownTimeoutSeconds))
@@ -345,9 +359,30 @@ final class AgentEmbeddingService {
             try await Task.sleep(for: .seconds(configuration.startupProbeIntervalSeconds))
         }
         retiringChild = nil
-        guard attempts < configuration.maximumLaunchAttempts, let executable else { throw RuntimeError.unavailable }
-        guard await portIsAbsent(configuration) else { throw RuntimeError.occupied }
+        guard let executable else { throw RuntimeError.unavailable }
+        if !(await portIsAbsent(configuration)) {
+            let inspection = Task.detached(priority: .utility) {
+                AgentEmbeddingRuntimeInspector.find(
+                    executable: executable, models: models,
+                    maximumProcesses: configuration.maximumInspectedProcesses,
+                    maximumDescriptors: configuration.maximumInspectedDescriptors,
+                    maximumArgumentBytes: configuration.maximumProcessArgumentBytes
+                )
+            }
+            let existing = await withTaskCancellationHandler {
+                await inspection.value
+            } onCancel: { inspection.cancel() }
+            try requireOwner(owner)
+            guard let existing, AgentIndexProcessIdentity.read(pid: existing.pid) == existing else {
+                throw RuntimeError.occupied
+            }
+            borrowedIdentity = existing
+            runningModels = models
+            DebugFileLogger.log("embedding runtime: reused verified local process")
+            return
+        }
         try requireOwner(owner)
+        guard attempts < configuration.maximumLaunchAttempts else { throw RuntimeError.unavailable }
         attempts += 1
         let process = Process()
         process.executableURL = executable
@@ -387,7 +422,7 @@ final class AgentEmbeddingService {
         throw RuntimeError.unavailable
     }
 
-    /// Confirms the owned runtime sees the fixed local model instead of a cloud alias.
+    /// Confirms the verified runtime sees the fixed local model instead of a cloud alias.
     ///
     /// Args:
     ///   configuration: Fixed model and local transport limits.
@@ -538,6 +573,7 @@ final class AgentEmbeddingService {
         }
         child = nil
         identity = nil
+        borrowedIdentity = nil
         runningModels = nil
     }
 }

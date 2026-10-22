@@ -21,5 +21,8 @@
   "approximateModelBytes": 639150858,
   "maximumModelBytes": 2147483648,
   "keepAlive": "2m",
-  "shutdownTimeoutSeconds": 5
+  "shutdownTimeoutSeconds": 5,
+  "maximumInspectedProcesses": 4096,
+  "maximumInspectedDescriptors": 4096,
+  "maximumProcessArgumentBytes": 262144
 }

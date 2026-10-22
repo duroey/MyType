@@ -1,66 +1,82 @@
 import SwiftUI
 
-/// Presents local indexing first, with model installation as an optional enhancement.
-struct AgentHistorySearchSettingsSection: View {
+/// Presents conversation search as a standalone page using the shared settings layout.
+struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @AppStorage(AgentHistorySearchPreference.storageKey)
     private var historyEnabled = AgentHistorySearchPreference.defaultEnabled
     @AppStorage(AgentSemanticSearchPreference.storageKey)
     private var semanticEnabled = AgentSemanticSearchPreference.defaultEnabled
     @State private var checking = false
+    @State private var showsAdvancedDetails = false
     private let embedding = AgentEmbeddingService.shared
     private let index = AgentIndexService.shared
 
     private var currentLanguage: AppLanguage { AppLanguage(rawValue: language) ?? .en }
     private var modelMegabytes: Int64 { (embedding.approximateModelBytes + 999_999) / 1_000_000 }
+    private var isPreparingRecords: Bool { index.status.phase == .starting || index.status.phase == .syncing }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle(copy("根据历史内容找事情", "Find activities from conversation history"), isOn: $historyEnabled)
-                .font(.system(size: 12))
-                .tint(TF.settingsAccentBlue)
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSectionHeader(
+                label: "Agent",
+                title: "Agent",
+                description: copy("找回以前在 Claude 和 Codex 里聊过的内容。", "Find what you discussed in Claude and Codex.")
+            )
+
+            settingsGroupCard(copy("搜索范围", "Search scope"), icon: "text.magnifyingglass") {
+                settingsToggleRow(
+                    copy("搜索已有会话", "Search existing conversations"),
+                    subtitle: copy("最近 30 天活跃的会话，自动更新。", "Sessions active in the last 30 days, updated automatically."),
+                    isOn: $historyEnabled
+                )
                 .onChange(of: historyEnabled) { _, _ in index.preferencesDidChange() }
-            Text(copy("在本机建立 Claude 和 Codex 的会话索引，核对搜索结果后打开原会话。", "Build a local index of Claude and Codex conversations, review matches, and open the original session."))
+
+                if historyEnabled {
+                    SettingsDivider()
+                    recordStatus
+                }
+            }
+
+            Label(copy("历史搜索只在这台 Mac 上处理，不会上传会话内容。", "History searches stay on this Mac. Conversation content is not uploaded."), systemImage: "lock.shield")
                 .font(.system(size: 11))
                 .foregroundStyle(TF.settingsTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
 
             if historyEnabled {
-                HStack(alignment: .top, spacing: 12) {
-                    Text(index.status.summary(language: currentLanguage))
-                        .font(.system(size: 11))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button(copy("更新记录", "Update records")) { updateIndex() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsAccentBlue)
-                        .disabled(index.status.phase == .starting || index.status.phase == .syncing)
-                }
-                Text(copy("首次启用会自动建立索引，之后持续更新最近 30 天活跃会话的可见对话。未安装模型也能按关键词查找。", "The index is created on first use, then updated for visible dialogue in sessions active in the last 30 days. Keyword search works without a model."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Toggle(copy("启用本地语义搜索（选装）", "Enable local semantic search (optional)"), isOn: $semanticEnabled)
-                    .font(.system(size: 12))
-                    .tint(TF.settingsAccentBlue)
+                settingsGroupCard(copy("可选功能", "Optional feature"), icon: "sparkles") {
+                    settingsToggleRow(
+                        copy("按意思查找", "Search by meaning"),
+                        subtitle: copy("记不清原话，也能找到相关会话。", "Find related conversations even when you don't remember the exact words."),
+                        isOn: $semanticEnabled
+                    )
                     .onChange(of: semanticEnabled) { _, _ in index.semanticPreferencesDidChange() }
-                Text(copy("按意思查找会话，需要 Ollama 和 Qwen3 Embedding 0.6B。已有模型会直接复用；新下载约 \(modelMegabytes) MB，另需 Ollama 本身的空间。", "Find conversations by meaning with Ollama and Qwen3 Embedding 0.6B. Existing models are reused. A new model download is about \(modelMegabytes) MB, in addition to Ollama."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if semanticEnabled { installationStatus }
-                Label(copy("会话索引和 embedding 只在本机处理，模型不可用时使用关键词搜索。", "Conversation indexing and embedding stay on this Mac. Keyword search is used when the model is unavailable."), systemImage: "lock.shield")
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(copy("模型下载需要联网。此设置仅控制历史检索；语音识别、润色和你主动发给 Agent 的内容使用各自的服务。", "Model downloads require internet access. This setting covers history retrieval; speech recognition, rewriting, and content you send to an Agent use their respective services."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+
+                    SettingsDivider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !embedding.runtimeInstalled || !embedding.hasModel {
+                            Text(copy("需要安装 Ollama，并下载约 \(modelMegabytes) MB 的搜索组件。已安装的会自动识别。", "Requires Ollama and a search component of about \(modelMegabytes) MB. Existing installations are detected automatically."))
+                                .font(.system(size: 11))
+                                .foregroundStyle(TF.settingsTextSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if semanticEnabled {
+                            installationStatus
+                        } else {
+                            Text(copy("不开启也可以用关键词搜索，无需额外安装。", "Keyword search works without this feature or any extra installation."))
+                                .font(.system(size: 11))
+                                .foregroundStyle(TF.settingsTextSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 12)
+                }
+                .padding(.top, 20)
             }
+
+            advancedDetails
+                .padding(.top, 20)
         }
         .task { await checkDependencies() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -68,12 +84,39 @@ struct AgentHistorySearchSettingsSection: View {
         }
     }
 
-    private var installationStatus: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(embedding.phase.summary(language: currentLanguage))
+    private var recordStatus: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(AgentHistorySearchSettingsCopy.recordStatus(index.status, language: currentLanguage))
                 .font(.system(size: 11))
                 .foregroundStyle(TF.settingsTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(AgentHistorySearchSettingsCopy.needsRecordRetry(index.status.phase)
+                ? copy("重新准备", "Try again") : copy("更新会话", "Update conversations")) {
+                updateIndex()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(TF.settingsAccentBlue)
+            .fixedSize()
+            .disabled(isPreparingRecords)
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var installationStatus: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(AgentHistorySearchSettingsCopy.semanticStatus(
+                embedding.phase,
+                downloadFailed: embedding.downloadFailed,
+                searchAvailable: index.semanticSearchAvailable,
+                conversationsIncomplete: index.searchMayBeIncomplete,
+                language: currentLanguage
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(TF.settingsTextSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
             if embedding.isDownloading {
                 if embedding.totalDownloadBytes > 0 {
                     ProgressView(value: Double(embedding.downloadedBytes), total: Double(embedding.totalDownloadBytes))
@@ -86,28 +129,52 @@ struct AgentHistorySearchSettingsSection: View {
                 }
                 Button(copy("取消下载", "Cancel download")) { embedding.cancelDownload() }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(TF.settingsAccentBlue)
             } else {
                 HStack(spacing: 16) {
                     if !embedding.runtimeInstalled {
-                        Button(copy("下载 Ollama", "Download Ollama")) { embedding.openOllamaDownload() }
+                        Button(copy("安装 Ollama", "Install Ollama")) { embedding.openOllamaDownload() }
                     } else if !embedding.hasModel {
-                        Button(embedding.downloadFailed ? copy("重试模型下载", "Retry model download") : copy("下载检索模型", "Download search model")) {
+                        Button(embedding.downloadFailed ? copy("重试下载", "Retry download") : copy("下载搜索组件", "Download search component")) {
                             embedding.downloadModel()
                         }
                         .disabled(checking)
                     }
-                    Button(checking ? copy("正在检测…", "Checking…") : copy("重新检测", "Check again")) {
+                    Button(checking ? copy("正在检查…", "Checking…") : copy("重新检查", "Check again")) {
                         Task { await checkDependencies() }
                     }
                     .disabled(checking)
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(TF.settingsAccentBlue)
             }
         }
+    }
+
+    private var advancedDetails: some View {
+        DisclosureGroup(isExpanded: $showsAdvancedDetails) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(copy("首次开启会自动整理最近 30 天活跃会话中的可见对话，之后持续更新。搜索范围仅限这台 Mac 上已有的记录。", "On first use, visible dialogue from sessions active in the last 30 days is indexed automatically, then kept up to date. Only records already on this Mac are searched."))
+                Text(index.status.summary(language: currentLanguage))
+                if historyEnabled && semanticEnabled {
+                    Text(copy("本地模型：Qwen3 Embedding 0.6B。Ollama 本身还需额外存储空间。", "Local model: Qwen3 Embedding 0.6B. Ollama requires additional storage space."))
+                    Text(embedding.phase.summary(language: currentLanguage))
+                }
+                Text(copy("会话索引和 embedding 均在本机处理。下载组件需要联网；组件不可用时，会尝试用关键词搜索。", "Conversation indexing and embedding are processed locally. Downloading components requires internet access; keyword search is used when those components are unavailable."))
+                Text(copy("此设置仅控制历史搜索。语音识别、润色，以及你主动发送给 Agent 的内容，使用各自的服务。", "This setting covers history search only. Speech recognition, rewriting, and content you send to an Agent use their respective services."))
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(TF.settingsTextSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 12)
+        } label: {
+            Text(copy("高级说明", "Advanced details"))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(TF.settingsTextSecondary)
+        }
+        .tint(TF.settingsTextSecondary)
     }
 
     private var downloadProgress: String {
@@ -128,9 +195,10 @@ struct AgentHistorySearchSettingsSection: View {
 
     /// Starts or refreshes the user's local archive without deleting existing history.
     private func updateIndex() {
-        switch index.status.phase {
-        case .failed, .portOccupied, .incompatible, .notRunning, .notConfigured, .helperMissing: index.retry()
-        default: index.requestSync()
+        if AgentHistorySearchSettingsCopy.needsRecordRetry(index.status.phase) {
+            index.retry()
+        } else {
+            index.requestSync()
         }
     }
 
@@ -144,5 +212,99 @@ struct AgentHistorySearchSettingsSection: View {
     ///   The current language's display text.
     private func copy(_ chinese: String, _ english: String) -> String {
         currentLanguage == .zh ? chinese : english
+    }
+}
+
+/// Keeps the primary page understandable while retaining technical state in Advanced details.
+enum AgentHistorySearchSettingsCopy {
+    /// Chooses the recovery action for a local archive that cannot currently run.
+    ///
+    /// Args:
+    ///   phase: Current local archive phase.
+    ///
+    /// Returns:
+    ///   Whether the update button should restart preparation rather than request a sync.
+    static func needsRecordRetry(_ phase: AgentIndexService.Status.Phase) -> Bool {
+        switch phase {
+        case .failed, .portOccupied, .incompatible, .notRunning, .notConfigured, .helperMissing: true
+        default: false
+        }
+    }
+
+    /// Describes search readiness without exposing indexing or service terminology.
+    ///
+    /// Args:
+    ///   status: Current archive state, including coverage information.
+    ///   language: Language selected for the visible settings page.
+    ///
+    /// Returns:
+    ///   A short, localized readiness message that does not overstate partial coverage.
+    static func recordStatus(_ status: AgentIndexService.Status, language: AppLanguage) -> String {
+        let zh = language == .zh
+        switch status.phase {
+        case .disabled:
+            return zh ? "会话搜索已关闭。" : "Conversation search is off."
+        case .starting:
+            return zh ? "正在准备已有会话，首次使用可能需要一点时间…" : "Preparing your conversations. First-time setup may take a moment…"
+        case .syncing:
+            return zh ? "正在更新会话…" : "Updating conversations…"
+        case .embedding:
+            return zh ? "正在整理会话，搜索结果会逐步补齐…" : "Preparing conversations. More search results will become available…"
+        case .partialFailure:
+            return zh ? "部分会话还没准备好，可更新后再试。" : "Some conversations are not ready yet. Update and try again."
+        case .checked, .keywordReady:
+            if status.searchMayBeIncomplete {
+                return zh ? "部分会话还没准备好，可更新后再试。" : "Some conversations are not ready yet. Update and try again."
+            }
+            return zh ? "会话已更新，可以搜索。" : "Conversations are up to date and ready to search."
+        case .notConfigured, .helperMissing, .notRunning, .portOccupied, .incompatible, .failed:
+            return zh ? "会话暂时无法搜索，请重新准备。" : "Conversation search is unavailable. Try again to prepare it."
+        }
+    }
+
+    /// Explains the optional setup's next step without presenting internal failure details.
+    ///
+    /// Args:
+    ///   phase: Current local search component phase.
+    ///   downloadFailed: Whether the last download needs another attempt.
+    ///   searchAvailable: Whether the local archive can accept searches by meaning.
+    ///   conversationsIncomplete: Whether some conversations may still be absent from results.
+    ///   language: Language selected for the visible settings page.
+    ///
+    /// Returns:
+    ///   A localized setup message, distinguishing a ready component from ready conversations.
+    static func semanticStatus(
+        _ phase: AgentEmbeddingService.Phase,
+        downloadFailed: Bool,
+        searchAvailable: Bool,
+        conversationsIncomplete: Bool,
+        language: AppLanguage
+    ) -> String {
+        let zh = language == .zh
+        if downloadFailed && phase != .downloading && phase != .ready {
+            return zh ? "下载未完成，可以重试。" : "The download did not finish. You can retry."
+        }
+        switch phase {
+        case .disabled, .checking:
+            return zh ? "正在检查这台 Mac 上的搜索组件…" : "Checking for search components on this Mac…"
+        case .ollamaMissing:
+            return zh ? "先安装 Ollama，回到这里继续。" : "Install Ollama, then return here to continue."
+        case .modelMissing:
+            return zh ? "Ollama 已找到，下载搜索组件即可继续。" : "Ollama is installed. Download the search component to continue."
+        case .starting:
+            return zh ? "正在准备按意思查找…" : "Preparing search by meaning…"
+        case .downloading:
+            return zh ? "正在下载，完成后会自动准备会话。" : "Downloading. Your conversations will be prepared automatically when it finishes."
+        case .ready:
+            if !searchAvailable {
+                return zh ? "搜索组件已就绪，等待会话准备完成。" : "Search components are ready. Waiting for conversations to be prepared."
+            }
+            if conversationsIncomplete {
+                return zh ? "已经可以按意思查找，部分会话还没准备好。" : "Search by meaning is available. Some conversations are not ready yet."
+            }
+            return zh ? "已准备好，可以按意思查找。" : "Ready to find conversations by meaning."
+        case .portOccupied, .failed:
+            return zh ? "按意思查找暂不可用，请重新检查。" : "Search by meaning is unavailable. Check again to retry."
+        }
     }
 }

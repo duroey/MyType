@@ -206,7 +206,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     launcherApplicationRow
                         .frame(maxWidth: .infinity)
                 }
-                AgentHistorySearchSettingsSection()
                 HStack(spacing: 12) {
                     Text(L("查看会话，为事项起一个常用称呼", "View sessions and give activities familiar names"))
                         .font(.system(size: 11))
