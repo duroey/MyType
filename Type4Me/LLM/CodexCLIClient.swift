@@ -148,28 +148,6 @@ actor CodexCLIClient: LLMClient {
     }
 }
 
-enum CodexCLIRuntimeLocator {
-    static func locate(
-        fileManager: FileManager = .default,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) throws -> URL {
-        for candidate in candidates(homeDirectory: homeDirectory)
-        where fileManager.isExecutableFile(atPath: candidate.path) {
-            return candidate
-        }
-        throw CodexCLIError.notInstalled
-    }
-
-    static func candidates(homeDirectory: URL) -> [URL] {
-        [
-            URL(fileURLWithPath: "/Applications/ChatGPT.app/Contents/Resources/codex"),
-            URL(fileURLWithPath: "/opt/homebrew/bin/codex"),
-            URL(fileURLWithPath: "/usr/local/bin/codex"),
-            homeDirectory.appendingPathComponent(".local/bin/codex"),
-        ]
-    }
-}
-
 enum CodexCLIInvocation {
     static let outputSchemaData = Data(#"{"type":"object","properties":{"result":{"type":"string"}},"required":["result"],"additionalProperties":false}"#.utf8)
 
@@ -288,7 +266,10 @@ enum CodexCLIError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .notInstalled:
-            return L("未找到 Codex CLI，请安装或更新 ChatGPT App", "Codex CLI not found; install or update the ChatGPT app")
+            return L(
+                "未找到可用的 Codex，请确认已安装 Codex／ChatGPT 桌面应用或 Codex CLI",
+                "Codex was not found. Make sure the Codex or ChatGPT desktop app, or Codex CLI, is installed."
+            )
         case .timedOut:
             return L("Codex CLI 超时，已回退到原始文本", "Codex CLI timed out; falling back to raw text")
         case .processWaitFailed:
