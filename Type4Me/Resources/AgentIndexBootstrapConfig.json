@@ -1,0 +1,28 @@
+{
+  "maximumConfigurationBytes": 262144,
+  "maximumIdentityCharacters": 8192,
+  "model": "qwen3-embedding:0.6b",
+  "dimension": 1024,
+  "maximumInputCharacters": 2048,
+  "queryPrefix": "Instruct: Given a request to resume prior work, retrieve conversation passages that describe the work, its deliverables, and progress.\nQuery: ",
+  "indexDays": 30,
+  "indexReconciliationInterval": "1h",
+  "sourceReconciliationInterval": "2m",
+  "embeddingBackstopInterval": "10m",
+  "embeddingMaximumWait": "2m",
+  "embeddingBatchSize": 4,
+  "embeddingConcurrency": 1,
+  "embeddingTimeout": "60s",
+  "embeddingMaximumRetries": 2,
+  "disabledAgents": [
+    "openclaude", "cowork", "traex", "augure-code", "copilot", "gemini", "mimocode",
+    "opencode", "opencodereview", "kilo", "kilo-legacy", "openhands", "cursor", "cursor-ide",
+    "amp", "junie", "zencoder", "iflow", "vscode-copilot", "windsurf", "trae", "visualstudio-copilot",
+    "pi", "tau", "prime-agent", "omp", "omo", "stepcode", "qwen", "commandcode", "deepseek-tui",
+    "deepseek-harness", "openclaw", "qclaw", "kimi", "kimi-work", "kiro", "kiro-ide", "cortex",
+    "hermes", "augure-desktop", "grok", "goose", "workbuddy", "codebuddy", "forge", "devin",
+    "piebald", "warp", "positron", "posit-assistant", "zcode", "zed", "antigravity", "antigravity-cli",
+    "qwenpaw", "gptme", "qoder", "shelley", "vibe", "aider", "evener", "reasonix", "icodemate",
+    "roocode", "cline", "poolside", "omnigent", "codebuff", "crush"
+  ]
+}

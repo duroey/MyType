@@ -158,6 +158,7 @@ cp "$PROJECT_DIR/Type4Me/Resources/AgentIntentConfig.json" "$APP_PATH/Contents/R
 cp "$PROJECT_DIR/Type4Me/Resources/AgentNewTaskConfig.json" "$APP_PATH/Contents/Resources/AgentNewTaskConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/CodexNativeNoFolderConfig.json" "$APP_PATH/Contents/Resources/CodexNativeNoFolderConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentIndexConfig.json" "$APP_PATH/Contents/Resources/AgentIndexConfig.json"
+cp "$PROJECT_DIR/Type4Me/Resources/AgentIndexBootstrapConfig.json" "$APP_PATH/Contents/Resources/AgentIndexBootstrapConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentNotificationConfig.json" "$APP_PATH/Contents/Resources/AgentNotificationConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentEmbeddingConfig.json" "$APP_PATH/Contents/Resources/AgentEmbeddingConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/TextDeliveryConfig.json" "$APP_PATH/Contents/Resources/TextDeliveryConfig.json"

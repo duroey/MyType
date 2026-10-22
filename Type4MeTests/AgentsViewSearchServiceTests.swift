@@ -85,7 +85,7 @@ final class AgentsViewSearchServiceTests: XCTestCase {
     ///   Error: The deterministic request cannot be constructed.
     func testRequestUsesOnlyLocalContentSearch() throws {
         let query = "MyType 体验包 + 打包"
-        let request = try AgentsViewSearchService.request(query: query, configuration: .init())
+        let request = try AgentsViewSearchService.request(query: query, configuration: .init(), mode: .semantic)
         let url = try XCTUnwrap(request.url)
         let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
         let items = Dictionary((components.queryItems ?? []).map { ($0.name, $0.value ?? "") },
@@ -101,6 +101,35 @@ final class AgentsViewSearchServiceTests: XCTestCase {
         XCTAssertTrue(components.percentEncodedQuery?.contains("%2B") ?? false)
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-AgentsView-Search-Intent"), "semantic")
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    /// Uses the local CJK-aware keyword path without opting into embedding or raw FTS expressions.
+    ///
+    /// Raises:
+    ///   Error: The deterministic request cannot be constructed.
+    func testDefaultRequestUsesPlainKeywordInputWithoutSemanticConsent() throws {
+        let request = try AgentsViewSearchService.request(query: #""中文打包" OR status:500 +"#, configuration: .init())
+        let components = try XCTUnwrap(URLComponents(url: XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+        let values = Dictionary((components.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        XCTAssertEqual(values["mode"], "fts")
+        XCTAssertEqual(values["pattern"], "中文打包  OR status:500 +")
+        XCTAssertEqual(values["in"], "messages")
+        XCTAssertNil(values["scope"])
+        XCTAssertNil(request.value(forHTTPHeaderField: "X-AgentsView-Search-Intent"))
+    }
+
+    /// Keeps keyword fallback from surfacing subordinate units excluded by semantic top-level scope.
+    ///
+    /// Raises:
+    ///   Error: Fixture serialization or decoding failed.
+    func testKeywordResponseRetainsTopLevelConversationScope() throws {
+        let data = try payload([
+            ["session_id": "codex:child", "agent": "codex", "snippet": "child work", "subordinate": true],
+            ["session_id": "codex:parent", "agent": "codex", "snippet": "parent work"],
+        ])
+        let hits = try AgentsViewSearchService.decodeResponse(data, configuration: .init(), excludeSubordinate: true)
+        XCTAssertEqual(hits.map(\.sessionID), ["codex:parent"])
     }
 
     /// Verifies external, credential-bearing and alternate-path endpoints fail before any request.

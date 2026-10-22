@@ -61,8 +61,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @State private var launcherInstallations: [AgentDesktopInstallation] = []
     @State private var isBrowsingAgentActivities = false
     @State private var agentBrowseResult: AgentRouterResult?
-    @AppStorage(AgentHistorySearchPreference.storageKey)
-    private var agentHistorySearchEnabled = AgentHistorySearchPreference.defaultEnabled
     @State private var showMicrophonePrioritySheet = false
     @State private var draftMicrophonePriorityEntries: [AudioInputDevicePreferenceEntry] = []
 
@@ -208,38 +206,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     launcherApplicationRow
                         .frame(maxWidth: .infinity)
                 }
-                Toggle(L("根据历史内容找事情", "Find activities from conversation history"), isOn: $agentHistorySearchEnabled)
-                    .font(.system(size: 12))
-                    .tint(TF.settingsAccentBlue)
-                    .onChange(of: agentHistorySearchEnabled) { _, _ in
-                        AgentIndexService.shared.preferencesDidChange()
-                    }
-                Text(L("从过去的工作内容中查找，核对候选后打开原会话。", "Search past work, review the matches, and open the original conversation."))
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                if agentHistorySearchEnabled {
-                    HStack(alignment: .top, spacing: 12) {
-                        Text(AgentIndexService.shared.status.summary(language: AppLanguage(rawValue: language) ?? .en))
-                            .font(.system(size: 11))
-                            .foregroundStyle(TF.settingsTextSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Button(L("更新记录", "Update records")) {
-                            switch AgentIndexService.shared.status.phase {
-                            case .failed, .portOccupied, .incompatible, .notRunning:
-                                AgentIndexService.shared.retry()
-                            default:
-                                AgentIndexService.shared.requestSync()
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsAccentBlue)
-                    }
-                    Text(L("自动更新最近 30 天活跃会话的可见对话；旧会话重新续聊后会再次纳入。", "Automatically updates visible dialogue from sessions active in the last 30 days. Resumed older sessions are included again."))
-                        .font(.system(size: 11))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                }
+                AgentHistorySearchSettingsSection()
                 HStack(spacing: 12) {
                     Text(L("查看会话，为事项起一个常用称呼", "View sessions and give activities familiar names"))
                         .font(.system(size: 11))
