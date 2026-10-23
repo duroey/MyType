@@ -39,7 +39,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         case .general:     return L("首页", "Home")
         case .askAnything: return L("随便问", "Ask Anything")
         case .conversationSearch: return "Agent"
-        case .models:      return L("模型", "Models")
+        case .models:      return AppIdentity.usesManagedService ? L("服务", "Service") : L("模型", "Models")
         case .vocabulary:  return L("词汇", "Vocabulary")
         case .modes:       return L("模式", "Modes")
         case .history:     return L("历史", "History")
@@ -58,7 +58,9 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         case .general:    return L("模式与使用概览", "Modes & usage overview")
         case .askAnything: return L("历史问答与持续追问", "Past questions & follow-ups")
         case .conversationSearch: return L("找回以前聊过的内容", "Find past conversations")
-        case .models:      return L("语音识别与 LLM 引擎", "ASR & LLM engines")
+        case .models:      return AppIdentity.usesManagedService
+            ? L("授权与连接状态", "Access and connection status")
+            : L("语音识别与 LLM 引擎", "ASR & LLM engines")
         case .vocabulary:  return L("热词与片段替换", "Hotwords & snippets")
         case .modes:       return L("推理与默认行为", "Processing & defaults")
         case .history:     return L("会话与日志保留", "Sessions & logs")
@@ -77,7 +79,7 @@ enum SettingsTab: String, CaseIterable, Identifiable, Hashable {
         case .general:     return "house"
         case .askAnything: return "text.bubble"
         case .conversationSearch: return "text.magnifyingglass"
-        case .models:      return "cpu"
+        case .models:      return AppIdentity.usesManagedService ? "checkmark.shield" : "cpu"
         case .vocabulary:  return "book.closed"
         case .modes:       return "slider.horizontal.3"
         case .history:     return "clock.arrow.circlepath"
@@ -359,7 +361,9 @@ struct SettingsView: View {
             SettingsSectionHeader(
                 label: "SETTINGS",
                 title: L("设置", "Settings"),
-                description: L("集中管理偏好、模型、处理模式与应用信息。", "Manage preferences, models, processing modes, and app information.")
+                description: AppIdentity.usesManagedService
+                    ? L("管理偏好、服务、处理模式与应用信息。", "Manage preferences, service access, processing modes, and app information.")
+                    : L("集中管理偏好、模型、处理模式与应用信息。", "Manage preferences, models, processing modes, and app information.")
             )
             settingsSectionPicker
         }

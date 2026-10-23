@@ -216,6 +216,11 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     private var currentProviderNote: String? {
         switch provider {
+        case .mytype:
+            return L(
+                "语音由 MyType 服务转交识别供应商处理，无需填写供应商密钥。单次录音最长 10 分钟。Agent 历史索引仍保留在本机。",
+                "MyType forwards your audio to the speech provider. No supplier API key is needed. Recordings can last up to 10 minutes. Your Agent history index stays on this Mac."
+            )
         case .volcano:
             return L(
                 "新版控制台使用 API Key；旧版控制台继续使用 App ID + Access Token。选择 API Key 时优先走新版鉴权。",
@@ -493,7 +498,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 }
 
                 testButton(
-                    L("测试连接", "Test"),
+                    provider == .mytype ? L("检查服务连接", "Check service connection") : L("测试连接", "Test"),
                     status: asrTestStatus,
                     isEnabled: (hasASRCredentials || isZeroCredentialProvider)
                         && isASRProviderAvailable

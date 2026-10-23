@@ -12,7 +12,15 @@ struct FloatingModelAlertCards: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 10) {
-            if isASRMissing {
+            if AppIdentity.usesManagedService && (isASRMissing || isLLMMissing) {
+                alertCard(
+                    id: "service", color: TF.settingsAccentAmber, icon: "waveform",
+                    title: L("激活 MyType 服务", "Activate MyType Service"),
+                    subtitle: L("激活后即可开始语音输入和润色", "Activate to start dictation and text polishing"),
+                    action: { navigationModel.selectedTab = .models }
+                )
+            }
+            if !AppIdentity.usesManagedService && isASRMissing {
                 alertCard(
                     id: "asr",
                     color: Color(red: 1.0, green: 0.35, blue: 0.35),
@@ -30,7 +38,7 @@ struct FloatingModelAlertCards: View {
                 ))
             }
 
-            if isLLMMissing {
+            if !AppIdentity.usesManagedService && isLLMMissing {
                 alertCard(
                     id: "llm",
                     color: TF.settingsAccentAmber,

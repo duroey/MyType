@@ -80,7 +80,7 @@ enum ModelSettingsHelpers {
 
     // MARK: - ASR Groups & Checks
 
-    static let recommendedASRProviders: [ASRProvider] = [.volcano, .soniox]
+    static let recommendedASRProviders: [ASRProvider] = [.mytype, .volcano, .soniox]
 
     #if HAS_SHERPA_ONNX
     static let localASRProviders: [ASRProvider] = ModelManager.isQwen3ASRBundled ? [.apple, .sherpa] : [.apple]
@@ -142,7 +142,7 @@ enum ModelSettingsHelpers {
 
     // MARK: - LLM Groups & Checks
 
-    static let recommendedLLMProviders: [LLMProvider] = [.doubao, .deepseek, .kimi, .openai, .gemini]
+    static let recommendedLLMProviders: [LLMProvider] = [.mytype, .doubao, .deepseek, .kimi, .openai, .gemini]
     static let localLLMProviders: [LLMProvider] = [.codexCLI, .ollama]
 
     static func llmProviders(in group: ModelProviderGroup) -> [LLMProvider] {
@@ -183,6 +183,7 @@ enum ModelSettingsHelpers {
 
     static func icon(for provider: ASRProvider) -> String {
         switch provider {
+        case .mytype:      return "waveform.circle.fill"
         case .apple:       return "apple.logo"
         case .sherpa:      return "cpu"
         case .volcano:     return "flame.fill"
@@ -206,6 +207,7 @@ enum ModelSettingsHelpers {
 
     static func icon(for provider: LLMProvider) -> String {
         switch provider {
+        case .mytype:      return "waveform.circle.fill"
         case .doubao:      return "sparkles"
         case .deepseek:    return "brain.fill"
         case .kimi:        return "moon.stars.fill"

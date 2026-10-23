@@ -1,12 +1,13 @@
 import SwiftUI
 import AppKit
 
-/// The existing two-step setup, using the main window's light design system.
+/// Introduces MyType, its service access, and system permissions using the main settings style.
 struct SetupWizardView: View {
     @Environment(AppState.self) private var appState
     @Environment(PermissionGuideModel.self) private var permissionGuideModel
     @Environment(\.dismissWindow) private var dismissWindow
     @State private var step = 0
+    @State private var serviceAuthorized = false
     @AppStorage(SettingsTheme.storageKey) private var settingsTheme = SettingsTheme.defaultValue.rawValue
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
 
@@ -14,7 +15,13 @@ struct SetupWizardView: View {
         HStack(spacing: 0) {
             sidebar
             Group {
-                if step == 0 { welcomeStep } else { permissionsStep }
+                if step == 0 {
+                    welcomeStep
+                } else if AppIdentity.usesManagedService && step == 1 {
+                    serviceStep
+                } else {
+                    permissionsStep
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -37,7 +44,10 @@ struct SetupWizardView: View {
                 .foregroundStyle(TF.settingsTextTertiary)
             VStack(spacing: 8) {
                 stepLabel(0, L("欢迎", "Welcome"))
-                stepLabel(1, L("系统权限", "Permissions"))
+                if AppIdentity.usesManagedService {
+                    stepLabel(1, L("MyType 服务", "MyType service"))
+                }
+                stepLabel(AppIdentity.usesManagedService ? 2 : 1, L("系统权限", "Permissions"))
             }
             Spacer()
             Text(L("让想法自然成文。", "Make room for your ideas."))
@@ -92,7 +102,9 @@ struct SetupWizardView: View {
                     instructionRow("text.cursor", L("文字到达光标", "Text where you need it"),
                                    L("结束录音后，文字自动输入到光标位置。", "Finish speaking and your words appear at the cursor."))
                     instructionRow("slider.horizontal.3", L("按你的方式工作", "Make it yours"),
-                                   L("在首页选择模式，随时调整引擎和快捷键。", "Choose a mode on Home, then customize engines and shortcuts."))
+                                   AppIdentity.usesManagedService
+                                    ? L("在首页选择模式，按习惯调整快捷键。", "Choose a mode on Home and customize your shortcuts.")
+                                    : L("在首页选择模式，随时调整引擎和快捷键。", "Choose a mode on Home, then customize engines and shortcuts."))
                 }
                 Spacer(minLength: 0)
             }
@@ -135,10 +147,45 @@ struct SetupWizardView: View {
                 NSApp.activate(ignoringOtherApps: true)
                 AppDelegate.presentSetupWizard()
             },
-            onBack: { step = 0 }
+            onBack: { step = AppIdentity.usesManagedService ? 1 : 0 }
         )
     }
 
+    private var serviceStep: some View {
+        VStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L("连接 MyType", "Connect MyType"))
+                            .font(.system(size: 28, weight: .bold))
+                        Text(L("授权后，即可使用语音输入与文字润色。", "Activate your access to use voice input and text polishing."))
+                            .font(.system(size: 13))
+                            .foregroundStyle(TF.settingsTextSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    MyTypeServiceSettingsSection { serviceAuthorized = $0 }
+                }
+                .padding(.horizontal, 32)
+                .padding(.top, 48)
+                .padding(.bottom, 24)
+            }
+            VStack(spacing: 0) {
+                SettingsDivider()
+                HStack {
+                    Button(L("上一步", "Back")) { step = 0 }
+                        .buttonStyle(GuideButtonStyle(primary: false))
+                    Spacer()
+                    Button(L("继续", "Continue")) { step = 2 }
+                        .buttonStyle(GuideButtonStyle(primary: true))
+                        .disabled(!serviceAuthorized)
+                }
+                .padding(.vertical, 20)
+            }
+            .padding(.horizontal, 32)
+        }
+    }
+
+    /// Completes setup after the user has reviewed service access and system permissions.
     private func completeSetupAndLaunchHome() {
         permissionGuideModel.dismissDragOverlay()
         #if HAS_CLOUD_SUBSCRIPTION

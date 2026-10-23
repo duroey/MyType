@@ -266,6 +266,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // remain here so Keychain access stays in the normal launch lifecycle.
         KeychainService.migrateStoredCredentials()
         do {
+            if AppIdentity.usesManagedService, try MyTypeServiceBootstrap.importIfRequested() {
+                NSLog("[MyTypeServiceBootstrap] Activated local account; ASR=mytype LLM=mytype")
+                DebugFileLogger.log("MyType service activated; ASR=mytype LLM=mytype; token stored in Keychain")
+            }
+        } catch {
+            NSLog("[MyTypeServiceBootstrap] Activation failed: %@", error.localizedDescription)
+        }
+        do {
             let outcome = try BundledCredentialBootstrap.importIfAvailable()
             if case .completed(let asrImported, let llmImported) = outcome {
                 NSLog(
@@ -297,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         DebugFileLogger.startSession()
         DebugFileLogger.log("applicationDidFinishLaunching")
+        DebugFileLogger.log("service routing managed=\(AppIdentity.usesManagedService) ASR=\(KeychainService.selectedASRProvider.rawValue) LLM=\(KeychainService.selectedLLMProvider.rawValue)")
         AgentSessionPrivacy.presentConsent = { [weak self] in
             self?.navigationModel.selectedTab = .conversationSearch
             Self.presentSettings()

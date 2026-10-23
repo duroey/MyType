@@ -725,6 +725,9 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
                 "Finds Codex and Claude Code sessions by activity name; choose a session when several match. You can give an activity a familiar name. Only this mode's hotkey can be configured."
             )
         }
+        if AppIdentity.usesManagedService {
+            return L("将语音转换成文字后直接粘贴，不进行润色。适合希望保留原话的场景。", "Convert speech to text and paste it without polishing. Use this to keep your original wording.")
+        }
         return L(
             "直接使用语音识别 API，识别完成后不做处理、直接粘贴。适合非正式场合、无需纠正口头表达的场景，输入流程更丝滑。",
             "Uses the ASR API directly, pastes raw output without post-processing. Best for informal contexts where oral expressions don't need correction."
@@ -734,7 +737,9 @@ struct ModesSettingsTab: View, SettingsCardHelpers {
     private var macActionDescription: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsGroupCard(L("功能说明", "Description"), icon: "info.circle") {
-                Text(L(
+                Text(AppIdentity.usesManagedService
+                     ? L("用语音直接触发 macOS 操作，不再粘贴文本。请先激活 MyType 服务。", "Trigger macOS actions by voice instead of typing text. Activate MyType Service first.")
+                     : L(
                     "用语音直接触发 macOS 操作，不再粘贴文本。需要先在「模型 → 文本处理」中配置大模型。",
                     "Trigger macOS actions by voice instead of typing text. Requires an LLM provider configured under Models → Text Processing."
                 ))

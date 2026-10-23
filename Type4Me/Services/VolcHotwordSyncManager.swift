@@ -33,7 +33,11 @@ enum VolcHotwordSyncManager {
 
     /// Sync hotwords to cloud if needed. Call on app startup and after hotword edits.
     /// Non-throwing: logs errors internally, never blocks the caller.
+    ///
+    /// Returns:
+    ///   Immediately when MyType handles recognition, preserving local inline hotwords.
     static func syncIfNeeded() {
+        guard KeychainService.selectedASRProvider != .mytype else { return }
         guard let credentials = VolcBoostingTableManager.shared.loadCredentials() else {
             return  // No IAM credentials, skip cloud sync
         }

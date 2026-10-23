@@ -151,10 +151,12 @@ struct AppearanceSettingsTab: View, SettingsCardHelpers {
                 showTooltipsRow
                 SettingsDivider()
                 modeNameRow
-                SettingsDivider()
-                providerNameRow
-                SettingsDivider()
-                modelNameRow
+                if !AppIdentity.usesManagedService {
+                    SettingsDivider()
+                    providerNameRow
+                    SettingsDivider()
+                    modelNameRow
+                }
             }
             .animation(TF.springGentle, value: isCompact)
             .animation(TF.springGentle, value: showTooltips)

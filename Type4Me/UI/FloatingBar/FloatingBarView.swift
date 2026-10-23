@@ -250,11 +250,11 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     private var effectiveShowsProviderName: Bool {
-        presentationOverride?.showsProviderName ?? showProviderName
+        !AppIdentity.usesManagedService && (presentationOverride?.showsProviderName ?? showProviderName)
     }
 
     private var effectiveShowsModelName: Bool {
-        presentationOverride?.showsModelName ?? showModelName
+        !AppIdentity.usesManagedService && (presentationOverride?.showsModelName ?? showModelName)
     }
 
     private var usesCompactPresentation: Bool {
