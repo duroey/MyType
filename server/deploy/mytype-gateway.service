@@ -1,0 +1,42 @@
+[Unit]
+Description=MyType beta API gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mytype-gateway
+Group=mytype-gateway
+ExecStart=/opt/mytype-gateway/current/mytype-gateway serve --config /etc/mytype-gateway/config.json
+WorkingDirectory=/var/lib/mytype-gateway
+StateDirectory=mytype-gateway
+StateDirectoryMode=0700
+UMask=0077
+Environment=GOMEMLIMIT=128MiB
+Environment=GOMAXPROCS=2
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+MemoryMax=256M
+TasksMax=64
+LimitNOFILE=1024
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/mytype-gateway
+
+[Install]
+WantedBy=multi-user.target

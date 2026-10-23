@@ -1,0 +1,59 @@
+{
+  "listen_addr": "127.0.0.1:8080",
+  "state_file": ".state/state.json",
+  "enable_inference": false,
+  "expire_at": "2027-10-22T00:00:00Z",
+  "budget_microusd": 0,
+  "global_concurrency": 2,
+  "per_user_concurrency": 1,
+  "per_user_daily_requests": 100,
+  "max_tokens_count": 128,
+  "token_valid_days": 30,
+  "max_json_body_bytes": 65536,
+  "max_audio_body_bytes": 2100000,
+  "max_response_bytes": 262144,
+  "max_sse_line_bytes": 65536,
+  "upstream_timeout_seconds": 30,
+  "read_header_timeout_seconds": 5,
+  "read_timeout_seconds": 30,
+  "write_timeout_seconds": 45,
+  "idle_timeout_seconds": 60,
+  "chat": {
+    "enabled": false,
+    "provider_verified": false,
+    "endpoint": "https://api.deepseek.com/chat/completions",
+    "api_key_file": "",
+    "models": {
+      "mytype-polish": "deepseek-v4-flash",
+      "deepseek-v4-flash": "deepseek-v4-flash"
+    },
+    "max_messages": 8,
+    "max_input_bytes": 16384,
+    "max_output_tokens": 1024,
+    "output_token_field": "max_tokens",
+    "base_input_token_overhead": 128,
+    "per_message_token_overhead": 64,
+    "input_price_per_million_tokens_microusd": 0,
+    "output_price_per_million_tokens_microusd": 0,
+    "request_charge_microusd": 0
+  },
+  "audio": {
+    "enabled": false,
+    "provider_verified": false,
+    "endpoint": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async",
+    "secrets_file": "",
+    "resource_id": "volc.seedasr.sauc.duration",
+    "max_session_seconds": 120,
+    "initial_timeout_seconds": 5,
+    "max_initial_frame_bytes": 16384,
+    "max_frame_bytes": 65536,
+    "max_session_response_bytes": 1048576,
+    "price_per_hour_microusd": 0,
+    "session_charge_microusd": 0
+  },
+  "provider_billing_verified": false,
+  "allowed_upstream_hosts": [
+    "api.deepseek.com",
+    "openspeech.bytedance.com"
+  ]
+}
