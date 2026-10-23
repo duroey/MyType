@@ -17,6 +17,12 @@ import (
 
 const maximumExpiry = "2027-10-22T00:00:00Z"
 
+// Covers ten minutes of recording plus bounded connection and finalization time.
+const maximumAudioSessionSeconds int64 = 630
+
+// Bounds cumulative wire traffic for repeated full-text snapshots without buffering the session.
+const maximumAudioSessionResponseBytes int64 = 512 << 20
+
 type Config struct {
 	ListenAddr               string      `json:"listen_addr"`
 	StateFile                string      `json:"state_file"`
@@ -160,7 +166,7 @@ func (c Config) validate() error {
 	if c.Audio.Endpoint != "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async" || c.Audio.ResourceID != "volc.seedasr.sauc.duration" {
 		return errors.New("audio requires the existing fixed Volcano Seed ASR endpoint and duration resource")
 	}
-	if c.Audio.MaxSessionSeconds < 1 || c.Audio.MaxSessionSeconds > 120 || c.Audio.InitialTimeoutSeconds < 1 || c.Audio.InitialTimeoutSeconds > 10 || c.Audio.MaxInitialFrameBytes < 256 || c.Audio.MaxInitialFrameBytes > 65536 || c.Audio.MaxFrameBytes < c.Audio.MaxInitialFrameBytes || c.Audio.MaxFrameBytes > 262144 || c.Audio.MaxSessionResponseBytes < c.Audio.MaxFrameBytes || c.Audio.MaxSessionResponseBytes > 4<<20 {
+	if c.Audio.MaxSessionSeconds < 1 || c.Audio.MaxSessionSeconds > maximumAudioSessionSeconds || c.Audio.InitialTimeoutSeconds < 1 || c.Audio.InitialTimeoutSeconds > 10 || c.Audio.MaxInitialFrameBytes < 256 || c.Audio.MaxInitialFrameBytes > 65536 || c.Audio.MaxFrameBytes < c.Audio.MaxInitialFrameBytes || c.Audio.MaxFrameBytes > 262144 || c.Audio.MaxSessionResponseBytes < c.Audio.MaxFrameBytes || c.Audio.MaxSessionResponseBytes > maximumAudioSessionResponseBytes {
 		return errors.New("invalid audio session limits")
 	}
 	if len(c.AllowedUpstreamHosts) != 2 || c.AllowedUpstreamHosts[0] != "api.deepseek.com" || c.AllowedUpstreamHosts[1] != "openspeech.bytedance.com" {

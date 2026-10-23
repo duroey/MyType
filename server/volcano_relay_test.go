@@ -113,6 +113,84 @@ func TestVolcanoRelaysOpaqueMessages(t *testing.T) {
 	}
 }
 
+// TestVolcanoRelaysLargeCumulativeSnapshots preserves messages beyond the old small-session limits.
+//
+// Args:
+//
+//	t: Isolated relay context using only local HTTP servers and synthetic credentials.
+func TestVolcanoRelaysLargeCumulativeSnapshots(t *testing.T) {
+	c := audioConfig(t)
+	c.Audio.MaxFrameBytes = 262144
+	c.Audio.MaxSessionResponseBytes = 536870912
+	s := fixtureStore(t, c)
+	payload := `{"result":{"text":"` + strings.Repeat("测", 32768) + `"}}`
+	frames := make([][]byte, 12)
+	for i := range frames {
+		flags := byte(1)
+		if i == len(frames)-1 {
+			flags = 3
+		}
+		frames[i] = serverAudioFrame(flags, int32(i+1), payload)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		for range 2 {
+			if _, _, err = conn.Read(ctx); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		for _, frame := range frames {
+			if err = conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}))
+	defer upstream.Close()
+	g := fixtureGateway(t, c, s, rewriteTransport(t, upstream.URL))
+	gateway := httptest.NewServer(g)
+	defer gateway.Close()
+	conn, ctx := dialAudio(t, gateway.URL)
+	conn.SetReadLimit(c.Audio.MaxFrameBytes)
+	for _, frame := range [][]byte{initialAudioFrame(), volcanoFrame([]byte{0x11, 0x22, 0, 0}, nil)} {
+		if err := conn.Write(ctx, websocket.MessageBinary, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var received int
+	for i, expected := range frames {
+		typ, actual, err := conn.Read(ctx)
+		if err != nil || typ != websocket.MessageBinary || !bytes.Equal(actual, expected) {
+			t.Fatalf("large snapshot %d changed or was lost: %v", i, err)
+		}
+		if len(actual) <= 65536 {
+			t.Fatal("fixture did not exercise the old per-message limit")
+		}
+		received += len(actual)
+	}
+	if received <= 1048576 {
+		t.Fatal("fixture did not exercise the old cumulative response limit")
+	}
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("large response session did not finish normally: %v", err)
+	}
+	s.mu.Lock()
+	reserved, requests := s.state.ReservedMicroUSD, s.state.Tokens["friend"].TotalRequests
+	s.mu.Unlock()
+	if reserved != c.Audio.SessionChargeMicroUSD || requests != 1 {
+		t.Fatal("response volume changed the fixed session reservation or request count")
+	}
+}
+
 // TestVolcanoCloseAndDiagnostics preserves close codes while excluding private payloads from logs.
 func TestVolcanoCloseAndDiagnostics(t *testing.T) {
 	const sentinel = "PRIVATE-SYNTHETIC-PAYLOAD"
