@@ -81,19 +81,23 @@ actor AgentActivityStore {
     private let fileURL: URL
     private let configuration: Configuration
     private let fileManager: FileManager
+    private let accessCheck: @Sendable () throws -> Void
     private var cachedDocument: Document?
 
     /// Creates a store; tests supply an isolated path instead of a user profile.
     ///
     /// Args:
+    ///   accessCheck: Current permission checked inside this actor before reading or saving associations.
     ///   fileURL: Persistent association file, with no session bodies or credentials.
     ///   configuration: Storage and name bounds.
     ///   fileManager: Filesystem used for atomic persistence.
     init(
+        accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
         fileURL: URL? = nil,
         configuration: Configuration = Configuration(),
         fileManager: FileManager = .default
     ) {
+        self.accessCheck = accessCheck
         self.fileURL = fileURL ?? AppIdentity.appSupportDirectory().appendingPathComponent("agent-activities-v1.json")
         self.configuration = configuration
         self.fileManager = fileManager
@@ -229,6 +233,7 @@ actor AgentActivityStore {
     /// Throws:
     ///   A read, size, schema, or version error.
     private func load() throws -> Document {
+        try accessCheck()
         if let cachedDocument { return cachedDocument }
         guard fileManager.fileExists(atPath: fileURL.path) else {
             let document = Document()
@@ -257,6 +262,7 @@ actor AgentActivityStore {
                     && activity.sessionKeys.allSatisfy { !$0.isEmpty }
                     && (activity.preferredSessionKey.map { activity.sessionKeys.contains($0) } ?? true)
               }) else { throw AgentActivityStoreError.invalidStore }
+        try accessCheck()
         cachedDocument = document
         return document
     }
@@ -269,13 +275,16 @@ actor AgentActivityStore {
     /// Throws:
     ///   An encoding, capacity, or filesystem error.
     private func save(_ document: Document) throws {
+        try accessCheck()
         try Task.checkCancellation()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(document)
         guard data.count <= configuration.maximumStoreBytes else { throw AgentActivityStoreError.tooManyActivities }
+        try accessCheck()
         try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Task.checkCancellation()
+        try accessCheck()
         try data.write(to: fileURL, options: .atomic)
         try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         cachedDocument = document

@@ -15,6 +15,10 @@ final class AgentCommandService {
     ///   Navigation feedback or a prepared handoff; this method never sends history.
     func handle(_ text: String) async -> AgentRouterResult {
         guard !Task.isCancelled else { return AgentRouterResult(outcome: .cancelled) }
+        if AgentActivityQuery.parse(text).intent == .cancel {
+            return await AgentRouterService.shared.handle(text)
+        }
+        guard AgentSessionPrivacy.requestAccess() else { return AgentRouterResult(outcome: .sessionAccessRequired) }
         let foregroundBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let application = AgentDesktopApplication.allCases.first { $0.bundleIdentifier == foregroundBundle }
         // Foreground app identity is reliable; read/seen events do not prove current project selection.
@@ -48,9 +52,11 @@ final class AgentCommandService {
         case .wake:
             return await AgentRouterService.shared.handle(text)
         case .handoff:
+            guard AgentSessionPrivacy.requestAccess() else { return AgentRouterResult(outcome: .sessionAccessRequired) }
             let accepted = AgentHandoffWindowController.shared.show(voiceInstruction: text)
             return AgentRouterResult(outcome: accepted ? .handoffPrepared : .handoffBusy)
         case .create:
+            guard AgentSessionPrivacy.requestAccess() else { return AgentRouterResult(outcome: .sessionAccessRequired) }
             let accepted = AgentNewTaskWindowController.shared.show(text: text, context: newTaskContext)
             return AgentRouterResult(outcome: accepted ? .newTaskPrepared : .newTaskBusy)
         case .uncertain, nil:

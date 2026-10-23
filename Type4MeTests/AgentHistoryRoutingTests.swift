@@ -186,7 +186,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
     /// Rechecks message dates and does not use a confirmed alias to bypass explicit constraints.
     func testMessageDateRequiresEligibleEvidenceDespiteConfirmedAlias() async throws {
         let session = descriptor("target", title: "MyType")
-        let store = AgentActivityStore(fileURL: root.appendingPathComponent("dated.json"))
+        let store = AgentActivityStore(accessCheck: {}, fileURL: root.appendingPathComponent("dated.json"))
         let snapshot = try await store.reconcile(sessions: [session])
         let activity = try XCTUnwrap(snapshot.activities.first)
         try await store.markOpened(activityID: activity.id, sessionKey: session.id, queryAlias: "昨天聊的MyType")
@@ -409,7 +409,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
     ///   Error: Isolated confirmed-association persistence failed.
     func testConfirmedPhraseRestoresWithoutBackendOrTitleMatch() async throws {
         let session = descriptor("target", title: "原来的桌面对接讨论")
-        let store = AgentActivityStore(fileURL: root.appendingPathComponent("confirmed.json"))
+        let store = AgentActivityStore(accessCheck: {}, fileURL: root.appendingPathComponent("confirmed.json"))
         let snapshot = try await store.reconcile(sessions: [session])
         let activity = try XCTUnwrap(snapshot.activities.first)
         try await store.markOpened(activityID: activity.id, sessionKey: session.id, queryAlias: "MyType 体验包")
@@ -428,7 +428,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
     ///   Error: Isolated association persistence failed.
     func testConfirmedPhraseCollisionNeverChoosesByRecency() async throws {
         let sessions = [descriptor("first", title: "第一件事"), descriptor("second", title: "第二件事")]
-        let store = AgentActivityStore(fileURL: root.appendingPathComponent("collision.json"))
+        let store = AgentActivityStore(accessCheck: {}, fileURL: root.appendingPathComponent("collision.json"))
         let snapshot = try await store.reconcile(sessions: sessions)
         for session in sessions {
             let activity = try XCTUnwrap(snapshot.activities.first { $0.sessionKeys.contains(session.id) })
@@ -475,7 +475,8 @@ final class AgentHistoryRoutingTests: XCTestCase {
         search: @escaping AgentRouterService.ContentSearchProvider
     ) -> AgentRouterService {
         AgentRouterService(
-            store: store ?? AgentActivityStore(fileURL: root.appendingPathComponent("activities.json")),
+            accessCheck: {}, accessRequester: {},
+            store: store ?? AgentActivityStore(accessCheck: {}, fileURL: root.appendingPathComponent("activities.json")),
             catalogProvider: { .init(sessions: sessions, unavailableApplications: unavailable, absentApplications: absent) },
             opener: { capture.open($0) },
             chooser: { _, rows, _, _ in capture.offered(rows); return nil },

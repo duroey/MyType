@@ -4,17 +4,28 @@ import SwiftUI
 struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @AppStorage(AgentHistorySearchPreference.storageKey)
-    private var historyEnabled = AgentHistorySearchPreference.defaultEnabled
+    private var historyRequested = AgentHistorySearchPreference.defaultEnabled
+    @AppStorage(AgentSessionPrivacy.consentVersionKey) private var consentVersion = 0
     @AppStorage(AgentSemanticSearchPreference.storageKey)
     private var semanticEnabled = AgentSemanticSearchPreference.defaultEnabled
     @State private var checking = false
     @State private var showsAdvancedDetails = false
+    @State private var showsConsent = false
     private let embedding = AgentEmbeddingService.shared
     private let index = AgentIndexService.shared
 
     private var currentLanguage: AppLanguage { AppLanguage(rawValue: language) ?? .en }
     private var modelMegabytes: Int64 { (embedding.approximateModelBytes + 999_999) / 1_000_000 }
     private var isPreparingRecords: Bool { index.status.phase == .starting || index.status.phase == .syncing }
+    private var historyEnabled: Bool {
+        historyRequested && consentVersion == AgentSessionPrivacy.currentConsentVersion
+    }
+    private var historyChoice: Binding<Bool> {
+        Binding(get: { historyEnabled }, set: { enabled in
+            if enabled { showsConsent = true }
+            else { AgentSessionPrivacy.setEnabled(false) }
+        })
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -24,21 +35,27 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                 description: copy("找回以前在 Claude 和 Codex 里聊过的内容。", "Find what you discussed in Claude and Codex.")
             )
 
-            settingsGroupCard(copy("搜索范围", "Search scope"), icon: "text.magnifyingglass") {
+            settingsGroupCard(copy("本地会话", "Local conversations"), icon: "text.magnifyingglass") {
                 settingsToggleRow(
-                    copy("搜索已有会话", "Search existing conversations"),
-                    subtitle: copy("最近 30 天活跃的会话，自动更新。", "Sessions active in the last 30 days, updated automatically."),
-                    isOn: $historyEnabled
+                    copy("整理本地会话", "Organize local conversations"),
+                    subtitle: copy("找回以前的对话，接收 Agent 提醒。", "Find past conversations and receive Agent updates."),
+                    isOn: historyChoice
                 )
-                .onChange(of: historyEnabled) { _, _ in index.preferencesDidChange() }
 
                 if historyEnabled {
                     SettingsDivider()
                     recordStatus
+                } else {
+                    SettingsDivider()
+                    Text(copy("由你决定是否开启。允许后才会读取 Codex 和 Claude 的本地会话。", "It's your choice. Codex and Claude conversations are read only after you allow access."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(TF.settingsTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 12)
                 }
             }
 
-            Label(copy("历史搜索只在这台 Mac 上处理，不会上传会话内容。", "History searches stay on this Mac. Conversation content is not uploaded."), systemImage: "lock.shield")
+            Label(AgentSessionPrivacyCopy.text(.localSummary, language: currentLanguage), systemImage: "lock.shield")
                 .font(.system(size: 11))
                 .foregroundStyle(TF.settingsTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -77,6 +94,14 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
 
             advancedDetails
                 .padding(.top, 20)
+        }
+        .sheet(isPresented: $showsConsent) {
+            AgentSessionConsentView {
+                AgentSessionPrivacy.setEnabled(true)
+                showsConsent = false
+            } cancel: {
+                showsConsent = false
+            }
         }
         .task { await checkDependencies() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -156,21 +181,26 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
     private var advancedDetails: some View {
         DisclosureGroup(isExpanded: $showsAdvancedDetails) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(copy("首次开启会自动整理最近 30 天活跃会话中的可见对话，之后持续更新。搜索范围仅限这台 Mac 上已有的记录。", "On first use, visible dialogue from sessions active in the last 30 days is indexed automatically, then kept up to date. Only records already on this Mac are searched."))
+                Text(AgentSessionPrivacyCopy.text(.sources, language: currentLanguage))
+                Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log")
+                    .font(.system(size: 10, design: .monospaced))
+                    .textSelection(.enabled)
+                Text(copy("允许后，会整理最近 30 天活跃会话中的可见对话并持续更新；提醒会读取会话的运行状态。不会遍历整个磁盘。", "After you allow access, visible dialogue from sessions active in the last 30 days is indexed and kept up to date. Updates use conversation activity status. This feature does not scan the whole disk."))
+                Text(AgentSessionPrivacyCopy.text(.control, language: currentLanguage))
                 Text(index.status.summary(language: currentLanguage))
                 if historyEnabled && semanticEnabled {
                     Text(copy("本地模型：Qwen3 Embedding 0.6B。Ollama 本身还需额外存储空间。", "Local model: Qwen3 Embedding 0.6B. Ollama requires additional storage space."))
                     Text(embedding.phase.summary(language: currentLanguage))
                 }
                 Text(copy("会话索引和 embedding 均在本机处理。下载组件需要联网；组件不可用时，会尝试用关键词搜索。", "Conversation indexing and embedding are processed locally. Downloading components requires internet access; keyword search is used when those components are unavailable."))
-                Text(copy("此设置仅控制历史搜索。语音识别、润色，以及你主动发送给 Agent 的内容，使用各自的服务。", "This setting covers history search only. Speech recognition, rewriting, and content you send to an Agent use their respective services."))
+                Text(AgentSessionPrivacyCopy.text(.otherServices, language: currentLanguage))
             }
             .font(.system(size: 11))
             .foregroundStyle(TF.settingsTextSecondary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 12)
         } label: {
-            Text(copy("高级说明", "Advanced details"))
+            Text(copy("读取范围与隐私", "Sources and privacy"))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(TF.settingsTextSecondary)
         }

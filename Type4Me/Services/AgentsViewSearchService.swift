@@ -192,6 +192,7 @@ actor AgentsViewSearchService {
     }
 
     static let shared = AgentsViewSearchService()
+    private let accessCheck: @Sendable () throws -> Void
     private let settings: Result<Configuration, AgentsViewSearchError>
     private let semanticAvailability: SemanticAvailability
     private let requestExecutor: RequestExecutor
@@ -200,16 +201,19 @@ actor AgentsViewSearchService {
     /// Creates a search boundary using explicit fixtures or a non-secret bundle resource.
     ///
     /// Args:
+    ///   accessCheck: Current session permission; fixtures explicitly supply an isolated policy.
     ///   configuration: Optional settings for deterministic fixture checks.
     ///   semanticAvailability: Whether the owned local helper and optional model are ready.
     ///   requestExecutor: Optional bounded transport used by isolated fixtures.
     init(
+        accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
         configuration: Configuration? = nil,
         semanticAvailability: @escaping SemanticAvailability = {
             await MainActor.run { AgentIndexService.shared.semanticSearchAvailable }
         },
         requestExecutor: @escaping RequestExecutor = AgentsViewSearchService.execute
     ) {
+        self.accessCheck = accessCheck
         self.semanticAvailability = semanticAvailability
         self.requestExecutor = requestExecutor
         do {
@@ -230,9 +234,11 @@ actor AgentsViewSearchService {
     ///   Backend-ranked leads with bounded snippets; an empty query returns no leads.
     ///
     /// Raises:
+    ///   AgentSessionPrivacyError: Local session permission is absent or withdrawn before returning results.
     ///   AgentsViewSearchError: Configuration, HTTP, schema or size validation failed.
     ///   CancellationError: The owning routing task was replaced or cancelled.
     func search(_ query: String) async throws -> [AgentsViewSearchHit] {
+        try accessCheck()
         try Task.checkCancellation()
         return try await search(query, agent: nil, configuration: settings.get())
     }
@@ -248,6 +254,7 @@ actor AgentsViewSearchService {
     /// Raises:
     ///   Error: Transport, configuration or unsupported message-time filtering failed.
     func search(_ query: AgentSearchQuery) async throws -> [AgentsViewSearchHit] {
+        try accessCheck()
         var configuration = try settings.get()
         configuration.maximumResults = configuration.maximumWakeSearchHits
         configuration.maximumResponseBytes = configuration.maximumWakeResponseBytes
@@ -271,6 +278,7 @@ actor AgentsViewSearchService {
     func searchForHandoff(
         _ query: String, agent: String?, maximumResults: Int, maximumResponseBytes: Int
     ) async throws -> [AgentsViewSearchHit] {
+        try accessCheck()
         guard (1...500).contains(maximumResults), (1...4_194_304).contains(maximumResponseBytes) else {
             throw AgentsViewSearchError.invalidConfiguration
         }
@@ -298,6 +306,7 @@ actor AgentsViewSearchService {
         _ query: String, agent: String?, configuration: Configuration,
         messageInterval: DateInterval? = nil, timezoneIdentifier: String? = nil
     ) async throws -> [AgentsViewSearchHit] {
+        try accessCheck()
         try Task.checkCancellation()
         lastSearchMode = nil
         let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -306,18 +315,22 @@ actor AgentsViewSearchService {
         let semanticReady: Bool
         if value.isEmpty { semanticReady = false }
         else { semanticReady = await semanticAvailability() }
+        try accessCheck()
         let mode: SearchMode = semanticReady ? .semantic : .keyword
         try Task.checkCancellation()
         do {
             let hits = try await searchOnce(value, agent: agent, configuration: configuration, mode: mode,
                                             messageInterval: messageInterval, timezoneIdentifier: timezoneIdentifier)
+            try accessCheck()
             lastSearchMode = mode
             return hits
         } catch {
+            try accessCheck()
             try Task.checkCancellation()
             guard mode == .semantic, Self.shouldUseKeyword(after: error) else { throw error }
             let hits = try await searchOnce(value, agent: agent, configuration: configuration, mode: .keyword,
                                             messageInterval: messageInterval, timezoneIdentifier: timezoneIdentifier)
+            try accessCheck()
             lastSearchMode = .keyword
             return hits
         }
@@ -342,12 +355,14 @@ actor AgentsViewSearchService {
         _ query: String, agent: String?, configuration: Configuration, mode: SearchMode,
         messageInterval: DateInterval?, timezoneIdentifier: String?
     ) async throws -> [AgentsViewSearchHit] {
+        try accessCheck()
         try Task.checkCancellation()
         if mode == .keyword, !query.isEmpty, Self.keywordPattern(query).isEmpty { return [] }
         let request = try Self.request(query: query, configuration: configuration, agent: agent,
                                        messageInterval: messageInterval, timezoneIdentifier: timezoneIdentifier, mode: mode)
         do {
             let (data, response) = try await requestExecutor(request, configuration)
+            try accessCheck()
             try Task.checkCancellation()
             guard response.url == request.url else { throw AgentsViewSearchError.invalidResponse }
             switch response.statusCode {
@@ -359,6 +374,8 @@ actor AgentsViewSearchService {
                                             agent: agent, messageInterval: messageInterval, excludeSubordinate: !query.isEmpty)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as AgentSessionPrivacyError {
+            throw error
         } catch let error as AgentsViewSearchError {
             throw error
         } catch let error as URLError {

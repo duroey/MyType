@@ -136,6 +136,29 @@ final class AgentIndexServiceTests: XCTestCase {
         XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: unrelated, helper: helper, configuration: .init()))
     }
 
+    /// Keeps unrelated listeners outside disabled-access cleanup, even with a matching runtime record.
+    ///
+    /// Raises:
+    ///   Error: Synthetic identity metadata could not be decoded.
+    func testRuntimeIdentityRequiresMatchingSuccessfulPing() throws {
+        let runtime = try decode(AgentIndexRuntime.self, #"{"pid":12345,"network":"tcp","address":"127.0.0.1:18742","service":"agentsview","metadata":{"no_sync":"false","read_only":"false","api_version":"10","data_version":"128","create_time":"1000050"}}"#)
+        let helper = URL(fileURLWithPath: "/synthetic-fixture/App.app/Contents/Helpers/agentsview")
+        let identity = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: helper.path)
+        for json in [
+            #"{"ok":false,"healthy":true,"service":"agentsview","pid":12345}"#,
+            #"{"ok":true,"healthy":true,"service":"other","pid":12345}"#,
+            #"{"ok":true,"healthy":true,"service":"agentsview","pid":54321}"#,
+        ] {
+            let ping = try decode(AgentIndexPing.self, json)
+            XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: identity,
+                                                            helper: helper, configuration: .init()))
+        }
+        // A verified but unhealthy orphan still needs to stop when access has not been granted.
+        let unhealthy = try decode(AgentIndexPing.self, #"{"ok":true,"healthy":false,"service":"agentsview","pid":12345}"#)
+        XCTAssertTrue(AgentIndexService.matchesRuntime(runtime, ping: unhealthy, identity: identity,
+                                                       helper: helper, configuration: .init()))
+    }
+
     /// Verifies a deliberately frozen daemon remains outside this application's managed lifecycle.
     ///
     /// Raises:

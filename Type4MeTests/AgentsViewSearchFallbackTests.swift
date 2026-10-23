@@ -178,7 +178,7 @@ final class AgentsViewSearchFallbackTests: XCTestCase {
         let fixture = SearchTransportFixture(steps: [])
         var configuration = AgentsViewSearchService.Configuration()
         configuration.endpoint = "https://example.com"
-        let service = AgentsViewSearchService(configuration: configuration, semanticAvailability: { true }) { request, settings in
+        let service = AgentsViewSearchService(accessCheck: {}, configuration: configuration, semanticAvailability: { true }) { request, settings in
             try await fixture.execute(request, configuration: settings)
         }
         do {
@@ -200,7 +200,7 @@ final class AgentsViewSearchFallbackTests: XCTestCase {
     /// Returns:
     ///   An isolated search service using the production request and response logic.
     private func makeService(fixture: SearchTransportFixture, semanticReady: Bool) -> AgentsViewSearchService {
-        AgentsViewSearchService(configuration: .init(), semanticAvailability: { semanticReady }) { request, configuration in
+        AgentsViewSearchService(accessCheck: {}, configuration: .init(), semanticAvailability: { semanticReady }) { request, configuration in
             try await fixture.execute(request, configuration: configuration)
         }
     }

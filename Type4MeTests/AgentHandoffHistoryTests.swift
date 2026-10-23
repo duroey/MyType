@@ -88,7 +88,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         ], authenticated: true)
         var configuration = AgentHandoffConfiguration()
         configuration.pageSize = 2
-        let history = try await AgentHandoffHistoryService(configuration: configuration, outputDirectory: directory,
+        let history = try await AgentHandoffHistoryService(accessCheck: {}, configuration: configuration, outputDirectory: directory,
             requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
         XCTAssertEqual(history.messageCount, 2)
@@ -141,7 +141,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         let transport = FixtureTransport([.failure(.rejected(status: 404)), .success(metadata),
             .success(try page([message(id: id, ordinal: 0, role: "user", content: "Continue this task")])),
             .success(try page([])), .success(metadata)])
-        let history = try await AgentHandoffHistoryService(configuration: .init(),
+        let history = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(),
             outputDirectory: directory.appendingPathComponent("exports"),
             requestLoader: { request, _ in try await transport.load(request) }, sourceHomeDirectory: home)
             .load(source: codex(transcriptPath: rollout.path))
@@ -168,7 +168,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         let transport = FixtureTransport([.failure(.rejected(status: 404)), .success(metadata),
             .success(try page([message(id: claudeID, ordinal: 0, role: "user", content: "Claude task")])),
             .success(try page([])), .success(metadata)])
-        let history = try await AgentHandoffHistoryService(configuration: .init(),
+        let history = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(),
             outputDirectory: directory.appendingPathComponent("exports"),
             requestLoader: { request, _ in try await transport.load(request) }, sourceHomeDirectory: home).load(source: claude())
         XCTAssertEqual(history.source.sessionID, "local_" + claudeID)
@@ -191,7 +191,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
             .success(try page([message(id: id, ordinal: 0, role: "user", content: "old revision")])),
             .success(try page([message(id: id, ordinal: 1, role: "assistant", content: "new revision")], revision: "2"))])
         do {
-            _ = try await AgentHandoffHistoryService(configuration: .init(), outputDirectory: directory,
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(), outputDirectory: directory,
                 requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
             XCTFail("A changed source must not export")
@@ -215,7 +215,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         var configuration = AgentHandoffConfiguration()
         configuration.maximumPages = 1
         do {
-            _ = try await AgentHandoffHistoryService(configuration: configuration, outputDirectory: directory,
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: configuration, outputDirectory: directory,
                 requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
             XCTFail("An incomplete history must not export")
@@ -235,7 +235,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         let transport = FixtureTransport([.success(try session(id: "codex:" + codexID)),
                                          .success(try session(id: claudeID, agent: "claude"))])
         do {
-            _ = try await AgentHandoffHistoryService(configuration: .init(), outputDirectory: directory,
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(), outputDirectory: directory,
                 requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
             XCTFail("A different refreshed source must not export")
@@ -257,7 +257,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
             .success(try page([message(id: id, ordinal: 0, role: "user", content: "one"),
                               message(id: id, ordinal: 0, role: "assistant", content: "duplicate")] ))])
         do {
-            _ = try await AgentHandoffHistoryService(configuration: .init(), outputDirectory: directory,
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(), outputDirectory: directory,
                 requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
             XCTFail("Duplicate ordinals must fail")
@@ -281,7 +281,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         configuration.maximumHistoryBytes = 1_024
         configuration.maximumInlineHistoryBytes = 1_024
         do {
-            _ = try await AgentHandoffHistoryService(configuration: configuration, outputDirectory: directory,
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: configuration, outputDirectory: directory,
                 requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
             XCTFail("Oversized histories must not export")
@@ -305,7 +305,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         try (data + Data("\n".utf8)).write(to: rollout)
         let transport = FixtureTransport([.failure(.rejected(status: 404))])
         do {
-            _ = try await AgentHandoffHistoryService(configuration: .init(),
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(),
                 outputDirectory: directory.appendingPathComponent("exports"),
                 requestLoader: { request, _ in try await transport.load(request) }, sourceHomeDirectory: home)
                 .load(source: codex(transcriptPath: rollout.path))
@@ -327,7 +327,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         for policy in ["full", "transcript", "", "unknown"] {
             let transport = FixtureTransport([], policy: policy)
             do {
-                _ = try await AgentHandoffHistoryService(configuration: .init(), outputDirectory: directory,
+                _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(), outputDirectory: directory,
                     requestLoader: { request, _ in try await transport.load(request) },
                 sourceLocator: { _, _, _ in URL(fileURLWithPath: "/fixture/native/source.jsonl") }).load(source: codex())
                 XCTFail("A non-dialogue archive must never export")
@@ -356,7 +356,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
         try (header + Data("\n".utf8)).write(to: rollout)
         let transport = FixtureTransport([.failure(.rejected(status: 404))])
         do {
-            _ = try await AgentHandoffHistoryService(configuration: .init(),
+            _ = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(),
                 outputDirectory: directory.appendingPathComponent("exports"),
                 requestLoader: { request, _ in try await transport.load(request) }, sourceHomeDirectory: home)
                 .load(source: codex(transcriptPath: rollout.path))
@@ -388,7 +388,7 @@ final class AgentHandoffHistoryTests: XCTestCase {
             "messages": [message(id: id, ordinal: 0, role: "user", content: "Inherited visible task"),
                          message(id: id, ordinal: 3, role: "assistant", content: "Own branch answer")]])
         let transport = FixtureTransport([.success(response)], policy: "full", authenticated: true, nativeExport: true)
-        let history = try await AgentHandoffHistoryService(configuration: .init(),
+        let history = try await AgentHandoffHistoryService(accessCheck: {}, configuration: .init(),
             outputDirectory: directory.appendingPathComponent("exports"),
             requestLoader: { request, _ in try await transport.load(request) }, sourceHomeDirectory: home)
             .load(source: codex(transcriptPath: rollout.path))

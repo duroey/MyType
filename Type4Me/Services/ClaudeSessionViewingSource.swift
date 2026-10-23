@@ -261,6 +261,7 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                 do {
                     let observedAt = Date()
                     guard let app = await Self.appState() else { throw CocoaError(.featureUnsupported) }
+                    try Task.checkCancellation()
                     if generation != app.generation {
                         guard Self.trustedDesktop(app.processID, team: configuration.claudeSigningTeamIdentifier) else {
                             throw CocoaError(.fileReadNoPermission)
@@ -272,6 +273,7 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                         restoredFocusAt = nil
                         startedAt = Date(); gate = makeGate()
                     }
+                    try Task.checkCancellation()
                     let batch = try cursor.read(log)
                     if !batch.continuous {
                         selected = nil; metadataURL = nil; metadata = nil; metadataRevision = nil
@@ -284,8 +286,10 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                         metadataURL = nil; metadata = nil; metadataRevision = nil; gate = makeGate()
                     }
                     if let selected {
+                        try Task.checkCancellation()
                         if metadataURL == nil { metadataURL = try findMetadata(selected, root: root) }
                         guard let metadataURL else { throw CocoaError(.fileReadNoSuchFile) }
+                        try Task.checkCancellation()
                         let (handle, info) = try ClaudeFocusLogCursor.openOwnedFile(metadataURL)
                         defer { try? handle.close() }
                         let revision = "\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
@@ -312,6 +316,7 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                     } ?? false
                     // Metadata I/O may overlap an in-app navigation. Recheck the stream before
                     // acknowledging, and keep the original sample time rather than minting a newer one.
+                    try Task.checkCancellation()
                     let verification = try cursor.read(log)
                     if !verification.continuous || !verification.selections.isEmpty {
                         selected = verification.continuous ? verification.selections.last : nil
@@ -322,6 +327,7 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                     }
                     // Re-read OS state after I/O so a background transition cannot acknowledge a result.
                     let currentApp = await Self.appState()
+                    try Task.checkCancellation()
                     let eligible = app.eligible && currentApp?.eligible == true && currentApp?.generation == generation
                         && verification.continuous && verification.selections.isEmpty
                     if let sessionID = gate.observe(selection: selected, eligible: eligible && corroborated,
@@ -329,6 +335,8 @@ final class ClaudeSessionViewingSource: @unchecked Sendable {
                         await emit(.init(sessionID: sessionID, engineSessionID: metadata.cliSessionId.lowercased(), observedAt: observedAt))
                     }
                     reportedUnavailable = false
+                } catch is CancellationError {
+                    return
                 } catch {
                     selected = nil; metadataURL = nil; metadata = nil; metadataRevision = nil
                     restoredFocusAt = nil

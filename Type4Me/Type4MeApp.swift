@@ -297,14 +297,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         DebugFileLogger.startSession()
         DebugFileLogger.log("applicationDidFinishLaunching")
-        AgentIndexService.shared.startIfEnabled()
+        AgentSessionPrivacy.presentConsent = { [weak self] in
+            self?.navigationModel.selectedTab = .conversationSearch
+            Self.presentSettings()
+        }
         AgentInboxStore.shared.onCompletion = { item in
             AgentInboxPanelController.shared.showCompletion(item)
         }
         AgentInboxStore.shared.onRequest = { item in
             AgentInboxPanelController.shared.showRequest(item)
         }
-        AgentNotificationService.shared.start()
+        AgentSessionPrivacyController.shared.applyCurrentChoice()
         migrateRememberedMicrophoneProfileIfNeeded()
         floatingBarController = FloatingBarController(state: appState)
         appState.onRecordingControlAction = { [weak self] action in
@@ -757,11 +760,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.startHotkeyWithRetry()
-            Task.detached(priority: .utility) {
-                DebugFileLogger.log("agent router index reconcile started")
-                await AgentRouterService.shared.reconcileIndexes()
-                DebugFileLogger.log("agent router index reconcile finished")
-            }
             self.reconcileRememberedMicrophoneProfile(restartFocusWakeup: false)
             if self.isFocusWakeupEnabled(), Self.shouldCalibrateNoiseFloorAtStartup() {
                 Task {
@@ -2825,11 +2823,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         BoyaButtonService.shared.stop()
-        AgentNotificationService.shared.stop()
+        AgentSessionPrivacyController.shared.stop()
+        AgentSessionPrivacy.presentConsent = nil
         AgentInboxStore.shared.onCompletion = nil
         AgentInboxStore.shared.onRequest = nil
         AgentInboxPanelController.shared.stop()
-        AgentIndexService.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)
         inputDeviceChangeObservers.removeAll()
@@ -3021,6 +3019,7 @@ struct MenuBarContent: View {
 
     var body: some View {
         AgentInboxMenuEntry(inbox: .shared) {
+            guard AgentSessionPrivacy.requestAccess() else { return }
             AgentInboxPanelController.shared.show()
         }
         Button(L("交接 Agent 会话…", "Hand Off an Agent Conversation…")) {

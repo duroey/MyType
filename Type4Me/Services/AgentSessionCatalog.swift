@@ -101,15 +101,19 @@ final class AgentSessionCatalog: @unchecked Sendable {
     typealias SessionLoader = @Sendable () throws -> [AgentSessionDescriptor]
     static let shared = AgentSessionCatalog()
 
+    private let accessCheck: @Sendable () throws -> Void
     private let codexLoader: SessionLoader
     private let claudeLoader: SessionLoader
 
     /// Creates independent metadata providers without starting either desktop agent.
     ///
     /// Args:
+    ///   accessCheck: Current session permission, checked before and after each metadata provider.
     ///   codexLoader: Optional metadata reader for isolated fixtures.
     ///   claudeLoader: Optional native Desktop metadata reader for isolated fixtures.
-    init(codexLoader: SessionLoader? = nil, claudeLoader: SessionLoader? = nil) {
+    init(accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
+         codexLoader: SessionLoader? = nil, claudeLoader: SessionLoader? = nil) {
+        self.accessCheck = accessCheck
         self.codexLoader = codexLoader ?? { try CodexMetadataSessionCatalog().loadSessions() }
         self.claudeLoader = claudeLoader ?? { try ClaudeCodeSessionCatalog().loadSessions() }
     }
@@ -120,8 +124,10 @@ final class AgentSessionCatalog: @unchecked Sendable {
     ///   Metadata candidates and applications lacking a reliable existing-chat opening route.
     ///
     /// Raises:
+    ///   AgentSessionPrivacyError: Local session access is absent or was withdrawn during discovery.
     ///   CancellationError: The containing routing task was cancelled.
     func loadSessions() throws -> AgentSessionCatalogSnapshot {
+        try accessCheck()
         try Task.checkCancellation()
         var sessions: [AgentSessionDescriptor] = []
         var unavailable: [AgentDesktopApplication] = []
@@ -137,6 +143,7 @@ final class AgentSessionCatalog: @unchecked Sendable {
             unavailable.append(.codex)
             DebugFileLogger.log("agent catalog provider=codex available=false error_code=\((error as NSError).code)")
         }
+        try accessCheck()
         try Task.checkCancellation()
         do {
             let nativeSessions = try claudeLoader().filter { $0.application == .claudeCode }
@@ -154,6 +161,7 @@ final class AgentSessionCatalog: @unchecked Sendable {
             unavailable.append(.claudeCode)
             DebugFileLogger.log("agent catalog provider=claude available=false error_code=\((error as NSError).code)")
         }
+        try accessCheck()
         try Task.checkCancellation()
         var unique: [String: AgentSessionDescriptor] = [:]
         for session in sessions {

@@ -441,6 +441,7 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testIndependentProvidersPreserveUnavailableCapabilities() throws {
         let candidate = descriptor(application: .claudeCode, capability: .unsupported)
         let catalog = AgentSessionCatalog(
+            accessCheck: {},
             codexLoader: { throw AgentSessionCatalogError.metadataUnavailable },
             claudeLoader: { [candidate] }
         )
@@ -460,6 +461,7 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testClaudeProviderFailurePreservesCodexCandidate() throws {
         let codex = descriptor(application: .codex, capability: .codexDeepLink)
         let catalog = AgentSessionCatalog(
+            accessCheck: {},
             codexLoader: { [codex] },
             claudeLoader: { throw AgentSessionCatalogError.metadataReadFailed }
         )
@@ -479,7 +481,7 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testSupportedNativeClaudeProviderRemainsAvailable() throws {
         let codex = descriptor(application: .codex, capability: .codexDeepLink)
         let claude = descriptor(application: .claudeCode, capability: .claudeNativeDeepLink)
-        let catalog = AgentSessionCatalog(codexLoader: { [codex] }, claudeLoader: { [claude] })
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] })
 
         let snapshot = try catalog.loadSessions()
 
@@ -512,7 +514,7 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testDescriptorIdentityAndCodablePreserveApplication() throws {
         let codex = descriptor(application: .codex, capability: .codexDeepLink)
         let claude = descriptor(application: .claudeCode, capability: .unsupported)
-        let catalog = AgentSessionCatalog(codexLoader: { [codex] }, claudeLoader: { [claude] })
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] })
 
         XCTAssertNotEqual(codex.id, claude.id)
         XCTAssertEqual(try JSONDecoder().decode(AgentSessionDescriptor.self, from: JSONEncoder().encode(codex)), codex)

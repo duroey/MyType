@@ -397,6 +397,27 @@ final class AgentIndexService {
         status.issue = nil
     }
 
+    /// Stops a verified helper left by a previous app process while session access is disabled.
+    ///
+    /// Returns:
+    ///   Nothing. Only helper identity metadata is read; no index is started, synced or queried.
+    func stopPreviousHelperIfAccessIsDisabled() async {
+        guard !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              let configuration = try? settings.get() else { return }
+        let probe = AgentIndexClient(configuration: configuration)
+        guard let ping = try? await probe.get(AgentIndexPing.self, path: "/api/ping"),
+              !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              let identity = AgentIndexProcessIdentity.read(pid: ping.pid),
+              let runtime = try? AgentIndexRuntime.read(pid: ping.pid, directory: paths.dataDirectory,
+                                                       maximumBytes: configuration.maximumRuntimeRecordBytes),
+              Self.matchesRuntime(runtime, ping: ping, identity: identity,
+                                  helper: paths.helper, configuration: configuration) else { return }
+        // Consent may change while probing; PID reuse must also fail closed immediately before signalling.
+        guard !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              AgentIndexProcessIdentity.read(pid: identity.pid) == identity else { return }
+        _ = kill(identity.pid, SIGTERM)
+    }
+
     /// Explicitly starts a fresh finite retry cycle after the user requests recovery.
     func retry() {
         stop()
@@ -766,7 +787,9 @@ final class AgentIndexService {
     ///
     /// Returns:
     ///   Whether the caller still owns this enabled service cycle.
-    private func owns(_ owner: Int) -> Bool { generation == owner && wantsRunning && !Task.isCancelled }
+    private func owns(_ owner: Int) -> Bool {
+        generation == owner && wantsRunning && !Task.isCancelled && AgentSessionPrivacy.isAllowed
+    }
 
     /// Converts lost lifecycle ownership into structured task cancellation.
     ///

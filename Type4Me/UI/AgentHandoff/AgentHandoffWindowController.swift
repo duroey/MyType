@@ -19,6 +19,7 @@ final class AgentHandoffWindowController: NSObject, NSWindowDelegate {
     ///   Whether the request was accepted. A voice request cannot replace an active delivery.
     @discardableResult
     func show(voiceInstruction: String? = nil) -> Bool {
+        guard AgentSessionPrivacy.requestAccess() else { return false }
         if let voiceInstruction, !model.beginVoiceDraft(voiceInstruction) { return false }
         let window = handoffWindow ?? makeWindow()
         window.title = AgentHandoffCopy.text(.title, language: AppLanguage.current)
@@ -31,6 +32,14 @@ final class AgentHandoffWindowController: NSObject, NSWindowDelegate {
             await model.refreshSessions()
         }
         return true
+    }
+
+    /// Cancels an unsubmitted draft when the user turns off local session access.
+    func sessionAccessRevoked() {
+        preparationTask?.cancel()
+        preparationTask = nil
+        model.sessionAccessRevoked()
+        handoffWindow?.close()
     }
 
     /// Creates one retained native window while leaving the draft and delivery in the existing model.

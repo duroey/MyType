@@ -220,9 +220,12 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
             if now >= nextDiscovery || changes.directory {
                 let periodicValidation = now >= nextDiscovery
                 let discovered = await discover(previous: tracked, forceSignatureValidation: periodicValidation)
+                guard !Task.isCancelled else { break }
                 for key in tracked.keys.sorted() where discovered[key] == nil {
+                    guard !Task.isCancelled else { break }
                     if let previous = tracked[key] { await emit(AgentInboxUpdate(session: previous.session, status: .unknown)) }
                 }
+                guard !Task.isCancelled else { break }
                 tracked = discovered
                 if periodicValidation { nextDiscovery = now + configuration.discoveryIntervalSeconds }
                 watcher.reconcile(root: registryRoot, files: tracked.values.map(\.registryURL))
@@ -279,6 +282,7 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
                         }
                     }
                 }
+                guard !Task.isCancelled else { break }
                 if ["waiting", "idle"].contains(registry.status ?? "") || item.cycle.busySince != nil {
                     refreshTail(&item)
                 }
@@ -369,6 +373,7 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
     /// Returns:
     ///   Bounded app-qualified bindings; no historical runtimes are started.
     private func discover(previous: [String: Tracked], forceSignatureValidation: Bool) async -> [String: Tracked] {
+        guard !Task.isCancelled else { return previous }
         var result = previous.mapValues { item in
             var item = item
             item.identityValid = false
@@ -413,6 +418,7 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
             guard result.count < configuration.maximumSessions || result[session.id] != nil,
                   let inbox = try? await AgentHandoffDeliveryService.findClaudeInbox(target: session, applicationURL: application,
                                                                                    configuration: deliveryConfiguration) else { continue }
+            guard !Task.isCancelled else { break }
             if let existing = result[session.id], existing.inbox == inbox,
                registration.matches(session: session, inbox: inbox) {
                 result[session.id]?.session = session

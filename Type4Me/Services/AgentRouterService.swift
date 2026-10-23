@@ -6,14 +6,14 @@ extension Notification.Name {
 
 enum AgentHistorySearchPreference {
     static let storageKey = "tf_agentHistorySearchEnabled"
-    static let defaultEnabled = true
+    static let defaultEnabled = false
 
     /// Reads the user's history-search preference without changing saved settings.
     ///
     /// Returns:
     ///   Whether spoken activity queries should search historical messages.
     static var isEnabled: Bool {
-        (UserDefaults.standard.object(forKey: storageKey) as? Bool) ?? defaultEnabled
+        AgentSessionPrivacy.isAllowed
     }
 }
 
@@ -24,6 +24,7 @@ struct AgentRouterResult: Equatable, Sendable {
         case historySearchUnavailable, historyMappingUnavailable, handoffPrepared, handoffBusy
         case historyIndexUpdating, historyTimeUnavailable
         case newTaskPrepared, newTaskBusy
+        case sessionAccessRequired
     }
 
     let outcome: Outcome
@@ -59,6 +60,7 @@ struct AgentRouterResult: Equatable, Sendable {
         case .handoffPrepared: return "agent_handoff_prepared"
         case .handoffBusy: return "agent_handoff_busy"
         case .newTaskPrepared: return "agent_new_task_prepared"
+        case .sessionAccessRequired: return "agent_session_access_required"
         case .newTaskBusy: return "agent_new_task_busy"
         case .historyIndexUpdating: return "agent_index_updating"
         case .cancelled: return "discarded"
@@ -104,6 +106,8 @@ struct AgentRouterResult: Equatable, Sendable {
             return zh ? "暂不能从外部定位 \(app) 的这个原会话。" : "This existing \(app) conversation cannot be located externally yet."
         case .cancelled:
             return zh ? "已取消 Agent 操作。" : "Agent action cancelled."
+        case .sessionAccessRequired:
+            return zh ? "请先在 Agent 设置中允许读取本机会话。" : "Allow access to local conversations in Agent settings first."
         case .failed:
             return zh ? "无法打开该会话或保存事情索引，请检查应用后重试。" : "Could not open the conversation or save the activities index. Check the app and try again."
         case .catalogUnavailable:
@@ -208,6 +212,8 @@ actor AgentRouterService {
         return hits
     })
     private let store: AgentActivityStore
+    private let accessCheck: @Sendable () throws -> Void
+    private let accessRequester: @MainActor @Sendable () -> Void
     private let catalogProvider: CatalogProvider
     private let opener: SessionOpener
     private let chooser: CandidateChooser
@@ -230,6 +236,8 @@ actor AgentRouterService {
     /// Creates a router with replaceable metadata, UI, and navigation boundaries.
     ///
     /// Args:
+    ///   accessCheck: Current permission checked before providers and after asynchronous boundaries.
+    ///   accessRequester: Opens the permission explanation only for an explicit user operation.
     ///   store: Serialized persistent activity associations.
     ///   catalogProvider: Bounded metadata-only session loader.
     ///   opener: Existing-session navigation request.
@@ -242,6 +250,8 @@ actor AgentRouterService {
     ///   now: Clock for resolving relative dates and expiring in-memory context.
     ///   calendar: User calendar and time zone for conversation-date constraints.
     init(
+        accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
+        accessRequester: @escaping @MainActor @Sendable () -> Void = { _ = AgentSessionPrivacy.requestAccess() },
         store: AgentActivityStore = .shared,
         catalogProvider: @escaping CatalogProvider = {
             let worker = Task.detached(priority: .utility) { try AgentSessionCatalog.shared.loadSessions() }
@@ -266,6 +276,8 @@ actor AgentRouterService {
     ) {
         precondition(configuration.maximumCandidates > 0 && configuration.maximumSuggestedCandidates > 0)
         precondition(configuration.maximumRecentSuggestions >= 0)
+        self.accessCheck = accessCheck
+        self.accessRequester = accessRequester
         self.store = store
         self.catalogProvider = catalogProvider
         self.opener = opener
@@ -296,6 +308,12 @@ actor AgentRouterService {
         let owner = generation
         guard !Task.isCancelled else { return AgentRouterResult(outcome: .cancelled) }
         let intent = AgentActivityQuery.parse(text).intent
+        if intent != .cancel, !hasSessionAccess {
+            clearPendingSelection()
+            lastSearch = nil
+            await accessRequester()
+            return AgentRouterResult(outcome: .sessionAccessRequired)
+        }
         if case .ordinal(let number) = intent {
             if let pending = pendingSelection {
                 guard pending.candidates.indices.contains(number - 1) else {
@@ -525,6 +543,14 @@ actor AgentRouterService {
         clearPendingSelection()
     }
 
+    /// Drops remembered queries and pending work when local session access is withdrawn.
+    func sessionAccessDidChange() {
+        guard !hasSessionAccess else { return }
+        generation += 1
+        lastSearch = nil
+        clearPendingSelection()
+    }
+
     /// Clears owned UI, navigation and edit tasks after the caller sets its generation.
     private func clearPendingSelection() {
         pendingSelection = nil
@@ -541,9 +567,13 @@ actor AgentRouterService {
     /// Warms activity associations using metadata; failures preserve the existing index.
     func reconcileIndexes() async {
         do {
+            try accessCheck()
             let catalog = try await catalogProvider()
+            try accessCheck()
             guard !Task.isCancelled, !catalog.sessions.isEmpty else { return }
             _ = try await store.reconcile(sessions: catalog.sessions)
+        } catch is AgentSessionPrivacyError {
+            return
         } catch {
             DebugFileLogger.log("agent activity metadata reconcile unavailable; existing index preserved")
         }
@@ -781,6 +811,7 @@ actor AgentRouterService {
             let opener = opener
             let store = store
             let task = Task {
+                try self.accessCheck()
                 try Task.checkCancellation()
                 try await opener(session)
                 guard self.owns(owner) else { throw CancellationError() }
@@ -818,7 +849,15 @@ actor AgentRouterService {
     ///
     /// Returns:
     ///   Whether this request may still dispatch navigation or publish feedback.
-    private func owns(_ owner: Int) -> Bool { generation == owner && !Task.isCancelled }
+    private func owns(_ owner: Int) -> Bool {
+        generation == owner && !Task.isCancelled && hasSessionAccess
+    }
+
+    /// Checks the injected permission without turning background work into a settings prompt.
+    private var hasSessionAccess: Bool {
+        do { try accessCheck(); return true }
+        catch { return false }
+    }
 
     /// Owns a pending persistence task so replacement can cancel it before store entry.
     ///
@@ -829,10 +868,16 @@ actor AgentRouterService {
     /// Throws:
     ///   Cancellation, stale picker, or store validation/persistence failure.
     private func performEdit(requestID: UUID, operation: @escaping @Sendable () async throws -> Void) async throws {
+        try accessCheck()
         guard pendingSelection?.id == requestID else { throw AgentActivityStoreError.unknownActivity }
         editTask?.cancel()
         let taskID = UUID()
-        let task = Task { try Task.checkCancellation(); try await operation() }
+        let task = Task {
+            try self.accessCheck()
+            try Task.checkCancellation()
+            try await operation()
+            try self.accessCheck()
+        }
         editTask = task
         editTaskID = taskID
         defer {
@@ -842,6 +887,7 @@ actor AgentRouterService {
             }
         }
         try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        try accessCheck()
         guard pendingSelection?.id == requestID else { throw AgentActivityStoreError.unknownActivity }
     }
 }

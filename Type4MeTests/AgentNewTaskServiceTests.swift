@@ -91,8 +91,8 @@ final class AgentNewTaskServiceTests: XCTestCase {
         XCTAssertEqual(independent.projectID, AgentNewTaskService.independentProjectID)
     }
 
-    /// Checks model failure keeps a unique literal project suggestion while preserving an explicit missing provider.
-    func testFailureKeepsLiteralProjectAndUnavailableExplicitProvider() async throws {
+    /// Checks local defaults keep a unique literal project and an explicitly requested unavailable provider.
+    func testLocalDefaultsKeepLiteralProjectAndUnavailableExplicitProvider() async throws {
         let service = makeService(sessions: [session("a", path: "/projects/MyType")], installed: [.codex])
         let result = try await service.prepare("用 Claude 给 MyType 新开任务", context: .init(application: .codex, sessionID: nil))
         XCTAssertEqual(result.suggestedProjectID, "/projects/MyType")
@@ -101,21 +101,46 @@ final class AgentNewTaskServiceTests: XCTestCase {
         XCTAssertFalse(result.needsProjectChoice)
     }
 
-    /// Checks semantic failure never silently selects the newest project or the user's Home directory.
-    func testFailureWithoutLiteralProjectRequiresChoice() async throws {
+    /// Checks local defaults require a project choice when the request supplies no explicit reference.
+    func testLocalDefaultsWithoutLiteralProjectRequireChoice() async throws {
         let service = makeService(sessions: [session("a", path: "/projects/Latest")])
         let result = try await service.prepare("新开一个研究检索的 Agent", context: .init(application: nil, sessionID: nil))
         XCTAssertNil(result.suggestedProjectID)
         XCTAssertTrue(result.needsProjectChoice)
     }
 
-    /// Checks identical project names do not silently select the more recently modified directory.
-    func testDuplicateProjectNamesRemainUnselectedWhenRankingFails() async throws {
+    /// Checks identical project names remain unselected without a remote ranking transport.
+    func testDuplicateProjectNamesRemainUnselectedLocally() async throws {
         let service = makeService(sessions: [session("a", path: "/projects/MyType", time: 1),
                                             session("b", path: "/alternate/MyType", time: 100)])
         let result = try await service.prepare("MyType 新建一个 Agent", context: .init(application: nil, sessionID: nil))
         XCTAssertNil(result.suggestedProjectID)
         XCTAssertEqual(result.projects.count, 2)
+    }
+
+    /// Checks local search evidence orders editable choices without choosing a project on the user's behalf.
+    ///
+    /// Raises:
+    ///   Error: The isolated metadata or search fixture unexpectedly fails.
+    func testDefaultRecommendationsUseLocalEvidenceAndKeepAllProjects() async throws {
+        var settings = AgentNewTaskConfiguration()
+        settings.maximumCandidates = 1
+        let records = [session("older", path: "/projects/Relevant", time: 10),
+                       session("newest", path: "/projects/Latest", time: 30),
+                       session("other", path: "/projects/Other", time: 20)]
+        let localHits = [AgentsViewSearchHit(sessionID: "codex:older", agent: "codex", snippet: "Synthetic local research notes")]
+        let service = AgentNewTaskService(
+            configuration: settings, catalog: { records }, installations: { [.codex] }, preferredApplication: { .codex },
+            canonicalDirectory: canonical, homeDirectory: "/home/user", managedTaskRoot: "/managed",
+            search: { _, _, _, _ in localHits }
+        )
+
+        let result = try await service.prepare("新开一个研究检索的 Agent", context: .init(application: nil, sessionID: nil))
+
+        XCTAssertEqual(result.projects.map(\.id), ["/projects/Relevant", "/projects/Latest", "/projects/Other"])
+        XCTAssertNil(result.suggestedProjectID)
+        XCTAssertTrue(result.needsProjectChoice)
+        XCTAssertEqual(result.suggestedApplication, .codex)
     }
 
     /// Checks a negated project mention does not override the model's independent-task decision.
@@ -256,7 +281,7 @@ final class AgentNewTaskServiceTests: XCTestCase {
         AgentNewTaskService(
             configuration: .init(), catalog: { sessions }, installations: { installed }, preferredApplication: { .codex },
             canonicalDirectory: canonical, homeDirectory: "/home/user", managedTaskRoot: "/managed",
-            search: { _, _, _, _ in [] }, rank: rank ?? { _, _ in throw AgentNewTaskError.invalidResponse }
+            search: { _, _, _, _ in [] }, rank: rank
         )
     }
 

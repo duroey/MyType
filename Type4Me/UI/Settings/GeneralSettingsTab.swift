@@ -190,6 +190,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                         .foregroundStyle(TF.settingsTextSecondary)
                     Spacer()
                     Button {
+                        guard AgentSessionPrivacy.requestAccess() else { return }
                         AgentInboxPanelController.shared.show()
                     } label: {
                         Label(AgentInboxCopy.text(.showInbox, language: AppLanguage(rawValue: language) ?? .en),

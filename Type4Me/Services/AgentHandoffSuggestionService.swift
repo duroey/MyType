@@ -37,7 +37,7 @@ enum AgentHandoffSuggestionError: Error, LocalizedError, Sendable {
     }
 }
 
-/// Finds and ranks existing native sessions without opening them or sending messages.
+/// Finds existing native sessions locally without opening them or sending conversation content.
 actor AgentHandoffSuggestionService {
     typealias SearchProvider = @Sendable (String, String?, Int, Int) async throws -> [AgentsViewSearchHit]
     typealias RankingProvider = @Sendable (Data, Int) async throws -> Data
@@ -72,14 +72,14 @@ actor AgentHandoffSuggestionService {
     static let shared = AgentHandoffSuggestionService()
     private let configuration: Result<AgentHandoffSuggestionConfiguration, AgentHandoffSuggestionError>
     private let search: SearchProvider
-    private let rank: RankingProvider
+    private let rank: RankingProvider?
 
     /// Installs bounded read-only providers without accessing credentials or starting work.
     ///
     /// Args:
     ///   configuration: Optional deterministic settings; otherwise packaged defaults are loaded.
     ///   search: Optional local content-search fixture.
-    ///   rank: Optional typed-choice fixture; production shares the existing Jev transport.
+    ///   rank: Explicit typed-choice fixture; nil keeps production suggestions entirely local.
     init(
         configuration: AgentHandoffSuggestionConfiguration? = nil,
         search: SearchProvider? = nil,
@@ -97,9 +97,7 @@ actor AgentHandoffSuggestionService {
                 query, agent: provider, maximumResults: limit, maximumResponseBytes: bytes
             )
         }
-        self.rank = rank ?? { payload, maximumBytes in
-            try await AgentIntentClassifier.shared.requestJSON(payload, maximumRequestBytes: maximumBytes)
-        }
+        self.rank = rank
     }
 
     /// Prepares editable suggestions, leaving unsupported or missing choices empty.
@@ -109,7 +107,7 @@ actor AgentHandoffSuggestionService {
     ///   sessions: Current native catalog; only exact identity joins are eligible.
     ///
     /// Returns:
-    ///   Two candidate lists and optional preselected native IDs for explicit user confirmation.
+    ///   Locally ordered candidate lists without preselection. Explicit ranking fixtures may suggest IDs.
     ///
     /// Raises:
     ///   Error: Configuration, input, local search or cancellation failed. Ranking failure is recoverable.
@@ -135,6 +133,9 @@ actor AgentHandoffSuggestionService {
         let targets = Self.candidates(targetHits, sessions: sessions, provider: plan.destination.provider, configuration: settings)
         guard !sources.isEmpty || !targets.isEmpty else {
             return AgentHandoffSuggestion(sources: [], targets: [], sourceID: nil, targetID: nil, notice: nil)
+        }
+        guard let rank else {
+            return AgentHandoffSuggestion(sources: sources, targets: targets, sourceID: nil, targetID: nil, notice: nil)
         }
         do {
             let payload = try Self.payload(utterance, sources: sources, targets: targets, configuration: settings)
