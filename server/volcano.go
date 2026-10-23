@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -10,11 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -92,7 +91,7 @@ type VolcanoInit struct {
 	} `json:"request"`
 }
 
-// validateVolcanoInit rebuilds the existing client's fixed PCM protocol without arbitrary fields.
+// validateVolcanoInit checks the prepaid PCM format without rewriting client bytes.
 func validateVolcanoInit(frame []byte, maximum int64) ([]byte, error) {
 	if int64(len(frame)) > maximum || len(frame) < 8 || !bytes.Equal(frame[:4], []byte{0x11, 0x10, 0x10, 0}) || int(binary.BigEndian.Uint32(frame[4:8])) != len(frame)-8 {
 		return nil, errors.New("invalid_initial_frame")
@@ -102,6 +101,10 @@ func validateVolcanoInit(frame []byte, maximum int64) ([]byte, error) {
 	d.DisallowUnknownFields()
 	if d.Decode(&init) != nil || requireJSONEnd(d) != nil {
 		return nil, errors.New("invalid_initial_json")
+	}
+	// Struct decoding folds case; raw forwarding must not let the vendor see a different PCM rate.
+	if !uniqueVolcanoInitKeys(json.NewDecoder(bytes.NewReader(frame[8:]))) {
+		return nil, errors.New("ambiguous_initial_json")
 	}
 	if init.Audio.Format != "pcm" || init.Audio.Codec != "raw" || init.Audio.Rate != 16000 || init.Audio.Bits != 16 || init.Audio.Channel != 1 {
 		return nil, errors.New("unsupported_audio_format")
@@ -121,11 +124,43 @@ func validateVolcanoInit(frame []byte, maximum int64) ([]byte, error) {
 			return nil, errors.New("invalid_audio_context")
 		}
 	}
-	payload, err := json.Marshal(init)
-	if err != nil || int64(len(payload)+8) > maximum {
-		return nil, errors.New("invalid_initial_json")
+	return frame, nil
+}
+
+// uniqueVolcanoInitKeys rejects duplicate and case-folded keys in the schema-checked initialization.
+//
+// Args:
+//
+//	decoder: JSON already validated against VolcanoInit, which contains only objects and scalars.
+//
+// Returns:
+//
+//	Whether every key has one unambiguous ASCII spelling for both parsers.
+func uniqueVolcanoInitKeys(decoder *json.Decoder) bool {
+	token, err := decoder.Token()
+	if err != nil {
+		return false
 	}
-	return volcanoFrame([]byte{0x11, 0x10, 0x10, 0}, payload), nil
+	if token != json.Delim('{') {
+		return true
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		token, err = decoder.Token()
+		key, ok := token.(string)
+		invalidKey := strings.IndexFunc(key, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_')
+		}) != -1
+		if err != nil || !ok || seen[key] || invalidKey {
+			return false
+		}
+		seen[key] = true
+		if !uniqueVolcanoInitKeys(decoder) {
+			return false
+		}
+	}
+	token, err = decoder.Token()
+	return err == nil && token == json.Delim('}')
 }
 
 type AudioFrames struct {
@@ -184,6 +219,11 @@ func sendVolcanoError(conn *websocket.Conn, code int, message string) {
 // volcano authenticates and prepays a bounded session before opening the original vendor socket.
 func (g *Gateway) volcano(w http.ResponseWriter, r *http.Request, hash string) {
 	sessionStarted := time.Now()
+	diagnostic := audioDiagnostic{Event: "audio_relay", Stage: "client_handshake", Reason: "handshake_rejected"}
+	defer func() {
+		diagnostic.DurationMS = time.Since(sessionStarted).Milliseconds()
+		g.logAudio(diagnostic)
+	}()
 	duration := time.Duration(g.config.Audio.MaxSessionSeconds) * time.Second
 	expiry, _ := time.Parse(time.RFC3339, g.config.ExpireAt)
 	if until := expiry.Sub(g.now()); until < duration {
@@ -216,21 +256,26 @@ func (g *Gateway) volcano(w http.ResponseWriter, r *http.Request, hash string) {
 		initialDeadline = deadline
 	}
 	initialCtx, stopInitial := context.WithDeadline(ctx, initialDeadline)
+	diagnostic.Stage = "client_init"
 	typ, first, err := client.Read(initialCtx)
 	stopInitial()
 	if err != nil {
+		diagnostic.Reason = audioTransportReason(err)
 		return
 	}
 	if typ != websocket.MessageBinary {
+		diagnostic.Reason = "binary_audio_required"
 		sendVolcanoError(client, 400, "binary_audio_required")
 		return
 	}
 	first, err = validateVolcanoInit(first, g.config.Audio.MaxInitialFrameBytes)
 	if err != nil {
+		diagnostic.Reason = err.Error() // Local fixed error codes only; never a vendor error.
 		sendVolcanoError(client, 400, err.Error())
 		return
 	}
 	if err = g.store.Reserve(hash, g.config.Audio.SessionChargeMicroUSD, g.now()); err != nil {
+		diagnostic.Stage, diagnostic.Reason = "quota", "reservation_failed"
 		var api *APIError
 		if errors.As(err, &api) {
 			sendVolcanoError(client, api.Status, api.Code)
@@ -244,21 +289,28 @@ func (g *Gateway) volcano(w http.ResponseWriter, r *http.Request, hash string) {
 	headers := g.audioHeaders.Clone()
 	uuid := make([]byte, 16)
 	if _, err = rand.Read(uuid); err != nil {
+		diagnostic.Stage, diagnostic.Reason = "upstream_handshake", "session_unavailable"
 		sendVolcanoError(client, 503, "session_unavailable")
 		return
 	}
 	uuid[6] = (uuid[6] & 0x0f) | 0x40
 	uuid[8] = (uuid[8] & 0x3f) | 0x80
 	hexID := hex.EncodeToString(uuid)
+	diagnostic.SessionID = hexID
 	headers.Set("X-Api-Connect-Id", hexID[:8]+"-"+hexID[8:12]+"-"+hexID[12:16]+"-"+hexID[16:20]+"-"+hexID[20:])
 	dialDeadline := time.Now().Add(time.Duration(g.config.UpstreamTimeoutSeconds) * time.Second)
 	if deadline.Before(dialDeadline) {
 		dialDeadline = deadline
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, dialDeadline)
+	diagnostic.Stage = "upstream_handshake"
 	upstream, response, err := websocket.Dial(dialCtx, g.config.Audio.Endpoint, &websocket.DialOptions{HTTPClient: g.client, HTTPHeader: headers, CompressionMode: websocket.CompressionDisabled})
 	cancelDial()
+	if response != nil {
+		diagnostic.UpstreamHTTPStatus = response.StatusCode
+	}
 	if err != nil {
+		diagnostic.Reason = audioTransportReason(err)
 		if response != nil && response.Body != nil {
 			response.Body.Close()
 		}
@@ -268,136 +320,166 @@ func (g *Gateway) volcano(w http.ResponseWriter, r *http.Request, hash string) {
 	defer upstream.CloseNow()
 	upstream.SetReadLimit(g.config.Audio.MaxFrameBytes)
 	initialWrite, stopWrite := context.WithDeadline(ctx, deadline)
+	diagnostic.Stage = "upstream_init"
 	err = upstream.Write(initialWrite, websocket.MessageBinary, first)
 	stopWrite()
 	if err != nil {
+		diagnostic.Reason = audioTransportReason(err)
 		sendVolcanoError(client, 502, "audio_upstream_unavailable")
 		return
 	}
 	results := make(chan audioResult, 2)
 	go func() { results <- relayAudioInput(ctx, client, upstream, g.config.Audio) }()
 	go func() { results <- relayAudioOutput(ctx, upstream, client, g.config.Audio) }()
-	select {
-	case result := <-results:
-		if result.Code != 0 {
-			sendVolcanoError(client, result.Code, result.Message)
+	completed := make([]audioResult, 0, 2)
+	diagnostic.Stage = "relay"
+relay:
+	for {
+		select {
+		case result := <-results:
+			completed = append(completed, result)
+			// A failed write can race the same socket's reader receiving its real close frame.
+			if result.ReadPending && len(completed) == 1 {
+				continue
+			}
+			if len(completed) == 2 && result.Close == nil {
+				result = completed[0]
+			}
+			diagnostic.Reason = result.Stats.Reason
+			if result.Code != 0 {
+				sendVolcanoError(client, result.Code, result.Message)
+			}
+			if result.Close != nil {
+				peer := client
+				if result.Peer == "client" {
+					peer = upstream
+				}
+				// Propagate a real close before cancelling reads: cancellation closes the socket.
+				stopClose := time.AfterFunc(time.Until(deadline), cancel)
+				_ = peer.Close(result.Close.Code, result.Close.Reason)
+				stopClose.Stop()
+			}
+			break relay
+		case <-timer.C:
+			diagnostic.Reason = "audio_session_timeout"
+			sendVolcanoError(client, 408, "audio_session_timeout")
+			break relay
+		case <-ctx.Done():
+			diagnostic.Reason = "cancelled"
+			if g.baseContext.Err() != nil {
+				diagnostic.Reason = "service_stopping"
+			}
+			break relay
 		}
-	case <-timer.C:
-		sendVolcanoError(client, 408, "audio_session_timeout")
-	case <-ctx.Done():
 	}
 	cancel()
 	_ = client.CloseNow()
 	_ = upstream.CloseNow()
+	for len(completed) < 2 {
+		completed = append(completed, <-results)
+	}
+	for _, result := range completed {
+		if result.Direction == "input" {
+			diagnostic.Input = result.Stats
+		} else {
+			diagnostic.Output = result.Stats
+		}
+	}
 }
 
 type audioResult struct {
-	Code    int
-	Message string
+	Code        int
+	Message     string
+	Direction   string
+	Peer        string
+	Close       *websocket.CloseError
+	ReadPending bool
+	Stats       audioTransferStats
 }
 
-// relayAudioInput enforces cumulative PCM duration and preserves the terminating audio frame.
-func relayAudioInput(ctx context.Context, client, upstream *websocket.Conn, c AudioConfig) audioResult {
+// relayAudioInput forwards PCM messages, retaining the cumulative prepaid duration limit.
+//
+// Args:
+//
+//	ctx: Session cancellation shared by the two relay directions.
+//	client, upstream: Established sockets; credentials are set during the handshake.
+//	c: Configured limits for this session.
+//
+// Returns:
+//
+//	Transfer counters and the transport event that stopped this direction.
+func relayAudioInput(ctx context.Context, client, upstream *websocket.Conn, c AudioConfig) (result audioResult) {
+	result.Direction = "input"
 	frames := AudioFrames{MaxBytes: c.MaxSessionSeconds * 32000}
 	for {
 		typ, frame, err := client.Read(ctx)
 		if err != nil {
-			return audioResult{}
+			return result.stopped(err, "client", "read")
 		}
 		if typ != websocket.MessageBinary {
-			return audioResult{400, "binary_audio_required"}
+			return result.rejected(400, "binary_audio_required")
 		}
 		if err = frames.Accept(frame); err != nil {
-			return audioResult{400, err.Error()}
+			return result.rejected(400, err.Error())
 		}
 		if err = upstream.Write(ctx, websocket.MessageBinary, frame); err != nil {
-			return audioResult{502, "audio_upstream_unavailable"}
+			return result.stopped(err, "upstream", "write")
 		}
+		result.Stats.Frames++
+		result.Stats.Bytes += int64(len(frame))
 	}
 }
 
-// relayAudioOutput returns only after forwarding a final result or a visible protocol error.
-func relayAudioOutput(ctx context.Context, upstream, client *websocket.Conn, c AudioConfig) audioResult {
+// relayAudioOutput preserves vendor message types and bytes without interpreting their contents.
+//
+// Args:
+//
+//	ctx: Session cancellation shared by the two relay directions.
+//	upstream, client: Established sockets for reading and forwarding messages.
+//	c: Configured wire-size limits; payloads are never decoded or decompressed.
+//
+// Returns:
+//
+//	Transfer counters and the transport event that stopped this direction.
+func relayAudioOutput(ctx context.Context, upstream, client *websocket.Conn, c AudioConfig) (result audioResult) {
+	result.Direction = "output"
 	var received int64
 	for {
 		typ, frame, err := upstream.Read(ctx)
 		if err != nil {
-			return audioResult{502, "audio_upstream_incomplete"}
+			return result.stopped(err, "upstream", "read")
 		}
 		received += int64(len(frame))
-		terminal, validationError := validateVolcanoOutput(frame, c.MaxFrameBytes)
-		if typ != websocket.MessageBinary || validationError != nil || received > c.MaxSessionResponseBytes {
-			return audioResult{502, "invalid_audio_upstream_frame"}
+		if int64(len(frame)) > c.MaxFrameBytes || received > c.MaxSessionResponseBytes {
+			return result.rejected(502, "audio_response_size_limit")
 		}
-		if err = client.Write(ctx, websocket.MessageBinary, frame); err != nil {
-			return audioResult{}
+		if err = client.Write(ctx, typ, frame); err != nil {
+			return result.stopped(err, "client", "write")
 		}
-		if terminal {
-			return audioResult{}
-		}
+		result.Stats.Frames++
+		result.Stats.Bytes += int64(len(frame))
 	}
 }
 
-// validateVolcanoOutput checks lengths and bounded decompression before forwarding terminal frames.
-func validateVolcanoOutput(frame []byte, maximum int64) (bool, error) {
-	if len(frame) < 8 || int64(len(frame)) > maximum || frame[0] != 0x11 || frame[3] != 0 || frame[2]>>4 != 1 || frame[2]&0x0f > 1 {
-		return false, errors.New("invalid_audio_upstream_frame")
+// stopped classifies a transport failure without retaining its raw text in diagnostics.
+func (result audioResult) stopped(err error, peer, operation string) audioResult {
+	result.Peer = peer
+	result.Stats.Stage = peer + "_" + operation
+	result.Stats.Reason = audioTransportReason(err)
+	result.ReadPending = operation == "write" && errors.Is(err, net.ErrClosed)
+	var closeError websocket.CloseError
+	if errors.As(err, &closeError) {
+		result.Close = &closeError
+		result.Stats.CloseCode = int(closeError.Code)
+	} else if peer == "upstream" && !errors.Is(err, context.Canceled) {
+		result.Code, result.Message = 502, "audio_upstream_incomplete"
 	}
-	kind, flags := frame[1]>>4, frame[1]&0x0f
-	if kind != 0x9 && kind != 0xf {
-		return false, errors.New("invalid_audio_upstream_frame")
-	}
-	offset := 4
-	if kind == 0xf || flags == 1 || flags == 3 {
-		offset += 4
-	}
-	if flags > 4 || len(frame) < offset+4 {
-		return false, errors.New("invalid_audio_upstream_frame")
-	}
-	if kind == 0x9 && flags == 3 && int32(binary.BigEndian.Uint32(frame[4:8])) >= 0 {
-		return false, errors.New("invalid_audio_upstream_sequence")
-	}
-	if kind == 0xf && (flags != 0 || binary.BigEndian.Uint32(frame[4:8]) == 0) {
-		return false, errors.New("missing_audio_final")
-	}
-	n := int(binary.BigEndian.Uint32(frame[offset : offset+4]))
-	offset += 4
-	if n != len(frame)-offset || n == 0 {
-		return false, errors.New("invalid_audio_upstream_frame")
-	}
-	payload := frame[offset:]
-	if frame[2]&0x0f == 1 {
-		reader, err := gzip.NewReader(bytes.NewReader(payload))
-		if err != nil {
-			return false, errors.New("invalid_audio_upstream_compression")
-		}
-		payload, err = io.ReadAll(io.LimitReader(reader, maximum+1))
-		_ = reader.Close()
-		if err != nil || int64(len(payload)) > maximum {
-			return false, errors.New("audio_response_too_large")
-		}
-	}
-	if kind == 0xf {
-		if !utf8.Valid(payload) || len(bytes.TrimSpace(payload)) == 0 {
-			return false, errors.New("unreadable_audio_error")
-		}
-		// A readable vendor error remains unchanged; an empty session-complete marker never becomes success.
-		return true, nil
-	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(payload, &object) != nil || object == nil {
-		return false, errors.New("invalid_audio_upstream_json")
-	}
-	if flags == 2 || flags == 3 || flags == 4 {
-		var result map[string]json.RawMessage
-		var text string
-		if raw, ok := object["result"]; ok && json.Unmarshal(raw, &result) == nil && result != nil {
-			return true, nil
-		}
-		if raw, ok := object["text"]; ok && json.Unmarshal(raw, &text) == nil {
-			return true, nil
-		}
-		return false, errors.New("missing_audio_final")
-	}
-	return false, nil
+	return result
+}
+
+// rejected reports a fixed gateway limit code, preserving the direction's counters.
+func (result audioResult) rejected(code int, message string) audioResult {
+	result.Code, result.Message = code, message
+	result.Stats.Stage, result.Stats.Reason = "limit", message
+	return result
 }

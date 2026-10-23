@@ -23,6 +23,7 @@ type Gateway struct {
 	chatKey      string
 	audioHeaders http.Header
 	logs         io.Writer
+	logMu        sync.Mutex
 	now          func() time.Time
 	baseContext  context.Context
 	shutdown     context.CancelFunc
@@ -82,7 +83,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(ctx)
 	status := &statusWriter{ResponseWriter: w}
-	defer func() { fmt.Fprintf(g.logs, "status=%d\n", status.statusCode()) }()
+	defer func() { g.logf("status=%d\n", status.statusCode()) }()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if g.baseContext.Err() != nil {
@@ -165,6 +166,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeAPIError(status, 503, "batch_audio_not_supported")
 	}
+}
+
+// logf serializes all gateway diagnostics, including HTTP and WebSocket events.
+func (g *Gateway) logf(format string, args ...any) {
+	g.logMu.Lock()
+	defer g.logMu.Unlock()
+	fmt.Fprintf(g.logs, format, args...)
 }
 
 // authenticate accepts a single generated Bearer token and never forwards client headers.

@@ -49,43 +49,6 @@ func serverAudioFrame(flags byte, sequence int32, payload string) []byte {
 	return frame
 }
 
-// TestVolcanoTerminalFlags validates documented final flags without accepting malformed completion.
-func TestVolcanoTerminalFlags(t *testing.T) {
-	const result = `{"result":{"text":"hello"}}`
-	for _, tc := range []struct {
-		name     string
-		flags    byte
-		sequence int32
-		payload  string
-		terminal bool
-		invalid  bool
-	}{
-		{"no_sequence_partial", 0, 0, result, false, false},
-		{"positive_sequence_partial", 1, 2, result, false, false},
-		{"no_sequence_last", 2, 0, result, true, false},
-		{"negative_sequence_last", 3, -3, result, true, false},
-		{"async_final", 4, 0, result, true, false},
-		{"zero_sequence_last", 3, 0, result, false, true},
-		{"positive_sequence_last", 3, 3, result, false, true},
-		{"missing_result_no_sequence", 2, 0, `{}`, false, true},
-		{"missing_result_negative_sequence", 3, -3, `{}`, false, true},
-		{"invalid_json_last", 3, -3, `{"result":`, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			terminal, err := validateVolcanoOutput(serverAudioFrame(tc.flags, tc.sequence, tc.payload), 65536)
-			if (err != nil) != tc.invalid || terminal != tc.terminal {
-				t.Fatalf("terminal=%v error=%v", terminal, err)
-			}
-		})
-	}
-	valid := serverAudioFrame(3, -3, result)
-	for _, frame := range [][]byte{valid[:7], valid[:len(valid)-1], append(bytes.Clone(valid), 0)} {
-		if terminal, err := validateVolcanoOutput(frame, 65536); err == nil || terminal {
-			t.Fatal("malformed final frame accepted")
-		}
-	}
-}
-
 // TestVolcanoDocumentedFinalClosesCleanly replays partials and a final packet without a synthetic error.
 func TestVolcanoDocumentedFinalClosesCleanly(t *testing.T) {
 	for _, flags := range []byte{2, 3} {
@@ -117,6 +80,7 @@ func TestVolcanoDocumentedFinalClosesCleanly(t *testing.T) {
 						return
 					}
 				}
+				_ = conn.Close(websocket.StatusNormalClosure, "")
 			}))
 			defer upstream.Close()
 			g := fixtureGateway(t, c, s, rewriteTransport(t, upstream.URL))
@@ -378,8 +342,8 @@ func TestVolcanoSurvivesDialTimeout(t *testing.T) {
 	}
 }
 
-// TestVolcanoBareCompletionIsError covers the Swift client's otherwise-silent 0xF close path.
-func TestVolcanoBareCompletionIsError(t *testing.T) {
+// TestVolcanoBareCompletionIsForwarded preserves the Swift client's four-byte completion marker.
+func TestVolcanoBareCompletionIsForwarded(t *testing.T) {
 	c := audioConfig(t)
 	s := fixtureStore(t, c)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -400,8 +364,8 @@ func TestVolcanoBareCompletionIsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, frame, err := conn.Read(ctx)
-	if err != nil || len(frame) < 12 || frame[1] != 0xf0 || binary.BigEndian.Uint32(frame[4:8]) != 502 || !bytes.Contains(frame, []byte("invalid_audio_upstream_frame")) {
-		t.Fatalf("bare completion became silent success: %v", err)
+	if err != nil || !bytes.Equal(frame, []byte{0x11, 0xf0, 0x10, 0}) {
+		t.Fatalf("bare completion was not preserved: %v", err)
 	}
 }
 
