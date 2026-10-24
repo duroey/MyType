@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import Type4Me
 
 final class BundledCredentialBootstrapTests: XCTestCase {
@@ -98,6 +99,59 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         )
     }
 
+    /// Existing selections bypass even unavailable cloud credentials during startup import.
+    func testOfflineAndLLMSelectionsDoNotAccessSecureStorage() throws {
+        KeychainService.selectedASRProvider = .doubaoOffline
+        KeychainService.selectedLLMProvider = .ollama
+        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
+        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        let outcome = try BundledCredentialBootstrap.importPayload(makePayload(id: "selected-offline"))
+
+        XCTAssertEqual(outcome, .completed(asrImported: false, llmImported: false))
+        XCTAssertEqual(KeychainService.selectedASRProvider, .doubaoOffline)
+        XCTAssertEqual(KeychainService.selectedLLMProvider, .ollama)
+        assertNoSecureStorageAccess()
+    }
+
+    /// Non-secret presence metadata protects saved configuration even when no provider was selected.
+    func testExistingMetadataSkipsSecureReadsWithoutSelections() throws {
+        try KeychainService.saveASRCredentials(for: .volcano, values: ["apiKey": "existing-asr-key"])
+        try KeychainService.saveLLMCredentials(for: .doubao, values: ["apiKey": "existing-llm-key"])
+        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
+        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        let outcome = try BundledCredentialBootstrap.importPayload(makePayload(id: "existing-metadata"))
+
+        XCTAssertEqual(outcome, .completed(asrImported: false, llmImported: false))
+        assertNoSecureStorageAccess()
+    }
+
+    /// A denied old credential read leaves its value untouched and does not mark the payload imported.
+    func testCredentialReadFailureDoesNotOverwriteOrMarkImported() throws {
+        try KeychainService.seedLegacyGroupedValuesForTesting(
+            account: "tf_asr_volcano", values: ["apiKey": "existing-asr-key"]
+        )
+        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(makePayload(id: "denied-import"))) { error in
+            XCTAssertEqual(error as? KeychainReadError, .locked(errSecInteractionNotAllowed))
+        }
+
+        XCTAssertEqual(KeychainService.secureReadAccountsForTesting, ["tf_asr_volcano"])
+        XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
+        XCTAssertTrue(KeychainService.secureDeleteAccountsForTesting.isEmpty)
+        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+        KeychainService.secureReadErrorsForTesting = [:]
+        XCTAssertEqual(
+            try KeychainService.loadASRCredentialsCheckingKeychain(for: .volcano)?["apiKey"],
+            "existing-asr-key"
+        )
+    }
+
     func testSkipsPreviouslyImportedPayload() throws {
         let payload = makePayload(id: "payload-c")
         _ = try BundledCredentialBootstrap.importPayload(payload)
@@ -163,5 +217,19 @@ final class BundledCredentialBootstrapTests: XCTestCase {
                 "baseURL": LLMProvider.doubao.defaultBaseURL,
             ]
         )
+    }
+
+    /// Reset isolated secure-storage instrumentation after fixture setup.
+    private func resetSecureStorageAccessCounters() {
+        KeychainService.secureReadAccountsForTesting = []
+        KeychainService.secureWriteAccountsForTesting = []
+        KeychainService.secureDeleteAccountsForTesting = []
+    }
+
+    /// Check that a skipped import performs neither reads nor secure migrations.
+    private func assertNoSecureStorageAccess(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(KeychainService.secureReadAccountsForTesting.isEmpty, file: file, line: line)
+        XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty, file: file, line: line)
+        XCTAssertTrue(KeychainService.secureDeleteAccountsForTesting.isEmpty, file: file, line: line)
     }
 }

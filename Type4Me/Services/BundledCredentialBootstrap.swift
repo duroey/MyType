@@ -105,7 +105,8 @@ enum BundledCredentialBootstrap {
     ///   The import outcome, or `alreadyImported` for a repeated payload.
     ///
     /// Throws:
-    ///   `BundledCredentialBootstrapError` when the payload cannot initialize both providers.
+    ///   `BundledCredentialBootstrapError` when the payload cannot initialize both providers,
+    ///   or a credential storage error when an unconfigured provider cannot be checked safely.
     static func importPayload(
         _ payload: BundledCredentialPayload,
         defaults: UserDefaults = .standard
@@ -131,16 +132,24 @@ enum BundledCredentialBootstrap {
         }
 
         let hasExistingASRSelection = defaults.object(forKey: asrSelectionKey) != nil
-        let hasExistingASRCredentials = KeychainService.loadASRCredentials(
-            for: payload.asrProvider
-        ) != nil
-        let shouldImportASR = !hasExistingASRSelection && !hasExistingASRCredentials
+        var shouldImportASR = false
+        if !hasExistingASRSelection,
+           !KeychainService.asrCredentialPresence(for: payload.asrProvider).hasStoredConfiguration {
+            // A bundled first-use import may inspect an unconfigured provider. A rejected
+            // read must propagate, never turn into permission to overwrite an existing key.
+            shouldImportASR = try KeychainService.loadASRCredentialsCheckingKeychain(
+                for: payload.asrProvider
+            ) == nil
+        }
 
         let hasExistingLLMSelection = defaults.object(forKey: llmSelectionKey) != nil
-        let hasExistingLLMCredentials = KeychainService.loadLLMCredentials(
-            for: payload.llmProvider
-        ) != nil
-        let shouldImportLLM = !hasExistingLLMSelection && !hasExistingLLMCredentials
+        var shouldImportLLM = false
+        if !hasExistingLLMSelection,
+           !KeychainService.llmCredentialPresence(for: payload.llmProvider).hasStoredConfiguration {
+            shouldImportLLM = try KeychainService.loadLLMCredentialsCheckingKeychain(
+                for: payload.llmProvider
+            ) == nil
+        }
 
         if shouldImportASR {
             try KeychainService.saveASRCredentials(

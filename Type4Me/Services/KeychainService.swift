@@ -1,7 +1,43 @@
 import Foundation
 import Security
 
+/// Non-secret information used by menus without opening the login keychain.
+struct CredentialPresenceSnapshot {
+    let values: [String: String]
+    let secureFieldNames: Set<String>?
+    let hasStoredConfiguration: Bool
+    var knownPlaintextSecretFields: Set<String> = []
+
+    /// Checks a field without retrieving its secret value.
+    ///
+    /// Args:
+    ///   field: Field whose saved presence should be inspected.
+    ///
+    /// Returns:
+    ///   Whether a value is saved, or nil when an old secure item has not been inspected.
+    func hasValue(for field: CredentialField) -> Bool? {
+        if field.isSecure {
+            if knownPlaintextSecretFields.contains(field.key) { return true }
+            return secureFieldNames.map { $0.contains(field.key) }
+        }
+        return !(values[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+    }
+}
+
+extension Notification.Name {
+    static let asrCredentialsDidLoad = Notification.Name("asrCredentialsDidLoad")
+}
+
 enum KeychainService {
+
+    private enum LegacyCredentialSource {
+        case file, defaults, currentKeychain, legacyKeychain
+    }
+
+    private struct LegacyCredentialRead {
+        var values: [String: String] = [:]
+        var sources: [String: LegacyCredentialSource] = [:]
+    }
 
     private struct StorageConfiguration {
         let scalarService: String
@@ -34,6 +70,12 @@ enum KeychainService {
 
     private static let lock = NSLock()
     private static var cachedCredentials: [String: Any]?
+    private static let presenceIndexKey = "_secureCredentialFieldNames"
+    private static let authorizedCacheLock = NSLock()
+    private static var authorizedASRCredentials: [ASRProvider: [String: String]] = [:]
+    private static var authorizedLLMCredentials: [LLMProvider: [String: String]] = [:]
+    /// A failed selected-provider migration stays blocked until an explicit retry or relaunch.
+    private static var selectedStepFunMigrationDeferred = false
 
     #if DEBUG
     private static let runningUnderXCTest: Bool = {
@@ -96,9 +138,14 @@ enum KeychainService {
         lock.lock()
         defer { lock.unlock() }
         cachedCredentials = nil
+        selectedStepFunMigrationDeferred = false
+        clearAuthorizedCredentialCache()
         #if DEBUG
         failNextCredentialsFileSaveForTesting = false
         secureReadErrorsForTesting = [:]
+        secureReadAccountsForTesting = []
+        secureWriteAccountsForTesting = []
+        secureDeleteAccountsForTesting = []
         failNextSecureSaveAccountForTesting = nil
         failNextSecureDeleteAccountForTesting = nil
         #endif
@@ -117,9 +164,14 @@ enum KeychainService {
         lock.lock()
         defer { lock.unlock() }
         cachedCredentials = nil
+        selectedStepFunMigrationDeferred = false
+        clearAuthorizedCredentialCache()
         #if DEBUG
         failNextCredentialsFileSaveForTesting = false
         secureReadErrorsForTesting = [:]
+        secureReadAccountsForTesting = []
+        secureWriteAccountsForTesting = []
+        secureDeleteAccountsForTesting = []
         failNextSecureSaveAccountForTesting = nil
         failNextSecureDeleteAccountForTesting = nil
         #endif
@@ -150,6 +202,9 @@ enum KeychainService {
     nonisolated(unsafe) static var failNextCredentialsFileSaveForTesting = false
     /// Isolated credential tests can model a locked or unavailable item without using Security.
     nonisolated(unsafe) static var secureReadErrorsForTesting: [String: KeychainReadError] = [:]
+    nonisolated(unsafe) static var secureReadAccountsForTesting: [String] = []
+    nonisolated(unsafe) static var secureWriteAccountsForTesting: [String] = []
+    nonisolated(unsafe) static var secureDeleteAccountsForTesting: [String] = []
     nonisolated(unsafe) static var failNextSecureSaveAccountForTesting: String?
     nonisolated(unsafe) static var failNextSecureDeleteAccountForTesting: String?
     #endif
@@ -183,14 +238,16 @@ enum KeychainService {
     /// Returns:
     ///   The secret value, falling back to the legacy Type4Me keychain service when needed.
     static func load(key: String) -> String? {
-        if let value = loadSecureString(service: keychainScalarService, account: key) {
+        do {
+            let data = try loadSecureDataCheckingKeychain(service: keychainScalarService, account: key)
+                ?? loadSecureDataCheckingKeychain(service: legacyKeychainScalarService, account: key)
+            guard let data else { return nil }
+            guard let value = String(data: data, encoding: .utf8) else { throw KeychainReadError.invalidData }
             return value
-        }
-        guard let legacy = loadSecureString(service: legacyKeychainScalarService, account: key) else {
+        } catch {
+            NSLog("[KeychainService] Scalar credential unavailable account=%@", key)
             return nil
         }
-        try? saveSecureString(legacy, service: keychainScalarService, account: key)
-        return legacy
     }
 
     @discardableResult
@@ -229,6 +286,9 @@ enum KeychainService {
     /// Throws:
     ///   ASRProviderSelectionError when the selected legacy batch setup is not yet committed.
     static func validatedSelectedASRProvider() throws -> ASRProvider {
+        if UserDefaults.standard.string(forKey: selectedProviderKey) == legacyStepFunBatchRawValue {
+            migrateSelectedStepFunBatchIfNeeded()
+        }
         guard UserDefaults.standard.string(forKey: selectedProviderKey) != legacyStepFunBatchRawValue else {
             throw ASRProviderSelectionError.pendingStepFunBatchMigration
         }
@@ -261,15 +321,22 @@ enum KeychainService {
 
     static func saveASRCredentials(for provider: ASRProvider, values: [String: String]) throws {
         lock.lock()
+        authorizedCacheLock.lock()
+        authorizedASRCredentials.removeValue(forKey: provider)
+        authorizedCacheLock.unlock()
         do {
             var dict = _loadAllUnlocked()
             let storageKey = asrStorageKey(for: provider)
-            let split = splitCredentials(values, using: ASRProviderRegistry.configType(for: provider)?.credentialFields ?? [])
-            if split.secure.isEmpty {
-                try deleteSecureValueCheckingKeychain(service: keychainGroupedService, account: storageKey)
-            } else {
-                try saveSecureValues(split.secure, account: storageKey)
+            let fields = asrCredentialFields(for: provider)
+            let split = splitCredentials(values, using: fields)
+            if fields.contains(where: \.isSecure) {
+                if split.secure.isEmpty {
+                    try deleteSecureValueCheckingKeychain(service: keychainGroupedService, account: storageKey)
+                } else {
+                    try saveSecureValues(split.secure, account: storageKey)
+                }
             }
+            setPresenceIndex(for: storageKey, secure: split.secure, in: &dict)
             if split.plaintext.isEmpty {
                 dict.removeValue(forKey: storageKey)
             } else {
@@ -277,6 +344,7 @@ enum KeychainService {
             }
             try saveAll(dict)
             cachedCredentials = dict
+            cacheAuthorizedASRCredentials(compatibleASRCredentials(for: provider, stored: values), for: provider)
             lock.unlock()
         } catch {
             lock.unlock()
@@ -311,16 +379,34 @@ enum KeychainService {
     static func loadASRCredentialsCheckingKeychain(
         for provider: ASRProvider
     ) throws -> [String: String]? {
-        let dict = loadAll()
+        if provider == .stepfun { migrateSelectedStepFunBatchIfNeeded() }
+        lock.lock()
+        var succeeded = false
+        defer {
+            if !succeeded {
+                authorizedCacheLock.lock()
+                authorizedASRCredentials.removeValue(forKey: provider)
+                authorizedCacheLock.unlock()
+            }
+            lock.unlock()
+        }
+        let dict = _loadAllUnlocked()
         let storageKey = asrStorageKey(for: provider)
         let plaintext = stringDictionary(dict[storageKey])
-        let fields = ASRProviderRegistry.configType(for: provider)?.credentialFields ?? []
+        let fields = asrCredentialFields(for: provider)
         let secure = fields.contains(where: \.isSecure)
             ? try loadSecureValuesCheckingKeychain(account: storageKey)
             : [:]
         let merged = plaintext.merging(secure) { _, secure in secure }
-        let legacy = provider == .volcano ? legacyVolcanoASRCredentials(in: dict) : [:]
-        let compatible = compatibleASRCredentials(for: provider, stored: merged, legacy: legacy)
+        let legacy = provider == .volcano && VolcanoASRConfig(credentials: merged) == nil
+            ? try legacyCredentialsCheckingKeychain(in: dict, isASR: true) : LegacyCredentialRead()
+        let compatible = compatibleASRCredentials(for: provider, stored: merged, legacy: legacy.values)
+        if fields.contains(where: \.isSecure) {
+            try finishCredentialLoad(storageKey: storageKey, fields: fields, resolved: compatible,
+                                     plaintext: plaintext, legacySources: legacy.sources)
+            cacheAuthorizedASRCredentials(compatible, for: provider)
+        }
+        succeeded = true
         return compatible.isEmpty ? nil : compatible
     }
 
@@ -424,15 +510,22 @@ enum KeychainService {
 
     static func saveLLMCredentials(for provider: LLMProvider, values: [String: String]) throws {
         lock.lock()
+        authorizedCacheLock.lock()
+        authorizedLLMCredentials.removeValue(forKey: provider)
+        authorizedCacheLock.unlock()
         do {
             var dict = _loadAllUnlocked()
             let storageKey = llmStorageKey(for: provider)
-            let split = splitCredentials(values, using: LLMProviderRegistry.configType(for: provider)?.credentialFields ?? [])
-            if split.secure.isEmpty {
-                try deleteSecureValueCheckingKeychain(service: keychainGroupedService, account: storageKey)
-            } else {
-                try saveSecureValues(split.secure, account: storageKey)
+            let fields = LLMProviderRegistry.configType(for: provider)?.credentialFields ?? []
+            let split = splitCredentials(values, using: fields)
+            if fields.contains(where: \.isSecure) {
+                if split.secure.isEmpty {
+                    try deleteSecureValueCheckingKeychain(service: keychainGroupedService, account: storageKey)
+                } else {
+                    try saveSecureValues(split.secure, account: storageKey)
+                }
             }
+            setPresenceIndex(for: storageKey, secure: split.secure, in: &dict)
             if split.plaintext.isEmpty {
                 dict.removeValue(forKey: storageKey)
             } else {
@@ -440,6 +533,7 @@ enum KeychainService {
             }
             try saveAll(dict)
             cachedCredentials = dict
+            cacheAuthorizedLLMCredentials(compatibleLLMCredentials(for: provider, stored: values), for: provider)
             lock.unlock()
         } catch {
             lock.unlock()
@@ -474,7 +568,17 @@ enum KeychainService {
     static func loadLLMCredentialsCheckingKeychain(
         for provider: LLMProvider
     ) throws -> [String: String]? {
-        let dict = loadAll()
+        lock.lock()
+        var succeeded = false
+        defer {
+            if !succeeded {
+                authorizedCacheLock.lock()
+                authorizedLLMCredentials.removeValue(forKey: provider)
+                authorizedCacheLock.unlock()
+            }
+            lock.unlock()
+        }
+        let dict = _loadAllUnlocked()
         let storageKey = llmStorageKey(for: provider)
         let plaintext = stringDictionary(dict[storageKey])
         let fields = LLMProviderRegistry.configType(for: provider)?.credentialFields ?? []
@@ -482,8 +586,15 @@ enum KeychainService {
             ? try loadSecureValuesCheckingKeychain(account: storageKey)
             : [:]
         let merged = plaintext.merging(secure) { _, secure in secure }
-        let legacy = provider == .doubao ? legacyDoubaoLLMCredentials(in: dict) : [:]
-        let compatible = compatibleLLMCredentials(for: provider, stored: merged, legacy: legacy)
+        let legacy = provider == .doubao && LLMProviderRegistry.configType(for: provider)?.init(credentials: merged) == nil
+            ? try legacyCredentialsCheckingKeychain(in: dict, isASR: false) : LegacyCredentialRead()
+        let compatible = compatibleLLMCredentials(for: provider, stored: merged, legacy: legacy.values)
+        if fields.contains(where: \.isSecure) {
+            try finishCredentialLoad(storageKey: storageKey, fields: fields, resolved: compatible,
+                                     plaintext: plaintext, legacySources: legacy.sources)
+        }
+        cacheAuthorizedLLMCredentials(compatible, for: provider)
+        succeeded = true
         return compatible.isEmpty ? nil : compatible
     }
 
@@ -532,7 +643,266 @@ enum KeychainService {
         asrUsageSeconds += seconds
     }
 
-    // MARK: - Migration (call once at app launch)
+    // MARK: - Non-interactive configuration summaries
+
+    /// Returns ASR configuration metadata without reading or migrating a secure item.
+    ///
+    /// Args:
+    ///   provider: Provider to describe for menus and settings lists.
+    ///
+    /// Returns:
+    ///   Public values and saved secret field names; absent old metadata remains unknown.
+    static func asrCredentialPresence(for provider: ASRProvider) -> CredentialPresenceSnapshot {
+        let dict = loadAll()
+        let key = asrStorageKey(for: provider)
+        let stored = stringDictionary(dict[key])
+        let legacy = provider == .volcano ? legacyPlaintextCredentials(in: dict, isASR: true) : [:]
+        var values = compatibleASRCredentials(for: provider, stored: stored, legacy: legacy)
+        if provider == .volcano, stored["authMode"] == nil, legacy["authMode"] == nil {
+            values.removeValue(forKey: "authMode")
+        }
+        return credentialPresence(storageKey: key, values: values, fields: asrCredentialFields(for: provider),
+                                  dict: dict, hasStoredValues: !stored.isEmpty || !legacy.isEmpty,
+                                  omitsAuthModeDefault: provider == .volcano)
+    }
+
+    /// Returns LLM configuration metadata without loading API keys.
+    ///
+    /// Args:
+    ///   provider: Provider whose saved configuration should be described.
+    ///
+    /// Returns:
+    ///   A snapshot containing no secret values and no authorization side effects.
+    static func llmCredentialPresence(for provider: LLMProvider) -> CredentialPresenceSnapshot {
+        let dict = loadAll()
+        let key = llmStorageKey(for: provider)
+        let stored = stringDictionary(dict[key])
+        let legacy = provider == .doubao ? legacyPlaintextCredentials(in: dict, isASR: false) : [:]
+        let values = compatibleLLMCredentials(for: provider, stored: stored, legacy: legacy)
+        return credentialPresence(storageKey: key, values: values,
+                                  fields: LLMProviderRegistry.configType(for: provider)?.credentialFields ?? [],
+                                  dict: dict, hasStoredValues: !stored.isEmpty || !legacy.isEmpty)
+    }
+
+    /// Returns only credentials already authorized during this application process.
+    ///
+    /// Args:
+    ///   provider: Provider needed by a background task.
+    ///
+    /// Returns:
+    ///   An in-memory authorized configuration, or nil; never opens the keychain.
+    static func cachedASRCredentials(for provider: ASRProvider) -> [String: String]? {
+        authorizedCacheLock.lock()
+        defer { authorizedCacheLock.unlock() }
+        return authorizedASRCredentials[provider]
+    }
+
+    /// Resolves background LLM work only from an explicitly authorized in-memory value.
+    ///
+    /// Args:
+    ///   provider: Provider used by optional background correction learning.
+    ///
+    /// Returns:
+    ///   A cached configuration, or nil so the caller can use its local fallback.
+    static func cachedLLMProviderConfig(for provider: LLMProvider) -> (any LLMProviderConfig)? {
+        guard let type = LLMProviderRegistry.configType(for: provider) else { return nil }
+        if !type.credentialFields.contains(where: \.isSecure) {
+            return loadLLMProviderConfig(for: provider)
+        }
+        authorizedCacheLock.lock()
+        let values = authorizedLLMCredentials[provider]
+        authorizedCacheLock.unlock()
+        return values.flatMap { type.init(credentials: $0) }
+    }
+
+    /// Includes historical IAM secrets in the same secure group as current ASR fields.
+    private static func asrCredentialFields(for provider: ASRProvider) -> [CredentialField] {
+        var fields = ASRProviderRegistry.configType(for: provider)?.credentialFields ?? []
+        if provider == .volcano {
+            fields.append(CredentialField(key: "iamSecretAccessKey", label: "IAM Secret", placeholder: "",
+                                          isSecure: true, isOptional: true, defaultValue: ""))
+        }
+        return fields
+    }
+
+    /// Builds a display snapshot, stripping even historical plaintext secret values.
+    private static func credentialPresence(
+        storageKey: String, values: [String: String], fields: [CredentialField],
+        dict: [String: Any], hasStoredValues: Bool, omitsAuthModeDefault: Bool = false
+    ) -> CredentialPresenceSnapshot {
+        let split = splitCredentials(values, using: fields)
+        var publicValues = split.plaintext
+        for field in fields where !field.isSecure && !field.defaultValue.isEmpty {
+            if omitsAuthModeDefault && field.key == "authMode" { continue }
+            if publicValues[field.key]?.isEmpty != false { publicValues[field.key] = field.defaultValue }
+        }
+        let index = dict[presenceIndexKey] as? [String: [String]] ?? [:]
+        let savedNames = index[storageKey].map(Set.init)
+        return CredentialPresenceSnapshot(
+            values: publicValues, secureFieldNames: savedNames,
+            hasStoredConfiguration: hasStoredValues || !(savedNames?.isEmpty ?? true),
+            knownPlaintextSecretFields: Set(split.secure.keys)
+        )
+    }
+
+    /// Updates non-secret field-name metadata inside an already locked file transaction.
+    private static func setPresenceIndex(for key: String, secure: [String: String], in dict: inout [String: Any]) {
+        var index = dict[presenceIndexKey] as? [String: [String]] ?? [:]
+        index[key] = secure.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys.sorted()
+        dict[presenceIndexKey] = index
+    }
+
+    /// Caches a configuration only after an explicit successful credential read or save.
+    private static func cacheAuthorizedASRCredentials(_ values: [String: String], for provider: ASRProvider) {
+        authorizedCacheLock.lock()
+        let changed = authorizedASRCredentials[provider] != values
+        authorizedASRCredentials[provider] = values.isEmpty ? nil : values
+        authorizedCacheLock.unlock()
+        guard changed else { return }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .asrCredentialsDidLoad, object: provider)
+        }
+    }
+
+    /// Clears ephemeral authorization state when changing an isolated test namespace.
+    private static func clearAuthorizedCredentialCache() {
+        authorizedCacheLock.lock()
+        authorizedASRCredentials.removeAll()
+        authorizedLLMCredentials.removeAll()
+        authorizedCacheLock.unlock()
+    }
+
+    /// Records successful user-initiated LLM credential access for optional background work.
+    private static func cacheAuthorizedLLMCredentials(_ values: [String: String], for provider: LLMProvider) {
+        authorizedCacheLock.lock()
+        authorizedLLMCredentials[provider] = values.isEmpty ? nil : values
+        authorizedCacheLock.unlock()
+    }
+
+    /// Commits only the requested credential group; caller holds the storage lock.
+    ///
+    /// Args:
+    ///   storageKey: Group that was successfully read.
+    ///   fields: Field schema, including historical secrets.
+    ///   resolved: Actual credentials, never used by display code.
+    ///   plaintext: Original group used to detect a pending plaintext migration.
+    ///   legacySources: Exact sources successfully read for this group.
+    ///
+    /// Throws:
+    ///   Storage errors during migration; sources remain intact until all writes commit.
+    private static func finishCredentialLoad(
+        storageKey: String, fields: [CredentialField], resolved: [String: String],
+        plaintext: [String: String], legacySources: [String: LegacyCredentialSource]
+    ) throws {
+        let split = splitCredentials(resolved, using: fields)
+        let needsMigration = !splitCredentials(plaintext, using: fields).secure.isEmpty || !legacySources.isEmpty
+        do {
+            var dict = _loadAllUnlocked()
+            let names = split.secure.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys.sorted()
+            let currentIndex = dict[presenceIndexKey] as? [String: [String]] ?? [:]
+            if !needsMigration && currentIndex[storageKey] == names {
+                return
+            }
+            if needsMigration {
+                if !split.secure.isEmpty { try saveSecureValues(split.secure, account: storageKey) }
+                if split.plaintext.isEmpty { dict.removeValue(forKey: storageKey) }
+                else { dict[storageKey] = split.plaintext }
+                for (key, source) in legacySources where source == .file { dict.removeValue(forKey: key) }
+            }
+            setPresenceIndex(for: storageKey, secure: split.secure, in: &dict)
+            try saveAll(dict)
+            cachedCredentials = dict
+        } catch {
+            if needsMigration { throw error }
+            NSLog("[KeychainService] Could not persist non-secret credential status account=%@", storageKey)
+            return
+        }
+        if needsMigration {
+            for (key, source) in legacySources {
+                switch source {
+                case .file: break
+                case .defaults: UserDefaults.standard.removeObject(forKey: key)
+                case .currentKeychain:
+                    try? deleteSecureItem(service: keychainScalarService, account: key)
+                case .legacyKeychain:
+                    try? deleteSecureItem(service: legacyKeychainScalarService, account: key)
+                }
+            }
+        }
+    }
+
+    /// Resolves flat legacy fields for one requested service, retaining authorization errors.
+    private static func legacyCredentialsCheckingKeychain(
+        in dict: [String: Any], isASR: Bool
+    ) throws -> LegacyCredentialRead {
+        var result = LegacyCredentialRead()
+        for (source, target) in legacyCredentialMapping(isASR: isASR) {
+            if target == "model", result.values[target] != nil { continue }
+            let value: String?
+            let origin: LegacyCredentialSource
+            if let plain = nonempty(dict[source] as? String) {
+                value = plain
+                origin = .file
+            } else if let plain = nonempty(UserDefaults.standard.string(forKey: source)) {
+                value = plain
+                origin = .defaults
+            } else {
+                let currentData = try loadSecureDataCheckingKeychain(service: keychainScalarService, account: source)
+                let data = try currentData ?? loadSecureDataCheckingKeychain(service: legacyKeychainScalarService, account: source)
+                origin = currentData == nil ? .legacyKeychain : .currentKeychain
+                if let data {
+                    guard let decoded = String(data: data, encoding: .utf8) else { throw KeychainReadError.invalidData }
+                    value = nonempty(decoded)
+                } else { value = nil }
+            }
+            if let value { result.values[target] = value; result.sources[source] = origin }
+        }
+        return result
+    }
+
+    /// Inspects legacy file/default fields without probing any old keychain service.
+    private static func legacyPlaintextCredentials(in dict: [String: Any], isASR: Bool) -> [String: String] {
+        var values: [String: String] = [:]
+        for (source, target) in legacyCredentialMapping(isASR: isASR) where values[target] == nil {
+            values[target] = nonempty(dict[source] as? String) ?? nonempty(UserDefaults.standard.string(forKey: source))
+        }
+        return values
+    }
+
+    /// Maps only the two historical flat formats still supported by the application.
+    private static func legacyCredentialMapping(isASR: Bool) -> [(String, String)] {
+        isASR ? [("tf_appKey", "appKey"), ("tf_accessKey", "accessKey"), ("tf_resourceId", "resourceId")]
+            : [("tf_llmApiKey", "apiKey"), ("tf_llmModel", "model"), ("tf_llmEndpointId", "model"), ("tf_llmBaseURL", "baseURL")]
+    }
+
+    /// Normalizes a stored value without evaluating another credential source eagerly.
+    private static func nonempty(_ value: String?) -> String? {
+        let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed?.isEmpty == false ? trimmed : nil
+    }
+
+    /// Migrates only the obsolete selected StepFun identity immediately before its use.
+    private static func migrateSelectedStepFunBatchIfNeeded() {
+        lock.lock()
+        defer {
+            if UserDefaults.standard.string(forKey: selectedProviderKey) == legacyStepFunBatchRawValue {
+                selectedStepFunMigrationDeferred = true
+            }
+            lock.unlock()
+        }
+        guard !selectedStepFunMigrationDeferred else { return }
+        var dict = _loadAllUnlocked()
+        guard let finish = migrateStepFunBatchProvider(in: &dict) else { return }
+        do {
+            try saveAll(dict)
+            cachedCredentials = dict
+            finish()
+        } catch {
+            NSLog("[KeychainService] Selected StepFun migration deferred: %@", error.localizedDescription)
+        }
+    }
+
+    // MARK: - Explicit legacy migration (never called by display or app startup)
 
     /// Migrate legacy flat keys to provider-grouped format,
     /// move Application Support directory, and migrate UserDefaults from old bundle ID.
@@ -549,11 +919,49 @@ enum KeychainService {
     static func migrateSettingsIfNeeded() {
         migrateAppSupportDirectory()
         migrateUserDefaults()
+        migratePlaintextCredentialSettings()
+    }
+
+    /// Repairs historical provider identities and URLs without accessing secure storage.
+    private static func migratePlaintextCredentialSettings() {
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = _loadAllUnlocked()
+        var changed = false
+        var selectedBailian = false
+        if let values = dict[asrStorageKey(for: .aliyun)] as? [String: String],
+           nonempty(values["apiKey"]) != nil, dict[asrStorageKey(for: .bailian)] == nil {
+            dict[asrStorageKey(for: .bailian)] = values
+            dict.removeValue(forKey: asrStorageKey(for: .aliyun))
+            selectedBailian = selectedASRProvider == .aliyun
+            changed = true
+        }
+        let key = llmStorageKey(for: .minimaxCN)
+        if var values = dict[key] as? [String: String],
+           let url = values["baseURL"], url.contains("api.minimax.chat") {
+            values["baseURL"] = url.replacingOccurrences(of: "api.minimax.chat", with: "api.minimaxi.com")
+            dict[key] = values
+            changed = true
+        }
+        guard changed else { return }
+        do {
+            try saveAll(dict)
+            cachedCredentials = dict
+            if selectedBailian { UserDefaults.standard.set(ASRProvider.bailian.rawValue, forKey: selectedProviderKey) }
+        } catch {
+            NSLog("[KeychainService] Plaintext settings migration deferred: %@", error.localizedDescription)
+        }
     }
 
     static func migrateStoredCredentials() {
         lock.lock()
-        defer { lock.unlock() }
+        selectedStepFunMigrationDeferred = false
+        defer {
+            if UserDefaults.standard.string(forKey: selectedProviderKey) == legacyStepFunBatchRawValue {
+                selectedStepFunMigrationDeferred = true
+            }
+            lock.unlock()
+        }
         let dict = _loadAllUnlocked()
 
         var migrated = false
@@ -893,6 +1301,7 @@ enum KeychainService {
 
     private static func saveSecureData(_ data: Data, service: String, account: String) throws {
         #if DEBUG
+        if isUsingTestStorage { secureWriteAccountsForTesting.append(account) }
         if isUsingTestStorage && failNextSecureSaveAccountForTesting == account {
             failNextSecureSaveAccountForTesting = nil
             throw KeychainError.saveFailed(errSecNotAvailable)
@@ -902,6 +1311,7 @@ enum KeychainService {
             try saveTestingSecureData(data, service: service, account: account)
             return
         }
+        DebugFileLogger.log("credential-store operation=write")
         let query = keychainQuery(service: service, account: account)
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -957,11 +1367,13 @@ enum KeychainService {
         account: String
     ) throws -> Data? {
         #if DEBUG
+        if isUsingTestStorage { secureReadAccountsForTesting.append(account) }
         if isUsingTestStorage, let error = secureReadErrorsForTesting[account] { throw error }
         #endif
         guard activeStorageConfiguration.usesKeychain else {
             return loadTestingSecureData(service: service, account: account)
         }
+        DebugFileLogger.log("credential-store operation=read")
         var query = keychainQuery(service: service, account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -1053,11 +1465,15 @@ enum KeychainService {
     /// Throws:
     ///   A deletion error when the backing store rejects the operation.
     private static func deleteSecureItem(service: String, account: String) throws {
+        #if DEBUG
+        if isUsingTestStorage { secureDeleteAccountsForTesting.append(account) }
+        #endif
         guard activeStorageConfiguration.usesKeychain else {
             let url = testingSecureDataURL(service: service, account: account)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             return
         }
+        DebugFileLogger.log("credential-store operation=delete")
         let status = SecItemDelete(keychainQuery(service: service, account: account) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainError.deleteFailed(status)
@@ -1234,15 +1650,9 @@ enum KeychainService {
     }
 
     private static func legacyString(_ key: String, in dict: [String: Any]) -> String? {
-        let candidates = [
-            dict[key] as? String,
-            UserDefaults.standard.string(forKey: key),
-            loadSecureString(service: keychainScalarService, account: key),
-        ]
-        return candidates.compactMap { value in
-            let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed?.isEmpty == false ? trimmed : nil
-        }.first
+        if let value = nonempty(dict[key] as? String) { return value }
+        if let value = nonempty(UserDefaults.standard.string(forKey: key)) { return value }
+        return nonempty(load(key: key))
     }
 
     @discardableResult

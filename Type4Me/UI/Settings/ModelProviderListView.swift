@@ -65,7 +65,7 @@ struct ModelProviderListView: View {
         let isDefault = defaultASR == provider
         let isHovered = hoveredASR == provider
         let isBatch = !ASRProviderRegistry.capabilities(for: provider).supportsRealtimeRecognition
-        let hasConfig = ModelSettingsHelpers.hasConfiguredCredentials(for: provider)
+        let credentialStatus = ModelSettingsHelpers.credentialSummary(for: provider).status
 
         return Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -114,12 +114,13 @@ struct ModelProviderListView: View {
                         )
                 }
 
-                // Green verified dot indicator
-                if hasConfig {
+                // A neutral dot preserves unknown presence without reading a secret.
+                if credentialStatus != .missing {
                     Circle()
-                        .fill(TF.settingsAccentGreen)
+                        .fill(credentialStatus == .configured ? TF.settingsAccentGreen : TF.settingsTextTertiary)
                         .frame(width: 6, height: 6)
-                        .settingsTooltip(L("已配置凭据", "Configured"))
+                        .settingsTooltip(credentialStatus.title)
+                        .accessibilityLabel(credentialStatus.title)
                 }
             }
             .padding(.horizontal, 10)
@@ -163,7 +164,7 @@ struct ModelProviderListView: View {
         let isSelected = selectedLLM == provider
         let isDefault = defaultLLM == provider
         let isHovered = hoveredLLM == provider
-        let hasConfig = ModelSettingsHelpers.hasConfiguredCredentials(for: provider)
+        let credentialStatus = ModelSettingsHelpers.credentialSummary(for: provider).status
 
         return Button {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
@@ -199,12 +200,13 @@ struct ModelProviderListView: View {
                         )
                 }
 
-                // Green verified dot indicator
-                if hasConfig {
+                // Unchecked saved credentials remain distinct from missing credentials.
+                if credentialStatus != .missing {
                     Circle()
-                        .fill(TF.settingsAccentGreen)
+                        .fill(credentialStatus == .configured ? TF.settingsAccentGreen : TF.settingsTextTertiary)
                         .frame(width: 6, height: 6)
-                        .settingsTooltip(L("已配置凭据", "Configured"))
+                        .settingsTooltip(credentialStatus.title)
+                        .accessibilityLabel(credentialStatus.title)
                 }
             }
             .padding(.horizontal, 10)

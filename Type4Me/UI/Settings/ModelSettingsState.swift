@@ -76,6 +76,31 @@ enum ModelProviderGroup: String, CaseIterable, Identifiable {
 
 // MARK: - Model Settings State Helpers
 
+/// Configuration presence is distinct from permission to retrieve a saved secret.
+enum ModelCredentialStatus: Equatable, Sendable {
+    case configured
+    case missing
+    case unknown
+
+    var title: String {
+        switch self {
+        case .configured: return L("已配置凭据", "Configured")
+        case .missing: return L("未配置", "Not configured")
+        case .unknown: return L("待验证", "Not checked")
+        }
+    }
+}
+
+struct ModelCredentialSummary: Equatable, Sendable {
+    let status: ModelCredentialStatus
+    let hasStoredConfiguration: Bool
+
+    /// Saved, unchecked credentials may be selected and verified when actually used.
+    var canSelect: Bool {
+        status == .configured || (status == .unknown && hasStoredConfiguration)
+    }
+}
+
 enum ModelSettingsHelpers {
 
     // MARK: - ASR Groups & Checks
@@ -118,29 +143,56 @@ enum ModelSettingsHelpers {
         }
     }
 
-    /// Checks whether the ASR provider has valid configured credentials or requires zero credentials.
+    /// Read display-only ASR configuration presence without retrieving secrets.
+    ///
+    /// Args:
+    ///   provider: Provider whose saved configuration should be summarized.
+    /// Returns:
+    ///   Presence state; unknown secure fields remain unverified.
+    static func credentialSummary(for provider: ASRProvider) -> ModelCredentialSummary {
+        credentialSummary(for: provider, snapshot: KeychainService.asrCredentialPresence(for: provider))
+    }
+
+    /// Evaluate ASR presence from non-secret values and secure-field metadata.
+    ///
+    /// Args:
+    ///   provider: Provider whose requirements should be evaluated.
+    ///   snapshot: Non-secret settings and known secure-field names.
+    /// Returns:
+    ///   Display state without constructing a cloud configuration or reading its secrets.
+    static func credentialSummary(
+        for provider: ASRProvider, snapshot: CredentialPresenceSnapshot
+    ) -> ModelCredentialSummary {
+        let status: ModelCredentialStatus
+        switch provider {
+        case .apple:
+            status = .configured
+        case .sherpa:
+            status = ModelManager.isQwen3ASRBundled ? .configured : .missing
+        case .doubaoOffline:
+            // Local validity still requires the installed worker, manifest and model.
+            status = DoubaoOfflineASRConfig(credentials: snapshot.values)?.isValid == true
+                ? .configured : .missing
+        case .volcano:
+            status = volcanoCredentialStatus(snapshot)
+        default:
+            guard let configType = ASRProviderRegistry.configType(for: provider) else {
+                return ModelCredentialSummary(status: .missing, hasStoredConfiguration: snapshot.hasStoredConfiguration)
+            }
+            let fields = configType.displayedCredentialFields(for: snapshot.values).filter { !$0.isOptional }
+            status = requiredCredentialStatus(fields.map { snapshot.hasValue(for: $0) })
+        }
+        return ModelCredentialSummary(status: status, hasStoredConfiguration: snapshot.hasStoredConfiguration)
+    }
+
+    /// Check known ASR presence; unknown credentials are never reported as configured.
+    ///
+    /// Args:
+    ///   provider: Provider to inspect through the non-secret presence snapshot.
+    /// Returns:
+    ///   Whether its required configuration is known to be present.
     static func hasConfiguredCredentials(for provider: ASRProvider) -> Bool {
-        if provider == .apple {
-            return true
-        }
-        if provider == .sherpa {
-            return ModelManager.isQwen3ASRBundled
-        }
-        if provider == .doubaoOffline {
-            return KeychainService.loadASRConfig(for: provider)?.isValid == true
-        }
-        guard let values = KeychainService.loadASRCredentials(for: provider) else {
-            return false
-        }
-        if provider == .volcano {
-            return VolcanoASRConfig(credentials: values) != nil
-        }
-        let fields = ASRProviderRegistry.configType(for: provider)?.displayedCredentialFields(for: values) ?? []
-        let required = fields.filter { !$0.isOptional }
-        if required.isEmpty { return true }
-        return required.allSatisfy { field in
-            !(values[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
-        }
+        credentialSummary(for: provider).status == .configured
     }
 
     // MARK: - LLM Groups & Checks
@@ -163,22 +215,83 @@ enum ModelSettingsHelpers {
         }
     }
 
-    /// Checks whether the LLM provider has valid configured credentials or requires zero credentials.
-    static func hasConfiguredCredentials(for provider: LLMProvider) -> Bool {
+    /// Read display-only LLM presence without retrieving an API key.
+    ///
+    /// Args:
+    ///   provider: Provider whose configuration should be summarized.
+    /// Returns:
+    ///   Non-secret presence state suitable for menus and settings lists.
+    static func credentialSummary(for provider: LLMProvider) -> ModelCredentialSummary {
+        credentialSummary(for: provider, snapshot: KeychainService.llmCredentialPresence(for: provider))
+    }
+
+    /// Evaluate LLM requirements using only the supplied non-secret snapshot.
+    ///
+    /// Args:
+    ///   provider: Provider whose required fields should be evaluated.
+    ///   snapshot: Non-secret values and known secure-field names.
+    /// Returns:
+    ///   Configured, missing or unknown presence state.
+    static func credentialSummary(
+        for provider: LLMProvider, snapshot: CredentialPresenceSnapshot
+    ) -> ModelCredentialSummary {
+        let status: ModelCredentialStatus
         if provider == .codexCLI {
-            return true
+            status = .configured
+        } else if provider == .ollama {
+            let hasModel = !(snapshot.values["model"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+            status = snapshot.hasStoredConfiguration && hasModel ? .configured : .missing
+        } else if let configType = LLMProviderRegistry.configType(for: provider) {
+            let fields = configType.credentialFields.filter { !$0.isOptional }
+            status = requiredCredentialStatus(fields.map { snapshot.hasValue(for: $0) })
+        } else {
+            status = .missing
         }
-        guard let values = KeychainService.loadLLMCredentials(for: provider) else {
-            return false
+        return ModelCredentialSummary(status: status, hasStoredConfiguration: snapshot.hasStoredConfiguration)
+    }
+
+    /// Check known LLM presence without treating an unverified key as missing.
+    ///
+    /// Args:
+    ///   provider: Provider to inspect through its non-secret snapshot.
+    /// Returns:
+    ///   Whether all required values are known to be present.
+    static func hasConfiguredCredentials(for provider: LLMProvider) -> Bool {
+        credentialSummary(for: provider).status == .configured
+    }
+
+    /// Combine required fields without collapsing an unknown secret to false.
+    ///
+    /// Args:
+    ///   values: Presence of each field; nil means its secure presence is unknown.
+    /// Returns:
+    ///   Missing if any requirement is absent, otherwise unknown or configured.
+    private static func requiredCredentialStatus(_ values: [Bool?]) -> ModelCredentialStatus {
+        if values.contains(where: { $0 == false }) { return .missing }
+        if values.contains(where: { $0 == nil }) { return .unknown }
+        return .configured
+    }
+
+    /// Match Volcano's explicit auth choice and legacy inference without creating a config.
+    ///
+    /// Args:
+    ///   snapshot: Non-secret values; an absent authMode remains absent in legacy snapshots.
+    /// Returns:
+    ///   Presence of the chosen authentication path, or either valid inferred path.
+    private static func volcanoCredentialStatus(_ snapshot: CredentialPresenceSnapshot) -> ModelCredentialStatus {
+        let fields = Dictionary(uniqueKeysWithValues: VolcanoASRConfig.credentialFields.map { ($0.key, $0) })
+        guard let apiField = fields["apiKey"], let appField = fields["appKey"], let accessField = fields["accessKey"] else {
+            return .missing
         }
-        if provider == .ollama {
-            return !(values["model"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
-        }
-        let fields = LLMProviderRegistry.configType(for: provider)?.credentialFields ?? []
-        let required = fields.filter { !$0.isOptional }
-        if required.isEmpty { return true }
-        return required.allSatisfy { field in
-            !(values[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+        let api = requiredCredentialStatus([snapshot.hasValue(for: apiField)])
+        let legacy = requiredCredentialStatus([snapshot.hasValue(for: appField), snapshot.hasValue(for: accessField)])
+        switch snapshot.values["authMode"] {
+        case VolcanoASRConfig.authModeAPIKey: return api
+        case VolcanoASRConfig.authModeLegacy: return legacy
+        default:
+            if api == .configured || legacy == .configured { return .configured }
+            if api == .unknown || legacy == .unknown { return .unknown }
+            return .missing
         }
     }
 

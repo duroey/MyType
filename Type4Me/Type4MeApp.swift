@@ -258,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSLog("[Type4Me] applicationDidFinishLaunching")
-        // Prepare the selected offline engine before synchronous credential migration.
+        // Prepare the selected offline engine independently of cloud credentials.
         // This only reads its non-secret directory setting and never opens a microphone.
         syncDoubaoOfflinePreparation()
         // Restore system volume if previous session crashed while volume was lowered
@@ -270,9 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Show or hide Dock icon based on user preference
         let showDock = UserDefaults.standard.object(forKey: "tf_showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
-        // Settings were migrated before AppState initialization; only credentials
-        // remain here so Keychain access stays in the normal launch lifecycle.
-        KeychainService.migrateStoredCredentials()
+        // Settings were migrated before AppState initialization. Secure credentials
+        // migrate only when their provider is explicitly used or edited.
         do {
             let outcome = try BundledCredentialBootstrap.importIfAvailable()
             if case .completed(let asrImported, let llmImported) = outcome {
@@ -297,7 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Obsolete: speculative LLM was removed; older installs may still hold the override.
         UserDefaults.standard.removeObject(forKey: "tf_enableSpeculativeLLM")
 
-        // Sync hotwords to Volcengine cloud table (async, non-blocking)
+        // Sync only a selected Volcano provider with already authorized credentials.
         VolcHotwordSyncManager.syncIfNeeded()
 
         // Deploy bundled models (local variant) before anything touches model paths
@@ -664,7 +663,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { [weak self] in
                 self?.syncDoubaoOfflinePreparation()
                 self?.refreshModeAvailability()
+                VolcHotwordSyncManager.syncIfNeeded()
             }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .asrCredentialsDidLoad, object: nil, queue: .main
+        ) { notification in
+            guard notification.object as? ASRProvider == .volcano else { return }
+            VolcHotwordSyncManager.syncIfNeeded()
         }
 
         doubaoCredentialsObserver = NotificationCenter.default.addObserver(
@@ -1172,10 +1179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               ASRProviderRegistry.capabilities(for: provider).isAvailable
         else { return }
 
-        if provider != .sherpa,
-           KeychainService.loadASRConfig(for: provider)?.isValid != true {
-            return
-        }
+        guard ModelSettingsHelpers.credentialSummary(for: provider).canSelect else { return }
 
         let previousProvider = KeychainService.selectedASRProvider
         guard provider != previousProvider else { return }
@@ -1214,7 +1218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func selectLLMProviderFromMenu(_ provider: LLMProvider) {
         guard menuBarRuntimeSettingsAreEditable,
-              ModelSettingsHelpers.hasConfiguredCredentials(for: provider)
+              ModelSettingsHelpers.credentialSummary(for: provider).canSelect
         else { return }
         guard provider != KeychainService.selectedLLMProvider else { return }
         KeychainService.selectedLLMProvider = provider

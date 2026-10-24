@@ -24,12 +24,16 @@ actor VolcBoostingTableManager {
         let appID: String  // same as VolcanoASRConfig.appKey
     }
 
-    /// Load IAM credentials from Volcano ASR credential store.
-    nonisolated func loadCredentials() -> IAMCredentials? {
-        guard let values = KeychainService.loadASRCredentials(for: .volcano),
-              let ak = values["iamAccessKeyId"], !ak.isEmpty,
-              let sk = values["iamSecretAccessKey"], !sk.isEmpty,
-              let appKey = values["appKey"], !appKey.isEmpty
+    /// Read IAM credentials already authorized by an explicit provider use or edit.
+    ///
+    /// Returns:
+    ///   Cached credentials, or nil when this process has not loaded a complete IAM identity.
+    ///   This method never asks the Keychain to authorize a background synchronization.
+    nonisolated func cachedCredentials() -> IAMCredentials? {
+        guard let values = KeychainService.cachedASRCredentials(for: .volcano),
+              let ak = values["iamAccessKeyId"]?.trimmingCharacters(in: .whitespacesAndNewlines), !ak.isEmpty,
+              let sk = values["iamSecretAccessKey"]?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty,
+              let appKey = values["appKey"]?.trimmingCharacters(in: .whitespacesAndNewlines), !appKey.isEmpty
         else { return nil }
         return IAMCredentials(accessKeyId: ak, secretAccessKey: sk, appID: appKey)
     }

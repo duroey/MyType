@@ -172,8 +172,12 @@ struct ModelSettingsTab: View, SettingsCardHelpers {
 
     // MARK: - Set Default Actions
 
+    /// Select a saved ASR configuration; unchecked secure values are verified when used.
+    ///
+    /// Args:
+    ///   provider: Provider chosen as the default recognition engine.
     private func handleSetDefaultASR(_ provider: ASRProvider) {
-        guard ModelSettingsHelpers.hasConfiguredCredentials(for: provider) else { return }
+        guard ModelSettingsHelpers.credentialSummary(for: provider).canSelect else { return }
         let oldProvider = defaultASRProvider
         KeychainService.selectedASRProvider = provider
         defaultASRProvider = provider
@@ -196,8 +200,12 @@ struct ModelSettingsTab: View, SettingsCardHelpers {
         }
     }
 
+    /// Select saved LLM settings without retrieving credentials for a selection action.
+    ///
+    /// Args:
+    ///   provider: Provider chosen as the default text-processing engine.
     private func handleSetDefaultLLM(_ provider: LLMProvider) {
-        guard ModelSettingsHelpers.hasConfiguredCredentials(for: provider) else { return }
+        guard ModelSettingsHelpers.credentialSummary(for: provider).canSelect else { return }
         KeychainService.selectedLLMProvider = provider
         defaultLLMProvider = provider
     }

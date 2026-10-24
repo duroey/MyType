@@ -96,7 +96,9 @@ enum SemanticCorrectionAnalyzer {
         }
         guard !Task.isCancelled else { return .unavailable }
         let provider = KeychainService.selectedLLMProvider
-        guard let config = KeychainService.loadLLMProviderConfig(for: provider)?.toLLMConfig() else {
+        // Background learning must not request authorization during offline dictation.
+        // A missing in-memory authorization keeps the existing local correction fallback.
+        guard let config = KeychainService.cachedLLMProviderConfig(for: provider)?.toLLMConfig() else {
             log("no_llm_configuration", recordID: sourceRecordID)
             return .unavailable
         }

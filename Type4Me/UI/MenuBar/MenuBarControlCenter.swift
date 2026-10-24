@@ -29,25 +29,45 @@ enum MenuBarApplicationDestination: Equatable {
 
 struct MenuBarASRProviderItem: Identifiable, Equatable {
     let provider: ASRProvider
+    var credentialStatus: ModelCredentialStatus = .configured
 
     var id: String { provider.rawValue }
     var title: String {
         let isBatch = !ASRProviderRegistry.capabilities(for: provider).supportsRealtimeRecognition
-        if isBatch {
-            return "\(provider.displayName) (\(L("非实时", "Batch")))"
-        }
-        return provider.displayName
+        let name = isBatch ? "\(provider.displayName) (\(L("非实时", "Batch")))" : provider.displayName
+        return credentialStatus == .configured ? name : "\(name) (\(credentialStatus.title))"
     }
 }
 struct MenuBarLLMProviderItem: Identifiable, Equatable {
     let provider: LLMProvider
-    let isConfigured: Bool
+    let credentialStatus: ModelCredentialStatus
+
+    /// Build a menu item from the full presence state, preserving unknown credentials.
+    ///
+    /// Args:
+    ///   provider: LLM provider represented by the menu item.
+    ///   credentialStatus: Non-secret configuration presence.
+    init(provider: LLMProvider, credentialStatus: ModelCredentialStatus) {
+        self.provider = provider
+        self.credentialStatus = credentialStatus
+    }
+
+    /// Preserve the existing initializer for callers with a known binary presence result.
+    ///
+    /// Args:
+    ///   provider: LLM provider represented by the menu item.
+    ///   isConfigured: Known configuration presence, never an unknown keychain state.
+    init(provider: LLMProvider, isConfigured: Bool) {
+        self.init(provider: provider, credentialStatus: isConfigured ? .configured : .missing)
+    }
+
+    var isConfigured: Bool { credentialStatus == .configured }
 
     var id: String { provider.rawValue }
     var title: String {
         isConfigured
             ? provider.displayName
-            : "\(provider.displayName) (\(L("未配置", "Not configured")))"
+            : "\(provider.displayName) (\(credentialStatus.title))"
     }
 }
 
@@ -202,17 +222,19 @@ final class MenuBarControlCenterModel {
 
 enum MenuBarASRProviderAvailability {
     static func configuredItems() -> [MenuBarASRProviderItem] {
-        ASRProvider.allCases.compactMap { provider in
-            guard ASRProviderRegistry.capabilities(for: provider).isAvailable else {
+        let selected = KeychainService.selectedASRProvider
+        return ASRProvider.allCases.compactMap { provider in
+            guard ASRProviderRegistry.capabilities(for: provider).isAvailable || provider == selected else {
                 return nil
             }
             if provider == .sherpa {
                 return MenuBarASRProviderItem(provider: provider)
             }
-            guard KeychainService.loadASRConfig(for: provider)?.isValid == true else {
+            let summary = ModelSettingsHelpers.credentialSummary(for: provider)
+            guard summary.canSelect || provider == selected else {
                 return nil
             }
-            return MenuBarASRProviderItem(provider: provider)
+            return MenuBarASRProviderItem(provider: provider, credentialStatus: summary.status)
         }
     }
 }
@@ -222,9 +244,9 @@ enum MenuBarLLMProviderAvailability {
     static func configuredItems() -> [MenuBarLLMProviderItem] {
         let selected = KeychainService.selectedLLMProvider
         return LLMProvider.allCases.compactMap { provider in
-            let isConfigured = ModelSettingsHelpers.hasConfiguredCredentials(for: provider)
-            guard isConfigured || provider == selected else { return nil }
-            return MenuBarLLMProviderItem(provider: provider, isConfigured: isConfigured)
+            let summary = ModelSettingsHelpers.credentialSummary(for: provider)
+            guard summary.canSelect || provider == selected else { return nil }
+            return MenuBarLLMProviderItem(provider: provider, credentialStatus: summary.status)
         }
     }
 }
