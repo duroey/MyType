@@ -81,6 +81,7 @@ struct BrandIconView: View {
             switch provider {
             case .apple:       return "apple"
             case .sherpa:      return "sherpa"
+            case .doubaoOffline: return "doubao"
             case .volcano:     return "volcano"
             case .soniox:      return "soniox"
             case .deepgram:    return "deepgram"

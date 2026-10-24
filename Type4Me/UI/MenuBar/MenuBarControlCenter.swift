@@ -206,7 +206,7 @@ enum MenuBarASRProviderAvailability {
             guard ASRProviderRegistry.capabilities(for: provider).isAvailable else {
                 return nil
             }
-            if provider.isLocal {
+            if provider == .sherpa {
                 return MenuBarASRProviderItem(provider: provider)
             }
             guard KeychainService.loadASRConfig(for: provider)?.isValid == true else {

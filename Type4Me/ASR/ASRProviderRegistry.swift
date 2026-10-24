@@ -229,6 +229,18 @@ enum ASRProviderRegistry {
             .iflytek: ProviderEntry(configType: IflytekASRConfig.self, createClient: nil),
             .custom:  ProviderEntry(configType: CustomASRConfig.self,  createClient: nil),
         ]
+        #if arch(arm64)
+        dict[.doubaoOffline] = ProviderEntry(
+            configType: DoubaoOfflineASRConfig.self,
+            createClient: { DoubaoOfflineASRClient() },
+            capabilities: .streaming()
+        )
+        #else
+        dict[.doubaoOffline] = ProviderEntry(
+            configType: DoubaoOfflineASRConfig.self,
+            createClient: nil
+        )
+        #endif
         #if HAS_SHERPA_ONNX
         dict[.sherpa] = ProviderEntry(
             configType: SherpaASRConfig.self,

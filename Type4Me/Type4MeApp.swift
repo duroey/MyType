@@ -1091,7 +1091,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               ASRProviderRegistry.capabilities(for: provider).isAvailable
         else { return }
 
-        if !provider.isLocal,
+        if provider != .sherpa,
            KeychainService.loadASRConfig(for: provider)?.isValid != true {
             return
         }

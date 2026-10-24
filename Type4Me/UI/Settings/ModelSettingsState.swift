@@ -83,9 +83,9 @@ enum ModelSettingsHelpers {
     static let recommendedASRProviders: [ASRProvider] = [.volcano, .soniox]
 
     #if HAS_SHERPA_ONNX
-    static let localASRProviders: [ASRProvider] = ModelManager.isQwen3ASRBundled ? [.apple, .sherpa] : [.apple]
+    static let localASRProviders: [ASRProvider] = ModelManager.isQwen3ASRBundled ? [.apple, .doubaoOffline, .sherpa] : [.apple, .doubaoOffline]
     #else
-    static let localASRProviders: [ASRProvider] = [.apple]
+    static let localASRProviders: [ASRProvider] = [.apple, .doubaoOffline]
     #endif
 
     static func availableASRProviders() -> [ASRProvider] {
@@ -125,6 +125,9 @@ enum ModelSettingsHelpers {
         }
         if provider == .sherpa {
             return ModelManager.isQwen3ASRBundled
+        }
+        if provider == .doubaoOffline {
+            return KeychainService.loadASRConfig(for: provider)?.isValid == true
         }
         guard let values = KeychainService.loadASRCredentials(for: provider) else {
             return false
@@ -185,6 +188,7 @@ enum ModelSettingsHelpers {
         switch provider {
         case .apple:       return "apple.logo"
         case .sherpa:      return "cpu"
+        case .doubaoOffline: return "waveform"
         case .volcano:     return "flame.fill"
         case .soniox:      return "waveform.path.badge.plus"
         case .deepgram:    return "waveform.badge.waveform"

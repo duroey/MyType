@@ -6,6 +6,7 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
     // Local
     case sherpa
     case apple
+    case doubaoOffline
     // International
     case openai
     case azure
@@ -39,6 +40,7 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
         switch self {
         case .sherpa:   return L("SenseVoice 流式 + Qwen3 ASR 校准", "SenseVoice Streaming + Qwen3 ASR")
         case .apple:    return L("Apple 语音识别", "Apple Speech")
+        case .doubaoOffline: return L("豆包离线语音", "Doubao Offline Speech")
         case .openai:   return "OpenAI"
         case .azure:    return "Microsoft Azure"
         case .google:   return "Google Cloud STT"
@@ -67,7 +69,7 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
     }
 
     /// Whether this provider runs entirely on-device (no network required).
-    var isLocal: Bool { self == .sherpa }
+    var isLocal: Bool { self == .sherpa || self == .doubaoOffline }
 }
 
 // MARK: - Credential Field Descriptor

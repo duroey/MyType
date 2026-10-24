@@ -1719,7 +1719,7 @@ actor RecognitionSession {
 
         if let recognitionSetup {
             config = recognitionSetup.config
-        } else if provider.isLocal {
+        } else if provider == .sherpa {
             // Local providers: use default model directory if no saved config
             if let savedConfig = KeychainService.loadASRConfig(for: provider) {
                 config = savedConfig
@@ -2783,7 +2783,14 @@ actor RecognitionSession {
             eventConsumptionTask?.cancel()
             eventConsumptionTask = nil
             if let connectingClient {
-                Task.detached { await connectingClient.disconnect() }
+                if activeProvider == .doubaoOffline {
+                    // The local runtime has one owner. Release startup before
+                    // replaying the preserved PCM through a fresh session.
+                    await connectingClient.disconnect()
+                    guard ownsSession(myGeneration) else { return }
+                } else {
+                    Task.detached { await connectingClient.disconnect() }
+                }
             }
             DebugFileLogger.log(
                 "stop: streaming pipeline not ready; preserving full audio for startup fallback"
@@ -2801,7 +2808,9 @@ actor RecognitionSession {
             let hasStreamingText = !currentTranscript.composedText
                 .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             // Replayed audio has only just reached the provider; missing a live partial is expected.
-            if replayingRecording == nil && duration < 5 && !hasStreamingText {
+            // The offline decoder can produce its first text during EndInput;
+            // absence of an interim result is not evidence that speech was empty.
+            if provider != .doubaoOffline && replayingRecording == nil && duration < 5 && !hasStreamingText {
                 // Phase 1: wait up to 1s for any streaming text
                 DebugFileLogger.log("stop: short recording (\(String(format: "%.1f", duration))s) with no streaming text, waiting for partial")
                 let gotText = await awaitFirstStreamingText(timeout: .seconds(1))
@@ -2911,9 +2920,9 @@ actor RecognitionSession {
         var endAudioSucceeded = false
         if let client = asrClient {
             // Batch clients upload the whole recording here; their HTTP timeout is 120s.
-            let endAudioTimeout: Duration = providerIsStreaming
-                ? .seconds(3)
-                : .seconds(BatchASRHTTP.requestTimeout + 5)
+            let endAudioTimeout: Duration = provider == .doubaoOffline
+                ? DoubaoOfflineLimits.completionTimeout
+                : (providerIsStreaming ? .seconds(3) : .seconds(BatchASRHTTP.requestTimeout + 5))
             let endAudioOK = await withTimeout(endAudioTimeout) {
                 try await client.endAudio()
             }
@@ -5570,7 +5579,10 @@ actor RecognitionSession {
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
             do {
-                let options = ASRRequestOptions(enablePunc: true)
+                let options = ASRRequestOptions(
+                    enablePunc: true,
+                    hotwords: provider == .doubaoOffline ? HotwordStorage.loadEffective() : []
+                )
                 try await client.connect(config: config, options: options)
                 try await client.sendAudio(audio)
                 try await client.endAudio()
@@ -5601,8 +5613,10 @@ actor RecognitionSession {
                 return nil
             }
         }
-        // Hard timeout via withCheckedContinuation (same pattern as withTimeout).
-        // If resultTask is stuck in a non-cooperative await, we return nil after 90s.
+        // Bound recovery while allowing the local engine to replay a preserved
+        // ten-minute recording and initialize its models after a cold start.
+        let fallbackTimeout: Duration = provider == .doubaoOffline
+            ? DoubaoOfflineLimits.replayTimeout : .seconds(90)
         return await withCheckedContinuation { continuation in
             let finished = OSAllocatedUnfairLock(initialState: false)
             Task.detached {
@@ -5612,10 +5626,10 @@ actor RecognitionSession {
                 }
             }
             Task.detached {
-                try? await Task.sleep(for: .seconds(90))
+                try? await Task.sleep(for: fallbackTimeout)
                 if finished.withLock({ let old = $0; $0 = true; return !old }) {
                     resultTask.cancel()
-                    DebugFileLogger.log("batch fallback timeout after 90s")
+                    DebugFileLogger.log("batch fallback timeout after \(fallbackTimeout)")
                     continuation.resume(returning: nil)
                 }
             }
