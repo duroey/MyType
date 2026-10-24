@@ -2,6 +2,43 @@ import XCTest
 @testable import Type4Me
 
 final class DoubaoOfflineProtocolTests: XCTestCase {
+    /// Microphone tails keep their original indices after full chunks are removed.
+    func testAudioChunksPreserveNonzeroIndexTail() {
+        let original = Data((0..<16_000).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8) ^ ($0 >> 16)) })
+        var tail = original
+        tail.removeFirst(12_800)
+        XCTAssertEqual(tail.startIndex, 12_800)
+        XCTAssertEqual(tail.count, 3_200)
+
+        let chunks = Array(DoubaoOfflineProtocol.audioChunks(tail))
+        XCTAssertEqual(chunks.count, 1)
+        XCTAssertEqual(chunks.first, Data(original.suffix(3_200)))
+    }
+
+    /// Bounded frames preserve every PCM byte across slice and frame boundaries.
+    func testAudioChunksPreserveSlicedPayloadAcrossFrameBoundaries() throws {
+        let limit = DoubaoOfflineLimits.maximumAudioFrameBytes
+        for byteCount in [0, 2, limit - 2, limit, limit + 2, limit * 2 + 2] {
+            let expected = Data((0..<byteCount).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8) ^ ($0 >> 16)) })
+            var sliced = Data(repeating: 0, count: 12_800)
+            sliced.append(expected)
+            sliced.removeFirst(12_800)
+            if !sliced.isEmpty { XCTAssertGreaterThan(sliced.startIndex, 0) }
+
+            let chunks = Array(DoubaoOfflineProtocol.audioChunks(sliced))
+            var restored = Data()
+            for chunk in chunks {
+                XCTAssertGreaterThan(chunk.count, 0)
+                XCTAssertLessThanOrEqual(chunk.count, limit)
+                XCTAssertTrue(chunk.count.isMultiple(of: DoubaoOfflineLimits.bytesPerSample))
+                let frame = try DoubaoOfflineProtocol.frame(.audio, payload: chunk)
+                restored.append(frame.dropFirst(5))
+            }
+            XCTAssertEqual(restored, expected)
+            XCTAssertEqual(chunks.count, (byteCount + limit - 1) / limit)
+        }
+    }
+
     /// Audio framing preserves PCM bytes and encodes a little-endian payload length.
     func testAudioFramePreservesPayload() throws {
         let audio = Data([0x00, 0x80, 0xff, 0x7f])

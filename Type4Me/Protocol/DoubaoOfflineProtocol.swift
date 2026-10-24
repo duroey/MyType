@@ -9,6 +9,22 @@ enum DoubaoOfflineProtocol {
         case shutdown = 5
     }
 
+    /// Lazily split PCM using the input's actual indices, including sliced microphone tails.
+    ///
+    /// Args:
+    ///   data: PCM bytes already validated for whole samples by the client.
+    /// Returns:
+    ///   Ordered chunks bounded by the worker frame limit, preserving every input byte.
+    static func audioChunks(_ data: Data) -> UnfoldSequence<Data, Data.Index> {
+        sequence(state: data.startIndex) { start in
+            guard start < data.endIndex else { return nil }
+            let end = data.index(start, offsetBy: DoubaoOfflineLimits.maximumAudioFrameBytes,
+                                 limitedBy: data.endIndex) ?? data.endIndex
+            defer { start = end }
+            return data.subdata(in: start..<end)
+        }
+    }
+
     /// Encode the version-one binary stdin frame without host-endian assumptions.
     ///
     /// Args:

@@ -62,14 +62,11 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         }
         let owner = owner
         try await withTaskCancellationHandler {
-            var offset = 0
-            while offset < data.count {
+            for chunk in DoubaoOfflineProtocol.audioChunks(data) {
                 try Task.checkCancellation()
-                let end = min(offset + DoubaoOfflineLimits.maximumAudioFrameBytes, data.count)
                 try await DoubaoOfflineWorker.shared.sendAudio(
-                    owner: owner, data: data.subdata(in: offset..<end)
+                    owner: owner, data: chunk
                 )
-                offset = end
             }
         } onCancel: {
             Task { await DoubaoOfflineWorker.shared.release(owner: owner) }
