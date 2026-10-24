@@ -145,7 +145,6 @@ enum DoubaoOfflineLimits {
     static let replayTimeout: Duration = .seconds(180)
     static let writeTimeout: Duration = .seconds(10)
     static let writeRetryDelay: Duration = .milliseconds(10)
-    static let idleTimeout: Duration = .seconds(90)
     static let shutdownGrace: TimeInterval = 1
     static let shutdownPollInterval: TimeInterval = 0.02
 }

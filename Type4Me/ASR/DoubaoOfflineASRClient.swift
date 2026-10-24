@@ -19,6 +19,35 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         return makeEventStream()
     }
 
+    /// Load and retain the selected local runtime without starting a recording.
+    ///
+    /// Args:
+    ///   config: Selected runtime installation; no audio or microphone access is required.
+    /// Throws:
+    ///   Installation, initialization, timeout, cancellation or active-runtime conflict errors.
+    ///   Cancelling this wait does not revoke another caller's retention intent; use
+    ///   releasePreparedRuntime when the provider is no longer selected.
+    static func prepareRuntime(config: DoubaoOfflineASRConfig) async throws {
+        let request = UUID()
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let runtime = try config.validatedRuntime()
+            try await DoubaoOfflineWorker.shared.prepare(runtime, request: request)
+        } onCancel: {
+            Task { await DoubaoOfflineWorker.shared.cancelPreparation(request: request) }
+        }
+    }
+
+    /// Withdraw selection retention, preserving any recording until its client disconnects.
+    static func releasePreparedRuntime() async {
+        await DoubaoOfflineWorker.shared.releasePrepared()
+    }
+
+    /// Synchronously stop this application's workers when its event loop is terminating.
+    static func shutdownForApplicationExit() {
+        DoubaoOfflineProcessRegistry.shared.shutdown()
+    }
+
     /// Initialize the installed runtime and begin a fresh recognition session.
     ///
     /// Args:
@@ -87,7 +116,7 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         }
     }
 
-    /// Cancel active work, or return a completed worker to the bounded warm cache.
+    /// Cancel active work, or retain a completed worker only while its provider is selected.
     func disconnect() async {
         connected = false
         ending = false
@@ -107,12 +136,59 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
     }
 }
 
-/// Owns one warm subprocess across recognizer instances, with one recording owner at a time.
+/// Tracks only children launched here, including children still inside native initialization.
+private final class DoubaoOfflineProcessRegistry: @unchecked Sendable {
+    static let shared = DoubaoOfflineProcessRegistry()
+    private let lock = NSLock()
+    private var children: [UUID: Process] = [:]
+    private var shuttingDown = false
+
+    /// Atomically launch and register a child so application exit cannot miss a concurrent spawn.
+    func run(_ child: Process, id: UUID) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !shuttingDown else { throw CancellationError() }
+        children[id] = child
+        do { try child.run() }
+        catch {
+            children.removeValue(forKey: id)
+            throw error
+        }
+    }
+
+    /// Remove an exited or reaped child without affecting any newer process generation.
+    func remove(id: UUID) {
+        lock.lock()
+        children.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// Stop only registered living children; no actor task or parent timeout must survive exit.
+    func shutdown() {
+        lock.lock()
+        shuttingDown = true
+        let ownedChildren = Array(children.values)
+        lock.unlock()
+        for child in ownedChildren where child.isRunning {
+            Darwin.kill(child.processIdentifier, SIGKILL)
+        }
+    }
+}
+
+/// Owns one selected runtime and one recording, sharing initialization across both lifetimes.
 private actor DoubaoOfflineWorker {
     static let shared = DoubaoOfflineWorker()
 
     private enum Phase { case idle, starting, recording, ending, completed }
     private enum WaitKind { case initialized, ready, completed }
+    /// Accessed exclusively by this actor, including after an awaiting caller resumes.
+    private final class Milestone {
+        let generation: UUID
+        var result: Result<Void, Error>?
+        var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+        init(generation: UUID) { self.generation = generation }
+    }
     private struct PendingWrite {
         let data: Data
         var offset: Int = 0
@@ -131,13 +207,17 @@ private actor DoubaoOfflineWorker {
     private var outputTask: Task<Void, Never>?
     private var errorTask: Task<Void, Never>?
     private var writeTask: Task<Void, Never>?
-    private var idleTask: Task<Void, Never>?
     private var initializationTimer: Task<Void, Never>?
     private var readyTimer: Task<Void, Never>?
     private var completionTimer: Task<Void, Never>?
-    private var initializationWaiter: CheckedContinuation<Void, Error>?
-    private var readyWaiter: CheckedContinuation<Void, Error>?
-    private var completionWaiter: CheckedContinuation<Void, Error>?
+    private var initializationMilestone: Milestone?
+    private var readyMilestone: Milestone?
+    private var completionMilestone: Milestone?
+    private var preparationWaiters: [UUID: Milestone] = [:]
+    private var retainedRuntime: DoubaoOfflineRuntime?
+    private var retentionIntent: UUID?
+    private var retainedRuntimeDirectory: URL? { retainedRuntime?.directory }
+    private var sessionCommandSent = false
     private var initialized = false
     private var ready = false
     private var phase = Phase.idle
@@ -149,6 +229,63 @@ private actor DoubaoOfflineWorker {
     private var pendingWrites: [PendingWrite] = []
     private var queuedBytes = 0
     private var lastFailure: Error?
+
+    /// Retain one installation and share its initialization with all waiting callers.
+    ///
+    /// Args:
+    ///   runtime: Validated installation selected by the application.
+    ///   request: Identity used to cancel only this preparation's wait.
+    func prepare(_ runtime: DoubaoOfflineRuntime, request: UUID) async throws {
+        try Task.checkCancellation()
+        if owner != nil {
+            guard runtimeDirectory == runtime.directory else { throw DoubaoOfflineASRError.busy }
+            guard process?.isRunning == true else { throw lastFailure ?? DoubaoOfflineASRError.notReady }
+        }
+        if retainedRuntimeDirectory != runtime.directory { retentionIntent = UUID() }
+        retainedRuntime = runtime
+        let milestone = try ensureProcess(runtime)
+        preparationWaiters[request] = milestone
+        defer { preparationWaiters.removeValue(forKey: request) }
+        try await wait(for: milestone, waiter: request)
+        try Task.checkCancellation()
+        guard preparationWaiters[request] === milestone,
+              retainedRuntimeDirectory == runtime.directory,
+              generation == milestone.generation else { throw CancellationError() }
+    }
+
+    /// Detach a cancelled preparation without cancelling initialization needed by a recording.
+    func cancelPreparation(request: UUID) {
+        guard let milestone = preparationWaiters.removeValue(forKey: request) else { return }
+        milestone.waiters.removeValue(forKey: request)?.resume(throwing: CancellationError())
+    }
+
+    /// Revoke retention and preparation waits; an owned recording keeps its process until release.
+    func releasePrepared() {
+        retainedRuntime = nil
+        retentionIntent = nil
+        for request in Array(preparationWaiters.keys) { cancelPreparation(request: request) }
+        if owner == nil { stopProcess(error: nil, cancel: !initialized) }
+    }
+
+    /// Reuse a matching process or create one generation with one initialization deadline.
+    ///
+    /// Args:
+    ///   runtime: Installation required by preparation or the next recording.
+    /// Returns:
+    ///   The generation's shared initialization milestone.
+    private func ensureProcess(_ runtime: DoubaoOfflineRuntime) throws -> Milestone {
+        if runtimeDirectory != runtime.directory || process?.isRunning != true {
+            guard owner == nil || phase == .completed else { throw DoubaoOfflineASRError.busy }
+            stopProcess(error: nil, cancel: !initialized)
+            do { try launch(runtime) }
+            catch {
+                fail(error)
+                throw error
+            }
+        }
+        guard let initializationMilestone else { throw DoubaoOfflineASRError.notReady }
+        return initializationMilestone
+    }
 
     /// Claim the worker and wait for both process initialization and session readiness.
     ///
@@ -163,25 +300,31 @@ private actor DoubaoOfflineWorker {
     ) async throws {
         try Task.checkCancellation()
         guard self.owner == nil || phase == .completed else { throw DoubaoOfflineASRError.busy }
-        idleTask?.cancel()
-        idleTask = nil
-        if runtimeDirectory != runtime.directory || process?.isRunning != true {
-            stopProcess(error: nil, cancel: false)
-        }
+        let initialization = try ensureProcess(runtime)
+        let readiness = Milestone(generation: initialization.generation)
         self.owner = owner
         sessionEvents = events
         transcript = DoubaoOfflineTranscriptAccumulator()
         lastFailure = nil
         ready = false
+        sessionCommandSent = false
+        readyMilestone = readiness
+        completionMilestone = nil
         phase = .starting
         do {
-            if process == nil { try launch(runtime) }
-            try await wait(for: .initialized, owner: owner)
+            try await wait(for: initialization, waiter: owner)
             try checkOwner(owner)
+            try Task.checkCancellation()
+            sessionCommandSent = true
+            readyTimer = milestoneTimer(.ready, owner: owner, generation: initialization.generation,
+                                        duration: DoubaoOfflineLimits.beginTimeout)
             try await enqueue(.begin, payload: context)
-            try await wait(for: .ready, owner: owner)
+            try await wait(for: readiness, waiter: owner)
         } catch {
-            if self.owner == owner { fail(error) }
+            if self.owner == owner {
+                if error is CancellationError { release(owner: owner) }
+                else { fail(error) }
+            }
             throw error
         }
     }
@@ -193,7 +336,10 @@ private actor DoubaoOfflineWorker {
         guard !data.isEmpty else { return }
         do { try await enqueue(.audio, payload: data) }
         catch {
-            if self.owner == owner { fail(error) }
+            if self.owner == owner {
+                if error is CancellationError { release(owner: owner) }
+                else { fail(error) }
+            }
             throw error
         }
     }
@@ -205,25 +351,68 @@ private actor DoubaoOfflineWorker {
             if phase == .completed { return }
             throw DoubaoOfflineASRError.notReady
         }
+        guard let generation else { throw DoubaoOfflineASRError.notReady }
+        let completion = Milestone(generation: generation)
+        completionMilestone = completion
         phase = .ending
+        completionTimer = milestoneTimer(.completed, owner: owner, generation: generation,
+                                         duration: DoubaoOfflineLimits.completionTimeout)
         do {
             try await enqueue(.end)
-            try await wait(for: .completed, owner: owner)
+            try await wait(for: completion, waiter: owner)
         } catch {
-            if self.owner == owner { fail(error) }
+            if self.owner == owner {
+                if error is CancellationError { release(owner: owner) }
+                else { fail(error) }
+            }
             throw error
         }
     }
 
-    /// Keep a successfully completed worker warm; cancellation always destroys its state.
+    /// Release recording ownership; selected models remain loaded after normal completion.
     func release(owner: UUID) {
         guard self.owner == owner else { return }
         if phase == .completed {
             self.owner = nil
             sessionEvents = nil
-            scheduleIdleShutdown()
+            phase = .idle
+            if retainedRuntimeDirectory != runtimeDirectory { stopProcess(error: nil, cancel: false) }
+        } else if !sessionCommandSent, retainedRuntimeDirectory == runtimeDirectory {
+            // No begin command reached native code, so cancelling this recording
+            // need not destroy a concurrent preparation's model initialization.
+            initializationMilestone?.waiters.removeValue(forKey: owner)?.resume(throwing: CancellationError())
+            resolve(readyMilestone, with: .failure(CancellationError()))
+            self.owner = nil
+            sessionEvents?.finish()
+            sessionEvents = nil
+            phase = .idle
         } else {
+            let retained = retainedRuntime
+            let intent = retentionIntent
             stopProcess(error: CancellationError(), cancel: true)
+            if let retained, let intent {
+                Task { [weak self] in await self?.restoreAfterCancellation(retained, intent: intent) }
+            }
+        }
+    }
+
+    /// Restore a selected runtime once after cancellation required killing native inference.
+    ///
+    /// Args:
+    ///   runtime: Previously validated installation that the application still selected.
+    ///   intent: Retention identity; switching away or changing paths invalidates this work.
+    private func restoreAfterCancellation(_ runtime: DoubaoOfflineRuntime, intent: UUID) async {
+        guard retentionIntent == intent, retainedRuntimeDirectory == runtime.directory, owner == nil else { return }
+        let request = UUID()
+        do {
+            let milestone = try ensureProcess(runtime)
+            preparationWaiters[request] = milestone
+            defer { preparationWaiters.removeValue(forKey: request) }
+            try await wait(for: milestone, waiter: request)
+        } catch is CancellationError {
+            // Selection changes or a replacement generation intentionally ended this attempt.
+        } catch {
+            NSLog("[DoubaoOffline] Runtime preparation after cancellation failed: %@", error.localizedDescription)
         }
     }
 
@@ -233,6 +422,7 @@ private actor DoubaoOfflineWorker {
         let child = Process()
         let token = UUID()
         generation = token
+        initializationMilestone = Milestone(generation: token)
         runtimeDirectory = runtime.directory
         child.executableURL = runtime.worker
         child.currentDirectoryURL = runtime.directory
@@ -305,11 +495,14 @@ private actor DoubaoOfflineWorker {
             }
         }
         child.terminationHandler = { [weak self] child in
+            DoubaoOfflineProcessRegistry.shared.remove(id: token)
             let status = child.terminationStatus
             Task { await self?.didExit(status: status, generation: token) }
         }
         process = child
-        try child.run()
+        try DoubaoOfflineProcessRegistry.shared.run(child, id: token)
+        initializationTimer = milestoneTimer(.initialized, owner: nil, generation: token,
+                                             duration: DoubaoOfflineLimits.initializationTimeout)
     }
 
     /// Read only bytes currently in a nonblocking pipe, including short NDJSON lines.
@@ -387,39 +580,36 @@ private actor DoubaoOfflineWorker {
         if generation == token { writeTask = nil }
     }
 
-    /// Await one protocol milestone, allowing an already-arrived response without a lost wakeup.
-    private func wait(for kind: WaitKind, owner: UUID) async throws {
-        try checkOwner(owner)
-        switch kind {
-        case .initialized where initialized: return
-        case .ready where ready: return
-        case .completed where phase == .completed: return
-        default: break
-        }
-        guard let token = generation else { throw lastFailure ?? DoubaoOfflineASRError.notReady }
+    /// Await one shared milestone without overwriting another caller's continuation.
+    ///
+    /// Args:
+    ///   milestone: A generation-bound signal retained across suspension and process cleanup.
+    ///   waiter: Unique preparation or recording identity.
+    private func wait(for milestone: Milestone, waiter: UUID) async throws {
+        if let result = milestone.result { return try result.get() }
+        try Task.checkCancellation()
         try await withCheckedThrowingContinuation { continuation in
-            let duration: Duration
-            switch kind {
-            case .initialized:
-                initializationWaiter = continuation
-                duration = DoubaoOfflineLimits.initializationTimeout
-            case .ready:
-                readyWaiter = continuation
-                duration = DoubaoOfflineLimits.beginTimeout
-            case .completed:
-                completionWaiter = continuation
-                duration = DoubaoOfflineLimits.completionTimeout
-            }
-            let timer = Task { [weak self] in
-                do { try await Task.sleep(for: duration) }
-                catch { return }
-                await self?.milestoneTimedOut(kind, owner: owner, generation: token)
-            }
-            switch kind {
-            case .initialized: initializationTimer = timer
-            case .ready: readyTimer = timer
-            case .completed: completionTimer = timer
-            }
+            milestone.waiters[waiter] = continuation
+        }
+    }
+
+    /// Resolve a milestone once so late waiters observe the same result as existing waiters.
+    private func resolve(_ milestone: Milestone?, with result: Result<Void, Error>) {
+        guard let milestone, milestone.result == nil else { return }
+        milestone.result = result
+        let waiters = milestone.waiters.values
+        milestone.waiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
+    }
+
+    /// Create a bounded deadline tied to the process generation and optional recording owner.
+    private func milestoneTimer(
+        _ kind: WaitKind, owner: UUID?, generation token: UUID, duration: Duration
+    ) -> Task<Void, Never> {
+        Task { [weak self] in
+            do { try await Task.sleep(for: duration) }
+            catch { return }
+            await self?.milestoneTimedOut(kind, owner: owner, generation: token)
         }
     }
 
@@ -457,9 +647,7 @@ private actor DoubaoOfflineWorker {
             initialized = true
             initializationTimer?.cancel()
             initializationTimer = nil
-            let waiter = initializationWaiter
-            initializationWaiter = nil
-            waiter?.resume()
+            resolve(initializationMilestone, with: .success(()))
         case "ready":
             guard initialized, phase == .starting, !ready else { throw DoubaoOfflineASRError.invalidOutput }
             ready = true
@@ -467,9 +655,7 @@ private actor DoubaoOfflineWorker {
             readyTimer?.cancel()
             readyTimer = nil
             sessionEvents?.yield(.ready)
-            let waiter = readyWaiter
-            readyWaiter = nil
-            waiter?.resume()
+            resolve(readyMilestone, with: .success(()))
         case "transcript":
             guard phase == .recording || phase == .ending, let payload = message.payload else {
                 throw DoubaoOfflineASRError.invalidOutput
@@ -486,10 +672,7 @@ private actor DoubaoOfflineWorker {
             sessionEvents?.yield(.completed)
             sessionEvents?.finish()
             sessionEvents = nil
-            let waiter = completionWaiter
-            completionWaiter = nil
-            waiter?.resume()
-            scheduleIdleShutdown()
+            resolve(completionMilestone, with: .success(()))
         case "error":
             throw DoubaoOfflineASRError.workerFailed(String((message.message ?? L("未知错误", "Unknown error")).prefix(1000)))
         default:
@@ -524,33 +707,17 @@ private actor DoubaoOfflineWorker {
         fail(DoubaoOfflineASRError.workerExited(status))
     }
 
-    /// Expire only a still-pending milestone of the current recording.
-    private func milestoneTimedOut(_ kind: WaitKind, owner: UUID, generation token: UUID) {
-        guard generation == token, self.owner == owner else { return }
+    /// Expire a pending generation or recording milestone without affecting newer work.
+    private func milestoneTimedOut(_ kind: WaitKind, owner: UUID?, generation token: UUID) {
+        guard generation == token else { return }
+        if let owner, self.owner != owner { return }
         switch kind {
-        case .initialized where initializationWaiter != nil,
-             .ready where readyWaiter != nil,
-             .completed where completionWaiter != nil:
+        case .initialized where initializationMilestone?.result == nil,
+             .ready where readyMilestone?.result == nil,
+             .completed where completionMilestone?.result == nil:
             fail(DoubaoOfflineASRError.timedOut)
         default: break
         }
-    }
-
-    /// Release model memory after a bounded idle interval, retaining quick repeated dictation.
-    private func scheduleIdleShutdown() {
-        idleTask?.cancel()
-        let token = generation
-        idleTask = Task { [weak self] in
-            do { try await Task.sleep(for: DoubaoOfflineLimits.idleTimeout) }
-            catch { return }
-            await self?.shutdownIdle(generation: token)
-        }
-    }
-
-    /// Stop only the idle process generation for which the timer was scheduled.
-    private func shutdownIdle(generation token: UUID?) {
-        guard generation == token, owner == nil || phase == .completed else { return }
-        stopProcess(error: nil, cancel: false)
     }
 
     /// Emit one error and invalidate the process so the next attempt starts cleanly.
@@ -561,14 +728,15 @@ private actor DoubaoOfflineWorker {
 
     /// Cancel every continuation and close every pipe before reaping the child off the actor.
     private func stopProcess(error: Error?, cancel: Bool) {
+        let registryID = generation
         generation = nil
         initialized = false
         ready = false
         phase = .idle
         owner = nil
+        sessionCommandSent = false
+        runtimeDirectory = nil
         lastFailure = error
-        idleTask?.cancel()
-        idleTask = nil
         initializationTimer?.cancel()
         readyTimer?.cancel()
         completionTimer?.cancel()
@@ -576,12 +744,12 @@ private actor DoubaoOfflineWorker {
         readyTimer = nil
         completionTimer = nil
         let failure = error ?? CancellationError()
-        initializationWaiter?.resume(throwing: failure)
-        readyWaiter?.resume(throwing: failure)
-        completionWaiter?.resume(throwing: failure)
-        initializationWaiter = nil
-        readyWaiter = nil
-        completionWaiter = nil
+        resolve(initializationMilestone, with: .failure(failure))
+        resolve(readyMilestone, with: .failure(failure))
+        resolve(completionMilestone, with: .failure(failure))
+        initializationMilestone = nil
+        readyMilestone = nil
+        completionMilestone = nil
         for pending in pendingWrites { pending.continuation.resume(throwing: failure) }
         pendingWrites.removeAll()
         queuedBytes = 0
@@ -614,11 +782,14 @@ private actor DoubaoOfflineWorker {
         transcript = DoubaoOfflineTranscriptAccumulator()
         sessionEvents?.finish()
         sessionEvents = nil
-        if let child, child.isRunning { Self.reap(child, cancel: cancel) }
+        if let child, let registryID {
+            if child.isRunning { Self.reap(child, cancel: cancel, registryID: registryID) }
+            else { DoubaoOfflineProcessRegistry.shared.remove(id: registryID) }
+        }
     }
 
     /// Bound shutdown and ensure a stuck inference process cannot remain orphaned.
-    private nonisolated static func reap(_ process: Process, cancel: Bool) {
+    private nonisolated static func reap(_ process: Process, cancel: Bool, registryID: UUID) {
         if cancel { process.terminate() }
         DispatchQueue.global(qos: .utility).async {
             let deadline = Date().addingTimeInterval(DoubaoOfflineLimits.shutdownGrace)
@@ -627,6 +798,7 @@ private actor DoubaoOfflineWorker {
             }
             if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
             process.waitUntilExit()
+            DoubaoOfflineProcessRegistry.shared.remove(id: registryID)
         }
     }
 }

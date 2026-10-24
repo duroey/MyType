@@ -232,6 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var suppressSetupWizardForHeadlessLaunch = false
     private var recognitionEventTask: Task<Void, Never>?
     private var backupSchedulerTask: Task<Void, Never>?
+    private var doubaoPreparationTask: Task<Void, Never>?
+    private var doubaoPreparedDirectory: String?
+    private var doubaoPreparationNeedsRetry = false
+    private var doubaoPreparationGeneration = UUID()
+    private var doubaoCredentialsObserver: NSObjectProtocol?
     private var recognitionEventContinuation: AsyncStream<RecognitionEventBridgeItem>.Continuation?
     private var pendingRecordingStartTask: Task<Void, Never>?
     private var inputDeviceChangeObservers: [NSObjectProtocol] = []
@@ -253,6 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSLog("[Type4Me] applicationDidFinishLaunching")
+        // Prepare the selected offline engine before synchronous credential migration.
+        // This only reads its non-secret directory setting and never opens a microphone.
+        syncDoubaoOfflinePreparation()
         // Restore system volume if previous session crashed while volume was lowered
         SystemVolumeManager.restoreIfNeeded()
         #if HAS_CLOUD_SUBSCRIPTION
@@ -654,9 +662,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in
+                self?.syncDoubaoOfflinePreparation()
                 self?.refreshModeAvailability()
             }
         }
+
+        doubaoCredentialsObserver = NotificationCenter.default.addObserver(
+            forName: .credentialsDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncDoubaoOfflinePreparation() }
+        }
+        // Startup migration or bundled settings may have changed selection before
+        // these observers were installed. Reconcile without restarting a matching load.
+        syncDoubaoOfflinePreparation()
 
         NotificationCenter.default.addObserver(
             forName: .focusWakeupSettingDidChange,
@@ -844,6 +862,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.reconcileCurrentMode(for: provider)
         updateSelectionAskShortcutHint()
         registerHotkeys(for: provider)
+    }
+
+    /// Keep the selected offline engine prepared without reading cloud credentials.
+    ///
+    /// A provider or directory change serially withdraws the previous preparation
+    /// before starting another. Recording ownership remains inside the worker, so
+    /// withdrawing a preparation never interrupts an active recognition session.
+    private func syncDoubaoOfflinePreparation() {
+        let config: DoubaoOfflineASRConfig?
+        if KeychainService.selectedASRProvider == .doubaoOffline {
+            let directory = KeychainService.loadASRPlaintextValue(
+                for: .doubaoOffline, key: "runtimeDirectory"
+            )
+            config = DoubaoOfflineASRConfig(
+                credentials: directory.map { ["runtimeDirectory": $0] } ?? [:]
+            )
+        } else {
+            config = nil
+        }
+        let directory = config?.runtimeDirectory
+        guard directory != doubaoPreparedDirectory || doubaoPreparationNeedsRetry else { return }
+        doubaoPreparedDirectory = directory
+        doubaoPreparationNeedsRetry = false
+        let generation = UUID()
+        doubaoPreparationGeneration = generation
+        let previous = doubaoPreparationTask
+        previous?.cancel()
+        doubaoPreparationTask = Task.detached(priority: .userInitiated) { [weak self] in
+            // Keep rapid selection changes ordered even while initialization is pending.
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await DoubaoOfflineASRClient.releasePreparedRuntime()
+            guard !Task.isCancelled else { return }
+            do {
+                if let config {
+                    let started = ContinuousClock.now
+                    DebugFileLogger.log("doubao offline preparation started")
+                    try await DoubaoOfflineASRClient.prepareRuntime(config: config)
+                    try Task.checkCancellation()
+                    DebugFileLogger.log("doubao offline preparation ready elapsed=\(ContinuousClock.now - started)")
+                } else {
+                    DebugFileLogger.log("doubao offline preparation released after provider change")
+                }
+                await self?.finishDoubaoOfflinePreparation(generation: generation, failed: false)
+            } catch is CancellationError {
+                // A newer generation is untouched; a cancelled current load can retry.
+                await self?.finishDoubaoOfflinePreparation(generation: generation, failed: true)
+            } catch {
+                DebugFileLogger.log("doubao offline preparation failed: \(String(describing: error))")
+                await self?.finishDoubaoOfflinePreparation(generation: generation, failed: true)
+            }
+        }
+    }
+
+    /// Retire only the current preparation task; failed work may retry after a setting change.
+    ///
+    /// Args:
+    ///   generation: Selection generation captured before the background preparation.
+    ///   failed: Whether initialization failed without changing the selected provider.
+    private func finishDoubaoOfflinePreparation(generation: UUID, failed: Bool) {
+        guard doubaoPreparationGeneration == generation else { return }
+        doubaoPreparationTask = nil
+        doubaoPreparationNeedsRetry = failed
     }
 
     /// Applies the persisted Auto Focus setting to the live controller.
@@ -2824,6 +2905,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        doubaoPreparationTask?.cancel()
+        doubaoPreparationTask = nil
+        DoubaoOfflineASRClient.shutdownForApplicationExit()
+        if let doubaoCredentialsObserver {
+            NotificationCenter.default.removeObserver(doubaoCredentialsObserver)
+        }
+        doubaoCredentialsObserver = nil
         BoyaButtonService.shared.stop()
         AgentNotificationService.shared.stop()
         AgentInboxStore.shared.onCompletion = nil
