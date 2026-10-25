@@ -70,6 +70,22 @@ explicitly retired; do not rename them merely to satisfy this convention.
 
 ## Build & Run
 
+### Mandatory MyType packaging skill
+
+For every MyType packaging, local installation, experience-build, or distribution
+request, use [`mytype-release`](.agents/skills/mytype-release/SKILL.md) and complete
+its checklist with evidence. Read the repository copy directly even when the
+session's skill catalog has not refreshed; the optional local discovery entry is
+`${CODEX_HOME:-$HOME/.codex}/skills/mytype-release`. Do not look for the obsolete
+`type4me-deploy` skill or silently skip the checklist.
+
+Check other worktrees for promised but uncommitted/unmerged features before
+building. Use `main` as the integrated baseline and reuse an existing checkout;
+packaging alone is not a reason to create a branch or worktree. A build from an
+isolated feature branch is not the complete experience version until integration
+has been verified. Preserve existing authorization and backup choices; do not
+ask the user to approve the same installation again.
+
 ```bash
 # Qwen3-ASR server setup (optional, Apple Silicon only)
 cd qwen3-asr-server && python3.12 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt && cd ..
