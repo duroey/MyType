@@ -68,6 +68,31 @@ hotfix/251-crash-on-launch
 Existing long-lived feature branches are exceptions until they are merged or
 explicitly retired; do not rename them merely to satisfy this convention.
 
+### Mandatory worktree completion gate
+
+Every MyType worktree task must use
+[`mytype-release`](.agents/skills/mytype-release/SKILL.md) for its integration
+closeout, even when no packaging is requested. The required order is:
+
+**finish the scoped change → validate → commit → integrate into local `main` →
+verify integration → continue the next iteration or delivery.**
+
+- The agent that creates or uses the worktree owns this closeout. Do not leave
+  completed work in another checkout and ask the user to remember to merge it.
+- An authorized MyType worktree task includes integrating its completed,
+  validated changes into local `main`; this is not permission to push
+  `origin/main`, publish, or import unrelated upstream history.
+- Check for concurrent edits in the integration checkout, preserve them, and
+  resolve conflicts before proceeding. Verify the task commit is reachable from
+  `main`; if a scoped transplant is necessary, record and verify its replacement
+  commit instead of forcing an unrelated branch into the product.
+- Start subsequent changes and packaging from the updated integration baseline.
+  A review reminder at packaging time is only a backstop, not the merge workflow.
+- If the work is unfinished, validation fails, or integration is unresolved,
+  continue resolving that task; do not report it complete or proceed to a
+  dependent iteration. Explicitly abandoned work stays identified as unmerged
+  and must not be silently included.
+
 ## Build & Run
 
 ### Mandatory MyType packaging skill

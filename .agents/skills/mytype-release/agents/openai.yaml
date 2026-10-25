@@ -1,6 +1,6 @@
 interface:
-  display_name: "MyType 打包与分发"
-  short_description: "逐项核对主线功能、打包来源、签名和安装结果，避免版本回退"
-  default_prompt: "使用 $mytype-release 检查本次 MyType 打包与分发，逐项完成 checklist 并报告证据。"
+  display_name: "MyType 集成与分发"
+  short_description: "工作树任务先合并主线，再核对打包、签名与安装，避免功能遗漏"
+  default_prompt: "使用 $mytype-release 完成 MyType 工作树集成，再按本次交付范围逐项完成 checklist 并报告证据。"
 policy:
   allow_implicit_invocation: true
