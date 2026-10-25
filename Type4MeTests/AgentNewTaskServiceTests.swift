@@ -3,6 +3,101 @@ import XCTest
 @testable import Type4Me
 
 final class AgentNewTaskServiceTests: XCTestCase {
+    /// Checks the synchronous draft has usable independent-task defaults before any metadata or model request.
+    func testInitialPreparationDefaultsToIndependentWithoutHistoricalMetadata() {
+        for utterance in ["新开一个 Agent 帮我安排旅行", "新开 Agent 研究项目管理", "Create an agent to research project management"] {
+            let result = AgentNewTaskService.initialPreparation(
+                utterance, context: .init(application: .codex, sessionID: nil),
+                installedApplications: [.claudeCode, .codex, .codex], configuration: .init()
+            )
+            XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID, utterance)
+            XCTAssertEqual(result.suggestedApplication, .codex)
+            XCTAssertTrue(result.projects.isEmpty)
+            XCTAssertEqual(result.installedApplications.count, 2)
+            XCTAssertFalse(result.needsProjectChoice)
+        }
+    }
+
+    /// Checks explicit project and previous-work references remain unselected until local evidence is available.
+    func testInitialPreparationRequiresEvidenceForProjectReferences() {
+        for utterance in ["在 MyType 项目里新开 Agent", "在这个项目里再开一个", "新开 Agent 接着做刚才的研究工作", "Create an agent in the billing repository", "Create an agent to resume earlier work"] {
+            let result = AgentNewTaskService.initialPreparation(
+                utterance, context: .init(application: .codex, sessionID: "current-session"),
+                installedApplications: [.codex], configuration: .init()
+            )
+            XCTAssertNil(result.suggestedProjectID, utterance)
+            XCTAssertTrue(result.needsProjectChoice, utterance)
+        }
+    }
+
+    /// Checks explicit destinations remain visible even when missing and ordinary topic mentions stay as task content.
+    func testInitialPreparationPreservesExplicitApplication() {
+        let explicit = AgentNewTaskService.initialPreparation(
+            "用 Claude 新开 Agent 研究 Codex 的接口", context: .init(application: .codex, sessionID: nil),
+            installedApplications: [.codex], preferredApplication: .codex, configuration: .init()
+        )
+        XCTAssertEqual(explicit.suggestedApplication, .claudeCode)
+        let topic = AgentNewTaskService.initialPreparation(
+            "新开 Agent 研究 Codex 的接口", context: .init(application: .claudeCode, sessionID: nil),
+            installedApplications: [.codex, .claudeCode], preferredApplication: .codex, configuration: .init()
+        )
+        XCTAssertEqual(topic.suggestedApplication, .claudeCode)
+    }
+
+    /// Checks common spoken creation forms select the named application before asynchronous suggestions finish.
+    func testInitialPreparationRecognizesSpokenApplicationCreation() {
+        for utterance in ["新开一个 Claude Agent，研究这个问题", "帮我用 Claude 新开一个 Agent"] {
+            let result = AgentNewTaskService.initialPreparation(
+                utterance, context: .init(application: .codex, sessionID: nil),
+                installedApplications: [.codex, .claudeCode], preferredApplication: .codex, configuration: .init()
+            )
+            XCTAssertEqual(result.suggestedApplication, .claudeCode, utterance)
+            XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID)
+        }
+    }
+
+    /// Checks a named location remains a required project choice even when the word project is omitted.
+    func testInitialPreparationDoesNotTreatNamedProjectLocationAsIndependent() {
+        let result = AgentNewTaskService.initialPreparation(
+            "帮我在 MyType 里新开一个 Agent", context: .init(application: .codex, sessionID: nil),
+            installedApplications: [.codex, .claudeCode], configuration: .init()
+        )
+        XCTAssertNil(result.suggestedProjectID)
+        XCTAssertTrue(result.needsProjectChoice)
+    }
+
+    /// Checks an application location selects the native app without inventing a project dependency.
+    func testInitialPreparationDistinguishesApplicationLocationFromProject() {
+        for name in ["Claude", "Claude Code", "Cloud Code"] {
+            let result = AgentNewTaskService.initialPreparation(
+                "帮我在 \(name) 里新开一个 Agent", context: .init(application: .codex, sessionID: nil),
+                installedApplications: [.codex, .claudeCode], configuration: .init()
+            )
+            XCTAssertEqual(result.suggestedApplication, .claudeCode, name)
+            XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID, name)
+            XCTAssertFalse(result.needsProjectChoice)
+        }
+    }
+
+    /// Checks saved preferences only select installed apps and do not override the verified foreground app.
+    func testInitialPreparationUsesOnlyAvailableFallbackApplications() {
+        let saved = AgentNewTaskService.initialPreparation(
+            "新开 Agent 研究旅行", context: .init(application: nil, sessionID: nil),
+            installedApplications: [.codex, .claudeCode], preferredApplication: .claudeCode, configuration: .init()
+        )
+        XCTAssertEqual(saved.suggestedApplication, .claudeCode)
+        let unavailable = AgentNewTaskService.initialPreparation(
+            "新开 Agent 研究旅行", context: .init(application: nil, sessionID: nil),
+            installedApplications: [.codex], preferredApplication: .claudeCode, configuration: .init()
+        )
+        XCTAssertEqual(unavailable.suggestedApplication, .codex)
+        let unspecified = AgentNewTaskService.initialPreparation(
+            "新开 Agent 研究旅行", context: .init(application: nil, sessionID: nil),
+            installedApplications: [.codex, .claudeCode], configuration: .init()
+        )
+        XCTAssertNil(unspecified.suggestedApplication)
+    }
+
     /// Checks that project aggregation merges shared directories and excludes unsuitable roots.
     func testProjectAggregationFiltersDirectoriesAndKeepsRecentTitles() throws {
         let sessions = [
@@ -101,12 +196,72 @@ final class AgentNewTaskServiceTests: XCTestCase {
         XCTAssertFalse(result.needsProjectChoice)
     }
 
-    /// Checks semantic failure never silently selects the newest project or the user's Home directory.
-    func testFailureWithoutLiteralProjectRequiresChoice() async throws {
+    /// Checks an independent task remains available when optional semantic suggestions fail.
+    func testFailureWithoutProjectReferenceSuggestsIndependentTask() async throws {
         let service = makeService(sessions: [session("a", path: "/projects/Latest")])
         let result = try await service.prepare("新开一个研究检索的 Agent", context: .init(application: nil, sessionID: nil))
-        XCTAssertNil(result.suggestedProjectID)
-        XCTAssertTrue(result.needsProjectChoice)
+        XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID)
+        XCTAssertFalse(result.needsProjectChoice)
+    }
+
+    /// Checks inaccessible historical metadata does not block a standalone native draft.
+    func testCatalogFailureKeepsIndependentTaskAvailable() async throws {
+        let service = makeService(sessions: [], catalog: { throw AgentNewTaskError.invalidResponse })
+        let result = try await service.prepare("用 Claude 新开 Agent 帮我安排旅行", context: .init(application: .codex, sessionID: nil))
+        XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID)
+        XCTAssertEqual(result.suggestedApplication, .claudeCode)
+        XCTAssertTrue(result.projects.isEmpty)
+        XCTAssertFalse(result.needsProjectChoice)
+    }
+
+    /// Checks a missing catalog does not turn an explicit project request into an unrelated independent task.
+    func testCatalogFailurePreservesRequiredProjectChoice() async throws {
+        let service = makeService(sessions: [], catalog: { throw AgentNewTaskError.invalidResponse })
+        for utterance in ["在 MyType 项目里新开一个 Agent", "在这个项目里继续做", "新开 Agent 继续刚才的研究工作"] {
+            let result = try await service.prepare(utterance, context: .init(application: .codex, sessionID: nil))
+            XCTAssertNil(result.suggestedProjectID, utterance)
+            XCTAssertTrue(result.needsProjectChoice, utterance)
+        }
+    }
+
+    /// Checks canceled metadata work remains cancellation rather than opening a fallback draft.
+    func testCatalogCancellationPropagates() async {
+        let service = makeService(sessions: [], catalog: { throw CancellationError() })
+        do {
+            _ = try await service.prepare("新开一个研究旅行的 Agent", context: .init(application: nil, sessionID: nil))
+            XCTFail("Canceled catalog preparation returned a draft")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
+
+    /// Checks unresolved project and earlier-work requests never fall back to an independent task on model failure.
+    func testProjectDependencyRequiresChoiceWhenRankingFails() async throws {
+        let service = makeService(sessions: [session("a", path: "/projects/Latest")])
+        for utterance in ["在 MyType 项目里新开 Agent", "新开 Agent 继续之前的检索工作", "Create an agent in the billing repository", "Create an agent to resume earlier work"] {
+            let result = try await service.prepare(utterance, context: .init(application: nil, sessionID: nil))
+            XCTAssertNil(result.suggestedProjectID, utterance)
+            XCTAssertTrue(result.needsProjectChoice, utterance)
+        }
+    }
+
+    /// Checks losing both optional search and model services leaves an independent task usable.
+    func testSearchAndRankingFailuresKeepIndependentTaskAvailable() async throws {
+        let service = makeService(
+            sessions: [session("a", path: "/projects/Latest")],
+            search: { _, _, _, _ in throw AgentNewTaskError.invalidResponse }
+        )
+        let result = try await service.prepare("新开一个 Agent 帮我整理旅行计划", context: .init(application: nil, sessionID: nil))
+        XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID)
+        XCTAssertEqual(result.projects.count, 1)
+    }
+
+    /// Checks an explicit installed provider cannot be changed by a model suggestion.
+    func testExplicitProviderCannotBeOverriddenByRanking() async throws {
+        let reply = try response(project: "independent", provider: "codex")
+        let service = makeService(sessions: [session("a", path: "/projects/Latest")], rank: { _, _ in reply })
+        let result = try await service.prepare("用 Claude 新开 Agent 帮我整理旅行计划", context: .init(application: .codex, sessionID: nil))
+        XCTAssertEqual(result.suggestedApplication, .claudeCode)
     }
 
     /// Checks identical project names do not silently select the more recently modified directory.
@@ -127,6 +282,23 @@ final class AgentNewTaskServiceTests: XCTestCase {
         let offline = makeService(sessions: [session("a", path: "/projects/MyType")])
         let fallback = try await offline.prepare("不要放 MyType 项目，开一个独立 Agent 研究旅行", context: .init(application: nil, sessionID: nil))
         XCTAssertNil(fallback.suggestedProjectID)
+    }
+
+    /// Checks a model cannot select a literal project that the user excluded from the new task.
+    func testRankingCannotSelectNegatedLiteralProject() async throws {
+        let reply = try response(project: "project_0")
+        let service = makeService(sessions: [session("a", path: "/projects/MyType")], rank: { _, _ in reply })
+        let result = try await service.prepare("不要在 MyType 项目里做", context: .init(application: .codex, sessionID: nil))
+        XCTAssertNil(result.suggestedProjectID)
+        XCTAssertTrue(result.needsProjectChoice)
+    }
+
+    /// Checks excluding the current project cannot be reversed by exact current-session evidence.
+    func testNegatedCurrentProjectRemainsUnselected() async throws {
+        let service = makeService(sessions: [session("a", path: "/projects/Current")])
+        let result = try await service.prepare("不要在这个项目里做", context: .init(application: .codex, sessionID: "a"))
+        XCTAssertNil(result.suggestedProjectID)
+        XCTAssertTrue(result.needsProjectChoice)
     }
 
     /// Checks a valid unknown decision clears a literal fallback instead of silently choosing that project.
@@ -219,7 +391,7 @@ final class AgentNewTaskServiceTests: XCTestCase {
         let result = try await service.prepare("新开任务研究旅行", context: .init(application: nil, sessionID: nil))
         XCTAssertLessThan(start.duration(to: .now), .seconds(1))
         XCTAssertEqual(result.projects.count, 1)
-        XCTAssertNil(result.suggestedProjectID)
+        XCTAssertEqual(result.suggestedProjectID, AgentNewTaskService.independentProjectID)
     }
 
     /// Checks the native prompt bound is enforced before reading metadata or contacting a model.
@@ -251,12 +423,14 @@ final class AgentNewTaskServiceTests: XCTestCase {
     /// Creates an isolated resolver with no production credentials, filesystem access, or desktop actions.
     private func makeService(
         sessions: [AgentSessionDescriptor], installed: [AgentDesktopApplication] = [.codex, .claudeCode],
+        catalog: AgentNewTaskService.CatalogProvider? = nil,
+        search: AgentNewTaskService.SearchProvider? = nil,
         rank: AgentNewTaskService.RankingProvider? = nil
     ) -> AgentNewTaskService {
         AgentNewTaskService(
-            configuration: .init(), catalog: { sessions }, installations: { installed }, preferredApplication: { .codex },
+            configuration: .init(), catalog: catalog ?? { sessions }, installations: { installed }, preferredApplication: { .codex },
             canonicalDirectory: canonical, homeDirectory: "/home/user", managedTaskRoot: "/managed",
-            search: { _, _, _, _ in [] }, rank: rank ?? { _, _ in throw AgentNewTaskError.invalidResponse }
+            search: search ?? { _, _, _, _ in [] }, rank: rank ?? { _, _ in throw AgentNewTaskError.invalidResponse }
         )
     }
 

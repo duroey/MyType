@@ -5,16 +5,24 @@ import Carbon.HIToolbox
 /// Sends the hardware shortcut only to one verified, non-secure input control.
 @MainActor
 final class BoyaButtonActionSender {
+    enum Submission: Equatable, Sendable {
+        case returnOnly
+        case defaultReply
+    }
+
+    typealias AttributeReader = (CFString, AXUIElement) -> (status: AXError, value: CFTypeRef?)
+
     /// Immutable AX references cross queues for serial preflight and the final main-actor check.
     private struct ValidationRequest: @unchecked Sendable {
         let snapshot: FocusedInputResolver.Snapshot?
     }
 
-    /// Contains focus identity and timing metadata only, never the input control's contents.
+    /// Contains focus identity, timing, and an empty/nonempty choice, never the input text.
     private struct ValidatedTarget: @unchecked Sendable {
         let snapshot: FocusedInputResolver.Snapshot
         let validatedAt: Double
         let foregroundPID: pid_t?
+        let submission: Submission?
     }
 
     private let configuration: BoyaButtonConfiguration
@@ -78,18 +86,33 @@ final class BoyaButtonActionSender {
             else { completion(.chooseInput); return }
             let target = await self.validate(nil)
             guard self.generation == actionGeneration, !Task.isCancelled else { return }
-            guard let target, target.foregroundPID == foregroundAtTrigger,
+            guard let target, let submission = target.submission, target.foregroundPID == foregroundAtTrigger,
                   target.validatedAt - actionStartedAt <= self.focusConfiguration.maximumFocusResolutionSeconds else {
                 completion(.chooseInput)
                 return
             }
-            guard let textEvents = self.events(keyCode: 0, text: self.configuration.text),
-                  let returnEvents = self.events(keyCode: self.configuration.returnKeyCode) else {
+            guard let returnEvents = self.events(keyCode: self.configuration.returnKeyCode) else {
                 completion(.failed)
                 return
             }
+            let textEvents: [CGEvent]
+            if submission == .defaultReply {
+                guard let events = self.events(keyCode: 0, text: self.configuration.text) else {
+                    completion(.failed)
+                    return
+                }
+                textEvents = events
+            } else {
+                textEvents = []
+            }
             guard self.canPost(target, isCurrent: isCurrent) else { completion(.chooseInput); return }
             let pid = target.snapshot.application.processIdentifier
+            DebugFileLogger.log("BOYA smart submission: \(submission == .defaultReply ? "goThenReturn" : "returnOnly")")
+            if submission == .returnOnly {
+                for event in returnEvents { event.postToPid(pid) }
+                completion(.posted)
+                return
+            }
             for event in textEvents { event.postToPid(pid) }
             self.textPosted = true
             do { try await Task.sleep(for: .seconds(self.configuration.returnDelaySeconds)) }
@@ -140,7 +163,7 @@ final class BoyaButtonActionSender {
     /// Moves initial discovery and extended accessibility validation off the main run loop.
     ///
     /// Args:
-    ///   original: Original target for Return, or nil to capture a new Go destination.
+    ///   original: Original target for delayed Return, or nil to inspect a new destination.
     /// Returns:
     ///   A fresh focus proof, or nil after the shared validation budget expires.
     private func validate(_ original: FocusedInputResolver.Snapshot?) async -> ValidatedTarget? {
@@ -159,7 +182,7 @@ final class BoyaButtonActionSender {
     ///   request: Optional original focus identity to retain across Go and Return.
     ///   configuration: Existing focus limits, including the total validation deadline.
     /// Returns:
-    ///   A non-secure editable target, or nil without reading its text.
+    ///   A non-secure editable target and initial submission choice; text is never retained.
     nonisolated private static func validatedTarget(
         _ request: ValidationRequest, configuration: TextDeliveryConfiguration
     ) -> ValidatedTarget? {
@@ -169,15 +192,108 @@ final class BoyaButtonActionSender {
               let snapshot = request.snapshot ?? FocusedInputResolver.resolve(configuration: bounds),
               snapshot.application.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let element = snapshot.element,
-              isEditable(element, configuration: configuration, deadline: deadline),
-              let remaining = bounded(configuration, deadline: deadline),
+              isEditable(element, configuration: configuration, deadline: deadline) else { return nil }
+        let submission: Submission?
+        if request.snapshot == nil {
+            guard let choice = readSubmission(
+                element, applicationBundleIdentifier: snapshot.application.bundleIdentifier,
+                configuration: configuration, deadline: deadline
+            ) else { return nil }
+            submission = choice
+        } else {
+            submission = nil
+        }
+        guard let remaining = bounded(configuration, deadline: deadline),
               FocusedInputResolver.isCurrent(snapshot, configuration: remaining),
               ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let validatedAt = ProcessInfo.processInfo.systemUptime
         let currentForeground = DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         guard currentForeground == foreground, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         return ValidatedTarget(snapshot: snapshot, validatedAt: validatedAt,
-                               foregroundPID: currentForeground)
+                               foregroundPID: currentForeground, submission: submission)
+    }
+
+    /// Chooses the key action only from a successfully read count of input characters.
+    ///
+    /// Args:
+    ///   characterCount: Actual field length, including spaces and newlines; nil means unreadable.
+    /// Returns:
+    ///   A submission action, or nil when the input's contents cannot be determined.
+    nonisolated static func submission(characterCount: Int?) -> Submission? {
+        guard let characterCount, characterCount >= 0 else { return nil }
+        return characterCount == 0 ? .defaultReply : .returnOnly
+    }
+
+    /// Reads the authorized control's length, excluding verified desktop-editor empty states.
+    ///
+    /// Args:
+    ///   element: Verified non-secure editable input, never an ancestor or a window.
+    ///   applicationBundleIdentifier: Verified owner of the input control.
+    ///   configuration: Existing bounded input-reading limits.
+    ///   deadline: Shared monotonic deadline for focus validation and content inspection.
+    ///   readAttribute: Optional native-read boundary for isolated input fixtures.
+    /// Returns:
+    ///   The action for the current contents, or nil after an unreadable or expired result.
+    nonisolated static func readSubmission(
+        _ element: AXUIElement, applicationBundleIdentifier: String?,
+        configuration: TextDeliveryConfiguration, deadline: Double,
+        readAttribute: AttributeReader? = nil
+    ) -> Submission? {
+        let read = readAttribute ?? { name, target in
+            attribute(name, from: target, configuration: configuration, deadline: deadline)
+        }
+        let result = read(kAXNumberOfCharactersAttribute as CFString, element)
+        if result.status == .success {
+            guard let value = result.value, CFGetTypeID(value) == CFNumberGetTypeID() else { return nil }
+            var count: Int64 = 0
+            guard CFNumberGetValue(unsafeBitCast(value, to: CFNumber.self), .sInt64Type, &count),
+                  let length = Int(exactly: count), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            if length > 0, length <= configuration.maximumValueUTF16Length,
+               hasEmptyEditorDecoration(
+                   element, applicationBundleIdentifier: applicationBundleIdentifier, read: read
+               ) {
+                return ProcessInfo.processInfo.systemUptime < deadline ? .defaultReply : nil
+            }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            return submission(characterCount: length)
+        }
+        guard result.status == .attributeUnsupported || result.status == .noValue,
+              let input = CorrectionInputReader.read(element: element, configuration: configuration, deadline: deadline)
+        else { return nil }
+        return submission(characterCount: input.value.utf16.count)
+    }
+
+    /// Recognizes verified empty-editor markers without comparing or retaining any input text.
+    ///
+    /// Codex uses `placeholder` on its sole empty paragraph; Claude uses both `is-empty`
+    /// and `is-editor-empty` when the whole document is empty. Chromium can count a CSS
+    /// placeholder or a structural newline as input. A merely empty paragraph is not proof
+    /// that the whole draft is empty, so application identity and both Claude markers matter.
+    ///
+    /// Args:
+    ///   element: Verified input control; no ancestor or unrelated control is searched.
+    ///   applicationBundleIdentifier: Verified owner whose empty-state contract is known.
+    ///   read: Native metadata reader sharing the caller's deadline.
+    /// Returns:
+    ///   True only for a supported ProseMirror editor with one explicitly empty-document child.
+    nonisolated private static func hasEmptyEditorDecoration(
+        _ element: AXUIElement, applicationBundleIdentifier: String?, read: AttributeReader
+    ) -> Bool {
+        let requiredChildClasses: Set<String>
+        switch applicationBundleIdentifier {
+        case "com.openai.codex": requiredChildClasses = ["placeholder"]
+        case "com.anthropic.claudefordesktop": requiredChildClasses = ["is-empty", "is-editor-empty"]
+        default: return false
+        }
+        let editorClasses = read("AXDOMClassList" as CFString, element)
+        guard editorClasses.status == .success,
+              let classes = editorClasses.value as? [String], classes.contains("ProseMirror") else { return false }
+        let childResult = read(kAXChildrenAttribute as CFString, element)
+        guard childResult.status == .success,
+              let children = childResult.value as? [AXUIElement], children.count == 1 else { return false }
+        let childClasses = read("AXDOMClassList" as CFString, children[0])
+        guard childClasses.status == .success, let classes = childClasses.value as? [String] else { return false }
+        return requiredChildClasses.isSubset(of: Set(classes))
     }
 
     /// Gives each phase only the unused portion of one fixed validation deadline.
@@ -233,10 +349,10 @@ final class BoyaButtonActionSender {
         status == .success || status == .attributeUnsupported || status == .noValue
     }
 
-    /// Reads one metadata attribute while retaining the operation's common deadline.
+    /// Reads one bounded attribute while retaining the operation's common deadline.
     ///
     /// Args:
-    ///   name: Role, subrole, enabled, or editable key; never a text-value key.
+    ///   name: Control metadata or character count; never a text-value key.
     ///   element: Focused input control.
     ///   configuration: Maximum duration of an individual accessibility call.
     ///   deadline: Shared monotonic deadline for the validation operation.
@@ -276,5 +392,37 @@ final class BoyaButtonActionSender {
             }
         }
         return [down, up]
+    }
+}
+
+/// Routes F20 through the same focus, content, and keyboard delivery rules as the BOYA button.
+struct BoyaButtonShortcutInjector: CmuxDefaultReplyInjecting {
+    @MainActor private static var sender: BoyaButtonActionSender?
+
+    /// Schedules one smart submission without clipboard changes or blocking the event tap.
+    ///
+    /// Args:
+    ///   reply: The configured default text, used only for an empty input.
+    func submit(reply: String) {
+        let foregroundAtTrigger = Thread.isMainThread
+            ? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            : DispatchQueue.main.sync { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        Task { @MainActor in
+            do {
+                let configuration = try BoyaButtonConfiguration.bundled()
+                guard reply == configuration.text else { return }
+                if Self.sender == nil {
+                    Self.sender = try BoyaButtonActionSender(configuration: configuration)
+                }
+                Self.sender?.send(isCurrent: {
+                    foregroundAtTrigger != nil
+                        && NSWorkspace.shared.frontmostApplication?.processIdentifier == foregroundAtTrigger
+                }, completion: { result in
+                    DebugFileLogger.log("F20 smart submission outcome: \(result.rawValue)")
+                })
+            } catch {
+                DebugFileLogger.log("F20 smart submission unavailable: invalid configuration")
+            }
+        }
     }
 }

@@ -337,7 +337,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///
     /// Args:
     ///   application: Native desktop application selected by the user.
-    ///   destination: Existing project or the application's own folderless mode.
+    ///   destination: Existing project, native folderless mode, or a user-reviewed native context.
     ///   prompt: Exact draft text, never automatically submitted.
     ///
     /// Raises:
@@ -346,6 +346,10 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         switch destination {
         case .project(let projectURL):
             try await openNewTask(application: application, projectURL: projectURL, prompt: prompt)
+        case .reviewContextInApplication:
+            guard application == .claudeCode else { throw AgentDesktopLauncherError.invalidDestination }
+            // Omitting folder preserves Claude's remembered selection. The user must select No Folder there.
+            try await openNativeDraft(application: application, projectURL: nil, prompt: prompt)
         case .nativeNoFolder:
             try Task.checkCancellation()
             _ = try Self.destinationURL(for: application, prompt: prompt, configuration: configuration)
@@ -372,11 +376,24 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     /// Raises:
     ///   AgentDesktopLauncherError: The app, directory, task, or opening is unavailable.
     func openNewTask(application: AgentDesktopApplication, projectURL: URL, prompt: String) async throws {
+        try await openNativeDraft(application: application, projectURL: projectURL, prompt: prompt)
+    }
+
+    /// Opens an unsent native draft without replacing an omitted project with a local directory.
+    ///
+    /// Args:
+    ///   application: Official desktop app selected in the review window.
+    ///   projectURL: Existing project, or nil when the user will choose the context in Claude.
+    ///   prompt: Task text to encode into the native draft link.
+    ///
+    /// Raises:
+    ///   AgentDesktopLauncherError: Validation, opening, or its bounded timeout failed.
+    private func openNativeDraft(application: AgentDesktopApplication, projectURL: URL?, prompt: String) async throws {
         try Task.checkCancellation()
         let destinationURL = try Self.destinationURL(
             for: application, projectURL: projectURL, prompt: prompt, configuration: configuration
         )
-        try validateProject(projectURL)
+        if let projectURL { try validateProject(projectURL) }
         let installation = detectInstallation(for: application)
         guard let applicationURL = installation.applicationURL else {
             throw AgentDesktopLauncherError.applicationNotInstalled(application)
@@ -391,7 +408,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                     do {
                         guard !completion.isFinished else { return }
                         try Task.checkCancellation()
-                        try validateProject(projectURL)
+                        if let projectURL { try validateProject(projectURL) }
                         try await openApplication(applicationURL, destinationURL: destinationURL, application: application)
                         completion.finish(.success(()))
                     } catch {

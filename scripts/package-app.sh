@@ -162,6 +162,7 @@ cp "$PROJECT_DIR/Type4Me/Resources/AgentNotificationConfig.json" "$APP_PATH/Cont
 cp "$PROJECT_DIR/Type4Me/Resources/AgentEmbeddingConfig.json" "$APP_PATH/Contents/Resources/AgentEmbeddingConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/TextDeliveryConfig.json" "$APP_PATH/Contents/Resources/TextDeliveryConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/ContextCaptureConfig.json" "$APP_PATH/Contents/Resources/ContextCaptureConfig.json"
+cp "$PROJECT_DIR/Type4Me/Resources/ProperNounReferenceConfig.json" "$APP_PATH/Contents/Resources/ProperNounReferenceConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/BoyaButtonConfig.json" "$APP_PATH/Contents/Resources/BoyaButtonConfig.json"
 # Embed the explicitly selected backend; never pick up an unrelated PATH binary.
 if [ -n "${AGENTSVIEW_BINARY:-}" ]; then

@@ -20,7 +20,8 @@ final class AgentNewTaskWindowController: NSObject, NSWindowDelegate {
     /// Returns:
     ///   False if another confirmed opening is still in progress.
     func show(text: String, context: AgentNewTaskContext) -> Bool {
-        guard model.begin(text) else { return false }
+        // Confirmation owns this draft before its async task gets a chance to set model.isOpening.
+        guard openingTask == nil, model.begin(text, context: context) else { return false }
         preparationTask?.cancel()
         let target = window ?? makeWindow()
         target.makeKeyAndOrderFront(nil)
@@ -53,6 +54,7 @@ final class AgentNewTaskWindowController: NSObject, NSWindowDelegate {
     /// Opens once; completion closes only MyType's review window.
     private func confirm() {
         guard openingTask == nil else { return }
+        preparationTask?.cancel(); preparationTask = nil
         let token = UUID()
         openingID = token
         openingTask = Task { [weak self, model] in
@@ -66,7 +68,7 @@ final class AgentNewTaskWindowController: NSObject, NSWindowDelegate {
 
     /// Lets the user explicitly add a project outside the finite native history catalog.
     private func chooseFolder() {
-        guard let window, !model.isOpening, !model.isPreparing else { return }
+        guard let window, !model.isOpening else { return }
         let chooser = NSOpenPanel()
         chooser.canChooseDirectories = true
         chooser.canChooseFiles = false
@@ -113,7 +115,7 @@ private struct AgentNewTaskView: View {
                     .background(TF.settingsCard, in: RoundedRectangle(cornerRadius: TF.cornerSM))
                     .accessibilityLabel(copy(.task))
             }
-            .disabled(model.isPreparing || model.isOpening)
+            .disabled(model.isOpening)
             VStack(alignment: .leading, spacing: TF.spacingSM) {
                 Picker(copy(.project), selection: $model.projectID) {
                     Text(copy(.chooseProject)).tag(String?.none)
@@ -126,9 +128,8 @@ private struct AgentNewTaskView: View {
                     if model.isPreparing {
                         ProgressView().controlSize(.small)
                         Text(copy(.preparing)).font(.caption).foregroundStyle(TF.settingsTextSecondary)
-                    } else {
-                        Button(copy(.chooseFolder), action: chooseFolder).buttonStyle(.link)
                     }
+                    Button(copy(.chooseFolder), action: chooseFolder).buttonStyle(.link)
                     Spacer()
                     Picker(copy(.application), selection: $model.application) {
                         Text(copy(.chooseApplication)).tag(AgentDesktopApplication?.none)
@@ -140,7 +141,7 @@ private struct AgentNewTaskView: View {
                     .fixedSize()
                 }
             }
-            .disabled(model.isPreparing || model.isOpening)
+            .disabled(model.isOpening)
             if let error = model.failure {
                 Text((error as? AgentDesktopLauncherError)?.message(language: language)
                      ?? (error as? CodexNativeNoFolderService.ServiceError)?.errorDescription
@@ -149,12 +150,14 @@ private struct AgentNewTaskView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else if !model.isPreparing, model.projectID == nil {
                 Text(copy(.unavailable)).font(.caption).foregroundStyle(TF.settingsTextSecondary)
+            } else if model.suggestionsUnavailable {
+                Text(copy(.suggestionUnavailable)).font(.caption).foregroundStyle(TF.settingsTextSecondary)
             }
             }
             }
             .scrollBounceBehavior(.basedOnSize)
             HStack(spacing: TF.spacingMD) {
-                Text(copy(model.projectID == AgentNewTaskService.independentProjectID ? .independentHint : .projectHint))
+                Text(copy(model.contextHint))
                     .font(.caption).foregroundStyle(TF.settingsTextSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)

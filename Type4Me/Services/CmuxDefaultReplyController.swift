@@ -7,27 +7,24 @@ final class CmuxDefaultReplyController: @unchecked Sendable {
 
     private let defaultReplySender: (String) -> Void
 
-    /// Creates a controller that maps explicit F20 presses to `Go`.
+    /// Creates a controller that submits existing input, using `Go` only for an empty field.
     ///
     /// Args:
     ///   replyInjector: Injector used by the default sender.
-    ///   defaultReplySender: Sender used after plain F20 should become `Go`.
+    ///   defaultReplySender: Optional sender override for a plain F20 action.
     init(
-        replyInjector: CmuxDefaultReplyInjecting = CmuxDefaultReplyClipboardInjector(),
+        replyInjector: CmuxDefaultReplyInjecting = BoyaButtonShortcutInjector(),
         defaultReplySender: ((String) -> Void)? = nil
     ) {
         self.defaultReplySender = defaultReplySender ?? { text in
-            Task.detached(priority: .userInitiated) {
-                replyInjector.submit(reply: text)
-                DebugFileLogger.log("CmuxDefaultReplyController: F20 default reply submitted")
-            }
+            replyInjector.submit(reply: text)
+            DebugFileLogger.log("CmuxDefaultReplyController: F20 smart submission requested")
         }
     }
 
     /// Keeps the voice-insertion callback compatible with the old controller API.
     ///
-    /// The new F20 command is explicit, so previous user input no longer affects
-    /// default reply behavior.
+    /// Input contents are inspected at each press, not inferred from previous voice input.
     func markFocusedSurfaceUserInput() {}
 
     /// Handles a keyboard event from the global event tap.
@@ -46,8 +43,9 @@ final class CmuxDefaultReplyController: @unchecked Sendable {
             return false
         }
 
+        guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return true }
         defaultReplySender(Self.defaultReply)
-        DebugFileLogger.log("CmuxDefaultReplyController: F20 queued default reply")
+        DebugFileLogger.log("CmuxDefaultReplyController: F20 queued smart submission")
         return true
     }
 

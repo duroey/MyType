@@ -435,6 +435,86 @@ private extension Optional where Wrapped == [ChineseTokenSpan] {
 }
 
 final class CorrectionLearningStoreTests: XCTestCase {
+    func testProperNameCorrectionCreatesASRHotwordAndContextReferenceOnly() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let correction = CorrectionCandidate(
+            wrongText: "加号", correctedText: "佳豪", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference
+        )
+        let receipt = try XCTUnwrap(store.learn(correction))
+        XCTAssertEqual(persistence.hotwords, ["佳豪"])
+        XCTAssertEqual(persistence.references.map(\.wrongText), ["加号"])
+        XCTAssertEqual(persistence.references.map(\.correctedText), ["佳豪"])
+        XCTAssertEqual(persistence.mappings, [])
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+        XCTAssertNil(try store.learn(correction))
+
+        try store.undo(receipt)
+        XCTAssertEqual(persistence.hotwords, [])
+        XCTAssertEqual(persistence.references, [])
+    }
+
+    func testAddedNameCreatesOnlyHotword() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let addition = CorrectionCandidate(
+            wrongText: "", correctedText: "Claude Code", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+        let receipt = try XCTUnwrap(store.learn(addition))
+        XCTAssertEqual(persistence.hotwords, ["Claude Code"])
+        XCTAssertEqual(persistence.references, [])
+        XCTAssertEqual(persistence.mappingSaveCount, 0)
+        XCTAssertEqual(persistence.referenceSaveCount, 0)
+        try store.undo(receipt)
+        XCTAssertEqual(persistence.hotwords, [])
+    }
+
+    func testFailedReferenceWriteRestoresHotwords() {
+        let persistence = FakeCorrectionPersistence(hotwords: ["ExistingName"])
+        persistence.failReferenceSave = true
+        let correction = CorrectionCandidate(
+            wrongText: "ghosty", correctedText: "Ghostty", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference
+        )
+        XCTAssertThrowsError(try CorrectionLearningStore(persistence: persistence).learn(correction))
+        XCTAssertEqual(persistence.hotwords, ["ExistingName"])
+        XCTAssertEqual(persistence.references, [])
+        XCTAssertEqual(persistence.mappings, [])
+    }
+
+    func testUndoKeepsReferenceRecreatedByAnotherOperation() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let correction = CorrectionCandidate(
+            wrongText: "ghosty", correctedText: "Ghostty", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference
+        )
+        let receipt = try XCTUnwrap(store.learn(correction))
+        let other = LearnedCorrectionReference(wrongText: "ghosty", correctedText: "Ghostty",
+                                               bundleIdentifier: "com.example.editor")
+        persistence.references = [other]
+        try store.undo(receipt)
+        XCTAssertEqual(persistence.references, [other])
+        XCTAssertEqual(persistence.hotwords, ["Ghostty"])
+    }
+
+    func testReferenceCapacityDoesNotEvictOrPartiallyLearn() {
+        let persistence = FakeCorrectionPersistence()
+        let existing = LearnedCorrectionReference(wrongText: "ghosty", correctedText: "Ghostty", bundleIdentifier: "test")
+        persistence.references = [existing]
+        var config = ProperNounReferenceConfiguration()
+        config.maximumStoredReferences = 1
+        let correction = CorrectionCandidate(
+            wrongText: "Code X", correctedText: "Codex", sourceRecordID: "record",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference
+        )
+        XCTAssertThrowsError(try CorrectionLearningStore(persistence: persistence, configuration: config).learn(correction))
+        XCTAssertEqual(persistence.hotwords, [])
+        XCTAssertEqual(persistence.references, [existing])
+    }
+
     /// A distant spelling can teach the corrected hotword without a global replacement.
     func testVocabularyOnlyLearningPreservesExistingMappingsAndCanBeUndone() throws {
         let manual = CorrectionMapping(trigger: "tablets", replacement: "平板电脑")
@@ -702,6 +782,101 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
 }
 
 final class CorrectionLearningLedgerTests: XCTestCase {
+    func testAppendedProperNamePassesTheExistingObservationSpanBoundary() throws {
+        let original = "今天开会"
+        let edited = "今天开会，联系张珊"
+        let resolution = InjectedTextResolver.resolve(
+            baseline: "前文：" + original + "。其他内容",
+            injectedRange: NSRange(location: 3, length: original.utf16.count),
+            current: "前文：" + edited + "。其他内容", budget: .seconds(1)
+        )
+        XCTAssertEqual(resolution.confidence, .exact)
+        XCTAssertEqual(resolution.text, edited)
+        let observed = try XCTUnwrap(resolution.text)
+        let response = #"{"learn":true,"wrong":"","corrected":"张珊","category":"proper_noun"}"#
+        XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(response, original: original, edited: observed),
+                       .candidate(wrongText: "", correctedText: "张珊"))
+        let candidate = CorrectionCandidate(wrongText: "", correctedText: "张珊", sourceRecordID: "record",
+                                            bundleIdentifier: "test", learningScope: .vocabularyOnly)
+        XCTAssertNotNil(CorrectionLearningLedger(originalText: original).prepare(candidate, observedText: observed))
+    }
+
+    func testConsecutiveAddedNamesAtTheOriginalEndKeepTheirOrder() throws {
+        var ledger = CorrectionLearningLedger(originalText: "今天开会")
+        for (name, edited) in [("张珊", "今天开会，找张珊"), ("李四", "今天开会，找张珊和李四")] {
+            let addition = CorrectionCandidate(wrongText: "", correctedText: name, sourceRecordID: "record",
+                                                bundleIdentifier: "test", learningScope: .vocabularyOnly)
+            let entry = try XCTUnwrap(ledger.prepare(addition, observedText: edited))
+            ledger.record(entry, receipt: nil)
+            XCTAssertEqual(ledger.comparisonText, edited)
+        }
+    }
+
+    func testDifferentSpellingReferencesShareHotwordOwnershipUntilBothAreRetracted() throws {
+        try verifySharedHotwordRetraction(firstWrong: "ghosty", secondWrong: "gosty")
+        try verifySharedHotwordRetraction(firstWrong: "Go Sty", secondWrong: "GoSty")
+    }
+
+    /// Exercises distinct references without applying deterministic-rule normalization to ownership.
+    ///
+    /// Args:
+    ///   firstWrong: First independently observed misspelling.
+    ///   secondWrong: Another misspelling supporting the same ASR hotword.
+    private func verifySharedHotwordRetraction(firstWrong: String, secondWrong: String) throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "Use \(firstWrong) and \(secondWrong).")
+        for (wrong, edited) in [(firstWrong, "Use Ghostty and \(secondWrong)."), (secondWrong, "Use Ghostty and Ghostty.")] {
+            let candidate = CorrectionCandidate(
+                wrongText: wrong, correctedText: "Ghostty", sourceRecordID: "record",
+                bundleIdentifier: "com.example.editor", learningScope: .contextualReference
+            )
+            let entry = try XCTUnwrap(ledger.prepare(candidate, observedText: edited))
+            ledger.record(entry, receipt: try store.learn(candidate))
+        }
+        for (position, edited) in ["Use \(firstWrong) and Ghostty.", "Use \(firstWrong) and \(secondWrong)."].enumerated() {
+            let entries = ledger.supersededEntries(currentText: edited, budget: .seconds(1))
+            let retracted = Set(entries.map(\.id))
+            for entry in entries {
+                if let receipt = ledger.receiptForRetraction(from: entry, excluding: retracted) {
+                    try store.undo(receipt)
+                }
+                ledger.remove(entry.id)
+            }
+            XCTAssertEqual(persistence.references.count, 1 - position)
+            XCTAssertEqual(persistence.hotwords, position == 0 ? ["Ghostty"] : [])
+        }
+    }
+
+    func testExtendedNameAndSubsequentCorrectionKeepOriginalAnchors() throws {
+        var ledger = CorrectionLearningLedger(originalText: "Use Claude and ghosty.")
+        let addition = CorrectionCandidate(wrongText: "", correctedText: "Claude Code", sourceRecordID: "record",
+                                            bundleIdentifier: "test", learningScope: .vocabularyOnly)
+        let entry = try XCTUnwrap(ledger.prepare(addition, observedText: "Use Claude Code and ghosty."))
+        ledger.record(entry, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, "Use Claude Code and ghosty.")
+        let next = try XCTUnwrap(ledger.prepare(candidate(wrong: "ghosty", corrected: "Ghostty"),
+                                               observedText: "Use Claude Code and Ghostty."))
+        ledger.record(next, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, "Use Claude Code and Ghostty.")
+        XCTAssertEqual(ledger.supersededEntries(currentText: "Use Claude and Ghostty.", budget: .seconds(1)).map(\.id), [entry.id])
+    }
+
+    /// An added name keeps its anchor while surrounding connecting words remain intact.
+    func testAddedNameCheckpointAndRetraction() throws {
+        var ledger = CorrectionLearningLedger(originalText: "明天开会")
+        let candidate = CorrectionCandidate(
+            wrongText: "", correctedText: "张珊", sourceRecordID: "addition",
+            bundleIdentifier: "com.example.editor", learningScope: .vocabularyOnly
+        )
+        let entry = try XCTUnwrap(ledger.prepare(candidate, observedText: "明天和张珊开会"))
+        ledger.record(entry, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, "明天和张珊开会")
+        XCTAssertEqual(ledger.supersededEntries(currentText: "明天开会", budget: .seconds(1)).map(\.id), [entry.id])
+        ledger.remove(entry.id)
+        XCTAssertEqual(ledger.comparisonText, "明天开会")
+    }
+
     func testSecondCorrectionUsesAlreadyLearnedWordAsComparisonBaseline() throws {
         var ledger = CorrectionLearningLedger(originalText: "Use ghosty for my projeect.")
         let first = candidate(wrong: "ghosty", corrected: "Ghostty")
@@ -915,11 +1090,14 @@ private final class FakeCorrectionPersistence: CorrectionVocabularyPersisting {
     var hotwords: [String]
     var mappings: [CorrectionMapping]
     var appMappings: [CorrectionMapping] = []
+    var references: [LearnedCorrectionReference] = []
     var failMappingSave = false
+    var failReferenceSave = false
     var failRead = false
     var manualMappingRevision: UUID?
     var hotwordSaveCount = 0
     var mappingSaveCount = 0
+    var referenceSaveCount = 0
 
     init(hotwords: [String] = [], mappings: [CorrectionMapping] = []) {
         self.hotwords = hotwords
@@ -931,6 +1109,7 @@ private final class FakeCorrectionPersistence: CorrectionVocabularyPersisting {
         return hotwords
     }
     func loadMappings() -> [CorrectionMapping] { mappings }
+    func loadReferences() -> [LearnedCorrectionReference] { references }
     func loadAppMappings(bundleIdentifier: String) -> [CorrectionMapping] { appMappings }
     func mappingRevision(_ trigger: String) -> UUID? { manualMappingRevision }
 
@@ -943,5 +1122,11 @@ private final class FakeCorrectionPersistence: CorrectionVocabularyPersisting {
         mappingSaveCount += 1
         if failMappingSave { throw NSError(domain: "FakeCorrectionPersistence", code: 1) }
         self.mappings = mappings
+    }
+
+    func saveReferences(_ references: [LearnedCorrectionReference]) throws {
+        referenceSaveCount += 1
+        if failReferenceSave { throw NSError(domain: "FakeCorrectionPersistence", code: 3) }
+        self.references = references
     }
 }

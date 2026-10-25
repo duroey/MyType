@@ -408,6 +408,27 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
                           AgentDesktopLauncherError.nativeNoFolderUnavailable(.claudeCode).message(language: .en))
     }
 
+    /// Opens a task-only Claude draft without claiming its retained folder was cleared.
+    ///
+    /// Raises:
+    ///   Error: The fixture or native draft request failed.
+    func testClaudeManualContextDraftContainsOnlyTaskAndNeverRunsCLI() async throws {
+        let appURL = try makeApplication(named: "Claude.app", application: .claudeCode)
+        let recorder = Recorder()
+        let service = makeService(recorder: recorder, executableValidator: { _ in true })
+        try await service.openNewTask(application: .claudeCode, destination: .reviewContextInApplication,
+                                      prompt: "整理 A+B & 中文\n继续研究")
+        XCTAssertEqual(recorder.opens.count, 1)
+        XCTAssertEqual(recorder.opens.first?.0, appURL)
+        let url = try XCTUnwrap(recorder.opens.first?.1)
+        let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.scheme, "claude")
+        XCTAssertEqual(components.host, "code")
+        XCTAssertEqual(components.path, "/new")
+        XCTAssertEqual(components.queryItems, [URLQueryItem(name: "q", value: "整理 A+B & 中文\n继续研究")])
+        XCTAssertTrue(recorder.commands.isEmpty)
+    }
+
     /// Verifies invalid directories and text fail before dispatching a draft to the app.
     ///
     /// Raises:
