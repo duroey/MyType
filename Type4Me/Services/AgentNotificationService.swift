@@ -9,6 +9,7 @@ final class AgentNotificationService {
 
     /// Starts live desktop observers without restoring messages from a previous app lifetime.
     func start() {
+        guard AgentSessionPrivacy.isAllowed else { stop(); return }
         guard task == nil else { return }
         let token = UUID()
         generation = token
@@ -20,7 +21,7 @@ final class AgentNotificationService {
                 if self?.generation == token { self?.task = nil }
                 return
             }
-            guard !Task.isCancelled, self?.generation == token else { return }
+            guard !Task.isCancelled, self?.generation == token, AgentSessionPrivacy.isAllowed else { return }
             let emit: @Sendable (AgentInboxUpdate) async -> Void = { [weak self] update in
                 guard !Task.isCancelled else { return }
                 await self?.receive(update, generation: token)
@@ -53,7 +54,7 @@ final class AgentNotificationService {
     ///   update: Native observation delivered off the main actor.
     ///   token: Lifecycle generation that created the observer.
     private func receive(_ update: AgentInboxUpdate, generation token: UUID) {
-        guard generation == token else { return }
+        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
         let store = AgentInboxStore.shared
         let previous = store.items.first { $0.id == update.session.id }
         store.apply(update)
@@ -71,7 +72,7 @@ final class AgentNotificationService {
     ///   observation: Stable viewing evidence without any task/approval side effect.
     ///   token: Monitoring lifecycle that produced the evidence.
     private func receiveViewing(_ observation: ClaudeSessionViewingObservation, generation token: UUID) {
-        guard generation == token else { return }
+        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
         AgentInboxStore.shared.applyViewedSession(observation)
     }
 }

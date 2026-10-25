@@ -4,6 +4,87 @@ import XCTest
 
 @MainActor
 final class AgentEmbeddingServiceTests: XCTestCase {
+    /// Reuses a complete existing cache even when the private MyType cache is absent.
+    ///
+    /// Raises:
+    ///   Error: The isolated model fixture could not be prepared.
+    func testExistingModelIsDiscoveredWithoutCopyingWeights() throws {
+        try withFixture { fixture in
+            let absent = fixture.root.appendingPathComponent("not-installed")
+            let found = AgentEmbeddingService.findModelDirectory(in: [absent, fixture.models], manifestPath: fixture.manifestPath)
+            XCTAssertEqual(found, fixture.models)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: absent.path))
+        }
+    }
+
+    /// Rejects a cloud endpoint or cloud model even if every other packaged option is valid.
+    func testConfigurationAllowsOnlyFixedLocalInference() {
+        var configuration = AgentEmbeddingService.Configuration()
+        XCTAssertTrue(configuration.isValid)
+        configuration.endpoint = "https://ollama.com"
+        XCTAssertFalse(configuration.isValid)
+        configuration = .init()
+        configuration.model = "qwen3-embedding:cloud"
+        XCTAssertFalse(configuration.isValid)
+        configuration = .init()
+        configuration.downloadResourceTimeoutSeconds = .infinity
+        XCTAssertFalse(configuration.isValid)
+    }
+
+    /// Recognizes an explicit executable without shell evaluation or requiring an app bundle.
+    ///
+    /// Raises:
+    ///   Error: The synthetic executable could not be written.
+    func testCommandLineInstallationIsDetected() throws {
+        try withFixture { fixture in
+            let executable = fixture.root.appendingPathComponent("ollama")
+            try Data("fixture; never executed".utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            XCTAssertEqual(AgentEmbeddingService.resolveExecutable(application: nil, relativePath: "Contents/Resources/ollama", candidates: [executable]), executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: executable.path)
+            XCTAssertNil(AgentEmbeddingService.resolveExecutable(application: nil, relativePath: "Contents/Resources/ollama", candidates: [executable]))
+        }
+    }
+
+    /// Requires opt-in even when the user's machine may already have a local model.
+    func testFreshPreferenceDoesNotEnableSemanticInference() {
+        let name = "mytype-semantic-fixture-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertFalse(AgentSemanticSearchPreference.isEnabled(in: defaults))
+        defaults.set(true, forKey: AgentSemanticSearchPreference.storageKey)
+        XCTAssertTrue(AgentSemanticSearchPreference.isEnabled(in: defaults))
+        defaults.set(false, forKey: AgentSemanticSearchPreference.storageKey)
+        XCTAssertFalse(AgentSemanticSearchPreference.isEnabled(in: defaults))
+    }
+
+    /// Rejects error and impossible download progress without displaying raw registry errors.
+    ///
+    /// Raises:
+    ///   Error: Fixture JSON could not be decoded.
+    func testDownloadProgressRejectsErrorsAndInvalidByteCounts() throws {
+        let invalid = [#"{"total":100,"completed":101}"#, #"{"total":-1}"#,
+                       #"{"total":1001}"#, #"{"error":"registry unavailable"}"#]
+        for json in invalid {
+            let progress = try JSONDecoder().decode(AgentEmbeddingService.DownloadProgress.self, from: Data(json.utf8))
+            XCTAssertFalse(progress.isValid(maximumBytes: 1000))
+        }
+        let complete = try JSONDecoder().decode(AgentEmbeddingService.DownloadProgress.self, from: Data(#"{"status":"success"}"#.utf8))
+        XCTAssertTrue(complete.isValid(maximumBytes: 1000))
+    }
+
+    /// Re-renders every persistent status in both supported languages.
+    func testEveryEmbeddingStateHasChineseAndEnglishCopy() {
+        for phase in AgentEmbeddingService.Phase.allCases {
+            let chinese = phase.summary(language: .zh)
+            let english = phase.summary(language: .en)
+            XCTAssertFalse(chinese.isEmpty)
+            XCTAssertFalse(english.isEmpty)
+            XCTAssertNotEqual(chinese, english)
+            XCTAssertEqual(phase.summary(language: .zh), chinese)
+        }
+    }
+
     /// Verifies a complete synthetic cache is accepted without starting the embedding runtime.
     ///
     /// Raises:

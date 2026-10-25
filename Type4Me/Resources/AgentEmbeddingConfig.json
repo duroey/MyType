@@ -4,5 +4,25 @@
   "executableRelativePath": "Contents/Resources/ollama",
   "manifestRelativePath": "manifests/registry.ollama.ai/library/qwen3-embedding/0.6b",
   "requestTimeoutSeconds": 2,
-  "maximumLaunchAttempts": 3
+  "maximumLaunchAttempts": 3,
+  "model": "qwen3-embedding:0.6b",
+  "downloadURL": "https://ollama.com/download/mac",
+  "executablePaths": [
+    "/opt/homebrew/bin/ollama",
+    "/usr/local/bin/ollama"
+  ],
+  "startupTimeoutSeconds": 15,
+  "startupProbeIntervalSeconds": 0.5,
+  "downloadRequestTimeoutSeconds": 120,
+  "downloadResourceTimeoutSeconds": 1800,
+  "maximumResponseBytes": 1048576,
+  "maximumProgressLineBytes": 65536,
+  "maximumDownloadResponseBytes": 16777216,
+  "approximateModelBytes": 639150858,
+  "maximumModelBytes": 2147483648,
+  "keepAlive": "2m",
+  "shutdownTimeoutSeconds": 5,
+  "maximumInspectedProcesses": 4096,
+  "maximumInspectedDescriptors": 4096,
+  "maximumProcessArgumentBytes": 262144
 }

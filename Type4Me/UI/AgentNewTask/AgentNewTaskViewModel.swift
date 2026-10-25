@@ -182,4 +182,12 @@ final class AgentNewTaskViewModel: ObservableObject {
         generation = UUID()
         isPreparing = false; isOpening = false
     }
+
+    /// Drops retained project metadata after permission to read conversations is revoked.
+    func sessionAccessRevoked() {
+        cancel()
+        projects = []
+        projectID = nil
+        failure = nil
+    }
 }

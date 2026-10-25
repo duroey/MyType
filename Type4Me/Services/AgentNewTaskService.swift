@@ -145,9 +145,9 @@ actor AgentNewTaskService {
     private let homeDirectory: String
     private let managedTaskRoot: String
     private let search: SearchProvider
-    private let rank: RankingProvider
+    private let rank: RankingProvider?
 
-    /// Installs read-only dependencies; omitted providers reuse the existing native catalog and Jev transport.
+    /// Installs read-only local dependencies without enabling a remote recommendation transport.
     ///
     /// Args:
     ///   configuration: Explicit test settings, otherwise the packaged resource is required.
@@ -158,7 +158,7 @@ actor AgentNewTaskService {
     ///   homeDirectory: Home root to exclude from project choices.
     ///   managedTaskRoot: MyType's independent-task root to exclude from project choices.
     ///   search: Existing local history search or a deterministic fixture.
-    ///   rank: Finite-choice transport or a deterministic fixture.
+    ///   rank: Explicit finite-choice fixture; nil keeps production recommendations entirely local.
     init(
         configuration: AgentNewTaskConfiguration? = nil, catalog: CatalogProvider? = nil,
         installations: InstallationProvider? = nil,
@@ -186,9 +186,7 @@ actor AgentNewTaskService {
         self.search = search ?? { query, provider, limit, bytes in
             try await AgentsViewSearchService.shared.searchForHandoff(query, agent: provider, maximumResults: limit, maximumResponseBytes: bytes)
         }
-        self.rank = rank ?? { payload, bytes in
-            try await AgentIntentClassifier.shared.requestJSON(payload, maximumRequestBytes: bytes)
-        }
+        self.rank = rank
     }
 
     /// Prepares editable project and provider suggestions without changing any native task.
@@ -197,7 +195,7 @@ actor AgentNewTaskService {
     ///   text: The user's original creation request; retained by the caller for the native draft.
     ///   context: Verified foreground application and optional exact current native conversation.
     /// Returns:
-    ///   Bounded project choices and suggestions that require user confirmation.
+    ///   Locally ordered project choices and explicit-reference suggestions that require user confirmation.
     /// Raises:
     ///   Error: Input, configuration, metadata access, or cancellation failed.
     func prepare(_ text: String, context: AgentNewTaskContext) async throws -> AgentNewTaskPreparation {
@@ -240,7 +238,7 @@ actor AgentNewTaskService {
         var provider = explicitApplication ?? fallbackApplication
         if refersToCurrent {
             suggested = current
-        } else {
+        } else if let rank {
             let snippets = Self.searchSnippets(hits, sessions: sessions, projects: choices, canonicalDirectory: canonicalDirectory)
             do {
                 let request = try Self.payload(utterance, projects: choices, snippets: snippets, currentProjectID: current, configuration: settings)
@@ -255,7 +253,9 @@ actor AgentNewTaskService {
             catch { /* Suggestions fail closed; the editable project picker remains usable. */ }
         }
         try Task.checkCancellation()
-        return AgentNewTaskPreparation(projects: pool, suggestedProjectID: suggested, suggestedApplication: provider,
+        let candidateIDs = Set(choices.map(\.id))
+        let orderedProjects = choices + pool.filter { !candidateIDs.contains($0.id) }
+        return AgentNewTaskPreparation(projects: orderedProjects, suggestedProjectID: suggested, suggestedApplication: provider,
                                        installedApplications: installed, needsProjectChoice: suggested == nil)
     }
 

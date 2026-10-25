@@ -49,7 +49,17 @@ struct FloatingModelAlertCards: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 10) {
-            if let content = FloatingModelAlertContent.make(for: .asr, status: asrCredentialStatus) {
+            if AppIdentity.usesManagedService
+                && (asrCredentialStatus == .missing || llmCredentialStatus == .missing) {
+                alertCard(
+                    id: "service", color: TF.settingsAccentAmber, icon: "waveform",
+                    title: L("激活 MyType 服务", "Activate MyType Service"),
+                    subtitle: L("激活后即可开始语音输入和润色", "Activate to start dictation and text polishing"),
+                    action: { navigationModel.selectedTab = .models }
+                )
+            }
+            if !AppIdentity.usesManagedService,
+               let content = FloatingModelAlertContent.make(for: .asr, status: asrCredentialStatus) {
                 alertCard(
                     id: "asr",
                     color: asrCredentialStatus == .missing
@@ -68,7 +78,8 @@ struct FloatingModelAlertCards: View {
                 ))
             }
 
-            if let content = FloatingModelAlertContent.make(for: .llm, status: llmCredentialStatus) {
+            if !AppIdentity.usesManagedService,
+               let content = FloatingModelAlertContent.make(for: .llm, status: llmCredentialStatus) {
                 alertCard(
                     id: "llm",
                     color: llmCredentialStatus == .missing ? TF.settingsAccentAmber : TF.settingsTextSecondary,

@@ -1498,10 +1498,13 @@ final class AppState {
     var processingLabelOverride: String?
     var processingFinishTime: Date?
     var pinsTranscriptPopup = false
-    /// A non-session notice (for example, a microphone change) must never
-    /// replace recording or processing UI. Keep only the newest notice until
-    /// the current floating-bar lifecycle has finished.
-    private var pendingTransientNotification: String?
+    private struct TransientNotification {
+        let message: String
+        let expiresAt: ContinuousClock.Instant
+    }
+
+    /// Keep only the newest, still relevant notice while a session owns the bar.
+    private var pendingTransientNotification: TransientNotification?
     var activityKind: RecordingActivityKind = .standard
     var latestReviseUndoTicketID: UUID? = nil
     var isQwen3OnlyMode: Bool {
@@ -1774,13 +1777,23 @@ final class AppState {
         scheduleAutoHide(for: .error, delay: .seconds(1.8))
     }
 
-    /// Reuses the existing floating-bar completion presentation for a brief,
-    /// application-local notification. It is intentionally deferred whenever
-    /// a recognition or recovery session owns the bar.
+    /// Shows a brief notice without replacing active recording or processing UI.
+    ///
+    /// Args:
+    ///   message: Localized text to display.
+    ///   delay: Display duration and maximum time a deferred notice remains relevant.
     func showTransientNotification(_ message: String, delay: Duration = .seconds(2)) {
         guard !message.isEmpty else { return }
-        guard barPhase == .hidden else {
-            pendingTransientNotification = message
+        if barPhase == .done, feedbackMessage == message {
+            pendingTransientNotification = nil
+            return
+        }
+        guard barPhase == .hidden || barPhase == .focusWaiting else {
+            pendingTransientNotification = TransientNotification(
+                message: message,
+                expiresAt: .now.advanced(by: delay)
+            )
+            DebugFileLogger.log("transient notice deferred phase=\(barPhase)")
             return
         }
         presentTransientNotification(message, delay: delay)
@@ -1994,18 +2007,34 @@ final class AppState {
 
     private var hideGeneration = 0
 
+    /// Presents the current notice and retires any older deferred notice.
+    ///
+    /// Args:
+    ///   message: Localized notice text.
+    ///   delay: Time before the floating bar hides this notice.
     private func presentTransientNotification(_ message: String, delay: Duration) {
+        pendingTransientNotification = nil
         feedbackKind = .standard
         feedbackMessage = message
+        DebugFileLogger.log("transient notice presented phase=\(barPhase)")
         barPhase = .done
         onShowPanel?()
         scheduleAutoHide(for: .done, delay: delay)
     }
 
+    /// Consumes a pending notice only while it still describes a recent event.
+    ///
+    /// Returns:
+    ///   The recent notice text, or nil when absent or expired.
     private func takePendingTransientNotification() -> String? {
-        let message = pendingTransientNotification
+        let notification = pendingTransientNotification
         pendingTransientNotification = nil
-        return message
+        guard let notification else { return nil }
+        guard ContinuousClock.now < notification.expiresAt else {
+            DebugFileLogger.log("transient notice discarded reason=expired")
+            return nil
+        }
+        return notification.message
     }
 
     private func showDone(message: String = L("已完成", "Done"), delay: Duration = .seconds(0.5)) {

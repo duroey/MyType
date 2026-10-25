@@ -198,6 +198,29 @@ final class AgentHandoffSuggestionTests: XCTestCase {
         XCTAssertThrowsError(try AgentHandoffSuggestionService.decodeResponse(JSONSerialization.data(withJSONObject: object), sources: candidates, targets: [], configuration: .init()))
     }
 
+    /// Checks production defaults preserve local relevance order without preselecting even a single receiver.
+    ///
+    /// Raises:
+    ///   Error: The isolated search fixture unexpectedly fails.
+    func testDefaultSuggestionsKeepLocalOrderAndRequireBothSelections() async throws {
+        let source = session(1)
+        let relatedSource = session(2)
+        let target = session(3, claude: true)
+        let sourceHits = [hit(relatedSource), hit(source), hit(relatedSource)]
+        let targetHits = [hit(target)]
+        let service = AgentHandoffSuggestionService(configuration: .init(), search: { _, provider, _, _ in
+            provider == "codex" ? sourceHits : targetHits
+        })
+
+        let suggestion = try await service.suggest("把 Codex 研究交给 Claude 实现", sessions: [source, target, relatedSource])
+
+        XCTAssertEqual(suggestion.sources.map(\.session.id), [relatedSource.id, source.id])
+        XCTAssertEqual(suggestion.targets.map(\.session.id), [target.id])
+        XCTAssertNil(suggestion.sourceID)
+        XCTAssertNil(suggestion.targetID)
+        XCTAssertNil(suggestion.notice)
+    }
+
     /// Checks ranking failures retain usable search candidates without inventing an automatic selection.
     ///
     /// Raises:

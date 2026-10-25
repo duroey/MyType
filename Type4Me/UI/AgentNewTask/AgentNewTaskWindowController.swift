@@ -20,6 +20,7 @@ final class AgentNewTaskWindowController: NSObject, NSWindowDelegate {
     /// Returns:
     ///   False if another confirmed opening is still in progress.
     func show(text: String, context: AgentNewTaskContext) -> Bool {
+        guard AgentSessionPrivacy.requestAccess() else { return false }
         guard model.begin(text) else { return false }
         preparationTask?.cancel()
         let target = window ?? makeWindow()
@@ -27,6 +28,17 @@ final class AgentNewTaskWindowController: NSObject, NSWindowDelegate {
         NSApplication.shared.activate(ignoringOtherApps: true)
         preparationTask = Task { [model] in await model.load(context: context) }
         return true
+    }
+
+    /// Cancels local preparation and closes its review when session access is revoked.
+    func sessionAccessRevoked() {
+        preparationTask?.cancel()
+        preparationTask = nil
+        openingTask?.cancel()
+        openingTask = nil
+        openingID = nil
+        model.sessionAccessRevoked()
+        window?.close()
     }
 
     /// Creates a retained native window using the same theme as MyType's main interface.

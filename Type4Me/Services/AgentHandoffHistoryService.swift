@@ -174,6 +174,7 @@ actor AgentHandoffHistoryService {
     private let requestLoader: RequestLoader?
     private let sourceHomeDirectory: URL
     private let sourceLocator: SourceLocator?
+    private let accessCheck: @Sendable () throws -> Void
 
     /// Removes an abandoned, never-submitted export from this service's snapshot root.
     ///
@@ -200,18 +201,21 @@ actor AgentHandoffHistoryService {
     /// Creates a production exporter or a deterministic, isolated fixture exporter.
     ///
     /// Args:
+    ///   accessCheck: Current session permission, checked across reads and before snapshot persistence.
     ///   configuration: Explicit defaults for tests; nil loads the application resource.
     ///   outputDirectory: Optional protected snapshot root for isolated fixtures.
     ///   requestLoader: Optional bounded request implementation for deterministic tests.
     ///   sourceHomeDirectory: Home directory used only to locate authoritative source files.
     ///   sourceLocator: Optional isolated source lookup for transport fixtures.
     init(
+        accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
         configuration: AgentHandoffConfiguration? = nil,
         outputDirectory: URL? = nil,
         requestLoader: RequestLoader? = nil,
         sourceHomeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         sourceLocator: SourceLocator? = nil
     ) {
+        self.accessCheck = accessCheck
         settings = Result { try configuration ?? AgentHandoffConfiguration.bundled() }
         self.outputDirectory = outputDirectory ?? FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask
@@ -230,9 +234,11 @@ actor AgentHandoffHistoryService {
     ///   Complete visible text, archive cutoff time and a private UTF-8 snapshot file.
     ///
     /// Raises:
+    ///   AgentSessionPrivacyError: Local session permission is absent or withdrawn before export.
     ///   AgentHandoffHistoryError: Source, refresh, stable pagination or private storage failed.
     ///   CancellationError: The owning handoff preparation was cancelled.
     func load(source: AgentSessionDescriptor) async throws -> AgentHandoffHistory {
+        try accessCheck()
         try Task.checkCancellation()
         let configuration: AgentHandoffConfiguration
         do {
@@ -283,6 +289,7 @@ actor AgentHandoffHistoryService {
                 throw AgentHandoffHistoryError.unauthorized
             }
             if source.application == .codex, policy.visibleHistoryExport == true {
+                try accessCheck()
                 let nativeURL: URL
                 do {
                     if let sourceLocator {
@@ -302,9 +309,8 @@ actor AgentHandoffHistoryService {
                     deadline: deadline, authorizationToken: authorizationToken)
                 let draft = try AgentHandoffNativeHistory.decode(data: data, source: source, configuration: configuration)
                 try Task.checkCancellation()
-                let file = try Self.writeSnapshot(draft.markdown, root: outputDirectory)
-                return AgentHandoffHistory(source: source, markdown: draft.markdown, messageCount: draft.messageCount,
-                    snapshotDate: draft.snapshotDate, fileURL: file)
+                return try saveAuthorizedSnapshot(source: source, markdown: draft.markdown,
+                    messageCount: draft.messageCount, snapshotDate: draft.snapshotDate)
             }
             do {
                 _ = try await fetch(Self.request(path: "/api/v1/sessions/" + archiveID, configuration: configuration),
@@ -313,6 +319,7 @@ actor AgentHandoffHistoryService {
             } catch AgentHandoffHistoryError.rejected(status: 404) {
                 // First-time handoffs import the same authoritative source as archived sessions.
             }
+            try accessCheck()
             let sourceURL: URL
             do {
                 if let sourceLocator {
@@ -437,12 +444,41 @@ actor AgentHandoffHistoryService {
                 throw AgentHandoffHistoryError.historyTooLarge
             }
             try Task.checkCancellation()
-            let fileURL = try Self.writeSnapshot(markdown, root: outputDirectory)
-            return AgentHandoffHistory(source: source, markdown: markdown, messageCount: dialogue.count,
-                                       snapshotDate: snapshotDate, fileURL: fileURL)
+            return try saveAuthorizedSnapshot(source: source, markdown: markdown,
+                messageCount: dialogue.count, snapshotDate: snapshotDate)
         } onCancel: {
             session.invalidateAndCancel()
         }
+    }
+
+    /// Persists a preview only while permission remains granted and removes a revoked unsent snapshot.
+    ///
+    /// Args:
+    ///   source: Exact source conversation selected for the preview.
+    ///   markdown: Complete visible dialogue prepared by the local reader.
+    ///   messageCount: Number of visible messages in the snapshot.
+    ///   snapshotDate: Latest confirmed source timestamp.
+    ///
+    /// Returns:
+    ///   A private snapshot that is still authorized when returned.
+    ///
+    /// Throws:
+    ///   The permission, cancellation, or storage failure that prevented delivery of the preview.
+    private func saveAuthorizedSnapshot(source: AgentSessionDescriptor, markdown: String,
+                                        messageCount: Int, snapshotDate: Date) throws -> AgentHandoffHistory {
+        try accessCheck()
+        try Task.checkCancellation()
+        let file = try Self.writeSnapshot(markdown, root: outputDirectory)
+        let history = AgentHandoffHistory(source: source, markdown: markdown, messageCount: messageCount,
+                                          snapshotDate: snapshotDate, fileURL: file)
+        do {
+            try accessCheck()
+            try Task.checkCancellation()
+        } catch {
+            discardUnsent(history)
+            throw error
+        }
+        return history
     }
 
     /// Resolves provider-qualified archive identity without using titles or workspace similarity.
@@ -540,6 +576,7 @@ actor AgentHandoffHistoryService {
         _ request: URLRequest, session: URLSession, configuration: AgentHandoffConfiguration, deadline: TimeInterval,
         authorizationToken: String? = nil
     ) async throws -> Data {
+        try accessCheck()
         try Task.checkCancellation()
         let remaining = deadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { throw AgentHandoffHistoryError.timedOut }
@@ -549,10 +586,13 @@ actor AgentHandoffHistoryService {
         do {
             if let requestLoader {
                 let data = try await requestLoader(boundedRequest, configuration.maximumHistoryBytes)
+                try accessCheck()
+                try Task.checkCancellation()
                 guard data.count <= configuration.maximumHistoryBytes else { throw AgentHandoffHistoryError.historyTooLarge }
                 return data
             }
             let (bytes, response) = try await session.bytes(for: boundedRequest)
+            try accessCheck()
             guard let response = response as? HTTPURLResponse else { throw AgentHandoffHistoryError.invalidResponse }
             switch response.statusCode {
             case 200: break
@@ -569,9 +609,12 @@ actor AgentHandoffHistoryService {
                 guard body.count < configuration.maximumHistoryBytes else { throw AgentHandoffHistoryError.historyTooLarge }
                 body.append(byte)
             }
+            try accessCheck()
             return body
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as AgentSessionPrivacyError {
+            throw error
         } catch let error as AgentHandoffHistoryError {
             throw error
         } catch let error as URLError {

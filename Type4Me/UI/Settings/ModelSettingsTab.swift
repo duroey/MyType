@@ -14,6 +14,36 @@ struct ModelSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_sensevoiceEnabled") private var sensevoiceEnabled = true
     @AppStorage("tf_qwen3FinalEnabled") private var qwen3FinalEnabled = true
     var body: some View {
+        Group {
+            if AppIdentity.usesManagedService {
+                managedServiceBody
+            } else {
+                providerSettingsBody
+            }
+        }
+    }
+
+    private var managedServiceBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if showsHeader {
+                SettingsSectionHeader(
+                    label: L("服务", "Service"),
+                    title: L("MyType 服务", "MyType service"),
+                    description: L("管理授权与连接状态。", "Manage your access and connection status.")
+                )
+            }
+            ScrollView(.vertical, showsIndicators: true) {
+                MyTypeServiceSettingsSection()
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.bottom, 12)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .onAppear { navigationModel.pendingModelCategory = nil }
+    }
+
+    private var providerSettingsBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showsHeader {
                 SettingsSectionHeader(

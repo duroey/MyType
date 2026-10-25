@@ -3,6 +3,57 @@ import XCTest
 @testable import Type4Me
 
 final class AgentIndexServiceTests: XCTestCase {
+    /// Prevents first-run sync from failing the helper's origin check while retaining the local route allowlist.
+    ///
+    /// Raises:
+    ///   Error: A supported local request could not be constructed.
+    func testSyncRequestsIncludeThePinnedLocalOrigin() throws {
+        let configuration = AgentIndexService.Configuration()
+        for path in ["/api/v1/sync", "/api/v1/sync?startup_only=true"] {
+            let request = try AgentIndexService.makeRequest(configuration: configuration, path: path, method: "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Origin"), "http://127.0.0.1:18742")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(request.url?.absoluteString, configuration.endpoint + path)
+        }
+        XCTAssertThrowsError(try AgentIndexService.makeRequest(configuration: configuration,
+                                                               path: "/api/v1/insights", method: "POST"))
+        var remote = configuration
+        remote.endpoint = "https://example.com"
+        XCTAssertThrowsError(try AgentIndexService.makeRequest(configuration: remote,
+                                                               path: "/api/v1/sync", method: "POST"))
+    }
+
+    /// Checks missing optional embeddings do not make a successfully synced keyword archive incomplete.
+    ///
+    /// Raises:
+    ///   Error: Synthetic sync status could not be decoded.
+    func testKeywordOnlyReadinessDoesNotRequireVectorCoverage() throws {
+        let sync = try decode(AgentIndexSyncStatus.self, #"{"last_sync":"2026-10-22T01:02:03Z","stats":{"failed":0}}"#)
+        let value = AgentIndexService.summarizeKeywords(sync: sync, checkedAt: Date(), syncRequested: false)
+        XCTAssertEqual(value.phase, .keywordReady)
+        XCTAssertFalse(value.searchMayBeIncomplete)
+        XCTAssertTrue(value.summary(language: .zh).contains("关键词"))
+        XCTAssertTrue(value.summary(language: .en).contains("keyword"))
+        XCTAssertFalse(value.summary(language: .zh).contains("语义索引"))
+    }
+
+    /// Checks first ingestion and real sync errors stay distinct from a missing optional model.
+    ///
+    /// Raises:
+    ///   Error: Synthetic sync status could not be decoded.
+    func testKeywordOnlyFirstSyncAndFailuresStayIncomplete() throws {
+        let fresh = try decode(AgentIndexSyncStatus.self, #"{"last_sync":"","stats":{"failed":0}}"#)
+        let preparing = AgentIndexService.summarizeKeywords(sync: fresh, checkedAt: Date(), syncRequested: false)
+        XCTAssertEqual(preparing.phase, .starting)
+        XCTAssertTrue(preparing.searchMayBeIncomplete)
+        let pending = AgentIndexService.summarizeKeywords(sync: fresh, checkedAt: Date(), syncRequested: true)
+        XCTAssertEqual(pending.phase, .syncing)
+        let failed = try decode(AgentIndexSyncStatus.self, #"{"last_sync":"2026-10-22T01:02:03Z","stats":{"failed":1}}"#)
+        let partial = AgentIndexService.summarizeKeywords(sync: failed, checkedAt: Date(), syncRequested: false)
+        XCTAssertEqual(partial.phase, .partialFailure)
+        XCTAssertTrue(partial.searchMayBeIncomplete)
+    }
+
     /// Verifies the installed scope and transport remain bounded to the tested local protocol.
     ///
     /// Raises:
@@ -83,6 +134,29 @@ final class AgentIndexServiceTests: XCTestCase {
         XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: reused, helper: helper, configuration: .init()))
         let unrelated = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: "/synthetic-fixture/unrelated")
         XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: unrelated, helper: helper, configuration: .init()))
+    }
+
+    /// Keeps unrelated listeners outside disabled-access cleanup, even with a matching runtime record.
+    ///
+    /// Raises:
+    ///   Error: Synthetic identity metadata could not be decoded.
+    func testRuntimeIdentityRequiresMatchingSuccessfulPing() throws {
+        let runtime = try decode(AgentIndexRuntime.self, #"{"pid":12345,"network":"tcp","address":"127.0.0.1:18742","service":"agentsview","metadata":{"no_sync":"false","read_only":"false","api_version":"10","data_version":"128","create_time":"1000050"}}"#)
+        let helper = URL(fileURLWithPath: "/synthetic-fixture/App.app/Contents/Helpers/agentsview")
+        let identity = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: helper.path)
+        for json in [
+            #"{"ok":false,"healthy":true,"service":"agentsview","pid":12345}"#,
+            #"{"ok":true,"healthy":true,"service":"other","pid":12345}"#,
+            #"{"ok":true,"healthy":true,"service":"agentsview","pid":54321}"#,
+        ] {
+            let ping = try decode(AgentIndexPing.self, json)
+            XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: identity,
+                                                            helper: helper, configuration: .init()))
+        }
+        // A verified but unhealthy orphan still needs to stop when access has not been granted.
+        let unhealthy = try decode(AgentIndexPing.self, #"{"ok":true,"healthy":false,"service":"agentsview","pid":12345}"#)
+        XCTAssertTrue(AgentIndexService.matchesRuntime(runtime, ping: unhealthy, identity: identity,
+                                                       helper: helper, configuration: .init()))
     }
 
     /// Verifies a deliberately frozen daemon remains outside this application's managed lifecycle.

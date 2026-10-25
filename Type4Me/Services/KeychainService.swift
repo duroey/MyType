@@ -261,6 +261,7 @@ enum KeychainService {
 
     static var selectedASRProvider: ASRProvider {
         get {
+            if AppIdentity.usesManagedService { return .mytype }
             let raw = UserDefaults.standard.string(forKey: selectedProviderKey)
             // Retain provider identity for display. Starting recognition must validate migration
             // separately so this compatibility alias can never imply a switch to streaming.
@@ -269,6 +270,7 @@ enum KeychainService {
             return provider
         }
         set {
+            guard !AppIdentity.usesManagedService || newValue == .mytype else { return }
             let previous = selectedASRProvider
             let hadPendingMigration = UserDefaults.standard.string(forKey: selectedProviderKey) == legacyStepFunBatchRawValue
             UserDefaults.standard.set(newValue.rawValue, forKey: selectedProviderKey)
@@ -286,6 +288,7 @@ enum KeychainService {
     /// Throws:
     ///   ASRProviderSelectionError when the selected legacy batch setup is not yet committed.
     static func validatedSelectedASRProvider() throws -> ASRProvider {
+        if AppIdentity.usesManagedService { return .mytype }
         if UserDefaults.standard.string(forKey: selectedProviderKey) == legacyStepFunBatchRawValue {
             migrateSelectedStepFunBatchIfNeeded()
         }
@@ -489,12 +492,14 @@ enum KeychainService {
 
     static var selectedLLMProvider: LLMProvider {
         get {
+            if AppIdentity.usesManagedService { return .mytype }
             guard let raw = UserDefaults.standard.string(forKey: selectedLLMProviderKey),
                   let provider = LLMProvider(rawValue: raw)
             else { return .doubao }
             return provider
         }
         set {
+            guard !AppIdentity.usesManagedService || newValue == .mytype else { return }
             let previous = selectedLLMProvider
             UserDefaults.standard.set(newValue.rawValue, forKey: selectedLLMProviderKey)
             guard previous != newValue else { return }
@@ -1878,11 +1883,17 @@ enum KeychainReadError: Error, Equatable, LocalizedError {
                 "The login keychain is unavailable. Unlock it, then try again."
             )
         case .unavailable(let status):
+            if AppIdentity.usesManagedService {
+                return L("暂时无法读取 MyType 授权，请重新打开应用后重试。", "Your MyType access could not be read. Restart the app and try again.")
+            }
             return L(
                 "无法读取 API 凭证（钥匙串错误 \(status)）。请重新打开 MyType 后重试。",
                 "Unable to read API credentials (Keychain error \(status)). Restart MyType and try again."
             )
         case .invalidData:
+            if AppIdentity.usesManagedService {
+                return L("MyType 授权信息无效，请在服务设置中重新激活。", "Your MyType access is invalid. Activate again in Service settings.")
+            }
             return L(
                 "钥匙串中的 API 凭证格式异常。请在设置中重新保存凭证。",
                 "The API credentials in Keychain are invalid. Save them again in Settings."

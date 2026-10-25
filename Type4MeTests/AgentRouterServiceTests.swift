@@ -759,6 +759,7 @@ final class AgentRouterServiceTests: XCTestCase {
             descriptor("old_one", title: "算法评估"), descriptor("old_two", title: "算法评估"),
         ])
         let router = AgentRouterService(
+            accessCheck: {}, accessRequester: {},
             store: store,
             catalogProvider: { await catalog.snapshot() },
             opener: { session in
@@ -819,6 +820,7 @@ final class AgentRouterServiceTests: XCTestCase {
         failOpening: Bool = false
     ) -> AgentRouterService {
         AgentRouterService(
+            accessCheck: {}, accessRequester: {},
             store: store ?? makeStore(),
             catalogProvider: { await catalog.snapshot() },
             opener: { session in
@@ -839,7 +841,7 @@ final class AgentRouterServiceTests: XCTestCase {
     /// Returns:
     ///   Store which never accesses the user's profile.
     private func makeStore() -> AgentActivityStore {
-        AgentActivityStore(fileURL: rootURL.appendingPathComponent("activities.json"))
+        AgentActivityStore(accessCheck: {}, fileURL: rootURL.appendingPathComponent("activities.json"))
     }
 
     /// Creates synthetic title-only metadata with application-specific capabilities.

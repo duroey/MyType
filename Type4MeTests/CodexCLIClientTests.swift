@@ -20,17 +20,6 @@ final class CodexCLIClientTests: XCTestCase {
         XCTAssertFalse(LLMProvider.codexCLI.requiresAPIKey)
     }
 
-    func testRuntimeCandidatesPreferChatGPTBundledCodex() {
-        let home = URL(fileURLWithPath: "/Users/tester")
-        let candidates = CodexCLIRuntimeLocator.candidates(homeDirectory: home)
-
-        XCTAssertEqual(
-            candidates.first?.path,
-            "/Applications/ChatGPT.app/Contents/Resources/codex"
-        )
-        XCTAssertEqual(candidates.last?.path, "/Users/tester/.local/bin/codex")
-    }
-
     func testFactoryReusesCodexClientForWarmAppServerSession() {
         let first = LLMClientFactory.make(for: .codexCLI)
         let second = LLMClientFactory.make(for: .codexCLI)

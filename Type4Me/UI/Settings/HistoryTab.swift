@@ -342,11 +342,13 @@ struct HistoryTab: View {
             SettingsSectionHeader(
                 label: L("历史", "HISTORY"),
                 title: L("识别历史", "History"),
-                description: L("浏览和管理语音识别记录，查看语音引擎与大模型用量统计。", "Browse and manage speech recognition records, and inspect engine and LLM analytics.")
+                description: AppIdentity.usesManagedService
+                    ? L("浏览和管理保存在本机的语音输入记录。", "Browse and manage dictation records saved on this Mac.")
+                    : L("浏览和管理语音识别记录，查看语音引擎与大模型用量统计。", "Browse and manage speech recognition records, and inspect engine and LLM analytics.")
             )
 
             HStack(spacing: 16) {
-                subtabPicker
+                if !AppIdentity.usesManagedService { subtabPicker }
                 Spacer(minLength: 20)
             }
             .padding(.bottom, 8)
@@ -357,7 +359,7 @@ struct HistoryTab: View {
                 .padding(.bottom, 18)
 
             Group {
-                switch selectedSubtab {
+                switch AppIdentity.usesManagedService ? .transcripts : selectedSubtab {
                 case .transcripts:
                     transcriptsContentView
                 case .asrEngines:
@@ -372,6 +374,7 @@ struct HistoryTab: View {
     }
 
     private var headerDescription: String {
+        if AppIdentity.usesManagedService { return L("浏览和管理语音识别记录。", "Browse and manage speech recognition records.") }
         switch selectedSubtab {
         case .transcripts:
             return L("浏览和管理语音识别记录。", "Browse and manage speech recognition records.")
@@ -1266,6 +1269,7 @@ struct HistoryTab: View {
     }
 
     private func historyASRDescription(_ record: HistoryRecord) -> String? {
+        guard !AppIdentity.usesManagedService else { return nil }
         if record.asrProvider == "manual" { return L("手动输入", "Manual input") }
         let model = record.asrModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let provider = record.asrProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1274,6 +1278,7 @@ struct HistoryTab: View {
     }
 
     private func historyASRDisplayDescription(_ record: HistoryRecord) -> String? {
+        guard !AppIdentity.usesManagedService else { return nil }
         if record.asrProvider == "manual" { return L("手动输入", "Manual input") }
         let model = record.asrModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         let provider = record.asrProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1284,6 +1289,7 @@ struct HistoryTab: View {
     }
 
     private func historyLLMDescription(_ record: HistoryRecord) -> String? {
+        guard !AppIdentity.usesManagedService else { return nil }
         let rawProvider = record.llmProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = record.llmModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard rawProvider?.isEmpty == false || model?.isEmpty == false else { return nil }

@@ -54,6 +54,24 @@ final class LLMURLSessionMetricsDelegate: NSObject, URLSessionTaskDelegate, @unc
         self.providerID = providerID
     }
 
+    /// Keeps MyType authorization and request content on the configured service endpoint.
+    ///
+    /// Args:
+    ///   session: Session receiving the redirect response.
+    ///   task: Task whose request would be redirected.
+    ///   response: HTTP redirect response returned by the current endpoint.
+    ///   request: Redirected request proposed by URLSession.
+    ///   completionHandler: Receives nil for MyType, or the proposed request for other providers.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(providerID == LLMProvider.mytype.rawValue ? nil : request)
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,

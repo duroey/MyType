@@ -76,6 +76,37 @@ final class AgentIndexService {
         }
     }
 
+    /// Builds only supported loopback requests, including the helper's required origin for writes.
+    ///
+    /// Args:
+    ///   configuration: Local endpoint and bounded request settings.
+    ///   path: One supported metadata or incremental-sync route.
+    ///   method: GET for metadata or POST for incremental sync.
+    ///   timeout: Optional deadline for a complete sync request.
+    ///
+    /// Returns:
+    ///   A local request accepted by the helper's cross-origin write protection.
+    ///
+    /// Raises:
+    ///   AgentIndexError: The endpoint or route is unsupported.
+    nonisolated static func makeRequest(configuration: Configuration, path: String,
+                                        method: String, timeout: Double? = nil) throws -> URLRequest {
+        let endpoint = try configuration.validatedEndpoint()
+        let reads = ["/api/ping", "/api/v1/version", "/api/v1/sync/status", "/api/v1/embeddings/status", "/api/v1/embeddings/generations"]
+        let writes = ["/api/v1/sync", "/api/v1/sync?startup_only=true"]
+        guard (method == "GET" && reads.contains(path)) || (method == "POST" && writes.contains(path)),
+              let url = URL(string: endpoint.absoluteString + path) else { throw AgentIndexError.invalidConfiguration }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: timeout ?? configuration.requestTimeoutSeconds)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if method == "POST" {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(endpoint.absoluteString, forHTTPHeaderField: "Origin")
+        }
+        return request
+    }
+
     struct Paths: Sendable {
         let helper: URL
         let dataDirectory: URL
@@ -99,7 +130,7 @@ final class AgentIndexService {
     struct Status: Equatable, Sendable {
         enum Phase: String, Sendable {
             case disabled, notConfigured, helperMissing, notRunning, starting, syncing
-            case embedding, partialFailure, checked, portOccupied, incompatible, failed
+            case embedding, partialFailure, checked, keywordReady, portOccupied, incompatible, failed
         }
         var phase: Phase = .notRunning
         var lastSyncAt: Date?
@@ -164,6 +195,10 @@ final class AgentIndexService {
                 return zh ? "部分索引更新未完成，搜索可能遗漏结果" : "Some index updates are incomplete; search may miss results"
             case .checked:
                 return zh ? "已检查索引状态" : "Index status checked"
+            case .keywordReady:
+                return issue == nil
+                    ? (zh ? "本地关键词搜索可用" : "Local keyword search is ready")
+                    : (zh ? "本地关键词搜索可用，语义索引暂不可用" : "Local keyword search is ready; semantic indexing is unavailable")
             case .portOccupied:
                 return zh ? "本地索引端口被其他服务占用" : "Another service is using the local index port"
             case .incompatible:
@@ -177,7 +212,8 @@ final class AgentIndexService {
 
         /// Reports whether an empty search should retain an index-availability explanation.
         var searchMayBeIncomplete: Bool {
-            phase != .checked || lastSyncAt == nil || missingDocuments != 0 || observedSkippedDocuments > 0
+            if phase == .keywordReady { return lastSyncAt == nil || failedSessions > 0 || warningCount > 0 }
+            return phase != .checked || lastSyncAt == nil || missingDocuments != 0 || observedSkippedDocuments > 0
         }
     }
 
@@ -201,10 +237,19 @@ final class AgentIndexService {
     static let shared = AgentIndexService()
     private(set) var status = Status()
     var searchMayBeIncomplete: Bool { status.searchMayBeIncomplete }
+    /// Only a verified helper and verified local embedding runtime may receive semantic queries.
+    var semanticSearchAvailable: Bool {
+        configuredForSemantics && semanticBackendAvailable && readinessVerified && helperIsAlive
+            && AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
+    }
     @ObservationIgnored private let settings: Result<Configuration, AgentIndexError>
     @ObservationIgnored private let paths: Paths
+    @ObservationIgnored private let bootstrapSettings: Result<AgentIndexBootstrap.Configuration, AgentIndexError>
     @ObservationIgnored private var client: AgentIndexClient?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var pollDelay: Task<Void, Never>?
+    @ObservationIgnored private var configuredForSemantics = false
+    @ObservationIgnored private var semanticBackendAvailable = false
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var syncRequestID: UUID?
@@ -227,7 +272,9 @@ final class AgentIndexService {
     /// Args:
     ///   configuration: Optional isolated settings used by fixtures.
     ///   paths: Optional helper and profile paths used by fixtures.
-    init(configuration: Configuration? = nil, paths: Paths? = nil) {
+    ///   bootstrapConfiguration: Optional isolated first-install policy used by fixtures.
+    init(configuration: Configuration? = nil, paths: Paths? = nil,
+         bootstrapConfiguration: AgentIndexBootstrap.Configuration? = nil) {
         do {
             let value = try configuration ?? Configuration.bundled()
             _ = try value.validatedEndpoint()
@@ -236,9 +283,16 @@ final class AgentIndexService {
             settings = .failure(error as? AgentIndexError ?? .invalidConfiguration)
         }
         self.paths = paths ?? .installed()
+        do {
+            let value = try bootstrapConfiguration ?? AgentIndexBootstrap.Configuration.bundled()
+            try value.validate()
+            bootstrapSettings = .success(value)
+        } catch {
+            bootstrapSettings = .failure(error as? AgentIndexError ?? .invalidConfiguration)
+        }
     }
 
-    /// Starts a bounded supervisor only when history search and its existing configuration are enabled.
+    /// Starts the managed local index when the user enables history search, including first installation.
     ///
     /// Returns:
     ///   Nothing. Startup proceeds off the user interaction path and publishes semantic status.
@@ -262,10 +316,6 @@ final class AgentIndexService {
             status = Status(phase: .notConfigured, issue: error)
             return
         }
-        guard FileManager.default.isReadableFile(atPath: paths.configuration.path) else {
-            status = Status(phase: .notConfigured, issue: .configurationMissing)
-            return
-        }
         guard FileManager.default.isExecutableFile(atPath: paths.helper.path) else {
             status = Status(phase: .helperMissing, issue: .helperMissing)
             return
@@ -284,6 +334,16 @@ final class AgentIndexService {
 
     /// Applies the existing history-search preference without changing its stored value.
     func preferencesDidChange() { startIfEnabled() }
+
+    /// Rechecks optional semantic search promptly without stopping an in-progress model download.
+    ///
+    /// Returns:
+    ///   Nothing. The supervisor restarts only its own index helper if the required mode changes.
+    func semanticPreferencesDidChange() {
+        if !AgentSemanticSearchPreference.isEnabled { AgentEmbeddingService.shared.stop() }
+        startIfEnabled()
+        pollDelay?.cancel()
+    }
 
     /// Requests an incremental sync on wake or explicit user refresh, coalescing repeated requests.
     ///
@@ -314,6 +374,8 @@ final class AgentIndexService {
         wantsRunning = false
         generation &+= 1
         lifecycleTask?.cancel()
+        pollDelay?.cancel()
+        pollDelay = nil
         refreshTask?.cancel()
         syncTask?.cancel()
         syncRequestID = nil
@@ -322,6 +384,8 @@ final class AgentIndexService {
         syncTask = nil
         refreshing = false
         readinessVerified = false
+        configuredForSemantics = false
+        semanticBackendAvailable = false
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
         terminateOwnedHelper()
@@ -331,6 +395,27 @@ final class AgentIndexService {
         lastSyncRequest = nil
         status.phase = .notRunning
         status.issue = nil
+    }
+
+    /// Stops a verified helper left by a previous app process while session access is disabled.
+    ///
+    /// Returns:
+    ///   Nothing. Only helper identity metadata is read; no index is started, synced or queried.
+    func stopPreviousHelperIfAccessIsDisabled() async {
+        guard !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              let configuration = try? settings.get() else { return }
+        let probe = AgentIndexClient(configuration: configuration)
+        guard let ping = try? await probe.get(AgentIndexPing.self, path: "/api/ping"),
+              !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              let identity = AgentIndexProcessIdentity.read(pid: ping.pid),
+              let runtime = try? AgentIndexRuntime.read(pid: ping.pid, directory: paths.dataDirectory,
+                                                       maximumBytes: configuration.maximumRuntimeRecordBytes),
+              Self.matchesRuntime(runtime, ping: ping, identity: identity,
+                                  helper: paths.helper, configuration: configuration) else { return }
+        // Consent may change while probing; PID reuse must also fail closed immediately before signalling.
+        guard !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
+              AgentIndexProcessIdentity.read(pid: identity.pid) == identity else { return }
+        _ = kill(identity.pid, SIGTERM)
     }
 
     /// Explicitly starts a fresh finite retry cycle after the user requests recovery.
@@ -353,10 +438,14 @@ final class AgentIndexService {
             status.embeddedDocuments = nil
             lastCoverageCheck = nil
             readinessVerified = false
+            semanticBackendAvailable = false
+            var plannedRestart = false
             do {
                 await AgentEmbeddingService.shared.ensureAvailable()
                 try requireOwner(owner)
-                try await acquireHelper(configuration: configuration)
+                configuredForSemantics = AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
+                let policy = try bootstrapSettings.get()
+                try await acquireHelper(configuration: configuration, bootstrapConfiguration: policy)
                 try requireOwner(owner)
                 try await waitUntilReady(owner: owner, configuration: configuration)
                 try requireOwner(owner)
@@ -365,29 +454,50 @@ final class AgentIndexService {
                 guard owns(owner) else { return }
                 scheduleSync(owner: owner, configuration: configuration, startupOnly: true)
                 while owns(owner), helperIsAlive {
-                    try await Task.sleep(for: .seconds(configuration.pollIntervalSeconds))
+                    await waitForPoll(seconds: configuration.pollIntervalSeconds, owner: owner)
                     try requireOwner(owner)
                     await AgentEmbeddingService.shared.ensureAvailable()
                     try requireOwner(owner)
+                    let wanted = AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
+                    if wanted != configuredForSemantics {
+                        plannedRestart = true
+                        break
+                    }
                     await collectStatus(owner: owner, configuration: configuration)
                 }
             } catch is CancellationError { return }
             catch {
                 guard owns(owner) else { return }
                 let failure = error as? AgentIndexError ?? .unavailable
-                if [.portOccupied, .incompatible, .invalidConfiguration].contains(failure) {
+                if [.portOccupied, .incompatible, .invalidConfiguration, .configurationMissing].contains(failure) {
                     terminateOwnedHelper()
-                    status.phase = failure == .portOccupied ? .portOccupied : .incompatible
+                    status.phase = failure == .portOccupied ? .portOccupied
+                        : ([.invalidConfiguration, .configurationMissing].contains(failure) ? .notConfigured : .incompatible)
                     status.issue = failure
                     return
                 }
                 status.issue = failure
             }
             guard owns(owner) else { return }
+            readinessVerified = false
+            semanticBackendAvailable = false
             syncTask?.cancel()
             syncTask = nil
             syncRequestID = nil
-            terminateOwnedHelper()
+            refreshTask?.cancel()
+            refreshTask = nil
+            refreshing = false
+            do { try await stopOwnedHelperAndWait(configuration: configuration) }
+            catch {
+                guard owns(owner) else { return }
+                status.phase = .failed
+                status.issue = error as? AgentIndexError ?? .unavailable
+                return
+            }
+            if plannedRestart {
+                lastSyncRequest = nil
+                continue
+            }
             guard let delay = budget.nextDelay(configuration.restartDelaysSeconds) else {
                 exhausted = true
                 status.phase = .failed
@@ -400,14 +510,28 @@ final class AgentIndexService {
         }
     }
 
-    /// Reuses a verified orphaned packaged helper or starts a new foreground child.
+    /// Allows an explicit settings change to wake the otherwise low-frequency polling delay.
+    ///
+    /// Args:
+    ///   seconds: Packaged polling interval.
+    ///   owner: Generation that owns this poll delay.
+    private func waitForPoll(seconds: Double, owner: Int) async {
+        let pause = Task<Void, Never> { try? await Task.sleep(for: .seconds(seconds)) }
+        pollDelay = pause
+        await pause.value
+        if generation == owner { pollDelay = nil }
+    }
+
+    /// Restarts a verified prior-run helper with the current local-only policy, or starts a new child.
     ///
     /// Args:
     ///   configuration: Limits used for loopback and runtime identity verification.
+    ///   bootstrapConfiguration: Local-only policy rendered after any prior helper has stopped.
     ///
     /// Raises:
     ///   AgentIndexError: An unknown process occupies the port, or the helper cannot start.
-    private func acquireHelper(configuration: Configuration) async throws {
+    private func acquireHelper(configuration: Configuration,
+                               bootstrapConfiguration: AgentIndexBootstrap.Configuration) async throws {
         guard let client else { throw CancellationError() }
         do {
             let ping = try await client.get(AgentIndexPing.self, path: "/api/ping")
@@ -421,13 +545,18 @@ final class AgentIndexService {
             }
             ownedIdentity = identity
             child = nil
-            return
+            // An orphan may have loaded an older configuration; identity alone does not prove privacy policy.
+            try await stopOwnedHelperAndWait(configuration: configuration)
         } catch is CancellationError { throw CancellationError() }
         catch let error as AgentIndexError {
             guard error == .unavailable else {
                 throw error == .portOccupied ? error : AgentIndexError.portOccupied
             }
         }
+        try Task.checkCancellation()
+        _ = try AgentIndexBootstrap.prepare(directory: paths.dataDirectory,
+                                             home: FileManager.default.homeDirectoryForCurrentUser,
+                                             semanticEnabled: configuredForSemantics, configuration: bootstrapConfiguration)
         try Task.checkCancellation()
         let process = Process()
         process.executableURL = paths.helper
@@ -437,6 +566,8 @@ final class AgentIndexService {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": NSTemporaryDirectory(),
             "AGENTSVIEW_DATA_DIR": paths.dataDirectory.path,
+            "AGENTSVIEW_TELEMETRY_ENABLED": "0",
+            "TELEMETRY_ENABLED": "0",
         ]
         process.currentDirectoryURL = paths.dataDirectory
         process.standardInput = FileHandle.nullDevice
@@ -477,14 +608,17 @@ final class AgentIndexService {
                 let version = try await client.get(AgentIndexVersion.self, path: "/api/v1/version")
                 try requireOwner(owner)
                 guard version.compatible(with: configuration) else { throw AgentIndexError.incompatible }
+                guard configuredForSemantics else { return }
                 let embeddings: AgentIndexEmbeddingStatus
                 do { embeddings = try await client.get(AgentIndexEmbeddingStatus.self, path: "/api/v1/embeddings/status") }
                 catch AgentIndexError.rejected(501) {
-                    // Keep keyword search available while visibly reporting an unavailable vector backend.
+                    // A missing vector backend must not disable the local keyword archive.
+                    semanticBackendAvailable = false
                     return
                 }
                 try requireOwner(owner)
                 guard embeddings.indexScopeKey == configuration.expectedIndexScope else { throw AgentIndexError.incompatible }
+                semanticBackendAvailable = true
                 return
             } catch let error as AgentIndexError {
                 if error == .portOccupied || error == .incompatible { throw error }
@@ -508,6 +642,11 @@ final class AgentIndexService {
             try requireHelper(identity, owner: owner)
             let sync = try await client.get(AgentIndexSyncStatus.self, path: "/api/v1/sync/status")
             try requireHelper(identity, owner: owner)
+            guard configuredForSemantics, semanticBackendAvailable else {
+                status = Self.summarizeKeywords(sync: sync, checkedAt: Date(), syncRequested: syncTask != nil,
+                                                 semanticUnavailable: configuredForSemantics)
+                return
+            }
             var embeddings: AgentIndexEmbeddingStatus?
             var unavailable = false
             do { embeddings = try await client.get(AgentIndexEmbeddingStatus.self, path: "/api/v1/embeddings/status") }
@@ -621,6 +760,26 @@ final class AgentIndexService {
         child = nil
     }
 
+    /// Waits for an identified managed helper to release its databases before reconfiguration.
+    ///
+    /// Args:
+    ///   configuration: Startup deadline and bounded polling interval.
+    ///
+    /// Raises:
+    ///   AgentIndexError: The old process did not stop before the deadline.
+    ///   CancellationError: The owning lifecycle was cancelled.
+    private func stopOwnedHelperAndWait(configuration: Configuration) async throws {
+        guard let retiring = ownedIdentity else { return }
+        terminateOwnedHelper()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(configuration.startupTimeoutSeconds))
+        while AgentIndexProcessIdentity.read(pid: retiring.pid) == retiring {
+            try Task.checkCancellation()
+            guard clock.now < deadline else { throw AgentIndexError.timedOut }
+            try await Task.sleep(for: .seconds(configuration.startupProbeIntervalSeconds))
+        }
+    }
+
     /// Rejects callbacks from disabled or replaced lifecycle tasks.
     ///
     /// Args:
@@ -628,7 +787,9 @@ final class AgentIndexService {
     ///
     /// Returns:
     ///   Whether the caller still owns this enabled service cycle.
-    private func owns(_ owner: Int) -> Bool { generation == owner && wantsRunning && !Task.isCancelled }
+    private func owns(_ owner: Int) -> Bool {
+        generation == owner && wantsRunning && !Task.isCancelled && AgentSessionPrivacy.isAllowed
+    }
 
     /// Converts lost lifecycle ownership into structured task cancellation.
     ///
@@ -689,6 +850,32 @@ final class AgentIndexService {
             value.phase = .embedding
         } else if sync.lastSyncDate == nil || coverage == nil || (coverage?.missing ?? 0) > 0 {
             value.phase = .partialFailure
+        }
+        return value
+    }
+
+    /// Reports keyword archive readiness without requiring an optional vector generation.
+    ///
+    /// Args:
+    ///   sync: Latest local archive ingestion status.
+    ///   checkedAt: Time of the observation.
+    ///   syncRequested: Whether an incremental ingestion request is still pending.
+    ///   semanticUnavailable: Whether the installed helper lacks the requested vector backend.
+    ///
+    /// Returns:
+    ///   Keyword readiness only after a completed sync, or a specific incomplete state.
+    nonisolated static func summarizeKeywords(sync: AgentIndexSyncStatus, checkedAt: Date,
+                                              syncRequested: Bool, semanticUnavailable: Bool = false) -> Status {
+        var value = Status(phase: .keywordReady, lastSyncAt: sync.lastSyncDate, lastCheckedAt: checkedAt,
+                           failedSessions: sync.stats?.failed ?? 0, warningCount: sync.stats?.warningCount ?? 0,
+                           issue: semanticUnavailable ? .unavailable : nil)
+        if sync.progress?.stalled == true || sync.stats?.aborted == true || value.failedSessions > 0 || value.warningCount > 0 {
+            value.phase = .partialFailure
+            value.issue = .unavailable
+        } else if sync.progress?.isRunning == true || syncRequested {
+            value.phase = .syncing
+        } else if sync.lastSyncDate == nil {
+            value.phase = .starting
         }
         return value
     }
@@ -971,15 +1158,8 @@ private actor AgentIndexClient {
     ///   AgentIndexError: The endpoint is unsupported or the request failed.
     func request(path: String, method: String, timeout: Double? = nil) async throws -> Data {
         try Task.checkCancellation()
-        let reads = ["/api/ping", "/api/v1/version", "/api/v1/sync/status", "/api/v1/embeddings/status", "/api/v1/embeddings/generations"]
-        let writes = ["/api/v1/sync", "/api/v1/sync?startup_only=true"]
-        guard (method == "GET" && reads.contains(path)) || (method == "POST" && writes.contains(path)),
-              let url = URL(string: configuration.endpoint + path) else { throw AgentIndexError.invalidConfiguration }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: timeout ?? configuration.requestTimeoutSeconds)
-        request.httpMethod = method
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if method == "POST" { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        let request = try AgentIndexService.makeRequest(configuration: configuration, path: path,
+                                                       method: method, timeout: timeout)
         do {
             let transport = method == "POST" ? syncSession : session
             let (bytes, response) = try await transport.bytes(for: request)

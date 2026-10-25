@@ -9,7 +9,7 @@ final class AgentActivityStoreTests: XCTestCase {
     /// Creates an isolated activity index without touching the real profile.
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        store = AgentActivityStore(fileURL: directory.appendingPathComponent("activities.json"))
+        store = AgentActivityStore(accessCheck: {}, fileURL: directory.appendingPathComponent("activities.json"))
     }
 
     /// Removes this test's disposable activity index.
@@ -29,7 +29,7 @@ final class AgentActivityStoreTests: XCTestCase {
     /// Verifies renaming a native title cannot change persistent activity identity.
     func testIdentitySurvivesTitleChangeAndReload() async throws {
         let first = try await store.reconcile(sessions: [session("a", .codex)])
-        let reloaded = AgentActivityStore(fileURL: directory.appendingPathComponent("activities.json"))
+        let reloaded = AgentActivityStore(accessCheck: {}, fileURL: directory.appendingPathComponent("activities.json"))
         let second = try await reloaded.reconcile(sessions: [session("a", .codex, title: "New title")])
         XCTAssertEqual(first.activities.first?.id, second.activities.first?.id)
     }
@@ -72,7 +72,7 @@ final class AgentActivityStoreTests: XCTestCase {
         )
         let remembered = try await store.readSnapshot()
         let activity = try XCTUnwrap(remembered.activities.first)
-        let reloaded = AgentActivityStore(fileURL: directory.appendingPathComponent("activities.json"))
+        let reloaded = AgentActivityStore(accessCheck: {}, fileURL: directory.appendingPathComponent("activities.json"))
         let persisted = try await reloaded.readSnapshot()
 
         XCTAssertEqual(activity.aliases, ["MyType 体验包"])
@@ -92,6 +92,7 @@ final class AgentActivityStoreTests: XCTestCase {
         var configuration = AgentActivityStore.Configuration()
         configuration.maximumAliases = 3
         let boundedStore = AgentActivityStore(
+            accessCheck: {},
             fileURL: directory.appendingPathComponent("bounded-activities.json"), configuration: configuration
         )
         let snapshot = try await boundedStore.reconcile(sessions: [session("a", .codex)])

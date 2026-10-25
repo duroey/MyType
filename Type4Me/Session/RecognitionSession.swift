@@ -1791,7 +1791,9 @@ actor RecognitionSession {
                         .error(NSError(
                             domain: "mytype",
                             code: -1,
-                            userInfo: [NSLocalizedDescriptionKey: L("未配置 API 凭证", "API credentials not configured")]
+                            userInfo: [NSLocalizedDescriptionKey: AppIdentity.usesManagedService
+                                ? L("请先在设置中激活 MyType 服务。", "Please activate MyType Service in Settings first.")
+                                : L("未配置 API 凭证", "API credentials not configured")]
                         )),
                         ownerGeneration: myGeneration
                     )
@@ -2522,7 +2524,9 @@ actor RecognitionSession {
             emitRecognitionEvent(
                 .selectionAskAnswerFailed(
                     requestID: requestID,
-                    message: L("请先在设置中配置 LLM。", "Please configure an LLM provider in Settings first.")
+                    message: AppIdentity.usesManagedService
+                        ? L("请先在设置中激活 MyType 服务。", "Please activate MyType Service in Settings first.")
+                        : L("请先在设置中配置 LLM。", "Please configure an LLM provider in Settings first.")
                 ),
                 ownerGeneration: myGeneration
             )

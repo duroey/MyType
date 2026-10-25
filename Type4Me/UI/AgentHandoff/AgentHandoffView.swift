@@ -60,7 +60,7 @@ enum AgentHandoffCopy {
         case .previewLimited: copy = ("这里只展示历史开头，发送时包含完整历史。", "Only the beginning is shown here. Delivery includes the full history.")
         case .sameSession: copy = ("来源和接收会话需要不同。", "Choose different source and receiving conversations.")
         case .missingInstruction: copy = ("请填写下一步要做的工作。", "Describe the next task before sending.")
-        case .voiceInstructionHint: copy = ("已根据语音建议来源和接收会话，可更换；确认后才会发送。", "Conversations are suggested from your voice request. You can change them; nothing is sent until you confirm.")
+        case .voiceInstructionHint: copy = ("相关会话已在本地查找，请选择来源和接收会话；确认后才会发送完整历史。", "Related conversations are found locally. Choose the source and receiver; full history is sent only after you confirm.")
         case .findingSuggestions: copy = ("正在查找来源和接收会话…", "Finding source and receiving conversations…")
         case .suggested: copy = ("建议会话", "Suggested conversation")
         case .manuallySelected: copy = ("你选择的会话", "Your selection")
@@ -532,6 +532,20 @@ final class AgentHandoffViewModel {
         invalidatePendingWork()
         discardCurrentPreview()
         if !isSending { operation = .idle }
+    }
+
+    /// Drops retained local conversation choices after permission is revoked.
+    func sessionAccessRevoked() {
+        clearUnsentPreview()
+        sessions = []
+        unavailableApplications = []
+        sourceCandidates = []
+        targetCandidates = []
+        sourceID = nil
+        targetID = nil
+        voiceInstruction = nil
+        suggestionNotice = nil
+        failure = nil
     }
 
     /// Clears a preview and schedules cleanup only before the first delivery attempt.
