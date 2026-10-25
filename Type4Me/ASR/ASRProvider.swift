@@ -3,7 +3,6 @@ import Foundation
 // MARK: - Provider Enum
 
 enum ASRProvider: String, CaseIterable, Codable, Sendable {
-    case mytype
     // Local
     case sherpa
     case apple
@@ -39,7 +38,6 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case .mytype:   return L("MyType 服务（内测）", "MyType Service (Beta)")
         case .sherpa:   return L("SenseVoice 流式 + Qwen3 ASR 校准", "SenseVoice Streaming + Qwen3 ASR")
         case .apple:    return L("Apple 语音识别", "Apple Speech")
         case .doubaoOffline: return L("豆包离线语音", "Doubao Offline Speech")

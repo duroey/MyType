@@ -65,7 +65,6 @@ enum BundledCredentialBootstrap {
         bundle: Bundle = .main,
         defaults: UserDefaults = .standard
     ) throws -> BundledCredentialImportOutcome {
-        guard !AppIdentity.usesManagedService else { return .notBundled }
         guard let url = bundle.url(forResource: resourceName, withExtension: resourceExtension) else {
             return .notBundled
         }

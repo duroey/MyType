@@ -9,23 +9,16 @@ case "$APP_FLAVOR" in
         APP_NAME="${APP_NAME:-MyType}"
         APP_BUNDLE_ID="${APP_BUNDLE_ID:-com.mytype.app}"
         URL_SCHEME="${URL_SCHEME:-mytype}"
-        if [[ "$APP_BUNDLE_ID" == "com.mytype.app" ]]; then
-            MANAGED_SERVICE="${MANAGED_SERVICE:-true}"
-        else
-            MANAGED_SERVICE="${MANAGED_SERVICE:-false}"
-        fi
         ;;
     public)
         APP_NAME="${APP_NAME:-Type4Me}"
         APP_BUNDLE_ID="${APP_BUNDLE_ID:-com.type4me.app}"
         URL_SCHEME="${URL_SCHEME:-type4me}"
-        MANAGED_SERVICE="${MANAGED_SERVICE:-false}"
         ;;
     personal)
         APP_NAME="${APP_NAME:-Type4Me CtriXin}"
         APP_BUNDLE_ID="${APP_BUNDLE_ID:-com.ctrixin.type4me}"
         URL_SCHEME="${URL_SCHEME:-type4me-ctrixin}"
-        MANAGED_SERVICE="${MANAGED_SERVICE:-false}"
         ;;
     *)
         echo "ERROR: Unknown APP_FLAVOR=$APP_FLAVOR (expected mytype, public, or personal)"
@@ -53,14 +46,6 @@ MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-14.0}"
 VARIANT="${VARIANT:-cloud}"    # cloud or local
 ARCH="${ARCH:-universal}"      # arm64 or universal
 BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
-if [[ "$MANAGED_SERVICE" != "true" && "$MANAGED_SERVICE" != "false" ]]; then
-    echo "ERROR: MANAGED_SERVICE must be true or false."
-    exit 1
-fi
-if [[ "$MANAGED_SERVICE" == "true" && -n "$BUNDLED_CREDENTIALS_FILE" ]]; then
-    echo "ERROR: Managed MyType builds must not bundle account or supplier credentials."
-    exit 1
-fi
 # Base (development region: en) usage descriptions written to Info.plist.
 # Used on English systems and as fallback for other non-localized languages.
 # Can be overridden via environment variables.
@@ -220,8 +205,6 @@ cat >"$INFO_PLIST" <<EOF
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
-    <key>MyTypeManagedService</key>
-    <${MANAGED_SERVICE}/>
     <key>CFBundleDisplayName</key>
     <string>${APP_NAME}</string>
     <key>CFBundleExecutable</key>

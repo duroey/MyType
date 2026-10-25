@@ -124,17 +124,6 @@ enum ASRProviderRegistry {
 
     static let all: [ASRProvider: ProviderEntry] = {
         var dict: [ASRProvider: ProviderEntry] = [
-            .mytype: ProviderEntry(
-                configType: MyTypeASRConfig.self,
-                createClient: { VolcASRClient() },
-                capabilities: .streaming(),
-                validateCredentials: { config, _ in
-                    guard let config = config as? MyTypeASRConfig else {
-                        throw MyTypeServiceError.invalidActivation
-                    }
-                    try await MyTypeServiceConfiguration.validateAccessToken(config.accessToken)
-                }
-            ),
             .apple: ProviderEntry(
                 configType: AppleASRConfig.self,
                 createClient: { AppleASRClient() },

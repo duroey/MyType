@@ -222,7 +222,6 @@ final class MenuBarControlCenterModel {
 
 enum MenuBarASRProviderAvailability {
     static func configuredItems() -> [MenuBarASRProviderItem] {
-        guard !AppIdentity.usesManagedService else { return [] }
         let selected = KeychainService.selectedASRProvider
         return ASRProvider.allCases.compactMap { provider in
             guard ASRProviderRegistry.capabilities(for: provider).isAvailable || provider == selected else {
@@ -243,7 +242,6 @@ enum MenuBarLLMProviderAvailability {
     /// The active provider is always listed even when its credentials are
     /// incomplete, so the menu can still show what the next run will use.
     static func configuredItems() -> [MenuBarLLMProviderItem] {
-        guard !AppIdentity.usesManagedService else { return [] }
         let selected = KeychainService.selectedLLMProvider
         return LLMProvider.allCases.compactMap { provider in
             let summary = ModelSettingsHelpers.credentialSummary(for: provider)
@@ -541,14 +539,8 @@ struct MenuBarControlCenterView: View {
     @ViewBuilder
     private var runtimeControls: some View {
         microphoneMenu
-        if AppIdentity.usesManagedService {
-            Button(L("MyType 服务…", "MyType Service…")) {
-                actions.openASRSettings()
-            }
-        } else {
-            asrProviderMenu
-            processingEngineMenu
-        }
+        asrProviderMenu
+        processingEngineMenu
         if model.translationMode != nil {
             translationTargetMenu
         }

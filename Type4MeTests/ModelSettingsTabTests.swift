@@ -40,6 +40,44 @@ final class ModelSettingsTabTests: XCTestCase {
         XCTAssertFalse(cloud.contains(.codexCLI))
     }
 
+    /// Keeps the recommended choices on the existing direct-provider paths.
+    func testRecommendedProvidersRetainIndependentVendorConfigurations() throws {
+        XCTAssertEqual(ModelSettingsHelpers.asrProviders(in: .recommended), [.volcano, .soniox])
+        XCTAssertEqual(
+            ModelSettingsHelpers.llmProviders(in: .recommended),
+            [.doubao, .deepseek, .kimi, .openai, .gemini]
+        )
+        XCTAssertNotNil(ASRProviderRegistry.entry(for: .doubaoOffline))
+        XCTAssertNotNil(ASRProviderRegistry.entry(for: .azure))
+
+        let type = try XCTUnwrap(LLMProviderRegistry.configType(for: .deepseek))
+        let config = try XCTUnwrap(type.init(credentials: [
+            "apiKey": "test-direct-key", "model": "deepseek-v4-flash",
+        ]))
+        XCTAssertEqual(config.toLLMConfig().apiKey, "test-direct-key")
+        XCTAssertEqual(config.toLLMConfig().baseURL, LLMProvider.deepseek.defaultBaseURL)
+    }
+
+    /// Renders model navigation in both supported languages without restarting.
+    func testModelNavigationRemainsProviderSettingsInBothLanguages() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "tf_language")
+        defer {
+            if let previous { defaults.set(previous, forKey: "tf_language") }
+            else { defaults.removeObject(forKey: "tf_language") }
+        }
+        for (language, title, subtitle) in [
+            ("zh", "模型", "语音识别与 LLM 引擎"),
+            ("en", "Models", "ASR & LLM engines"),
+            ("zh", "模型", "语音识别与 LLM 引擎"),
+        ] {
+            defaults.set(language, forKey: "tf_language")
+            XCTAssertEqual(SettingsTab.models.displayName, title)
+            XCTAssertEqual(SettingsTab.models.subtitle, subtitle)
+            XCTAssertEqual(SettingsTab.models.icon, "cpu")
+        }
+    }
+
     func testLocalASREngineSelectionTransitions() {
         let initial = LocalASREngineSelection(senseVoiceEnabled: true, qwen3Enabled: true)
 

@@ -101,7 +101,6 @@ struct BrandIconView: View {
             }
         case .llm(let provider):
             switch provider {
-            case .mytype:      return "custom"
             case .doubao:      return "doubao"
             case .deepseek:    return "deepseek"
             case .kimi:        return "kimi"

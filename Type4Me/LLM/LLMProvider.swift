@@ -3,7 +3,6 @@ import Foundation
 // MARK: - Provider Enum
 
 enum LLMProvider: String, CaseIterable, Codable, Sendable {
-    case mytype
     case doubao
     case minimaxCN
     case minimaxIntl
@@ -22,7 +21,6 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case .mytype:      return L("MyType 服务（内测）", "MyType Service (Beta)")
         case .doubao:      return L("豆包 (ByteDance ARK)", "Doubao (ByteDance ARK)")
         case .minimaxCN:   return L("MiniMax 国内", "MiniMax China")
         case .minimaxIntl: return L("MiniMax 海外", "MiniMax Global")
@@ -43,7 +41,6 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
 
     var defaultBaseURL: String {
         switch self {
-        case .mytype:      return MyTypeServiceConfiguration.baseURL
         case .doubao:      return "https://ark.cn-beijing.volces.com/api/v3"
         case .minimaxCN:   return "https://api.minimaxi.com/v1"
         case .minimaxIntl: return "https://api.minimax.io/v1"
@@ -67,8 +64,6 @@ enum LLMProvider: String, CaseIterable, Codable, Sendable {
     /// Popular models for this provider, shown as dropdown options in settings.
     var modelOptions: [FieldOption] {
         switch self {
-        case .mytype:
-            return []
         case .doubao:
             return [
                 FieldOption(value: "doubao-seed-2-1-turbo-260628", label: "doubao-seed-2-1-turbo-260628"),

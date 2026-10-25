@@ -235,9 +235,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 }
 
                 testButton(
-                    provider == .mytype
-                        ? L("检查服务连接", "Check Service Connection")
-                        : L("测试连接", "Test"),
+                    L("测试连接", "Test"),
                     status: llmTestStatus,
                     isEnabled: hasLLMCredentials && credentialReadError == nil
                 ) { testLLMConnection() }
@@ -559,7 +557,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
 
     // MARK: - Test Connection & Fetch Models
 
-    /// Checks MyType service access without inference and preserves other providers' model tests.
+    /// Checks the selected provider using a short model request.
     ///
     /// The current draft credentials are validated without saving them. MyType uses the
     /// service's free authentication check; other providers retain their existing test prompt.
@@ -575,18 +573,6 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 else {
                     guard !Task.isCancelled else { return }
                     llmTestStatus = .failed(L("配置无效", "Invalid config"))
-                    return
-                }
-                if currentProvider == .mytype {
-                    guard let serviceConfig = config as? MyTypeLLMConfig else {
-                        guard !Task.isCancelled else { return }
-                        llmTestStatus = .failed(L("配置无效", "Invalid config"))
-                        return
-                    }
-                    try await MyTypeServiceConfiguration.validateAccessToken(serviceConfig.accessToken)
-                    guard !Task.isCancelled else { return }
-                    llmTestStatus = .success
-                    NSLog("[LLMProviderDetailView] MyType service access verified without inference")
                     return
                 }
                 let llmConfig = config.toLLMConfig()

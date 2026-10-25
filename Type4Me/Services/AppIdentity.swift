@@ -6,11 +6,6 @@ enum AppIdentity {
     static let supportDirectoryName = "mytype"
     static let legacySupportDirectoryNames = ["Type4Me", "MyType"]
 
-    /// The signed product bundle uses managed service routing; developer builds keep provider controls.
-    static var usesManagedService: Bool {
-        Bundle.main.object(forInfoDictionaryKey: "MyTypeManagedService") as? Bool == true
-    }
-
     /// Returns the current app support directory, creating it if needed.
     ///
     /// Delegates to `AppDataLocation` so fork code and upstream code resolve the

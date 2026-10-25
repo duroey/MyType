@@ -51,8 +51,8 @@ python3 "$SKILL_DIR/scripts/source_audit.py" --repo "$REPO_ROOT" --base main
 | 1. 交付范围和授权 | 打包/安装/分发模式、目标应用、是否备份；采用会话中已明确的选择 |
 | 2. 主机与源代码 | 主机、仓库目录、分支、完整提交、`git status`、`git diff --stat` |
 | 3. 集成完整性 | source_audit 结果、其他工作树/未合并分支的处理说明、本版承诺功能所在提交 |
-| 4. 构建前基线 | 安装版版本、架构、bundle ID、签名身份、designated requirement、托管服务布尔值 |
-| 5. 构建参数 | 递增 build、variant、架构、Xcode、marker 原状态、显式 MANAGED_SERVICE 值 |
+| 4. 构建前基线 | 安装版版本、架构、bundle ID、签名身份、designated requirement |
+| 5. 构建参数 | 递增 build、variant、架构、Xcode、marker 原状态 |
 | 6. 构建与产物一致 | 同一提交下新构建成功、准确二进制路径、全新候选 app 目录；构建前后源代码未变 |
 | 7. 功能回归 | 当前变更需要且已获授权的检查及结果；未做的真实输入/麦克风/UI 体验明确标待验证 |
 | 8. 包内容 | 必需资源/helper/许可齐全，未夹带凭据、个人历史、私有索引或未要求的模型 |

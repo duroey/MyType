@@ -3,13 +3,11 @@ import os
 
 enum VolcASRError: Error, LocalizedError {
     case unsupportedProvider
-    case invalidGatewayAudio
     case serverRejected(statusCode: Int, message: String?)
 
     var errorDescription: String? {
         switch self {
         case .unsupportedProvider: return L("语音识别配置无效", "Invalid speech recognition configuration")
-        case .invalidGatewayAudio: return L("录音数据格式无效，请重新录音", "Invalid audio format. Please record again.")
         case .serverRejected(let code, let message):
             return message ?? L("HTTP \(code)", "HTTP \(code)")
         }
@@ -153,7 +151,6 @@ actor VolcASRClient: SpeechRecognizer {
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var session: URLSession?
-    private var usesMyTypeService = false
     private var receiveGeneration = 0
 
     private var eventContinuation: AsyncStream<RecognitionEvent>.Continuation?
@@ -185,61 +182,46 @@ actor VolcASRClient: SpeechRecognizer {
 
     // MARK: - Connect
 
-    /// Opens the selected service while keeping MyType access tokens on its fixed endpoint.
+    /// Opens a Volcano session using the selected provider credentials.
     ///
     /// Args:
-    ///   config: Direct Volcano credentials or a MyType service access token.
+    ///   config: Volcano credentials captured for the current recognition session.
     ///   options: Recognition preferences and transport options for this session.
     /// Throws:
     ///   A configuration or transport error when the session cannot be opened.
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions = ASRRequestOptions()) async throws {
-        let connectId = UUID().uuidString
-        let isMyTypeService: Bool
-        let uid: String
-        var request: URLRequest
-        var requestOptions = options
-        if let serviceConfig = config as? MyTypeASRConfig {
-            isMyTypeService = true
-            uid = serviceConfig.uid
-            request = URLRequest(url: MyTypeServiceConfiguration.audioURL)
-            request.setValue("Bearer \(serviceConfig.accessToken)", forHTTPHeaderField: "Authorization")
-            // A saved direct-provider table belongs to a different account. Send local hotwords inline.
-            requestOptions.boostingTableID = nil
-            requestOptions.cloudProxyURL = nil
-        } else if let volcConfig = config as? VolcanoASRConfig {
-            isMyTypeService = false
-            uid = volcConfig.uid
-            let isCloudProxy = options.cloudProxyURL != nil
-            let targetURL: URL
-            if let proxyURLString = options.cloudProxyURL, let proxyURL = URL(string: proxyURLString) {
-                targetURL = proxyURL
-            } else {
-                targetURL = Self.endpoint
-            }
-            request = URLRequest(url: targetURL)
-            if !isCloudProxy {
-                let headers = VolcProtocol.authHeaders(
-                    authentication: volcConfig.authentication,
-                    resourceId: volcConfig.resourceId,
-                    connectId: connectId
-                )
-                for (field, value) in headers {
-                    request.setValue(value, forHTTPHeaderField: field)
-                }
-            }
-        } else {
+        guard let volcConfig = config as? VolcanoASRConfig else {
             throw VolcASRError.unsupportedProvider
+        }
+        let connectId = UUID().uuidString
+        let isCloudProxy = options.cloudProxyURL != nil
+        let targetURL: URL
+        if let proxyURLString = options.cloudProxyURL, let proxyURL = URL(string: proxyURLString) {
+            targetURL = proxyURL
+        } else {
+            targetURL = Self.endpoint
+        }
+        var request = URLRequest(url: targetURL)
+        if !isCloudProxy {
+            let headers = VolcProtocol.authHeaders(
+                authentication: volcConfig.authentication,
+                resourceId: volcConfig.resourceId,
+                connectId: connectId
+            )
+            for (field, value) in headers {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
         }
 
         installFreshEventStream()
 
         // Send full_client_request (no compression, plain JSON)
-        let payload = VolcProtocol.buildClientRequest(uid: uid, options: requestOptions)
-        let hasBoostingTable = !(requestOptions.boostingTableID ?? "")
+        let payload = VolcProtocol.buildClientRequest(uid: volcConfig.uid, options: options)
+        let hasBoostingTable = !(options.boostingTableID ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let inlineHotwordCount = hasBoostingTable ? 0 : VolcProtocol.inlineHotwords(requestOptions.hotwords).count
+        let inlineHotwordCount = hasBoostingTable ? 0 : VolcProtocol.inlineHotwords(options.hotwords).count
         DebugFileLogger.log(
-            "volc hotwords field=\(hasBoostingTable ? "corpus.boosting_table_id" : "corpus.context") inline=\(inlineHotwordCount) configured=\(requestOptions.hotwords.count)"
+            "volc hotwords field=\(hasBoostingTable ? "corpus.boosting_table_id" : "corpus.context") inline=\(inlineHotwordCount) configured=\(options.hotwords.count)"
         )
 
         let header = VolcHeader(
@@ -250,16 +232,7 @@ actor VolcASRClient: SpeechRecognizer {
         )
         let message = VolcProtocol.encodeMessage(header: header, payload: payload)
 
-        let session: URLSession
-        if isMyTypeService {
-            session = URLSession(
-                configuration: requestOptions.urlSessionConfiguration,
-                delegate: MyTypeASRNoRedirectDelegate(),
-                delegateQueue: nil
-            )
-        } else {
-            session = URLSession(configuration: requestOptions.urlSessionConfiguration)
-        }
+        let session = URLSession(configuration: options.urlSessionConfiguration)
         let task = session.webSocketTask(with: request)
         task.resume()
 
@@ -276,18 +249,15 @@ actor VolcASRClient: SpeechRecognizer {
         } catch {
             task.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
-            if !isMyTypeService {
-                NSLog("[ASR] WebSocket send failed: %@, probing for server error...", String(describing: error))
-                if let serverError = await Self.probeServerError(request: request) {
-                    throw serverError
-                }
+            NSLog("[ASR] WebSocket send failed: %@, probing for server error...", String(describing: error))
+            if let serverError = await Self.probeServerError(request: request) {
+                throw serverError
             }
             throw error
         }
 
         self.session = session
         self.webSocketTask = task
-        self.usesMyTypeService = isMyTypeService
 
         NSLog("[ASR] full_client_request sent OK")
 
@@ -412,31 +382,15 @@ actor VolcASRClient: SpeechRecognizer {
     private var sessionStartTime: ContinuousClock.Instant?
     private var transcriptAccumulator = VolcTranscriptAccumulator()
 
-    /// Sends PCM samples, splitting MyType uploads within its WebSocket message limit.
+    /// Sends PCM samples to the current recognition session.
     ///
     /// Args:
-    ///   data: Uncompressed mono 16-bit PCM, including a complete recovery recording.
+    ///   data: Uncompressed mono 16-bit PCM for one protocol packet.
     /// Throws:
-    ///   An audio-format or transport error without replaying an already sent packet.
+    ///   The underlying WebSocket write error without replaying the packet.
     func sendAudio(_ data: Data) async throws {
         guard let task = webSocketTask else { return }
-        guard usesMyTypeService else {
-            try await sendAudioPacket(data, on: task)
-            return
-        }
-        let sampleBytes = MemoryLayout<Int16>.size
-        let configuredChunkBytes = MyTypeServiceConfiguration.audioChunkBytes
-        let chunkBytes = configuredChunkBytes - configuredChunkBytes % sampleBytes
-        guard data.count % sampleBytes == 0, chunkBytes >= sampleBytes else {
-            throw VolcASRError.invalidGatewayAudio
-        }
-        var offset = data.startIndex
-        while offset < data.endIndex {
-            try Task.checkCancellation()
-            let end = offset + min(chunkBytes, data.endIndex - offset)
-            try await sendAudioPacket(data.subdata(in: offset..<end), on: task)
-            offset = end
-        }
+        try await sendAudioPacket(data, on: task)
     }
 
     /// Sends one protocol packet and updates counters only after the write succeeds.
@@ -475,7 +429,6 @@ actor VolcASRClient: SpeechRecognizer {
         receiveGeneration &+= 1
         let socket = webSocketTask
         webSocketTask = nil
-        usesMyTypeService = false
         // Use URLSessionTask.cancel() here instead of the graceful WebSocket
         // close overload. At teardown the transcript is already settled; a
         // pending close handshake would keep CFNetwork continuations alive.
@@ -642,26 +595,5 @@ actor VolcASRClient: SpeechRecognizer {
 
     private func emitEvent(_ event: RecognitionEvent) {
         eventContinuation?.yield(event)
-    }
-}
-
-/// Prevents a MyType service token from following an HTTP redirect to another endpoint.
-private final class MyTypeASRNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    /// Rejects all redirects, including redirects to another path on the same host.
-    ///
-    /// Args:
-    ///   session: URL session performing the handshake.
-    ///   task: WebSocket task receiving the redirect.
-    ///   response: Redirect response from the configured service.
-    ///   request: Proposed redirected request.
-    ///   completionHandler: Completion invoked with nil to stop redirection.
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }

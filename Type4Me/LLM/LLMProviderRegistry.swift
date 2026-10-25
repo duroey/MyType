@@ -3,7 +3,6 @@ import Foundation
 enum LLMProviderRegistry {
 
     static let all: [LLMProvider: any LLMProviderConfig.Type] = [
-        .mytype:      MyTypeLLMConfig.self,
         .doubao:      OpenAICompatibleLLMConfig<DoubaoLLMTag>.self,
         .minimaxCN:   OpenAICompatibleLLMConfig<MinimaxCNLLMTag>.self,
         .minimaxIntl: OpenAICompatibleLLMConfig<MinimaxIntlLLMTag>.self,

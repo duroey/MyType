@@ -1,7 +1,0 @@
-/.state/
-/mytype-gateway
-/config.json
-/*.token
-/*.key
-/dist/
-__pycache__/
