@@ -105,6 +105,18 @@ final class CmuxDefaultReplyControllerTests: XCTestCase {
         XCTAssertTrue(sendRecorder.calls.isEmpty)
     }
 
+    func testHeldF20DoesNotSubmitRepeatedMessages() {
+        let sendRecorder = SendRecorder()
+        let controller = CmuxDefaultReplyController(defaultReplySender: sendRecorder.submit)
+        let press = makeKeyDown(keyCode: 90)
+        let repeatEvent = makeKeyDown(keyCode: 90)
+        repeatEvent.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+
+        XCTAssertTrue(controller.handleKeyboardEvent(type: .keyDown, event: press))
+        XCTAssertTrue(controller.handleKeyboardEvent(type: .keyDown, event: repeatEvent))
+        XCTAssertEqual(sendRecorder.calls, ["Go"])
+    }
+
     /// Creates a key-down event for controller tests.
     ///
     /// Args:
