@@ -1,0 +1,9 @@
+{
+  "maximumStoredReferences": 1000,
+  "maximumReferenceFileBytes": 2000000,
+  "maximumPromptReferences": 12,
+  "maximumPromptUTF16Length": 1600,
+  "maximumTermUTF16Length": 64,
+  "minimumMatchedTermLength": 2,
+  "maximumTranscriptUTF16Length": 32000
+}

@@ -4,6 +4,8 @@ import Foundation
 enum AgentNewTaskDestination: Equatable, Sendable {
     case project(URL)
     case nativeNoFolder
+    /// Native draft whose working context must be selected by the user before sending.
+    case reviewContextInApplication
 }
 
 /// Resolves a confirmed destination without allocating substitute task storage.

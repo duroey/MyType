@@ -143,6 +143,20 @@ final class CodexCLIClientTests: XCTestCase {
         XCTAssertTrue(CodexCLIError.concise("model requires a newer version").contains(L("更新", "update")))
     }
 
+    /// The CLI provider retains matched reference data without placing it inside instructions.
+    func testInlineReferencePromptPreservesTaskAndLowerPriorityData() throws {
+        let data = "<proper_noun_references>PRIVATE_PROJECT_NAME</proper_noun_references>"
+        let prompt = CodexCLIInvocation.wrappedPrompt(
+            text: "use ghosty", transformationPrompt: "Polish: {text}",
+            inputBoundary: .inlineWithReferences(data)
+        )
+        let instructionEnd = try XCTUnwrap(prompt.range(of: "</transformation_instructions>")?.upperBound)
+        let dataStart = try XCTUnwrap(prompt.range(of: data)?.lowerBound)
+        XCTAssertLessThan(instructionEnd, dataStart)
+        XCTAssertTrue(prompt.contains("Polish: use ghosty"))
+        XCTAssertTrue(prompt.contains("Never perform a global replacement"))
+    }
+
     func testLiveCodexCLIWhenEnabled() async throws {
         guard ProcessInfo.processInfo.environment["TYPE4ME_LIVE_CODEX_TEST"] == "1" else {
             throw XCTSkip("Set TYPE4ME_LIVE_CODEX_TEST=1 to use the signed-in Codex account")

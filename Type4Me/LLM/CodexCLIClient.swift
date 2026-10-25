@@ -156,7 +156,7 @@ enum CodexCLIInvocation {
         transformationPrompt: String,
         inputBoundary: LLMInputBoundary = .inline
     ) -> String {
-        if case .isolatedTranscript = inputBoundary {
+        if inputBoundary != .inline {
             let prepared = LLMPreparedPrompt.make(
                 text: text,
                 prompt: transformationPrompt,

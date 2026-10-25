@@ -6,6 +6,7 @@ struct LLMInputContext: Sendable, Equatable {
     let selectedText: String?
     let clipboardText: String?
     let automaticInputContext: String?
+    let properNounReferenceData: String?
 
     static let empty = LLMInputContext(selectedText: nil, clipboardText: nil)
 
@@ -16,15 +17,18 @@ struct LLMInputContext: Sendable, Equatable {
     ///   selectedText: Captured explicit selection.
     ///   clipboardText: Captured explicit clipboard text.
     ///   automaticInputContext: Escaped context-data block for the frozen input destination.
+    ///   properNounReferenceData: Bounded spelling-reference data relevant to this transcript.
     init(
         prompt: String,
         selectedText: String,
         clipboardText: String,
-        automaticInputContext: String? = nil
+        automaticInputContext: String? = nil,
+        properNounReferenceData: String? = nil
     ) {
         self.selectedText = prompt.contains("{selected}") ? selectedText : nil
         self.clipboardText = prompt.contains("{clipboard}") ? clipboardText : nil
         self.automaticInputContext = automaticInputContext
+        self.properNounReferenceData = properNounReferenceData
     }
 
     /// Creates the external data accompanying an isolated transcript request.
@@ -33,10 +37,15 @@ struct LLMInputContext: Sendable, Equatable {
     ///   selectedText: Explicitly requested selection, or nil when unused.
     ///   clipboardText: Explicitly requested clipboard text, or nil when unused.
     ///   automaticInputContext: Escaped context-data block, or nil when unavailable.
-    init(selectedText: String?, clipboardText: String?, automaticInputContext: String? = nil) {
+    ///   properNounReferenceData: Escaped relevant spelling references, or nil when none match.
+    init(
+        selectedText: String?, clipboardText: String?, automaticInputContext: String? = nil,
+        properNounReferenceData: String? = nil
+    ) {
         self.selectedText = selectedText
         self.clipboardText = clipboardText
         self.automaticInputContext = automaticInputContext
+        self.properNounReferenceData = properNounReferenceData
     }
 }
 
@@ -45,6 +54,7 @@ struct LLMInputContext: Sendable, Equatable {
 /// questions and commands remain text to edit rather than requests to answer.
 enum LLMInputBoundary: Sendable, Equatable {
     case inline
+    case inlineWithReferences(String)
     case isolatedTranscript(LLMInputContext)
 }
 
@@ -73,8 +83,16 @@ struct LLMPreparedPrompt: Sendable, Equatable {
                 system: nil,
                 user: prompt.replacingOccurrences(of: "{text}", with: text)
             )
+        case .inlineWithReferences(let referenceData):
+            guard !referenceData.isEmpty else {
+                return make(text: text, prompt: prompt, inputBoundary: .inline)
+            }
+            return LLMPreparedPrompt(
+                system: ProperNounPromptReferences.instructions,
+                user: prompt.replacingOccurrences(of: "{text}", with: text) + "\n\n" + referenceData
+            )
         case .isolatedTranscript(let context):
-            let system = prompt
+            var system = prompt
                 .replacingOccurrences(
                     of: "{text}",
                     with: "[Transcript data is provided in the user message.]"
@@ -87,6 +105,9 @@ struct LLMPreparedPrompt: Sendable, Equatable {
                     of: "{clipboard}",
                     with: "[Clipboard data is provided in the user message.]"
                 )
+            if let referenceData = context.properNounReferenceData, !referenceData.isEmpty {
+                system += "\n\n" + ProperNounPromptReferences.instructions
+            }
 
             var dataBlocks = ["""
             <transcript>
@@ -110,6 +131,9 @@ struct LLMPreparedPrompt: Sendable, Equatable {
             if let automaticInputContext = context.automaticInputContext,
                !automaticInputContext.isEmpty {
                 dataBlocks.append(automaticInputContext)
+            }
+            if let referenceData = context.properNounReferenceData, !referenceData.isEmpty {
+                dataBlocks.append(referenceData)
             }
             dataBlocks.append(
                 "Transform only the transcript according to the system instructions. "

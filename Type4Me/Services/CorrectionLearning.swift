@@ -104,6 +104,7 @@ struct TrackedInjectionResult: @unchecked Sendable {
 enum CorrectionLearningScope: String, Sendable {
     case replacementRule
     case vocabularyOnly
+    case contextualReference
 }
 
 struct CorrectionCandidate: Equatable, Sendable {
@@ -547,9 +548,11 @@ struct CorrectionMapping: Equatable, Sendable {
 protocol CorrectionVocabularyPersisting {
     func loadHotwords() throws -> [String]
     func loadMappings() throws -> [CorrectionMapping]
+    func loadReferences() throws -> [LearnedCorrectionReference]
     func loadAppMappings(bundleIdentifier: String) throws -> [CorrectionMapping]
     func saveHotwords(_ words: [String]) throws
     func saveMappings(_ mappings: [CorrectionMapping]) throws
+    func saveReferences(_ references: [LearnedCorrectionReference]) throws
     func publishChanges(hotwords: Bool, mappings: Bool)
     func hotwordRevision(_ word: String) -> UUID?
     func mappingRevision(_ trigger: String) -> UUID?
@@ -602,6 +605,7 @@ enum CorrectionVocabularyMutation {
 
 struct Type4MeCorrectionVocabularyPersistence: CorrectionVocabularyPersisting {
     func loadHotwords() throws -> [String] { try HotwordStorage.loadForCorrectionLearning() }
+    func loadReferences() throws -> [LearnedCorrectionReference] { try LearnedCorrectionReferenceStorage.load() }
     func loadMappings() throws -> [CorrectionMapping] {
         try SnippetStorage.loadForCorrectionLearning().map { CorrectionMapping(trigger: $0.trigger, replacement: $0.value) }
     }
@@ -613,6 +617,9 @@ struct Type4MeCorrectionVocabularyPersistence: CorrectionVocabularyPersisting {
     func saveHotwords(_ words: [String]) throws { try HotwordStorage.saveOrThrow(words, notifyChanges: false) }
     func saveMappings(_ mappings: [CorrectionMapping]) throws {
         try SnippetStorage.saveOrThrow(mappings.map { (trigger: $0.trigger, value: $0.replacement) }, notifyChanges: false)
+    }
+    func saveReferences(_ references: [LearnedCorrectionReference]) throws {
+        try LearnedCorrectionReferenceStorage.save(references)
     }
     func publishChanges(hotwords: Bool, mappings: Bool) {
         if hotwords { HotwordStorage.publishCorrectionLearningChange() }
@@ -632,6 +639,7 @@ struct CorrectionLearningReceipt: Equatable, Sendable {
     let addedMapping: CorrectionMapping?
     let hotwordRevision: UUID?
     let mappingRevision: UUID?
+    var addedReference: LearnedCorrectionReference? = nil
 }
 
 /// Keeps independent word corrections anchored to the original dictated span.
@@ -640,6 +648,7 @@ struct CorrectionLearningLedger {
         let id: UUID
         let candidate: CorrectionCandidate
         let originalRange: NSRange
+        let replacementText: String
         let learnedText: String
         let learnedRange: NSRange
         var receipt: CorrectionLearningReceipt?
@@ -651,13 +660,19 @@ struct CorrectionLearningLedger {
     /// Rebuilds the comparison checkpoint without moving the injection boundary.
     var comparisonText: String {
         let text = NSMutableString(string: originalText)
-        for entry in entries.sorted(by: { $0.originalRange.location > $1.originalRange.location }) {
-            text.replaceCharacters(in: entry.originalRange, with: entry.candidate.correctedText)
+        let ordered = entries.enumerated().sorted {
+            if $0.element.originalRange.location != $1.element.originalRange.location {
+                return $0.element.originalRange.location > $1.element.originalRange.location
+            }
+            return $0.offset > $1.offset
+        }
+        for (_, entry) in ordered {
+            text.replaceCharacters(in: entry.originalRange, with: entry.replacementText)
         }
         return text as String
     }
 
-    /// Verifies the exact single replacement before a dictionary write.
+    /// Verifies one exact replacement or a proper-name insertion before a dictionary write.
     ///
     /// Args:
     ///   candidate: The word pair accepted by the lexical analyzer.
@@ -666,27 +681,54 @@ struct CorrectionLearningLedger {
     ///   Original and observed anchors, or nil for additional or overlapping edits.
     func prepare(_ candidate: CorrectionCandidate, observedText: String) -> Entry? {
         let baseline = comparisonText
-        guard !candidate.wrongText.isEmpty,
-              candidate.wrongText != candidate.correctedText,
-              let replacement = Self.exactReplacementRange(candidate, baseline: baseline, edited: observedText)
-        else { return nil }
+        guard !candidate.correctedText.isEmpty, candidate.wrongText != candidate.correctedText else { return nil }
+        let replacement: NSRange
+        let replacementText: String
+        let learnedRange: NSRange
+        if candidate.wrongText.isEmpty {
+            guard candidate.learningScope == .vocabularyOnly,
+                  let insertion = ProperNounInsertion.resolve(
+                      original: baseline, edited: observedText, term: candidate.correctedText
+                  ) else { return nil }
+            replacement = insertion.originalRange
+            replacementText = insertion.insertedText
+            learnedRange = insertion.termRange
+        } else {
+            guard let range = Self.exactReplacementRange(candidate, baseline: baseline, edited: observedText) else { return nil }
+            replacement = range
+            replacementText = candidate.correctedText
+            learnedRange = NSRange(location: range.location, length: candidate.correctedText.utf16.count)
+        }
         var offset = 0
-        for entry in entries.sorted(by: { $0.originalRange.location < $1.originalRange.location }) {
+        var precedingIDs: Set<UUID> = []
+        let ordered = entries.enumerated().sorted {
+            if $0.element.originalRange.location != $1.element.originalRange.location {
+                return $0.element.originalRange.location < $1.element.originalRange.location
+            }
+            return $0.offset < $1.offset
+        }
+        for (_, entry) in ordered {
             let updatedRange = NSRange(
                 location: entry.originalRange.location + offset,
-                length: (entry.candidate.correctedText as NSString).length
+                length: entry.replacementText.utf16.count
             )
             if NSMaxRange(replacement) <= updatedRange.location { break }
             guard replacement.location >= NSMaxRange(updatedRange) else { return nil }
             offset += updatedRange.length - entry.originalRange.length
+            precedingIDs.insert(entry.id)
         }
         let originalRange = NSRange(location: replacement.location - offset, length: replacement.length)
         guard let range = Range(originalRange, in: originalText),
-              String(originalText[range]) == candidate.wrongText else { return nil }
+              String(originalText[range]) == candidate.wrongText,
+              !entries.contains(where: {
+                  $0.originalRange.location == originalRange.location
+                      && (originalRange.length != 0 || $0.originalRange.length != 0 || !precedingIDs.contains($0.id))
+              }) else { return nil }
         return Entry(
             id: UUID(), candidate: candidate, originalRange: originalRange,
+            replacementText: replacementText,
             learnedText: observedText,
-            learnedRange: NSRange(location: replacement.location, length: (candidate.correctedText as NSString).length),
+            learnedRange: learnedRange,
             receipt: nil
         )
     }
@@ -746,6 +788,9 @@ struct CorrectionLearningLedger {
                       && (receipt.addedMapping == nil
                           || CorrectionVocabularyMutation.mappingKey($0.candidate.wrongText)
                               == CorrectionVocabularyMutation.mappingKey(entry.candidate.wrongText))
+                      && (receipt.addedReference == nil
+                          || ($0.candidate.wrongText == entry.candidate.wrongText
+                              && $0.candidate.bundleIdentifier == entry.candidate.bundleIdentifier))
               }) else { return false }
         let existing = entries[index].receipt
         // A hotword can be supported by different misspellings. Its ownership
@@ -757,9 +802,40 @@ struct CorrectionLearningLedger {
             hotwordRevision: existing?.addedHotword != nil
                 ? existing?.hotwordRevision : receipt.hotwordRevision,
             mappingRevision: existing?.addedMapping != nil
-                ? existing?.mappingRevision : receipt.mappingRevision
+                ? existing?.mappingRevision : receipt.mappingRevision,
+            addedReference: existing?.addedReference ?? receipt.addedReference
         )
         return true
+    }
+
+    /// Transfers shared hotword ownership while returning only evidence that must be removed.
+    ///
+    /// Args:
+    ///   entry: The occurrence being retracted.
+    ///   retractedIDs: Occurrences that cannot provide remaining evidence.
+    /// Returns:
+    ///   The owned entries to undo, or nil when another occurrence supports all of them.
+    mutating func receiptForRetraction(from entry: Entry, excluding retractedIDs: Set<UUID>) -> CorrectionLearningReceipt? {
+        guard let receipt = entry.receipt else { return nil }
+        if transferReceipt(from: entry, excluding: retractedIDs) { return nil }
+        guard let hotword = receipt.addedHotword,
+              let index = entries.firstIndex(where: {
+                  !retractedIDs.contains($0.id) && $0.candidate.correctedText == entry.candidate.correctedText
+              }) else { return receipt }
+        let existing = entries[index].receipt
+        entries[index].receipt = CorrectionLearningReceipt(
+            candidate: entries[index].candidate,
+            addedHotword: existing?.addedHotword ?? hotword,
+            addedMapping: existing?.addedMapping,
+            hotwordRevision: existing?.addedHotword != nil ? existing?.hotwordRevision : receipt.hotwordRevision,
+            mappingRevision: existing?.mappingRevision,
+            addedReference: existing?.addedReference
+        )
+        return CorrectionLearningReceipt(
+            candidate: receipt.candidate, addedHotword: nil, addedMapping: receipt.addedMapping,
+            hotwordRevision: nil, mappingRevision: receipt.mappingRevision,
+            addedReference: receipt.addedReference
+        )
     }
 
     /// Finds the one occurrence whose replacement reproduces the complete span.
@@ -785,6 +861,7 @@ struct CorrectionLearningLedger {
 enum CorrectionLearningStoreError: Error {
     case invalidCandidate
     case conflictsWithExistingRule
+    case referenceCapacityExceeded
 }
 
 struct CorrectionLearningPersistenceError: LocalizedError {
@@ -799,9 +876,12 @@ struct CorrectionLearningPersistenceError: LocalizedError {
 
 struct CorrectionLearningStore {
     let persistence: any CorrectionVocabularyPersisting
+    let configuration: ProperNounReferenceConfiguration
 
-    init(persistence: any CorrectionVocabularyPersisting = Type4MeCorrectionVocabularyPersistence()) {
+    init(persistence: any CorrectionVocabularyPersisting = Type4MeCorrectionVocabularyPersistence(),
+         configuration: ProperNounReferenceConfiguration = .production) {
         self.persistence = persistence
+        self.configuration = configuration
     }
 
     /// Adds a reliable correction without replacing a user's existing rule.
@@ -823,9 +903,11 @@ struct CorrectionLearningStore {
         }
         let oldHotwords = try persistence.loadHotwords()
         let oldMappings = try persistence.loadMappings()
+        let oldReferences = try persistence.loadReferences()
         let appMappings = try persistence.loadAppMappings(bundleIdentifier: candidate.bundleIdentifier)
         let key = Self.triggerKey(candidate.wrongText)
-        guard !key.isEmpty, !candidate.correctedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard (!key.isEmpty || candidate.learningScope == .vocabularyOnly),
+              !candidate.correctedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CorrectionLearningStoreError.invalidCandidate
         }
         guard candidate.learningScope == .vocabularyOnly || !(oldMappings + appMappings).contains(where: {
@@ -846,14 +928,33 @@ struct CorrectionLearningStore {
             addedMapping = mapping
             newMappings.append(mapping)
         }
-        guard addedHotword != nil || addedMapping != nil else { return nil }
-        try persist(hotwords: newHotwords, mappings: newMappings, oldHotwords: oldHotwords, oldMappings: oldMappings)
+        var newReferences = oldReferences
+        var addedReference: LearnedCorrectionReference?
+        if candidate.learningScope == .contextualReference,
+           !oldReferences.contains(where: {
+               $0.wrongText == candidate.wrongText && $0.correctedText == candidate.correctedText
+                   && $0.bundleIdentifier == candidate.bundleIdentifier
+           }) {
+            guard oldReferences.count < configuration.maximumStoredReferences else {
+                throw CorrectionLearningStoreError.referenceCapacityExceeded
+            }
+            let reference = LearnedCorrectionReference(
+                wrongText: candidate.wrongText, correctedText: candidate.correctedText,
+                bundleIdentifier: candidate.bundleIdentifier
+            )
+            newReferences.append(reference)
+            addedReference = reference
+        }
+        guard addedHotword != nil || addedMapping != nil || addedReference != nil else { return nil }
+        try persist(hotwords: newHotwords, mappings: newMappings, references: newReferences,
+                    oldHotwords: oldHotwords, oldMappings: oldMappings, oldReferences: oldReferences)
         changedHotwords = newHotwords != oldHotwords
         changedMappings = newMappings != oldMappings
         return CorrectionLearningReceipt(
             candidate: candidate, addedHotword: addedHotword, addedMapping: addedMapping,
             hotwordRevision: persistence.hotwordRevision(candidate.correctedText),
-            mappingRevision: persistence.mappingRevision(candidate.wrongText)
+            mappingRevision: persistence.mappingRevision(candidate.wrongText),
+            addedReference: addedReference
         )
     }
 
@@ -873,6 +974,11 @@ struct CorrectionLearningStore {
         }
         let oldHotwords = try persistence.loadHotwords()
         let oldMappings = try persistence.loadMappings()
+        let oldReferences = try persistence.loadReferences()
+        var newReferences = oldReferences
+        if let owned = receipt.addedReference {
+            newReferences.removeAll { $0 == owned }
+        }
         var newMappings = oldMappings
         let key = Self.triggerKey(receipt.candidate.wrongText)
         let matchingRules = oldMappings.filter { Self.triggerKey($0.trigger) == key }
@@ -888,10 +994,12 @@ struct CorrectionLearningStore {
         if let owned = receipt.addedHotword, !ruleWasChanged,
            persistence.hotwordRevision(owned) == receipt.hotwordRevision,
            !remainingRules.contains(where: { $0.replacement.caseInsensitiveCompare(owned) == .orderedSame }),
+           !newReferences.contains(where: { $0.correctedText.caseInsensitiveCompare(owned) == .orderedSame }),
            let index = newHotwords.firstIndex(of: owned) {
             newHotwords.remove(at: index)
         }
-        try persist(hotwords: newHotwords, mappings: newMappings, oldHotwords: oldHotwords, oldMappings: oldMappings)
+        try persist(hotwords: newHotwords, mappings: newMappings, references: newReferences,
+                    oldHotwords: oldHotwords, oldMappings: oldMappings, oldReferences: oldReferences)
         changedHotwords = newHotwords != oldHotwords
         changedMappings = newMappings != oldMappings
     }
@@ -901,19 +1009,42 @@ struct CorrectionLearningStore {
         text.filter { !$0.isWhitespace }.lowercased()
     }
 
-    /// Writes both vocabulary parts and reports a failed rollback explicitly.
+    /// Writes changed vocabulary parts, rolling back earlier writes on a later failure.
+    ///
+    /// Args:
+    ///   hotwords: Updated ASR vocabulary.
+    ///   mappings: Explicitly accepted deterministic rules, unchanged during automatic learning.
+    ///   references: Updated contextual spelling evidence.
+    ///   oldHotwords: Previous ASR vocabulary for rollback.
+    ///   oldMappings: Previous deterministic rules for rollback.
+    ///   oldReferences: Previous spelling evidence for change detection.
+    /// Throws:
+    ///   The write failure, including rollback failures when restoration is incomplete.
     private func persist(
-        hotwords: [String], mappings: [CorrectionMapping],
-        oldHotwords: [String], oldMappings: [CorrectionMapping]
+        hotwords: [String], mappings: [CorrectionMapping], references: [LearnedCorrectionReference],
+        oldHotwords: [String], oldMappings: [CorrectionMapping], oldReferences: [LearnedCorrectionReference]
     ) throws {
         let hotwordsChanged = hotwords != oldHotwords
+        var mappingsWritten = false
         if hotwordsChanged { try persistence.saveHotwords(hotwords) }
         do {
-            if mappings != oldMappings { try persistence.saveMappings(mappings) }
+            if mappings != oldMappings {
+                try persistence.saveMappings(mappings)
+                mappingsWritten = true
+            }
+            if references != oldReferences { try persistence.saveReferences(references) }
         } catch let writeError {
+            var rollbackError: Error?
+            if mappingsWritten {
+                do { try persistence.saveMappings(oldMappings) }
+                catch { rollbackError = error }
+            }
             if hotwordsChanged {
                 do { try persistence.saveHotwords(oldHotwords) }
-                catch { throw CorrectionLearningPersistenceError(writeError: writeError, rollbackError: error) }
+                catch { rollbackError = rollbackError ?? error }
+            }
+            if let rollbackError {
+                throw CorrectionLearningPersistenceError(writeError: writeError, rollbackError: rollbackError)
             }
             throw writeError
         }
@@ -1606,17 +1737,16 @@ final class PostInjectionLearningCoordinator: NSObject {
             switch semantic {
             case .evaluated(let evaluated):
                 result = evaluated
-                scope = .vocabularyOnly
-            case .unavailable:
-                let local = await ImmediateCorrectionAnalyzer.analyze(original: original, edited: edited)
-                if local == .rejected(.lowAffinity),
-                   let vocabulary = ImmediateCorrectionAnalyzer.vocabularyFallback(original: original, edited: edited) {
-                    result = vocabulary
-                    scope = .vocabularyOnly
+                if case .candidate(let wrong, _) = evaluated, !wrong.isEmpty {
+                    scope = .contextualReference
                 } else {
-                    result = local
-                    scope = .replacementRule
+                    scope = .vocabularyOnly
                 }
+            case .unavailable:
+                // Without the semantic decision, spelling similarity cannot establish
+                // that the edit names a specific entity. Keep the user's dictionary unchanged.
+                result = .rejected(.invalidCandidate)
+                scope = .vocabularyOnly
             }
             guard !Task.isCancelled, let self else { return }
             if self.active?.id != observation.id {
@@ -1907,11 +2037,12 @@ final class PostInjectionLearningCoordinator: NSObject {
         let retractedIDs = Set(superseded.map(\.id))
         for entry in superseded {
             do {
-                if let receipt = entry.receipt,
-                   correctionLedger?.transferReceipt(from: entry, excluding: retractedIDs) != true {
+                guard var updated = correctionLedger else { return true }
+                if let receipt = updated.receiptForRetraction(from: entry, excluding: retractedIDs) {
                     try learningStore.undo(receipt)
                 }
-                correctionLedger?.remove(entry.id)
+                updated.remove(entry.id)
+                correctionLedger = updated
                 panelController?.hide()
             } catch {
                 DebugFileLogger.log("automatic correction retraction failed: \(error.localizedDescription)")

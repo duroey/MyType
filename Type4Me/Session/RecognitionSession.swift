@@ -222,6 +222,29 @@ actor RecognitionSession {
         await promptForCurrentMode(text: text)
     }
 
+    #if DEBUG
+    /// Injects an isolated reference source without reading the user's correction table.
+    ///
+    /// Args:
+    ///   provider: Async test provider, or nil to restore the production table loader.
+    func setProperNounReferencesForTesting(
+        _ provider: (@Sendable () async throws -> ProperNounPromptReferences.Snapshot)?
+    ) {
+        properNounReferencesForTesting = provider
+    }
+
+    /// Builds the final provider-neutral request without microphone, network or output side effects.
+    ///
+    /// Args:
+    ///   text: Synthetic final transcript.
+    /// Returns:
+    ///   The frozen request, or nil if another session took ownership while it was prepared.
+    func preparedModePromptForTesting(text: String) async -> LLMPreparedPrompt? {
+        guard let request = await prepareModeLLMRequest(text: text, ownerGeneration: sessionGeneration) else { return nil }
+        return .make(text: text, prompt: request.prompt, inputBoundary: request.inputBoundary)
+    }
+    #endif
+
     /// Pure formatting seam used to verify that every session completion path
     /// resolves punctuation from the mode selected for processing.
     static func formattedOutputText(
@@ -673,6 +696,7 @@ actor RecognitionSession {
     private var learningSettingsForTesting: (@Sendable () async -> IntelliSenseSettings)?
     private var contextBindingIsCurrentForTesting: (@Sendable () -> Bool)?
     private var applySnippetsForTesting: (@Sendable (String, String?) -> SnippetApplication)?
+    private var properNounReferencesForTesting: (@Sendable () async throws -> ProperNounPromptReferences.Snapshot)?
     private var capturesTextOutputForTesting = false
 
     typealias IntelliSenseOutputForTesting = (
@@ -3108,12 +3132,13 @@ actor RecognitionSession {
             if let runtime {
                 rememberHistoryLLM(runtime)
                 let llmConfig = runtime.config
-                let prompt = await promptForCurrentMode(
+                guard let request = await prepareModeLLMRequest(
                     text: finalASRText,
                     ownerGeneration: myGeneration
-                )
+                ) else { return }
                 guard ownsSession(myGeneration) else { return }
-                let inputBoundary = llmInputBoundaryForCurrentMode()
+                let prompt = request.prompt
+                let inputBoundary = request.inputBoundary
                 let client = runtime.client
                 state = .postProcessing
                 DebugFileLogger.log("stop: final LLM firing mode=\(currentMode.name) model=\(llmConfig.model) with \(finalASRText.count) chars +\(ContinuousClock.now - stopT0)")
@@ -3414,11 +3439,12 @@ actor RecognitionSession {
                     let llmConfig = runtime.config
                     DebugFileLogger.log("stop: sync LLM firing mode=\(currentMode.name) model=\(llmConfig.model) with \(finalText.count) chars")
                     let client = runtime.client
-                    let prompt = await promptForCurrentMode(
+                    guard let request = await prepareModeLLMRequest(
                         text: finalText,
                         ownerGeneration: myGeneration
-                    )
-                    let inputBoundary = llmInputBoundaryForCurrentMode()
+                    ) else { return }
+                    let prompt = request.prompt
+                    let inputBoundary = request.inputBoundary
                     guard ownsSession(myGeneration) else { return }
                     let textForLLM = finalText
                     let skipsCancelledRequest = cancellationSkipsLLM
@@ -4549,8 +4575,17 @@ actor RecognitionSession {
         }
     }
 
-    private func llmInputBoundaryForCurrentMode() -> LLMInputBoundary {
+    /// Keeps learned reference data outside processing instructions for every supported mode.
+    ///
+    /// Args:
+    ///   properNounReferenceData: Bounded, escaped data selected for this transcript only.
+    /// Returns:
+    ///   The existing input boundary, with reference data attached only when available.
+    private func llmInputBoundaryForCurrentMode(properNounReferenceData: String? = nil) -> LLMInputBoundary {
         guard currentMode.id == ProcessingMode.formalWritingId else {
+            if let properNounReferenceData, !properNounReferenceData.isEmpty {
+                return .inlineWithReferences(properNounReferenceData)
+            }
             return .inline
         }
         let contextData = intelliSenseRequestContext.map {
@@ -4560,8 +4595,54 @@ actor RecognitionSession {
             prompt: currentMode.prompt,
             selectedText: promptContext.selectedText,
             clipboardText: promptContext.clipboardText,
-            automaticInputContext: contextData.isEmpty ? nil : contextData
+            automaticInputContext: contextData.isEmpty ? nil : contextData,
+            properNounReferenceData: properNounReferenceData
         ))
+    }
+
+    /// Freezes spelling evidence alongside the existing request without adding model or AX calls.
+    ///
+    /// Args:
+    ///   text: The final transcript used by this request, after explicit snippet application.
+    ///   ownerGeneration: Recording that owns the destination context and model invocation.
+    /// Returns:
+    ///   Immutable prompt and boundary values, or nil after cancellation or a generation change.
+    private func prepareModeLLMRequest(
+        text: String, ownerGeneration: Int
+    ) async -> (prompt: String, inputBoundary: LLMInputBoundary)? {
+        let prompt = await promptForCurrentMode(text: text, ownerGeneration: ownerGeneration)
+        guard sessionGeneration == ownerGeneration, !Task.isCancelled else { return nil }
+        let originalBoundary = llmInputBoundaryForCurrentMode()
+        guard ProperNounPromptReferences.supports(modeID: currentMode.id),
+              let context = intelliSenseRequestContext, context.generation == ownerGeneration,
+              context.settings.privacyPolicyAvailable,
+              context.snapshot.availability != .sensitive,
+              context.snapshot.availability != .blacklisted,
+              !context.settings.blacklistedApps.contains(where: {
+                  $0.bundleIdentifier == context.snapshot.bundleIdentifier
+              }) else { return (prompt, originalBoundary) }
+
+        let vocabulary: ProperNounPromptReferences.Snapshot
+        do {
+            #if DEBUG
+            if let properNounReferencesForTesting {
+                vocabulary = try await properNounReferencesForTesting()
+            } else {
+                vocabulary = try ProperNounPromptReferences.loadSnapshot()
+            }
+            #else
+            vocabulary = try ProperNounPromptReferences.loadSnapshot()
+            #endif
+        } catch {
+            DebugFileLogger.log("proper noun references unavailable; retaining original polishing request")
+            guard sessionGeneration == ownerGeneration, !Task.isCancelled else { return nil }
+            return (prompt, originalBoundary)
+        }
+        guard sessionGeneration == ownerGeneration, !Task.isCancelled else { return nil }
+        let data = ProperNounPromptReferences.data(
+            text: text, snapshot: vocabulary, bundleIdentifier: context.snapshot.bundleIdentifier
+        )
+        return (prompt, llmInputBoundaryForCurrentMode(properNounReferenceData: data))
     }
 
     /// Adds destination context to the selected mode without replacing its processing task.

@@ -2,19 +2,59 @@ import XCTest
 @testable import Type4Me
 
 final class SemanticCorrectionAnalyzerTests: XCTestCase {
+    /// Common-word corrections must not become personal vocabulary.
+    func testGeneralNounsAndGenericTechnicalTermsAreNotLearned() {
+        for category in ["lexical_correction", "technical_term"] {
+            XCTAssertEqual(
+                SemanticCorrectionAnalyzer.validateResponse(
+                    decision(wrong: "一年后", corrected: "试用期", category: category),
+                    original: "他在一年后被裁", edited: "他在试用期被裁"
+                ), .rejected(.invalidCandidate)
+            )
+        }
+    }
+
+    /// A newly typed proper name needs no invented incorrect predecessor.
+    func testAddedProperNamesAreVocabularyOnlyCandidates() {
+        for (original, edited, term) in [
+            ("明天开会", "明天和张珊开会", "张珊"),
+            ("明天开会", "明天开会，联系张珊", "张珊"),
+            ("Use Claude today", "Use Claude Code today", "Claude Code"),
+            ("继续研究项目", "继续研究不要香菜项目", "不要香菜"),
+            ("明天试试模型", "明天试试 GPT-5 模型", "GPT-5"),
+        ] {
+            XCTAssertEqual(
+                SemanticCorrectionAnalyzer.validateResponse(
+                    decision(wrong: "", corrected: term), original: original, edited: edited
+                ), .candidate(wrongText: "", correctedText: term)
+            )
+        }
+    }
+
     func testDistantBrandReplacementDoesNotRequireSpellingSimilarity() {
         for wrong in ["Tableau", "TypeScript", "tablets"] {
             let original = "我试试，这个 \(wrong) 到底行不行？"
             let edited = "我试试，这个 typeless 到底行不行？"
             XCTAssertEqual(
                 SemanticCorrectionAnalyzer.validateResponse(
-                    decision(wrong: wrong, corrected: "typeless", category: "technical_term"),
+                    decision(wrong: wrong, corrected: "typeless", category: "proper_noun"),
                     original: original,
                     edited: edited
                 ),
                 .candidate(wrongText: wrong, correctedText: "typeless")
             )
         }
+    }
+
+    func testAdditionMustNotAlsoIntroduceUnrelatedNumbersOrNegation() {
+        for edited in ["明天开会，联系张珊，10点", "明天开会，不联系张珊"] {
+            XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+                decision(wrong: "", corrected: "张珊"), original: "明天开会", edited: edited
+            ), .rejected(.invalidCandidate))
+        }
+        XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+            decision(wrong: "", corrected: "张珊"), original: "张珊明天开会", edited: "张珊明天开会，更新议程"
+        ), .rejected(.invalidCandidate))
     }
 
     func testCompleteWordsWorkBesideChineseAndEmoji() {

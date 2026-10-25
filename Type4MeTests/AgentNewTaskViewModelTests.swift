@@ -36,7 +36,7 @@ final class AgentNewTaskViewModelTests: XCTestCase {
         XCTAssertTrue(model.openingRequested)
     }
 
-    /// Verifies an independent suggestion reaches the launcher as No Folder for either app.
+    /// Uses verified Codex No Folder and an explicitly reviewed Claude context, preserving task text.
     func testFolderlessConfirmationPreservesNativeDestinationAndTask() async {
         for application in AgentDesktopApplication.allCases {
             let calls = NewTaskCallRecorder()
@@ -49,10 +49,11 @@ final class AgentNewTaskViewModelTests: XCTestCase {
             })
             _ = model.begin("整理这次研究\nA+B & C")
             await model.load(context: context)
+            XCTAssertEqual(model.contextHint, application == .codex ? .independentHint : .claudeIndependentHint)
             let opened = await model.openConfirmedDraft()
             XCTAssertTrue(opened)
             let result = await calls.snapshot()
-            XCTAssertEqual(result.destinations, [.nativeNoFolder])
+            XCTAssertEqual(result.destinations, [application == .codex ? .nativeNoFolder : .reviewContextInApplication])
             XCTAssertEqual(result.prompts, ["整理这次研究\nA+B & C"])
         }
     }
@@ -133,6 +134,74 @@ final class AgentNewTaskViewModelTests: XCTestCase {
         XCTAssertEqual(model.text, "new")
         XCTAssertEqual(model.projectID, "/fixture/new")
         XCTAssertFalse(model.isPreparing)
+    }
+
+    /// Keeps user choices made while a slow suggestion is still pending.
+    func testPendingSuggestionDoesNotOverwriteManualProjectAndApplication() async {
+        let gate = NewTaskPreparationGate()
+        let model = AgentNewTaskViewModel(prepare: { _, _ in await gate.wait() })
+        _ = model.begin("在项目里研究这个问题")
+        let pending = Task { await model.load(context: context) }
+        await gate.waitUntilEntered()
+        model.chooseProject(URL(fileURLWithPath: "/fixture/user-choice"))
+        model.application = .claudeCode
+        XCTAssertEqual(model.projectID, "/fixture/user-choice")
+        await gate.release(preparation(project: "/fixture/suggested", application: .codex))
+        await pending.value
+        XCTAssertEqual(model.projectID, "/fixture/user-choice")
+        XCTAssertEqual(model.application, .claudeCode)
+        XCTAssertTrue(model.projects.contains { $0.id == "/fixture/user-choice" })
+    }
+
+    /// Rejects a project suggestion calculated for task text the user has replaced.
+    func testEditingTaskDiscardsOldProjectSuggestion() async {
+        let gate = NewTaskPreparationGate()
+        let model = AgentNewTaskViewModel(prepare: { _, _ in await gate.wait() })
+        _ = model.begin("在旧项目里检查问题")
+        let pending = Task { await model.load(context: context) }
+        await gate.waitUntilEntered()
+        model.text = "整理旅行计划"
+        await gate.release(preparation(project: "/fixture/old-project"))
+        await pending.value
+        XCTAssertEqual(model.text, "整理旅行计划")
+        XCTAssertNotEqual(model.projectID, "/fixture/old-project")
+    }
+
+    /// Opens the reviewed independent task while optional historical suggestions are pending.
+    func testImmediateDefaultsCanOpenWithoutWaitingForSuggestions() async {
+        let gate = NewTaskPreparationGate()
+        let ready = preparation()
+        let calls = NewTaskCallRecorder()
+        let model = AgentNewTaskViewModel(initial: { _, _ in ready }, prepare: { _, _ in await gate.wait() },
+                                         open: { app, destination, text in await calls.open(app, directory: destination, prompt: text) })
+        XCTAssertTrue(model.begin("研究 A+B & 中文\n保留第二行", context: context))
+        XCTAssertTrue(model.canOpen)
+        let pending = Task { await model.load(context: context) }
+        await gate.waitUntilEntered()
+        XCTAssertTrue(model.isPreparing)
+        let opened = await model.openConfirmedDraft()
+        XCTAssertTrue(opened)
+        await gate.release(preparation(project: "/fixture/late-project", application: .claudeCode))
+        await pending.value
+        let result = await calls.snapshot()
+        XCTAssertEqual(result.destinations, [.nativeNoFolder])
+        XCTAssertEqual(result.prompts, ["研究 A+B & 中文\n保留第二行"])
+        XCTAssertEqual(model.projectID, "independent")
+        XCTAssertEqual(model.application, .codex)
+        XCTAssertFalse(model.isPreparing)
+    }
+
+    /// An optional preparation outage leaves the user's ready draft available for confirmation.
+    func testSuggestionFailureDoesNotBlockReadyDraftOrClaimOpeningFailed() async {
+        let ready = preparation()
+        let model = AgentNewTaskViewModel(initial: { _, _ in ready },
+                                         prepare: { _, _ in throw AgentNewTaskError.invalidResponse })
+        _ = model.begin("整理旅行计划", context: context)
+        await model.load(context: context)
+        XCTAssertTrue(model.canOpen)
+        XCTAssertTrue(model.suggestionsUnavailable)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(model.projectID, "independent")
     }
 
     /// Verifies labels are rendered anew for both supported languages, with no persisted copy.
