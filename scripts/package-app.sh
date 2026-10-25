@@ -33,6 +33,17 @@ case "$APP_FLAVOR" in
         ;;
 esac
 
+# Keep local product packages on the integrated feature baseline before accessing signing keys.
+if [ "$APP_FLAVOR" = "mytype" ] \
+    && git -C "$PROJECT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if git -C "$PROJECT_DIR" show-ref --verify --quiet refs/heads/main \
+        && ! git -C "$PROJECT_DIR" merge-base --is-ancestor refs/heads/main HEAD; then
+        echo "ERROR: This checkout does not include current main. Merge main before packaging MyType."
+        exit 1
+    fi
+    echo "Packaging source: $(git -C "$PROJECT_DIR" rev-parse --short HEAD)"
+fi
+
 APP_PATH="${APP_PATH:-$PROJECT_DIR/dist/${APP_NAME}.app}"
 APP_EXECUTABLE="${APP_EXECUTABLE:-Type4Me}"
 APP_ICON_NAME="${APP_ICON_NAME:-AppIcon}"
