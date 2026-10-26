@@ -323,7 +323,6 @@ struct CodexInboxStateReducer {
     private var outstanding: [String: (request: AgentInboxRequest, position: Position, sourceEnded: Bool)] = [:]
     private var answeredQuestionIDs: [String] = []
     private var retiredQuestionIDs: [String] = []
-    private var latestObservedTurn: Position?
 
     private struct QuestionReply: Decodable {
         let questionItemId: String
@@ -567,13 +566,6 @@ struct CodexInboxStateReducer {
         var completion: String?
         var newStatuses: [String: String] = [:]
         for turn in turns {
-            guard let id = turn["turnId"] as? String,
-                  let time = turn["turnStartedAtMs"] as? Double, time.isFinite, time > 0 else { continue }
-            if latestObservedTurn == nil || time > latestObservedTurn!.time {
-                latestObservedTurn = Position(time: time, turnID: id, itemIndex: 0)
-            }
-        }
-        for turn in turns {
             guard let turnID = turn["turnId"] as? String else { continue }
             let status = turn["status"] as? String ?? ""
             newStatuses[turnID] = status
@@ -604,21 +596,18 @@ struct CodexInboxStateReducer {
                 }
             }
         }
-        // A terminal historical prompt is no longer a current action once a strictly
-        // newer turn exists. This is lifecycle evidence, not an inferred user answer.
+        // Native async cards stop being actionable when their source turn ends.
+        // Remember that lifecycle evidence across partial or stale history snapshots;
+        // independently reported blocking input and approval requests remain below.
         for identity in Array(outstanding.keys) {
             if let pending = outstanding[identity], Self.isTerminalTurn(newStatuses[pending.position.turnID] ?? "") {
                 outstanding[identity]?.sourceEnded = true
             }
         }
         var retired = Set(retiredQuestionIDs)
-        if let latestObservedTurn {
-            for (identity, pending) in outstanding.sorted(by: { $0.value.position < $1.value.position }) {
-                if pending.sourceEnded, pending.position.time.isFinite, pending.position.time > 0,
-                   pending.position.turnID != latestObservedTurn.turnID,
-                   pending.position.time < latestObservedTurn.time, retired.insert(identity).inserted {
-                    retiredQuestionIDs.append(identity)
-                }
+        for (identity, pending) in outstanding.sorted(by: { $0.value.position < $1.value.position }) {
+            if pending.sourceEnded, retired.insert(identity).inserted {
+                retiredQuestionIDs.append(identity)
             }
         }
         retiredQuestionIDs = Array(retiredQuestionIDs.suffix(configuration.maximumCompletionReceipts))

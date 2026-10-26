@@ -6,6 +6,22 @@ final class CodexDesktopNotificationTests: XCTestCase {
     private let sessionID = "11111111-1111-4111-8111-111111111111"
     private let ownerID = "22222222-2222-4222-8222-222222222222"
 
+    /// A finished conversation must not request a reply to a question asked before its final result.
+    @MainActor
+    func testCompletedConversationDoesNotRequestReplyToMidTurnQuestion() throws {
+        var reducer = CodexInboxStateReducer()
+        let inbox = AgentInboxStore()
+        let final: [String: Any] = ["type": "agentMessage", "id": "result", "phase": "final_answer",
+                                    "text": "The inspection is complete."]
+        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+            asyncQuestion(id: "earlier-unlock-prompt"), final,
+        ])], unread: false), ownerID: ownerID, session: session())
+        XCTAssertEqual(update.status, .completed)
+        XCTAssertEqual(update.pendingRequests, [])
+        inbox.apply(update)
+        XCTAssertTrue(inbox.items.isEmpty)
+    }
+
     /// An old ended prompt must not mask accepted answers and active work in a later turn.
     @MainActor
     func testEndedHistoricalPromptDoesNotKeepCurrentConversationWaiting() throws {
@@ -13,7 +29,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
         var reducer = CodexInboxStateReducer()
         let old = turn(id: "old", status: "completed", time: 1, items: [asyncQuestion(id: "old-install")])
         inbox.apply(try reducer.accept(packet: snapshot(turns: [old]), ownerID: ownerID, session: session()))
-        XCTAssertTrue(inbox.items.first?.needsAttention == true)
+        XCTAssertTrue(inbox.items.isEmpty)
         let current = turn(id: "current", status: "inProgress", time: 2, items: [
             asyncQuestion(id: "current-question"),
             ["type": "steeringUserMessage", "id": "reply", "status": "accepted",
@@ -102,18 +118,52 @@ final class CodexDesktopNotificationTests: XCTestCase {
         XCTAssertEqual(update.pendingRequests, [])
     }
 
-    /// Uncertain chronology and nonterminal questions cannot be dismissed by unrelated later work.
-    func testSupersessionRequiresTerminalStatusAndStrictlyLaterTime() throws {
+    /// Unrelated later work cannot dismiss questions whose source has not explicitly ended.
+    func testActiveOrUnknownQuestionSourceRemainsPending() throws {
         for source in [turn(status: "inProgress", items: [asyncQuestion()]),
                        turn(status: "unknown", items: [asyncQuestion()]),
-                       turn(status: "completed", time: 0, items: [asyncQuestion()]),
-                       turn(status: "completed", time: 2, items: [asyncQuestion()])] {
+                       turn(status: "inProgress", time: 0, items: [asyncQuestion()]),
+                       turn(status: "unknown", time: 2, items: [asyncQuestion()])] {
             var reducer = CodexInboxStateReducer()
             let later = turn(id: "later", status: "inProgress", time: 2,
                              items: [["type": "userMessage", "id": "ordinary", "content": [["type": "text", "text": "Continue"]]]])
             let update = try reducer.accept(packet: snapshot(turns: [source, later]), ownerID: ownerID, session: session())
             XCTAssertEqual(update.pendingRequests?.map(\.id), ["async:question-1:0"])
         }
+    }
+
+    /// Explicit terminal states retire async cards even without a later turn or usable timestamp.
+    func testEndedQuestionSourceDoesNotRequireNewerTurnOrTimestamp() throws {
+        for status in ["completed", "interrupted", "failed"] {
+            for time in [0.0, 1.0] {
+                var reducer = CodexInboxStateReducer()
+                let update = try reducer.accept(packet: snapshot(turns: [
+                    turn(status: status, time: time, items: [asyncQuestion()]),
+                ]), ownerID: ownerID, session: session())
+                XCTAssertEqual(update.pendingRequests, [])
+                reducer.invalidateRevision()
+                let recovered = try reducer.accept(packet: snapshot(turns: [
+                    turn(status: "inProgress", time: time, items: [asyncQuestion()]),
+                ]), ownerID: ownerID, session: session())
+                XCTAssertEqual(recovered.pendingRequests, [])
+            }
+        }
+    }
+
+    /// Ending an async source cannot consume separately reported input or approval requests.
+    func testEndedAsyncQuestionPreservesNativeInputAndApproval() throws {
+        var reducer = CodexInboxStateReducer()
+        let requests: [[String: Any]] = [
+            ["id": 42, "method": "item/tool/requestUserInput",
+             "params": ["threadId": sessionID, "questions": [["question": "Choose an option"]]]],
+            ["id": 43, "method": "item/commandExecution/requestApproval",
+             "params": ["threadId": sessionID, "reason": "Approve this operation"]],
+        ]
+        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+            asyncQuestion(),
+        ])], requests: requests), ownerID: ownerID, session: session())
+        XCTAssertEqual(update.pendingRequests?.map(\.id), ["request:42", "request:43"])
+        XCTAssertEqual(update.pendingRequests?.map(\.kind), [.input, .approval])
     }
 
     /// Retiring an obsolete async question cannot remove native blocking approvals or current questions.
@@ -440,8 +490,8 @@ final class CodexDesktopNotificationTests: XCTestCase {
         }
     }
 
-    /// The latest ended question remains actionable until a subsequent turn supersedes it.
-    func testLatestAsyncQuestionSurvivesCompletionUntilSuperseded() throws {
+    /// Ending the latest turn retires its async card while retaining the completion notification.
+    func testLatestAsyncQuestionRetiresOnCompletion() throws {
         var reducer = CodexInboxStateReducer()
         let question: [String: Any] = ["type": "agentMessage", "id": "question-1", "text": "Which language?",
                                        "delivery": "async", "phase": "final_answer",
@@ -451,7 +501,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
             ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
         ]), ownerID: ownerID, session: session())
         XCTAssertEqual(completed.status, .completed)
-        XCTAssertEqual(completed.pendingRequests?.map(\.id), ["async:question-1:0"])
+        XCTAssertEqual(completed.pendingRequests, [])
         XCTAssertEqual(completed.completionID, "turn-1")
         let nextTurn = turn(id: "turn-2", status: "inProgress", time: 2, items: [])
         let assistantOnly = try reducer.accept(packet: patches(base: 2, next: 3, values: [
@@ -483,7 +533,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
     func testPartialCardReplyKeepsUnansweredQuestions() throws {
         var reducer = CodexInboxStateReducer()
         let reply = try questionReply(sourceID: "question-1", indexes: [0])
-        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [
             asyncQuestion(count: 2), ["type": "userMessage", "id": "reply", "content": reply],
         ])]), ownerID: ownerID, session: session())
         XCTAssertEqual(update.pendingRequests?.map(\.id), ["async:question-1:1"])
@@ -492,7 +542,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
     /// A full snapshot already containing an accepted reply must not resurrect an answered card.
     func testSnapshotWithAcceptedReplyHasNoOutstandingQuestion() throws {
         var reducer = CodexInboxStateReducer()
-        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [
             asyncQuestion(), ["type": "steeringUserMessage", "id": "reply", "status": "accepted",
                               "input": try questionReply(sourceID: "question-1", indexes: [0])],
         ])]), ownerID: ownerID, session: session())
@@ -506,10 +556,10 @@ final class CodexDesktopNotificationTests: XCTestCase {
             var items: [[String: Any]] = includesQuestion ? [asyncQuestion()] : []
             items.append(["type": "steeringUserMessage", "id": "reply", "status": "accepted",
                           "input": try questionReply(sourceID: "question-1", indexes: [0])])
-            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: items)]),
+            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: items)]),
                                    ownerID: ownerID, session: session())
             reducer.invalidateRevision()
-            let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [asyncQuestion()])]),
+            let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion()])]),
                                                 ownerID: ownerID, session: session())
             XCTAssertEqual(recovered.pendingRequests, [])
         }
@@ -533,12 +583,12 @@ final class CodexDesktopNotificationTests: XCTestCase {
             let body = try JSONSerialization.data(withJSONObject: ["questionItemId": identity, "question": "Q", "answer": "A"])
             let invalidText = "<send_user_message_question_reply>" + String(decoding: body, as: UTF8.self)
                 + "</send_user_message_question_reply>"
-            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [
                 ["type": "userMessage", "id": "valid", "content": try questionReply(sourceID: "question-1", indexes: [0])],
                 ["type": "userMessage", "id": "invalid", "content": [["type": "text", "text": invalidText]]],
             ])]), ownerID: ownerID, session: session())
             reducer.invalidateRevision()
-            let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [asyncQuestion()])]),
+            let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion()])]),
                                                 ownerID: ownerID, session: session())
             XCTAssertEqual(recovered.pendingRequests, [])
         }
@@ -555,11 +605,11 @@ final class CodexDesktopNotificationTests: XCTestCase {
             asyncQuestion(id: "newer"),
             ["type": "userMessage", "id": "second", "content": try questionReply(sourceID: "newer", indexes: [0])],
         ]
-        _ = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: items)]),
+        _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: items)]),
                                ownerID: ownerID, session: session())
         _ = try reducer.accept(packet: patches(base: 1, next: 2, values: []), ownerID: ownerID, session: session())
         reducer.invalidateRevision()
-        let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [asyncQuestion(id: "newer")])]),
+        let recovered = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion(id: "newer")])]),
                                             ownerID: ownerID, session: session())
         XCTAssertEqual(recovered.pendingRequests, [])
     }
@@ -571,7 +621,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
             var reply: [String: Any] = ["type": "steeringUserMessage", "id": "reply",
                                        "input": try questionReply(sourceID: "question-1", indexes: [0])]
             if let status { reply["status"] = status }
-            let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [asyncQuestion(), reply])]),
+            let update = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion(), reply])]),
                                             ownerID: ownerID, session: session())
             XCTAssertEqual(update.pendingRequests?.count, 1)
         }
@@ -596,7 +646,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
         ]
         for content in rejected {
             var reducer = CodexInboxStateReducer()
-            let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+            let update = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [
                 asyncQuestion(), ["type": "userMessage", "id": "reply", "content": content],
             ])]), ownerID: ownerID, session: session())
             XCTAssertEqual(update.pendingRequests?.count, 1)
@@ -612,7 +662,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
         ])
         let text = " \n<send_user_message_question_reply>" + String(decoding: object, as: UTF8.self)
             + "</send_user_message_question_reply>\n "
-        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "completed", items: [
+        let update = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [
             ["type": "userMessage", "id": "reply", "content": [["type": "text", "text": text]]], asyncQuestion(),
         ])]), ownerID: ownerID, session: session())
         XCTAssertEqual(update.pendingRequests, [])
@@ -940,7 +990,9 @@ final class CodexDesktopNotificationTests: XCTestCase {
         let target = AgentSessionDescriptor(sessionID: id, application: .codex, title: "Explicit passive probe",
                                             workspacePath: nil, updatedAt: Date().timeIntervalSince1970,
                                             matchTexts: [], openCapability: .codexDeepLink)
-        let received = expectation(description: "Selected desktop owner emitted a resolved running state")
+        let expectedRaw = ProcessInfo.processInfo.environment["MYTYPE_CODEX_EXPECT_RESOLVED_STATUS"] ?? "running"
+        let expected = try XCTUnwrap(AgentInboxStatus(rawValue: expectedRaw))
+        let received = expectation(description: "Selected desktop owner emitted the expected resolved state")
         received.assertForOverFulfill = false
         let source = CodexDesktopNotificationSource(loadSessions: { [target] })
         let task = Task {
@@ -948,7 +1000,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
                 guard update.status != .unknown else { return }
                 XCTAssertEqual(update.session.sessionID, id)
                 XCTAssertEqual(update.pendingRequests?.count, 0)
-                XCTAssertEqual(update.status, .running)
+                XCTAssertEqual(update.status, expected)
                 print("PASSIVE_CURRENT_SESSION status=\(update.status.rawValue) pending=\(update.pendingRequests?.count ?? -1)")
                 received.fulfill()
             }
