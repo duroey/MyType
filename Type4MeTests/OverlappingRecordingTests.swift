@@ -369,13 +369,170 @@ final class OverlappingRecordingTests: XCTestCase {
 
     /// Verifies an actual suspended LLM call survives a new recording start and cancellation.
     func testNewRecordingDoesNotCancelInFlightPolishing() async throws {
+        try await assertLiveCaptureDuringPolishing(
+            config: try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
+        )
+    }
+
+    /// Offline input must publish the second segment's captions before earlier polishing finishes.
+    func testOfflineRecordingStreamsWhileEarlierPolishingIsSuspended() async throws {
+        try await assertLiveCaptureDuringPolishing(
+            config: try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        )
+    }
+
+    /// Buffered offline audio waits for earlier ASR tail processing without losing its live captions.
+    func testOfflineCaptureWaitsForEarlierASRBeforeConnecting() async throws {
+        let session = RecognitionSession()
+        let caption = expectation(description: "caption after local ASR handoff")
+        let asr = OverlapStreamingASR()
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        await session.prepareBufferedPipelineForTesting { _ in }
+        await session.setState(.finishing)
+        await session.setBufferedRecognizerForTesting { (asr, config) }
+        await session.setOnPresentationEvent { event, _ in
+            if case .transcript = event { caption.fulfill() }
+        }
+        let started = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(started)
+        await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
+        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        let before = await asr.connectCount
+        XCTAssertEqual(before, 0, "The earlier recording still owns ASR, even though capture continues")
+        let recording = await session.bufferedSnapshotForTesting()
+        XCTAssertGreaterThan(recording.retainedBytes, 0)
+        await session.setState(.postProcessing)
+        await fulfillment(of: [caption], timeout: 1)
+        let after = await asr.connectCount
+        XCTAssertEqual(after, 1)
+        await session.cancelRecording()
+    }
+
+    /// Cancelling a waiting second segment never starts its recognizer after the older ASR ends.
+    func testCancellingOfflineHandoffDoesNotConnectLater() async throws {
+        let session = RecognitionSession()
+        let asr = OverlapStreamingASR()
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        await session.prepareBufferedPipelineForTesting { _ in }
+        await session.setState(.finishing)
+        await session.setBufferedRecognizerForTesting { (asr, config) }
+        let started = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(started)
+        await session.appendBufferedAudioForTesting(Data([1, 0]))
+        await session.cancelRecording()
+        await session.setState(.postProcessing)
+        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        let connects = await asr.connectCount
+        XCTAssertEqual(connects, 0)
+    }
+
+    /// A later local segment cannot overtake an earlier sealed recognizer while old polishing continues.
+    func testOfflineCapturesAcquireModelInRecordingOrder() async throws {
+        let ended = expectation(description: "first buffered ASR is ending")
+        let caption = expectation(description: "later buffered caption after model handoff")
+        let first = OverlapStreamingASR(onEnd: { ended.fulfill() })
+        let second = OverlapStreamingASR()
+        let clients = OSAllocatedUnfairLock(initialState: [first, second])
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting { _ in }
+        await session.setBufferedRecognizerForTesting { (clients.withLock { $0.removeFirst() }, config) }
+        let firstStarted = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(firstStarted)
+        await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
+        await session.stopRecording()
+        await fulfillment(of: [ended], timeout: 1)
+        await session.setOnPresentationEvent { event, _ in
+            if case .transcript = event { caption.fulfill() }
+        }
+        let secondStarted = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(secondStarted)
+        await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
+        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        let before = await second.connectCount
+        XCTAssertEqual(before, 0, "The earlier sealed capture still owns the single local model")
+        await first.finish("较早一段")
+        await fulfillment(of: [caption], timeout: 1)
+        let state = await session.state
+        XCTAssertEqual(state, .postProcessing, "The new caption must not wait for older polishing")
+        await session.cancelRecording()
+        await session.setState(.idle)
+    }
+
+    /// Cancelling a capture cannot hide its pending native cleanup from the next recording.
+    func testOfflineCaptureWaitsForCancelledPredecessorCleanup() async throws {
+        let disconnecting = expectation(description: "cancelled local client is still disconnecting")
+        let caption = expectation(description: "new caption after cancelled client releases model")
+        let first = OverlapStreamingASR(holdDisconnect: true, onDisconnect: { disconnecting.fulfill() })
+        let second = OverlapStreamingASR()
+        let clients = OSAllocatedUnfairLock(initialState: [first, second])
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting(processor: { _ in })
+        await session.setBufferedRecognizerForTesting { (clients.withLock { $0.removeFirst() }, config) }
+        let firstCaption = expectation(description: "first local client acquired the model")
+        await session.setOnPresentationEvent { event, _ in
+            if case .transcript = event { firstCaption.fulfill() }
+        }
+        let firstStarted = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(firstStarted)
+        await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
+        await fulfillment(of: [firstCaption], timeout: 1)
+        await session.cancelRecording()
+        await fulfillment(of: [disconnecting], timeout: 1)
+        await session.setOnPresentationEvent { event, _ in
+            if case .transcript = event { caption.fulfill() }
+        }
+        let secondStarted = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(secondStarted)
+        await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
+        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        let before = await second.connectCount
+        XCTAssertEqual(before, 0, "A cancelled capture can still be releasing the native model")
+        await first.releaseDisconnection()
+        await fulfillment(of: [caption], timeout: 1)
+        await session.cancelRecording()
+    }
+
+    /// Ordered full-audio recovery cannot start while its failed local preview is disconnecting.
+    func testOfflineRecoveryWaitsForPreviewCleanup() async throws {
+        let disconnecting = expectation(description: "failed preview cleanup held")
+        let processed = expectation(description: "ordered recovery after cleanup")
+        let processedCount = OSAllocatedUnfairLock(initialState: 0)
+        let asr = OverlapStreamingASR(
+            failConnection: true, holdDisconnect: true,
+            onDisconnect: { disconnecting.fulfill() }
+        )
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting(processor: { _ in
+            processedCount.withLock { $0 += 1 }
+            processed.fulfill()
+        })
+        await session.setBufferedRecognizerForTesting { (asr, config) }
+        let started = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(started)
+        await session.appendBufferedAudioForTesting(Data([1, 0, 2, 0]))
+        await session.stopRecording()
+        await fulfillment(of: [disconnecting], timeout: 1)
+        await session.setState(.idle)
+        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        XCTAssertEqual(processedCount.withLock { $0 }, 0)
+        await asr.releaseDisconnection()
+        await fulfillment(of: [processed], timeout: 1)
+    }
+
+    /// Exercises production capture, provider eligibility and a held LLM using an isolated recognizer.
+    ///
+    /// Args:
+    ///   config: Provider configuration checked by the same gate as real concurrent capture.
+    private func assertLiveCaptureDuringPolishing(config: any ASRProviderConfig) async throws {
         let entered = expectation(description: "polishing entered")
         let client = HeldPolishingClient { entered.fulfill() }
         let session = RecognitionSession()
         await session.prepareBufferedPipelineForTesting { _ in }
         let caption = expectation(description: "caption during real LLM call")
         let asr = OverlapStreamingASR()
-        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
         await session.setBufferedRecognizerForTesting { (asr, config) }
         await session.setOnPresentationEvent { event, _ in
             if case .transcript = event { caption.fulfill() }
@@ -411,13 +568,21 @@ private actor OverlapStreamingASR: SpeechRecognizer {
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
 
     private let onEnd: @Sendable () -> Void
+    private let onDisconnect: @Sendable () -> Void
+    private let holdDisconnect: Bool
+    private var disconnectWaiter: CheckedContinuation<Void, Never>?
     private let failConnection: Bool
     private(set) var connectCount = 0
 
-    init(failConnection: Bool = false, onEnd: @escaping @Sendable () -> Void = {}) {
+    init(
+        failConnection: Bool = false, holdDisconnect: Bool = false,
+        onEnd: @escaping @Sendable () -> Void = {}, onDisconnect: @escaping @Sendable () -> Void = {}
+    ) {
         (stream, continuation) = AsyncStream.makeStream()
         self.failConnection = failConnection
         self.onEnd = onEnd
+        self.onDisconnect = onDisconnect
+        self.holdDisconnect = holdDisconnect
     }
     var events: AsyncStream<RecognitionEvent> { stream }
 
@@ -435,7 +600,14 @@ private actor OverlapStreamingASR: SpeechRecognizer {
         continuation.yield(.transcript(.init(confirmedSegments: [text], partialText: "", authoritativeText: "", isFinal: true)))
         continuation.yield(.completed)
     }
-    func disconnect() async { continuation.finish() }
+    /// Releases the cancelled preview's model handoff without changing the next recording.
+    func releaseDisconnection() { disconnectWaiter?.resume(); disconnectWaiter = nil }
+    func disconnect() async {
+        continuation.finish()
+        if holdDisconnect {
+            await withCheckedContinuation { disconnectWaiter = $0; onDisconnect() }
+        } else { onDisconnect() }
+    }
 }
 
 private actor HeldPolishingClient: LLMClient {

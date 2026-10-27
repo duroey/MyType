@@ -3,6 +3,79 @@ import os
 @testable import Type4Me
 
 final class BufferedSpeechRecognitionTests: XCTestCase {
+    /// A cancelled result does not free the local-model handoff before disconnect completes.
+    func testResolvedCancellationWaitsForResourceRelease() async throws {
+        let uploaded = expectation(description: "uploaded before cancellation")
+        let disconnecting = expectation(description: "disconnect held")
+        let client = ScriptedBufferedASR(
+            holdDisconnect: true, onUpload: { uploaded.fulfill() },
+            onDisconnect: { disconnecting.fulfill() }
+        )
+        let recognition = try makeRecognition(client)
+        recognition.append(Data([1, 0, 2, 0]))
+        await fulfillment(of: [uploaded], timeout: 1)
+        recognition.cancel()
+        guard case .cancelled = await recognition.result() else { return XCTFail("Expected cancellation") }
+        await fulfillment(of: [disconnecting], timeout: 1)
+        XCTAssertFalse(recognition.hasReleasedResources)
+        await client.releaseDisconnection()
+        let deadline = ContinuousClock.now + .seconds(1)
+        while !recognition.hasReleasedResources, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(recognition.hasReleasedResources)
+    }
+
+    /// A local-model handoff is covered by the connection deadline and cannot connect after timeout.
+    func testOfflineHandoffDeadlineRequiresReplayWithoutConnecting() async throws {
+        let client = ScriptedBufferedASR()
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        let setup = try XCTUnwrap(BufferedASRSetup(provider: .doubaoOffline, config: config, options: .init()))
+        let recognition = BufferedSpeechRecognition(
+            setup: setup, client: client,
+            configuration: .init(connectionTimeout: .milliseconds(30), finishingTimeout: .seconds(1),
+                                 maximumBytes: 64, chunkBytes: 4),
+            beforeConnect: { try await Task.sleep(for: .seconds(1)) }, onTranscript: { _ in }
+        )
+        recognition.append(Data([1, 0, 2, 0]))
+        guard case .replayRequired = await recognition.result() else {
+            return XCTFail("Timed-out handoff must retain the full-audio recovery path")
+        }
+        let calls = await client.calls
+        XCTAssertFalse(calls.contains("connect"))
+    }
+
+    /// Offline final text alone is not a complete session until the native completion arrives.
+    func testOfflineFinalWaitsForSessionCompletionReceipt() async throws {
+        let ended = expectation(description: "offline end requested")
+        let final = expectation(description: "offline final received")
+        let resolved = OSAllocatedUnfairLock(initialState: false)
+        let client = ScriptedBufferedASR(onEnd: { ended.fulfill() })
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
+        let setup = try XCTUnwrap(BufferedASRSetup(provider: .doubaoOffline, config: config, options: .init()))
+        let recognition = BufferedSpeechRecognition(
+            setup: setup, client: client,
+            configuration: .init(connectionTimeout: .seconds(1), finishingTimeout: .seconds(1),
+                                 maximumBytes: 64, chunkBytes: 4),
+            onTranscript: { if $0.isFinal { final.fulfill() } }
+        )
+        let result = Task {
+            let outcome = await recognition.result()
+            resolved.withLock { $0 = true }
+            return outcome
+        }
+        recognition.append(Data([1, 0, 2, 0]))
+        recognition.seal()
+        await fulfillment(of: [ended], timeout: 1)
+        await client.emitSentenceFinal("完整内容")
+        await fulfillment(of: [final], timeout: 1)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(resolved.withLock { $0 })
+        await client.closeWithoutFinal()
+        guard case .recognized(let value) = await result.value else { return XCTFail("Expected native completion") }
+        XCTAssertEqual(value.transcript.displayText, "完整内容")
+    }
+
     /// Verifies the final short packet is uploaded before endAudio and recognized only once.
     func testTailIsUploadedBeforeEndAndFinalCanBeReused() async throws {
         let client = ScriptedBufferedASR(finalText: "完整的一句话")
@@ -93,6 +166,7 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
         await fulfillment(of: [connecting], timeout: 1)
         recognition.cancel()
         guard case .cancelled = await recognition.result() else { return XCTFail("Expected cancellation") }
+        XCTAssertFalse(recognition.hasReleasedResources, "A late connect can still acquire resources")
         await client.releaseConnection()
         await fulfillment(of: [disconnected], timeout: 1)
         let calls = await client.calls
@@ -143,8 +217,9 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void = { _ in }
     ) throws -> BufferedSpeechRecognition {
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
+        let setup = try XCTUnwrap(BufferedASRSetup(provider: .volcano, config: config, options: .init()))
         return BufferedSpeechRecognition(
-            setup: .init(provider: .volcano, config: config, options: .init()), client: client,
+            setup: setup, client: client,
             configuration: .init(connectionTimeout: .seconds(1), finishingTimeout: finishingTimeout,
                                  maximumBytes: 64, chunkBytes: 4), onTranscript: onTranscript
         )
@@ -159,18 +234,20 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
     private let finalIsConfirmed: Bool
     private let holdConnect: Bool
     private let holdUpload: Bool
+    private let holdDisconnect: Bool
     private let onConnect: @Sendable () -> Void
     private let onUpload: @Sendable () -> Void
     private let onEnd: @Sendable () -> Void
     private let onDisconnect: @Sendable () -> Void
     private var connectWaiter: CheckedContinuation<Void, Never>?
     private var uploadWaiter: CheckedContinuation<Void, Never>?
+    private var disconnectWaiter: CheckedContinuation<Void, Never>?
     private(set) var calls: [String] = []
     private(set) var audio = Data()
 
     init(
         finalText: String? = nil, finalIsConfirmed: Bool = true,
-        holdConnect: Bool = false, holdUpload: Bool = false,
+        holdConnect: Bool = false, holdUpload: Bool = false, holdDisconnect: Bool = false,
         onConnect: @escaping @Sendable () -> Void = {}, onUpload: @escaping @Sendable () -> Void = {},
         onEnd: @escaping @Sendable () -> Void = {}, onDisconnect: @escaping @Sendable () -> Void = {}
     ) {
@@ -179,6 +256,7 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
         self.finalIsConfirmed = finalIsConfirmed
         self.holdConnect = holdConnect
         self.holdUpload = holdUpload
+        self.holdDisconnect = holdDisconnect
         self.onConnect = onConnect
         self.onUpload = onUpload
         self.onEnd = onEnd
@@ -232,5 +310,12 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
 
     func releaseConnection() { connectWaiter?.resume(); connectWaiter = nil }
     func releaseUpload() { uploadWaiter?.resume(); uploadWaiter = nil }
-    func disconnect() async { continuation.finish(); onDisconnect() }
+    /// Allows the isolated provider's cleanup to finish after its result has already resolved.
+    func releaseDisconnection() { disconnectWaiter?.resume(); disconnectWaiter = nil }
+    func disconnect() async {
+        continuation.finish()
+        if holdDisconnect {
+            await withCheckedContinuation { disconnectWaiter = $0; onDisconnect() }
+        } else { onDisconnect() }
+    }
 }

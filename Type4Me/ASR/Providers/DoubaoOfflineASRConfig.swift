@@ -140,6 +140,7 @@ enum DoubaoOfflineLimits {
     static let initializationTimeout: Duration = .seconds(60)
     static let beginTimeout: Duration = .seconds(30)
     static let completionTimeout: Duration = .seconds(60)
+    static let bufferedHandoffPollInterval: Duration = .milliseconds(50)
     // A ten-minute preserved recording took ~85 seconds to replay on the measured M4.
     // Include cold initialization and scheduling headroom when recovering that recording.
     static let replayTimeout: Duration = .seconds(180)

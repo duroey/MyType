@@ -84,6 +84,7 @@ actor RecognitionSession {
     private var replayingRecording: BufferedRecording?
     private var drainingBufferedRecordings = false
     private var bufferedRecognizers: [Int: BufferedSpeechRecognition] = [:]
+    private var bufferedLocalASRHandoffs: [Int: BufferedSpeechRecognition] = [:]
     private var bufferedAwaitingRecognitionID: Int?
     private var deliveryTarget: ConcurrentRecordingTarget?
     private var requiresCapturedDeliveryTarget = false
@@ -6198,7 +6199,10 @@ extension RecognitionSession {
         #if DEBUG
         if let factory = bufferedRecognizerForTesting {
             let (scriptedClient, config) = factory()
-            setup = BufferedASRSetup(provider: type(of: config).provider, config: config, options: .init())
+            guard let loaded = BufferedASRSetup(
+                provider: type(of: config).provider, config: config, options: .init()
+            ) else { return nil }
+            setup = loaded
             client = scriptedClient
         } else if bypassBufferedHardwareForTesting {
             return nil
@@ -6215,15 +6219,30 @@ extension RecognitionSession {
         client = created
         #endif
         let queue = bufferedRecordings
-        return BufferedSpeechRecognition(
+        let pendingIDs = queue.snapshot().pendingIDs
+        // Cancelled captures leave bufferedRecognizers immediately. Keep their bounded
+        // native cleanup visible to a new capture until its resources have been released.
+        bufferedLocalASRHandoffs = bufferedLocalASRHandoffs.filter { previousID, recognizer in
+            !recognizer.hasReleasedResources
+                || (recognizer.requiresAudioReplay && pendingIDs.contains(previousID))
+        }
+        let predecessors = bufferedLocalASRHandoffs
+        let recognizer = BufferedSpeechRecognition(
             setup: setup, client: client,
-            configuration: .init(maximumBytes: queue.configuration.maximumSegmentBytes)
+            configuration: .liveCapture(provider: setup.provider, maximumBytes: queue.configuration.maximumSegmentBytes),
+            beforeConnect: { [weak self] in
+                guard setup.provider == .doubaoOffline else { return }
+                guard let self else { throw CancellationError() }
+                try await self.awaitBufferedASRHandoff(id: id, predecessors: predecessors)
+            }
         ) { [weak self] transcript in
             if !transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 queue.markSpeech(for: id)
             }
             Task { await self?.receiveBufferedTranscript(transcript, id: id) }
         }
+        if setup.provider == .doubaoOffline { bufferedLocalASRHandoffs[id] = recognizer }
+        return recognizer
     }
 
     /// Freezes settings for the provider with a verified session-level final receipt.
@@ -6233,7 +6252,7 @@ extension RecognitionSession {
     private func loadBufferedASRSetup() -> BufferedASRSetup? {
         do {
             let provider = try KeychainService.validatedSelectedASRProvider()
-            guard provider == .volcano,
+            guard BufferedASRSetup.supports(provider),
                   let config = try KeychainService.loadASRConfigCheckingKeychain(for: provider),
                   ASRProviderRegistry.capabilities(for: provider, config: config).isStreaming else { return nil }
             return BufferedASRSetup(
@@ -6245,6 +6264,34 @@ extension RecognitionSession {
         } catch {
             DebugFileLogger.log("buffered ASR settings unavailable; retained audio will use the ordered recovery path")
             return nil
+        }
+    }
+
+    /// Leaves the shared local recognizer with earlier ASR work while capture continues buffering.
+    ///
+    /// Args:
+    ///   id: Buffered segment that will acquire the single local model.
+    ///   predecessors: Earlier local segments still releasing resources or awaiting ordered replay.
+    /// Throws:
+    ///   CancellationError: This segment was cancelled or its connection deadline expired.
+    private func awaitBufferedASRHandoff(
+        id: Int, predecessors: [Int: BufferedSpeechRecognition]
+    ) async throws {
+        while true {
+            try Task.checkCancellation()
+            guard bufferedRecognizers[id] != nil else { throw CancellationError() }
+            let olderBufferedASR = bufferedAwaitingRecognitionID.map { $0 != id } ?? false
+            let olderWorkerASR = workerPresentationID != id
+                && [.starting, .recording, .finishing, .recovering, .resetting].contains(state)
+            let pendingIDs = bufferedRecordings.snapshot().pendingIDs
+            let olderLocalASR = predecessors.contains { previousID, recognizer in
+                !recognizer.hasReleasedResources
+                    || (recognizer.requiresAudioReplay && pendingIDs.contains(previousID))
+            }
+            let olderReplayStarting = state == .idle
+                && replayingRecording.map { $0.id != id } == true
+            if !olderBufferedASR && !olderWorkerASR && !olderLocalASR && !olderReplayStarting { return }
+            try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval)
         }
     }
 
@@ -6372,6 +6419,15 @@ extension RecognitionSession {
             if let recognizer {
                 bufferedAwaitingRecognitionID = recording.id
                 let outcome = await recognizer.result()
+                if recognizer.setup.provider == .doubaoOffline {
+                    // Native connect/end/disconnect already have bounded lifetimes. Do not
+                    // restart this same model until the cancelled preview has relinquished it.
+                    while !recognizer.hasReleasedResources,
+                          bufferedRecognizers[recording.id] === recognizer {
+                        do { try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval) }
+                        catch { return }
+                    }
+                }
                 bufferedAwaitingRecognitionID = nil
                 // Cancellation can remove a dequeued segment while this await is suspended.
                 guard bufferedRecognizers[recording.id] === recognizer else { continue }

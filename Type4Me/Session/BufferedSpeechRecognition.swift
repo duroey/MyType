@@ -5,6 +5,30 @@ struct BufferedASRSetup: Sendable {
     let provider: ASRProvider
     let config: any ASRProviderConfig
     let options: ASRRequestOptions
+
+    /// Checks adapters whose session-final receipts are verified for live buffered capture.
+    ///
+    /// Args:
+    ///   provider: Selected recognition adapter.
+    /// Returns:
+    ///   Whether the adapter can provide an independent buffered recognition session.
+    static func supports(_ provider: ASRProvider) -> Bool {
+        provider == .volcano || provider == .doubaoOffline
+    }
+
+    /// Freezes a supported streaming setup using the same gate in production and isolated tests.
+    ///
+    /// Args:
+    ///   provider: Adapter owning the configuration.
+    ///   config: Recognition settings captured at recording start.
+    ///   options: Frozen hotwords and request options.
+    init?(provider: ASRProvider, config: any ASRProviderConfig, options: ASRRequestOptions) {
+        guard Self.supports(provider), type(of: config).provider == provider,
+              ASRProviderRegistry.capabilities(for: provider, config: config).isStreaming else { return nil }
+        self.provider = provider
+        self.config = config
+        self.options = options
+    }
 }
 
 /// One completed recognition, ready for the existing ordered output pipeline.
@@ -24,6 +48,23 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         var finishingTimeout: Duration = .seconds(45)
         var maximumBytes = BufferedRecordingConfiguration.defaultMaximumBytes
         var chunkBytes = BufferedRecordingConfiguration.storageChunkBytes
+
+        /// Preserves native initialization and finalization budgets when sharing a local model.
+        ///
+        /// Args:
+        ///   provider: Adapter used by this captured segment.
+        ///   maximumBytes: PCM retention bound inherited from the capture queue.
+        /// Returns:
+        ///   Deadlines covering any earlier ASR handoff, native startup and final correction.
+        static func liveCapture(provider: ASRProvider, maximumBytes: Int) -> Self {
+            var value = Self(maximumBytes: maximumBytes)
+            if provider == .doubaoOffline {
+                value.connectionTimeout = DoubaoOfflineLimits.completionTimeout
+                    + DoubaoOfflineLimits.initializationTimeout + DoubaoOfflineLimits.beginTimeout
+                value.finishingTimeout = value.connectionTimeout + DoubaoOfflineLimits.completionTimeout
+            }
+            return value
+        }
     }
 
     enum Outcome: Sendable {
@@ -35,6 +76,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     let setup: BufferedASRSetup
     private let client: any SpeechRecognizer
     private let configuration: Configuration
+    private var beforeConnect: (@Sendable () async throws -> Void)?
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
     private let lock = NSLock()
     private let stream: AsyncStream<Data>
@@ -52,6 +94,19 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     private var waiters: [CheckedContinuation<Outcome, Never>] = []
     private var tasks: [Task<Void, Never>] = []
     private var connected = false
+    private var runFinished = false
+    private var disconnectFinished = false
+
+    /// Reports actual resource release, including a connection that returned after cancellation.
+    var hasReleasedResources: Bool { lock.withLock { runFinished && disconnectFinished } }
+
+    /// Keeps later local recognition behind this segment's ordered full-audio recovery.
+    var requiresAudioReplay: Bool {
+        lock.withLock {
+            if case .replayRequired = outcome { return true }
+            return false
+        }
+    }
 
     /// Starts a connection without blocking capture; both connection and finishing are bounded.
     ///
@@ -59,14 +114,17 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     ///   setup: Immutable provider, credentials, mode and request options.
     ///   client: A newly created recognizer owned exclusively by this segment.
     ///   configuration: Memory, packet and timeout limits.
+    ///   beforeConnect: Cancellable resource handoff, independent of capture and earlier polishing.
     ///   onTranscript: Live caption callback carrying only this segment's text.
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
         configuration: Configuration = .init(),
+        beforeConnect: @escaping @Sendable () async throws -> Void = {},
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
         self.setup = setup
         self.client = client
+        self.beforeConnect = beforeConnect
         var limits = configuration
         limits.maximumBytes = max(MemoryLayout<Int16>.size, min(
             limits.maximumBytes, BufferedRecordingConfiguration.hardMaximumBytes
@@ -152,7 +210,14 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
 
     /// Uploads in capture order and keeps provider events independent of the shared session actor.
     private func run() async {
+        defer { lock.withLock { runFinished = true } }
         do {
+            let handoff = lock.withLock { () -> (@Sendable () async throws -> Void)? in
+                defer { beforeConnect = nil }
+                return beforeConnect
+            }
+            try await handoff?()
+            try Task.checkCancellation()
             try await client.connect(config: setup.config, options: setup.options)
             let stopped = lock.withLock { () -> Bool in connected = true; return outcome != nil }
             if stopped { await client.disconnect(); return }
@@ -253,6 +318,9 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         guard let (waiters, tasks) = pending else { return }
         for task in tasks { task.cancel() }
         for waiter in waiters { waiter.resume(returning: value) }
-        Task { [client] in await client.disconnect() }
+        Task { [self] in
+            await client.disconnect()
+            lock.withLock { disconnectFinished = true }
+        }
     }
 }
