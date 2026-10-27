@@ -628,8 +628,13 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
             observers.forEach(NotificationCenter.default.removeObserver)
         }
 
+        /// Registers the real settings scene and installs its existing visibility and close handling.
+        ///
+        /// Args:
+        ///   window: Native window hosting this settings view.
         func attach(to window: NSWindow) {
             windowBox.window = window
+            AppDelegate.settingsWindow = window
             guard attachedWindow !== window else {
                 if window.delegate !== self {
                     previousDelegate = window.delegate

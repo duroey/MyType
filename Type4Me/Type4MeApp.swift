@@ -2772,6 +2772,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Stored by MenuBarContent so AppDelegate can open the settings window.
     static var openSettingsAction: (() -> Void)?
 
+    /// The actual settings scene, kept weakly so auxiliary panels cannot stand in for it.
+    static weak var settingsWindow: NSWindow?
+
     /// Stored by MenuBarContent so AppDelegate can open the unified
     /// permission guide window from anywhere (startup, hotkey failure path,
     /// etc.). If the action isn't wired yet (e.g. very early in launch
@@ -2789,6 +2792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Static convenience to open the settings window.
     static func presentSettings() {
+        if bringSettingsWindowToFront() { return }
         if let action = openSettingsAction {
             action()
             NSApp.activate(ignoringOtherApps: true)
@@ -2796,6 +2800,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    /// Restores and focuses the registered main window without changing auxiliary panels.
+    ///
+    /// Returns:
+    ///   Whether an existing settings scene was found and brought to the front.
+    private static func bringSettingsWindowToFront() -> Bool {
+        guard let window = settingsWindow, window.isVisible || window.isMiniaturized else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
     }
 
     /// Static convenience to open the permission guide window.
@@ -2839,17 +2855,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// etc.). Uses the standard SwiftUI settings-open selector so it works
     /// even before the MenuBarExtra scene has registered `openSettingsAction`,
     /// and retries on the next runloop until a window is visible.
+    ///
+    /// Args:
+    ///   remainingAttempts: Bounded number of retries while SwiftUI creates the main scene.
     func presentSettings(remainingAttempts: Int = 25) {
-        let hasVisibleAppWindow = NSApp.windows.contains {
-            $0.isVisible
-                && !$0.className.contains("NSStatusBar")
-                && !($0 is NSPanel)
-                && $0.styleMask.contains(.titled)
-        }
-        if hasVisibleAppWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
+        if Self.bringSettingsWindowToFront() { return }
         _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         Self.openSettingsAction?()
         NSApp.activate(ignoringOtherApps: true)
@@ -2871,17 +2881,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     #if DEBUG
+    /// Opens the main scene for an explicitly requested development preview.
+    ///
+    /// Args:
+    ///   remainingAttempts: Bounded number of retries while the preview scene is created.
     private func presentSettingsWhenReady(remainingAttempts: Int) {
-        let hasVisibleAppWindow = NSApp.windows.contains {
-            $0.isVisible
-                && !$0.className.contains("NSStatusBar")
-                && !($0 is NSPanel)
-                && $0.styleMask.contains(.titled)
-        }
-        if hasVisibleAppWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
+        if Self.bringSettingsWindowToFront() { return }
         _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         if let action = Self.openSettingsAction {
             action()
@@ -3063,11 +3068,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Opens the main scene even when AppKit reports a visible notification panel.
+    ///
+    /// Args:
+    ///   sender: Application receiving the Dock reopen event.
+    ///   flag: Visibility hint that may refer only to an auxiliary window.
+    ///
+    /// Returns:
+    ///   True to preserve AppKit's normal reopening behavior.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            Self.openSettingsAction?()
-        }
-        NSApp.activate(ignoringOtherApps: true)
+        presentSettings()
         return true
     }
 
