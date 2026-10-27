@@ -3,6 +3,12 @@ import Foundation
 /// Local runtime settings; this provider never accepts service credentials.
 struct DoubaoOfflineASRConfig: ASRProviderConfig, Sendable {
     static let provider = ASRProvider.doubaoOffline
+    /// One native worker owns the shared model; its declared limits also cover cold startup.
+    static let sessionPolicy = ASRSessionPolicy(
+        resource: .exclusive("doubao-native"), acquisitionTimeout: DoubaoOfflineLimits.replayTimeout,
+        connectionTimeout: DoubaoOfflineLimits.initializationTimeout + DoubaoOfflineLimits.beginTimeout,
+        finalizationTimeout: DoubaoOfflineLimits.completionTimeout
+    )
     static var displayName: String { L("豆包离线语音", "Doubao Offline Speech") }
     static var defaultRuntimeDirectory: String {
         FileManager.default.homeDirectoryForCurrentUser
@@ -140,7 +146,6 @@ enum DoubaoOfflineLimits {
     static let initializationTimeout: Duration = .seconds(60)
     static let beginTimeout: Duration = .seconds(30)
     static let completionTimeout: Duration = .seconds(60)
-    static let bufferedHandoffPollInterval: Duration = .milliseconds(50)
     // A ten-minute preserved recording took ~85 seconds to replay on the measured M4.
     // Include cold initialization and scheduling headroom when recovering that recording.
     static let replayTimeout: Duration = .seconds(180)

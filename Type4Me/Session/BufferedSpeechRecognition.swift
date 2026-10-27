@@ -5,16 +5,7 @@ struct BufferedASRSetup: Sendable {
     let provider: ASRProvider
     let config: any ASRProviderConfig
     let options: ASRRequestOptions
-
-    /// Checks adapters whose session-final receipts are verified for live buffered capture.
-    ///
-    /// Args:
-    ///   provider: Selected recognition adapter.
-    /// Returns:
-    ///   Whether the adapter can provide an independent buffered recognition session.
-    static func supports(_ provider: ASRProvider) -> Bool {
-        provider == .volcano || provider == .doubaoOffline
-    }
+    let capabilities: ASRProviderCapabilities
 
     /// Freezes a supported streaming setup using the same gate in production and isolated tests.
     ///
@@ -23,11 +14,13 @@ struct BufferedASRSetup: Sendable {
     ///   config: Recognition settings captured at recording start.
     ///   options: Frozen hotwords and request options.
     init?(provider: ASRProvider, config: any ASRProviderConfig, options: ASRRequestOptions) {
-        guard Self.supports(provider), type(of: config).provider == provider,
-              ASRProviderRegistry.capabilities(for: provider, config: config).isStreaming else { return nil }
+        let capabilities = ASRProviderRegistry.capabilities(for: provider, config: config)
+        guard type(of: config).provider == provider, capabilities.isAvailable,
+              capabilities.supportsRealtimeRecognition else { return nil }
         self.provider = provider
         self.config = config
         self.options = options
+        self.capabilities = capabilities
     }
 }
 
@@ -44,6 +37,7 @@ struct BufferedASRResult: Sendable {
 /// on failure. No provider event is allowed to finish or reset the shared output worker.
 final class BufferedSpeechRecognition: @unchecked Sendable {
     struct Configuration: Sendable {
+        static let resourceReleasePollInterval: Duration = .milliseconds(50)
         var connectionTimeout: Duration = .seconds(10)
         var finishingTimeout: Duration = .seconds(45)
         var maximumBytes = BufferedRecordingConfiguration.defaultMaximumBytes
@@ -52,17 +46,17 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         /// Preserves native initialization and finalization budgets when sharing a local model.
         ///
         /// Args:
-        ///   provider: Adapter used by this captured segment.
+        ///   policy: Resource and deadline contract declared by the selected adapter.
         ///   maximumBytes: PCM retention bound inherited from the capture queue.
         /// Returns:
         ///   Deadlines covering any earlier ASR handoff, native startup and final correction.
-        static func liveCapture(provider: ASRProvider, maximumBytes: Int) -> Self {
+        static func liveCapture(policy: ASRSessionPolicy, maximumBytes: Int) -> Self {
             var value = Self(maximumBytes: maximumBytes)
-            if provider == .doubaoOffline {
-                value.connectionTimeout = DoubaoOfflineLimits.completionTimeout
-                    + DoubaoOfflineLimits.initializationTimeout + DoubaoOfflineLimits.beginTimeout
-                value.finishingTimeout = value.connectionTimeout + DoubaoOfflineLimits.completionTimeout
+            value.connectionTimeout = policy.connectionTimeout
+            if case .exclusive = policy.resource {
+                value.connectionTimeout += policy.acquisitionTimeout
             }
+            value.finishingTimeout = value.connectionTimeout + policy.finalizationTimeout
             return value
         }
     }
@@ -76,7 +70,6 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     let setup: BufferedASRSetup
     private let client: any SpeechRecognizer
     private let configuration: Configuration
-    private var beforeConnect: (@Sendable () async throws -> Void)?
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
     private let lock = NSLock()
     private let stream: AsyncStream<Data>
@@ -84,7 +77,6 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     private var tail = Data()
     private var acceptedBytes = 0
     private var sealedAt: Date?
-    private var ending = false
     private var endRequestedAt: ContinuousClock.Instant?
     private var finalAfterEnd = false
     private var uploadFinished = false
@@ -100,31 +92,20 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     /// Reports actual resource release, including a connection that returned after cancellation.
     var hasReleasedResources: Bool { lock.withLock { runFinished && disconnectFinished } }
 
-    /// Keeps later local recognition behind this segment's ordered full-audio recovery.
-    var requiresAudioReplay: Bool {
-        lock.withLock {
-            if case .replayRequired = outcome { return true }
-            return false
-        }
-    }
-
     /// Starts a connection without blocking capture; both connection and finishing are bounded.
     ///
     /// Args:
     ///   setup: Immutable provider, credentials, mode and request options.
     ///   client: A newly created recognizer owned exclusively by this segment.
     ///   configuration: Memory, packet and timeout limits.
-    ///   beforeConnect: Cancellable resource handoff, independent of capture and earlier polishing.
     ///   onTranscript: Live caption callback carrying only this segment's text.
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
         configuration: Configuration = .init(),
-        beforeConnect: @escaping @Sendable () async throws -> Void = {},
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
         self.setup = setup
         self.client = client
-        self.beforeConnect = beforeConnect
         var limits = configuration
         limits.maximumBytes = max(MemoryLayout<Int16>.size, min(
             limits.maximumBytes, BufferedRecordingConfiguration.hardMaximumBytes
@@ -212,11 +193,6 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     private func run() async {
         defer { lock.withLock { runFinished = true } }
         do {
-            let handoff = lock.withLock { () -> (@Sendable () async throws -> Void)? in
-                defer { beforeConnect = nil }
-                return beforeConnect
-            }
-            try await handoff?()
             try Task.checkCancellation()
             try await client.connect(config: setup.config, options: setup.options)
             let stopped = lock.withLock { () -> Bool in connected = true; return outcome != nil }
@@ -231,7 +207,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
                 // A closed stream without an explicit terminal receipt is not full recognition.
                 if lock.withLock({ !terminalReceived }) { resolve(.replayRequired) }
             })
-            let audioInput = ASRProviderRegistry.capabilities(for: setup.provider, config: setup.config).audioInput
+            let audioInput = setup.capabilities.audioInput
             for await data in stream {
                 try Task.checkCancellation()
                 switch audioInput {
@@ -245,7 +221,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
                 }
             }
             try Task.checkCancellation()
-            lock.withLock { ending = true; endRequestedAt = .now }
+            lock.withLock { endRequestedAt = .now }
             try await client.endAudio()
             lock.withLock { uploadFinished = true }
             completeIfReady()
@@ -266,21 +242,17 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
                 guard outcome == nil else { return false }
                 let changed = value.displayText != transcript.displayText
                 transcript = value
-                finalAfterEnd = value.isFinal && endRequestedAt.map { value.emitTime >= $0 } == true
-                // Volcano's asyncFinal is a session-level signal. Other providers can emit
-                // isFinal for individual utterances and must also send their completed event.
-                if finalAfterEnd, setup.provider == .volcano { terminalReceived = true }
+                finalAfterEnd = value.isSessionFinal && endRequestedAt.map { value.emitTime >= $0 } == true
+                if finalAfterEnd { terminalReceived = true }
                 return changed
             }
             if accepted { onTranscript(value) }
             completeIfReady()
         case .completed:
-            let endedEarly = lock.withLock { () -> Bool in
-                guard ending else { return true }
-                terminalReceived = true
-                return false
-            }
-            if endedEarly { resolve(.replayRequired) } else { completeIfReady() }
+            // Lifecycle completion is also emitted on failed sockets. Only the adapter's
+            // explicit session-final transcript can authorize skipping full-audio recovery.
+            if lock.withLock({ !terminalReceived }) { resolve(.replayRequired) }
+            else { completeIfReady() }
         case .error: resolve(.replayRequired)
         default: break
         }

@@ -3,6 +3,51 @@ import os
 @testable import Type4Me
 
 final class RecordingCancellationTests: XCTestCase {
+    /// A short capture with delayed first text must still finish input before deciding it was empty.
+    func testShortRecordingWithoutInterimTextStillFinishesRecognition() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let ended = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "一小句", onEndAudio: { ended.withLock { $0 += 1 } }),
+            retryCount: retryCount, recordingDuration: 2
+        )
+        await session.stopRecording()
+        XCTAssertEqual(ended.withLock { $0 }, 1)
+        XCTAssertEqual(retryCount.withLock { $0 }, 0)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "一小句")
+    }
+
+    /// A clean socket close after a sentence-final still requires full-audio recovery.
+    func testPrimarySentenceFinalWithoutSessionReceiptReplaysWholeRecording() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "只有前半句", sessionFinal: false),
+            retryCount: retryCount, retryResult: "包含后半句的完整结果"
+        )
+        await session.stopRecording()
+        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(text, "包含后半句的完整结果")
+    }
+
+    /// Failed full-audio recovery must not label an unproven prefix as successful input.
+    func testPrimaryMissingSessionReceiptAndFailedReplayDoesNotDeliverPrefix() async throws {
+        let retryCount = OSAllocatedUnfairLock(initialState: 0)
+        let session = try await makeSession(
+            client: FinishingASRStub(finalText: "只有前半句", sessionFinal: false), retryCount: retryCount
+        )
+        let error = expectation(description: "incomplete recording reported")
+        await session.setOnASREvent { event in
+            if case .error = event { error.fulfill() }
+        }
+        await session.stopRecording()
+        await fulfillment(of: [error], timeout: 1)
+        let text = await session.stoppedTextForTesting()
+        XCTAssertNil(text)
+        XCTAssertEqual(retryCount.withLock { $0 }, 1)
+    }
+
     func testCancelledEmptyStreamFinishesWithoutReplayingAudio() async throws {
         for policy in ClipboardOutputPolicy.allCases {
             try await assertCancelledEmptyStreamCompletes(policy: policy)
@@ -287,6 +332,7 @@ private func makeSession(
         policy: ClipboardOutputPolicy = .cancelProcessed,
         uploadFailed: Bool = false,
         audioSender: Task<Void, Never>? = nil,
+        recordingDuration: TimeInterval = 10,
         retryResult: String? = nil
     ) async throws -> RecognitionSession {
         let config = try XCTUnwrap(StepFunASRConfig(credentials: [
@@ -296,7 +342,7 @@ private func makeSession(
         let session = RecognitionSession()
         await session.prepareRecordingStopForTesting(
             client: client, config: config, provider: provider, policy: policy,
-            uploadFailed: uploadFailed, audioSender: audioSender
+            uploadFailed: uploadFailed, audioSender: audioSender, recordingDuration: recordingDuration
         ) {
             retryCount.withLock { $0 += 1 }
             return retryResult
@@ -312,6 +358,7 @@ private actor FinishingASRStub: SpeechRecognizer {
     private let endAudioFails: Bool
     private let emitsError: Bool
     private let finalText: String?
+    private let sessionFinal: Bool
     private let finalDelay: Duration
     private let onEndAudio: @Sendable () -> Void
     private var finalTask: Task<Void, Never>?
@@ -321,6 +368,7 @@ private actor FinishingASRStub: SpeechRecognizer {
         endAudioFails: Bool = false,
         emitsError: Bool = false,
         finalText: String? = nil,
+        sessionFinal: Bool = true,
         finalDelay: Duration = .zero,
         onEndAudio: @escaping @Sendable () -> Void = {}
     ) {
@@ -328,6 +376,7 @@ private actor FinishingASRStub: SpeechRecognizer {
         self.endAudioFails = endAudioFails
         self.emitsError = emitsError
         self.finalText = finalText
+        self.sessionFinal = sessionFinal
         self.finalDelay = finalDelay
         self.onEndAudio = onEndAudio
     }
@@ -345,12 +394,14 @@ private actor FinishingASRStub: SpeechRecognizer {
         if let finalText {
             let continuation = continuation
             let delay = finalDelay
+            let sessionFinal = sessionFinal
             finalTask = Task {
                 try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
-                continuation.yield(.transcript(RecognitionTranscript(
-                    confirmedSegments: [], partialText: "", authoritativeText: finalText, isFinal: true
-                )))
+                let transcript = RecognitionTranscript(
+                    confirmedSegments: [finalText], partialText: "", authoritativeText: finalText, isFinal: true
+                )
+                continuation.yield(.transcript(sessionFinal ? transcript.completingSession() : transcript))
                 continuation.yield(.completed)
                 continuation.finish()
             }

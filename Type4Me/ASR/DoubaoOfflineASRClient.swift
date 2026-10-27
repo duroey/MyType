@@ -668,7 +668,7 @@ private actor DoubaoOfflineWorker {
             phase = .completed
             completionTimer?.cancel()
             completionTimer = nil
-            sessionEvents?.yield(.transcript(transcript.transcript(completed: true)))
+            sessionEvents?.yield(.transcript(transcript.transcript(completed: true).completingSession()))
             sessionEvents?.yield(.completed)
             sessionEvents?.finish()
             sessionEvents = nil

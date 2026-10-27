@@ -170,11 +170,24 @@ enum GeminiTranscribeProtocol {
         let error: InboundError?
     }
 
+    /// Parses text updates separately from the explicit completion of the recorded activity.
+    ///
+    /// Args:
+    ///   data: One complete Gemini server message.
+    ///   confirmedSegments: Previously finalized text segments for this recording.
+    ///   didEndAudio: Whether this client has sent the recording's activityEnd.
+    ///   hotwords: Captured vocabulary used to filter prompt leakage.
+    ///   currentPartial: Most recently displayed interim text, retained for a terminal-only message.
+    /// Returns:
+    ///   A text or completion update; only turnComplete after activityEnd is session-final.
+    /// Throws:
+    ///   Provider errors, including interrupted turns that cannot prove complete recognition.
     static func makeTranscriptUpdate(
         from data: Data,
         confirmedSegments: [String],
         didEndAudio: Bool,
-        hotwords: [String] = []
+        hotwords: [String] = [],
+        currentPartial: String = ""
     ) throws -> GeminiTranscriptUpdate? {
         guard data.first == UInt8(ascii: "{") else { return nil }
 
@@ -224,67 +237,46 @@ enum GeminiTranscribeProtocol {
         guard let serverContent = envelope.serverContent else {
             return nil
         }
+        guard serverContent.interrupted != true else {
+            throw GeminiASRError.serverError(
+                code: nil,
+                message: L("语音识别被服务中断。", "Speech recognition was interrupted by the service.")
+            )
+        }
+        let sessionCompleted = didEndAudio && serverContent.turnComplete == true
+        var updatedConfirmed = confirmedSegments
+        var partial = currentPartial
+        var hasTextUpdate = false
 
-        // 1. Finalized input transcription (authoritative segment)
+        // Finalized text is an authoritative segment, not proof of session completion.
         if let finalText = serverContent.inputTranscription?.text {
             let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
             let sanitized = ASRHotwordLeakSanitizer.sanitize(trimmed, hotwords: hotwords)
-            guard !sanitized.isEmpty else {
-                guard didEndAudio else { return nil }
-                let authoritative = confirmedSegments.joined()
-                return GeminiTranscriptUpdate(
-                    transcript: RecognitionTranscript(
-                        confirmedSegments: confirmedSegments,
-                        partialText: "",
-                        authoritativeText: authoritative,
-                        isFinal: true
-                    ),
-                    confirmedSegments: confirmedSegments,
-                    isSetupComplete: false
-                )
+            if !sanitized.isEmpty {
+                updatedConfirmed.append(normalize(segment: sanitized, after: confirmedSegments.joined()))
             }
-
-            let normalized = normalize(segment: sanitized, after: confirmedSegments.joined())
-            var updatedConfirmed = confirmedSegments
-            updatedConfirmed.append(normalized)
-
-            let fullAuthoritative = updatedConfirmed.joined()
-            let transcript = RecognitionTranscript(
-                confirmedSegments: updatedConfirmed,
-                partialText: "",
-                authoritativeText: fullAuthoritative,
-                isFinal: didEndAudio
-            )
-            return GeminiTranscriptUpdate(
-                transcript: transcript,
-                confirmedSegments: updatedConfirmed,
-                isSetupComplete: false
-            )
-        }
-
-        // 2. Interim input transcription (streaming partial)
-        if let interimText = serverContent.interimInputTranscription?.text {
+            partial = ""
+            hasTextUpdate = !sanitized.isEmpty || didEndAudio
+        } else if let interimText = serverContent.interimInputTranscription?.text {
             let trimmed = interimText.trimmingCharacters(in: .whitespacesAndNewlines)
             let sanitized = ASRHotwordLeakSanitizer.sanitize(trimmed, hotwords: hotwords)
-            guard !sanitized.isEmpty else { return nil }
-
-            let confirmedJoined = confirmedSegments.joined()
-            let normalizedInterim = normalize(segment: sanitized, after: confirmedJoined)
-
-            let transcript = RecognitionTranscript(
-                confirmedSegments: confirmedSegments,
-                partialText: normalizedInterim,
-                authoritativeText: confirmedJoined + normalizedInterim,
-                isFinal: false
-            )
-            return GeminiTranscriptUpdate(
-                transcript: transcript,
-                confirmedSegments: confirmedSegments,
-                isSetupComplete: false
-            )
+            if !sanitized.isEmpty {
+                partial = normalize(segment: sanitized, after: confirmedSegments.joined())
+                hasTextUpdate = true
+            }
         }
-
-        return nil
+        guard hasTextUpdate || sessionCompleted else { return nil }
+        let transcript = RecognitionTranscript(
+            confirmedSegments: updatedConfirmed,
+            partialText: partial,
+            authoritativeText: updatedConfirmed.joined() + partial,
+            isFinal: false
+        )
+        return GeminiTranscriptUpdate(
+            transcript: sessionCompleted ? transcript.completingSession() : transcript,
+            confirmedSegments: updatedConfirmed,
+            isSetupComplete: false
+        )
     }
 
     // MARK: - Hotwords & Normalization

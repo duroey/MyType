@@ -20,6 +20,54 @@ enum AppleASRError: Error, LocalizedError {
     }
 }
 
+/// Bounds SDK completion waits without leaving an uncancellable task-group child behind.
+actor AppleASRCompletionGate {
+    private var completed = false
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var deadlines: [UUID: Task<Void, Never>] = [:]
+
+    /// Waits for native completion, cancellation, or this caller's own deadline.
+    ///
+    /// Args:
+    ///   timeout: Maximum duration for this wait; no speech SDK or microphone is accessed.
+    /// Returns:
+    ///   True only when completion was reported, false on cancellation or timeout.
+    func wait(timeout: Duration) async -> Bool {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return false }
+            if completed { return true }
+            return await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(returning: false); return }
+                waiters[id] = continuation
+                deadlines[id] = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.resolve(id: id, value: false)
+                }
+            }
+        } onCancel: {
+            Task { await self.resolve(id: id, value: false) }
+        }
+    }
+
+    /// Releases all current waiters and remembers completion for callers arriving later.
+    func finish() {
+        completed = true
+        for id in Array(waiters.keys) { resolve(id: id, value: true) }
+    }
+
+    /// Resolves only the matching caller and cancels its now-unnecessary deadline.
+    ///
+    /// Args:
+    ///   id: Identity assigned to this completion wait.
+    ///   value: Native completion evidence, or false for cancellation and expiry.
+    private func resolve(id: UUID, value: Bool) {
+        guard let continuation = waiters.removeValue(forKey: id) else { return }
+        deadlines.removeValue(forKey: id)?.cancel()
+        continuation.resume(returning: value)
+    }
+}
+
 actor AppleASRClient: SpeechRecognizer {
 
     private let logger = Logger(subsystem: "com.mytype.asr", category: "AppleASRClient")
@@ -30,7 +78,7 @@ actor AppleASRClient: SpeechRecognizer {
     private var _events: AsyncStream<RecognitionEvent>?
     private var latestTranscript = ""
     private var didFinishStream = false
-    private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var completionGate = AppleASRCompletionGate()
     private var didLogInputBuffer = false
 
     var events: AsyncStream<RecognitionEvent> {
@@ -80,7 +128,7 @@ actor AppleASRClient: SpeechRecognizer {
         eventContinuation = continuation
         latestTranscript = ""
         didFinishStream = false
-        finishContinuation = nil
+        completionGate = AppleASRCompletionGate()
         didLogInputBuffer = false
         self.recognizer = recognizer
         self.recognitionRequest = request
@@ -114,25 +162,12 @@ actor AppleASRClient: SpeechRecognizer {
     func endAudio() async throws {
         logger.info("Apple ASR endAudio")
         let request = recognitionRequest
+        let gate = completionGate
         await MainActor.run {
             request?.endAudio()
         }
 
-        let completed = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { [weak self] in
-                guard let self else { return true }
-                await self.waitForCompletion()
-                return true
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(5))
-                return false
-            }
-
-            let first = await group.next() ?? true
-            group.cancelAll()
-            return first
-        }
+        let completed = await gate.wait(timeout: .seconds(5))
 
         if !completed {
             logger.error("Apple ASR endAudio timeout, using fallback transcript")
@@ -153,7 +188,6 @@ actor AppleASRClient: SpeechRecognizer {
         _events = nil
         latestTranscript = ""
         didFinishStream = false
-        finishContinuation = nil
     }
 
     private func handleRecognitionCallback(result: SFSpeechRecognitionResult?, error: Error?) {
@@ -165,11 +199,15 @@ actor AppleASRClient: SpeechRecognizer {
 
             if !text.isEmpty {
                 latestTranscript = text
-                eventContinuation?.yield(Self.makeTranscript(text: text, isFinal: result.isFinal))
+                eventContinuation?.yield(Self.makeTranscript(
+                    text: text, isFinal: result.isFinal, sessionConfirmed: result.isFinal && error == nil
+                ))
+            } else if result.isFinal, error == nil, latestTranscript.isEmpty {
+                eventContinuation?.yield(.transcript(RecognitionTranscript.empty.completingSession()))
             }
 
             if result.isFinal {
-                finishStream(emitFallbackFinal: false, error: nil)
+                finishStream(emitFallbackFinal: false, error: error)
                 return
             }
         }
@@ -177,13 +215,6 @@ actor AppleASRClient: SpeechRecognizer {
         if let error {
             logger.error("Apple ASR callback error: \(String(describing: error), privacy: .public)")
             finishStream(emitFallbackFinal: true, error: error)
-        }
-    }
-
-    private func waitForCompletion() async {
-        if didFinishStream { return }
-        await withCheckedContinuation { continuation in
-            finishContinuation = continuation
         }
     }
 
@@ -201,22 +232,31 @@ actor AppleASRClient: SpeechRecognizer {
 
         eventContinuation?.yield(.completed)
         eventContinuation?.finish()
-        finishContinuation?.resume()
-        finishContinuation = nil
+        let gate = completionGate
+        Task { await gate.finish() }
     }
 
     static func preferredLocale(for config: AppleASRConfig) -> Locale {
         Locale(identifier: config.localeIdentifier)
     }
 
-    private static func makeTranscript(text: String, isFinal: Bool) -> RecognitionEvent {
-        .transcript(
-            RecognitionTranscript(
-                confirmedSegments: isFinal ? [text] : [],
-                partialText: isFinal ? "" : text,
-                authoritativeText: isFinal ? text : "",
-                isFinal: isFinal
-            )
+    /// Builds text updates without upgrading timeout or error fallbacks to native completion.
+    ///
+    /// Args:
+    ///   text: The latest SDK transcript or fallback text.
+    ///   isFinal: Whether the displayed text is finalized.
+    ///   sessionConfirmed: True only for a successful SDK final result.
+    /// Returns:
+    ///   A transcript event with explicit recording completion only when proven.
+    private static func makeTranscript(
+        text: String, isFinal: Bool, sessionConfirmed: Bool = false
+    ) -> RecognitionEvent {
+        let transcript = RecognitionTranscript(
+            confirmedSegments: isFinal ? [text] : [],
+            partialText: isFinal ? "" : text,
+            authoritativeText: isFinal ? text : "",
+            isFinal: isFinal
         )
+        return .transcript(sessionConfirmed ? transcript.completingSession() : transcript)
     }
 }

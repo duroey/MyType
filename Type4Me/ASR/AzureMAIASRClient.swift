@@ -131,27 +131,37 @@ actor AzureMAIASRClient: SpeechRecognizer {
             emitTranscript(isFinal: false)
         case .completed(let transcript):
             guard awaitingCompletion else { return }
-            finish(with: transcript.isEmpty ? confirmedText : transcript)
+            finish(with: transcript.isEmpty ? confirmedText : transcript, sessionConfirmed: true)
         case .sessionCreated, .sessionUpdated, .committed, .ignored:
             break
         }
     }
 
-    private func emitTranscript(isFinal: Bool) {
+    /// Projects display state, marking session completion only after the matching server receipt.
+    ///
+    /// Args:
+    ///   isFinal: Whether the displayed text has a provisional suffix.
+    ///   sessionConfirmed: Whether the server acknowledged the explicit recording commit.
+    private func emitTranscript(isFinal: Bool, sessionConfirmed: Bool = false) {
         let transcript = RecognitionTranscript(
             confirmedSegments: confirmedText.isEmpty ? [] : [confirmedText],
             partialText: intermediateText,
             authoritativeText: confirmedText + intermediateText,
             isFinal: isFinal
         )
-        eventContinuation?.yield(.transcript(transcript))
+        eventContinuation?.yield(.transcript(sessionConfirmed ? transcript.completingSession() : transcript))
     }
 
-    private func finish(with text: String) {
+    /// Ends this client while distinguishing native success from the short-audio local fallback.
+    ///
+    /// Args:
+    ///   text: Complete current text returned by the service or local fallback.
+    ///   sessionConfirmed: True only for the explicit server completed response.
+    private func finish(with text: String, sessionConfirmed: Bool = false) {
         awaitingCompletion = false
         confirmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         intermediateText = ""
-        emitTranscript(isFinal: true)
+        emitTranscript(isFinal: true, sessionConfirmed: sessionConfirmed)
         eventContinuation?.yield(.completed)
         eventContinuation?.finish()
     }

@@ -3,6 +3,30 @@ import XCTest
 
 final class BaiduProtocolTests: XCTestCase {
 
+    /// FIN_TEXT alone cannot prove recording completion; FINISH and a clean close are required.
+    func testRecordingReceiptRequiresFinishAndNormalServerClose() {
+        let transcript = RecognitionTranscript(
+            confirmedSegments: ["完整句子"], partialText: "", authoritativeText: "完整句子", isFinal: true
+        )
+        for requestedEnd in [false, true] {
+            for code in [URLSessionWebSocketTask.CloseCode.normalClosure, .goingAway, .noStatusReceived, .invalid] {
+                let result = BaiduASRClient.sessionFinalTranscript(
+                    transcript, requestedEnd: requestedEnd, closeCode: code
+                )
+                XCTAssertEqual(result?.isSessionFinal == true, requestedEnd && code == .normalClosure)
+            }
+        }
+        let partial = RecognitionTranscript(
+            confirmedSegments: [], partialText: "尚未确认", authoritativeText: "尚未确认", isFinal: false
+        )
+        XCTAssertNil(BaiduASRClient.sessionFinalTranscript(
+            partial, requestedEnd: true, closeCode: .normalClosure
+        ))
+        XCTAssertNil(BaiduASRClient.sessionFinalTranscript(
+            transcript, requestedEnd: true, closeCode: .normalClosure, hadSentenceFailure: true
+        ))
+    }
+
     func testBuildWebSocketURL_addsRequiredSNQueryItem() throws {
         let url = BaiduProtocol.buildWebSocketURL(requestID: "request-123")
         let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))

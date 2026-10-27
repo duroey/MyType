@@ -202,6 +202,11 @@ actor SonioxASRClient: SpeechRecognizer {
             }
 
             if result.isFinished {
+                if didRequestEnd {
+                    let transcript = accumulator.transcript.completingSession()
+                    lastTranscript = transcript
+                    emitEvent(.transcript(transcript))
+                }
                 NSLog("[Soniox] Session finished by server after %d packets", audioPacketCount)
                 return .finished
             }

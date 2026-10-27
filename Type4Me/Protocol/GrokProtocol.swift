@@ -108,10 +108,22 @@ enum GrokProtocol {
         }
     }
 
+    /// Parses utterance updates without confusing them with the session's transcript.done receipt.
+    ///
+    /// Args:
+    ///   data: One complete provider message.
+    ///   state: Previously confirmed utterances and chunks.
+    ///   isFinalCommit: Whether this recording's explicit audio end has been requested.
+    ///   currentPartial: Previously displayed interim suffix, retained when done contains no text.
+    /// Returns:
+    ///   A text update whose session-final marker requires an explicit transcript.done receipt.
+    /// Throws:
+    ///   Provider errors or malformed input errors.
     static func makeTranscriptUpdate(
         from data: Data,
         state: GrokTranscriptState,
-        isFinalCommit: Bool = false
+        isFinalCommit: Bool = false,
+        currentPartial: String = ""
     ) throws -> GrokTranscriptUpdate? {
         guard data.first == UInt8(ascii: "{") else { return nil }
         let message = try JSONDecoder().decode(InboundMessage.self, from: data)
@@ -136,14 +148,19 @@ enum GrokProtocol {
 
             if speechFinal {
                 let next = applySpeechFinal(text, to: state)
-                return transcriptUpdate(from: next, isFinalCommit: isFinalCommit)
+                // Utterance finals can arrive after audio.done was sent. Only the
+                // separate transcript.done receipt proves the whole session ended.
+                return transcriptUpdate(from: next, isFinalCommit: false)
             }
 
             let next = applyChunkFinal(text, to: state)
             return transcriptUpdate(from: next, isFinalCommit: false)
 
         case "transcript.done":
-            let next = applyTranscriptDone(message.text, to: state)
+            let hasFinalText = !(message.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let preserved = !hasFinalText && !currentPartial.isEmpty
+                ? GrokTranscriptState(utterances: [state.joinedConfirmed + currentPartial], chunks: []) : state
+            let next = applyTranscriptDone(message.text, to: preserved)
             return transcriptUpdate(from: next, isFinalCommit: isFinalCommit)
 
         case "error":
@@ -218,19 +235,29 @@ enum GrokProtocol {
         return GrokTranscriptState(utterances: [resolved], chunks: [])
     }
 
+    /// Projects accumulated text while reserving the session marker for transcript.done.
+    ///
+    /// Args:
+    ///   state: Complete accumulated text, including any confirmed tail chunks.
+    ///   isFinalCommit: True only for transcript.done after the explicit audio end.
+    /// Returns:
+    ///   A text update, including empty successful completion; nil for an empty nonterminal update.
     private static func transcriptUpdate(
         from state: GrokTranscriptState,
         isFinalCommit: Bool
     ) -> GrokTranscriptUpdate? {
         let text = state.joinedConfirmed
-        guard !text.isEmpty else { return nil }
+        guard !text.isEmpty || isFinalCommit else { return nil }
         let transcript = RecognitionTranscript(
             confirmedSegments: state.confirmedSegments,
             partialText: "",
             authoritativeText: text,
             isFinal: isFinalCommit
         )
-        return GrokTranscriptUpdate(transcript: transcript, state: state, serverReady: false)
+        return GrokTranscriptUpdate(
+            transcript: isFinalCommit ? transcript.completingSession() : transcript,
+            state: state, serverReady: false
+        )
     }
 
     // MARK: - Stitching & commit

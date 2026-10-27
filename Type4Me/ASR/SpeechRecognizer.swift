@@ -53,12 +53,15 @@ struct RecognitionTranscript: Sendable, Equatable {
     /// Monotonic timestamp when the ASR client emitted this transcript.
     /// Used for pipeline latency diagnostics; excluded from Equatable.
     var emitTime: ContinuousClock.Instant = .now
+    /// True only after the adapter has received the successful end of the complete audio session.
+    var isSessionFinal: Bool = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.confirmedSegments == rhs.confirmedSegments
             && lhs.partialText == rhs.partialText
             && lhs.authoritativeText == rhs.authoritativeText
             && lhs.isFinal == rhs.isFinal
+            && lhs.isSessionFinal == rhs.isSessionFinal
     }
 
     static let empty = RecognitionTranscript(
@@ -75,6 +78,19 @@ struct RecognitionTranscript: Sendable, Equatable {
 
     var displayText: String {
         authoritativeText.isEmpty ? composedText : authoritativeText
+    }
+
+    /// Normalizes a successful adapter-level terminal receipt for every recognition consumer.
+    ///
+    /// Returns:
+    ///   The complete current text with no outstanding partial and an explicit session-final marker.
+    ///   Callers must establish protocol success before invoking this method; socket closure alone
+    ///   and a sentence-final result do not establish that all captured audio has been processed.
+    func completingSession() -> Self {
+        Self(
+            confirmedSegments: displayText.isEmpty ? [] : [displayText], partialText: "",
+            authoritativeText: displayText, isFinal: true, isSessionFinal: true
+        )
     }
 }
 
@@ -168,11 +184,19 @@ struct LLMConfig: Sendable {
     }
 }
 
+/// One recording's adapter contract; each instance owns its event stream and input lifecycle.
+///
+/// Realtime adapters publish replaceable captions and exactly one successful session-final
+/// transcript after processing the complete input, including successful empty results.
+/// Sentence-final text and `.completed` lifecycle events cannot substitute for that receipt.
+/// Callers finish input with `endAudio`, then use the event receipt to establish result success.
 protocol SpeechRecognizer: Sendable {
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws
     func sendAudio(_ data: Data) async throws
     func sendAudioBuffer(_ buffer: AVAudioPCMBuffer) async throws
+    /// Ends input; returning alone does not establish that all recognition results have arrived.
     func endAudio() async throws
+    /// Releases this instance's native work before its managed shared-resource lease is returned.
     func disconnect() async
     var events: AsyncStream<RecognitionEvent> { get async }
 }

@@ -195,7 +195,12 @@ actor BailianASRClient: SpeechRecognizer {
                 lastTranscript = update.transcript
                 emitEvent(.transcript(update.transcript))
 
-            case .taskFinished:
+            case .taskFinished(let taskID):
+                if didRequestFinish, taskID == nil || taskID == currentTaskID {
+                    let transcript = lastTranscript.completingSession()
+                    lastTranscript = transcript
+                    emitEvent(.transcript(transcript))
+                }
                 emitEvent(.completed)
 
             case .taskFailed(let code, let message):

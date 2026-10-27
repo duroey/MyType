@@ -126,12 +126,16 @@ protocol ASRProviderConfig: Sendable {
     init?(credentials: [String: String])
     func toCredentials() -> [String: String]
     var isValid: Bool { get }
+    /// Captures whether this configuration enables live preview, independently of transport mode.
+    var realtimeRecognitionEnabled: Bool { get }
 
     /// Fields shown (and required when non-optional) for the given draft values.
     static func displayedCredentialFields(for values: [String: String]) -> [CredentialField]
 }
 
 extension ASRProviderConfig {
+    var realtimeRecognitionEnabled: Bool { true }
+
     static func displayedCredentialFields(for values: [String: String]) -> [CredentialField] {
         let mode = ASRRecognitionMode(credentials: values)
         return credentialFields.filter { $0.isVisible(in: mode) }

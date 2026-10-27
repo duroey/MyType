@@ -64,7 +64,8 @@ final class GrokProtocolTests: XCTestCase {
         XCTAssertFalse(update.transcript.isFinal)
     }
 
-    func testMakeTranscriptUpdate_parsesFinalPartialOnCommit() throws {
+    /// A delayed utterance final after audio.done must not terminate the entire recording.
+    func testMakeTranscriptUpdate_keepsSentenceFinalNonterminalAfterCommit() throws {
         let message = """
         {"type": "transcript.partial", "text": "Hello world", "is_final": true, "speech_final": true}
         """
@@ -79,7 +80,8 @@ final class GrokProtocolTests: XCTestCase {
 
         XCTAssertEqual(update.confirmedSegments, ["Hello world"])
         XCTAssertEqual(update.transcript.authoritativeText, "Hello world")
-        XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isSessionFinal)
     }
 
     func testMakeTranscriptUpdate_appendsChunkFinalsWithoutDuplicating() throws {
@@ -130,7 +132,8 @@ final class GrokProtocolTests: XCTestCase {
         )
 
         XCTAssertEqual(update.confirmedSegments, ["To add some for future training."])
-        XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isSessionFinal)
     }
 
     func testMakeTranscriptUpdate_speechFinalAppendsMultipleSentences() throws {
@@ -345,6 +348,61 @@ final class GrokProtocolTests: XCTestCase {
         XCTAssertEqual(update.confirmedSegments, ["Hello world"])
         XCTAssertEqual(update.transcript.authoritativeText, "Hello world")
         XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertTrue(update.transcript.isSessionFinal)
+    }
+
+    /// Verifies a terminal-only server receipt preserves all previously accumulated text.
+    func testTranscriptDoneWithoutTextCompletesAccumulatedRecording() throws {
+        let update = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: Data(#"{"type":"transcript.done"}"#.utf8),
+            state: state(utterances: ["First sentence."], chunks: ["Tail sentence."]),
+            isFinalCommit: true
+        ))
+        XCTAssertEqual(update.transcript.displayText, "First sentence. Tail sentence.")
+        XCTAssertTrue(update.transcript.isSessionFinal)
+        XCTAssertTrue(update.transcript.partialText.isEmpty)
+    }
+
+    /// Verifies a terminal-only receipt cannot erase the most recently displayed interim suffix.
+    func testTranscriptDoneWithoutTextPreservesLastInterim() throws {
+        let update = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: Data(#"{"type":"transcript.done"}"#.utf8),
+            state: state(utterances: ["First sentence."]),
+            isFinalCommit: true, currentPartial: " Last sentence."
+        ))
+        XCTAssertEqual(update.transcript.displayText, "First sentence. Last sentence.")
+        XCTAssertTrue(update.transcript.isSessionFinal)
+        XCTAssertEqual(update.transcript.partialText, "")
+    }
+
+    /// Verifies a successful empty session still has a terminal receipt, while an early done has none.
+    func testTranscriptDoneRequiresRequestedEndAndSupportsEmptySuccess() throws {
+        let done = Data(#"{"type":"transcript.done"}"#.utf8)
+        let empty = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: done, state: .empty, isFinalCommit: true
+        ))
+        XCTAssertTrue(empty.transcript.isSessionFinal)
+        XCTAssertEqual(empty.transcript.displayText, "")
+        let early = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: done, state: state(utterances: ["Before end"]), isFinalCommit: false
+        ))
+        XCTAssertFalse(early.transcript.isSessionFinal)
+        XCTAssertFalse(early.transcript.isFinal)
+    }
+
+    /// Verifies late sentence finals cannot hide a subsequent authoritative full-session correction.
+    func testLateSentenceFinalThenDoneKeepsFullRecording() throws {
+        let sentence = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: Data(#"{"type":"transcript.partial","text":"First sentence.","is_final":true,"speech_final":true}"#.utf8),
+            state: .empty, isFinalCommit: true
+        ))
+        XCTAssertFalse(sentence.transcript.isSessionFinal)
+        let done = try XCTUnwrap(GrokProtocol.makeTranscriptUpdate(
+            from: Data(#"{"type":"transcript.done","text":"First sentence. Last sentence."}"#.utf8),
+            state: sentence.state, isFinalCommit: true
+        ))
+        XCTAssertTrue(done.transcript.isSessionFinal)
+        XCTAssertEqual(done.transcript.displayText, "First sentence. Last sentence.")
     }
 
     func testJoinedConfirmed_joinsUtterancesWithSpaces() {

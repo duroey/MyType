@@ -84,7 +84,6 @@ actor RecognitionSession {
     private var replayingRecording: BufferedRecording?
     private var drainingBufferedRecordings = false
     private var bufferedRecognizers: [Int: BufferedSpeechRecognition] = [:]
-    private var bufferedLocalASRHandoffs: [Int: BufferedSpeechRecognition] = [:]
     private var bufferedAwaitingRecognitionID: Int?
     private var deliveryTarget: ConcurrentRecordingTarget?
     private var requiresCapturedDeliveryTarget = false
@@ -300,6 +299,12 @@ actor RecognitionSession {
     private let injectionEngine = TextInjectionEngine()
     let historyStore = HistoryStore.shared
     private var asrClient: (any SpeechRecognizer)?
+    private var recognitionResources: ASRSessionResources {
+        #if DEBUG
+        if let asrResourcesForTesting { return asrResourcesForTesting }
+        #endif
+        return .shared
+    }
     private var llmClientCache = LLMClientCache()
     private(set) var recordingPurpose: RecordingPurpose = .input(.direct)
 
@@ -563,6 +568,16 @@ actor RecognitionSession {
         handleASREvent(event, expectedGeneration: sessionGeneration)
     }
 
+    /// Exercises the primary final-result wait without connecting ASR or starting capture.
+    ///
+    /// Args:
+    ///   timeout: Deadline for an isolated test's terminal receipt.
+    /// Returns:
+    ///   Complete recognized text, or nil when completion was unproven.
+    func awaitFinalTranscriptForTesting(timeout: Duration) async -> String? {
+        await awaitFinalTranscript(timeout: timeout)
+    }
+
     private var bypassBufferedHardwareForTesting = false
     private var replayUploadTimeoutForTesting: Duration?
 
@@ -584,6 +599,15 @@ actor RecognitionSession {
     private var bufferedProcessorForTesting: (@Sendable (BufferedRecording) async -> Void)?
     private var bufferedResultObserverForTesting: (@Sendable (Int, BufferedASRResult?) -> Void)?
     private var bufferedRecognizerForTesting: (@Sendable () -> (any SpeechRecognizer, any ASRProviderConfig))?
+    private var asrResourcesForTesting: ASRSessionResources?
+
+    /// Shares an isolated ownership coordinator with scripted primary and buffered recognizers.
+    ///
+    /// Args:
+    ///   resources: Test-only resource actor, without native engines or provider requests.
+    func setASRResourcesForTesting(_ resources: ASRSessionResources) {
+        asrResourcesForTesting = resources
+    }
 
     /// Replaces only the external recognizer while retaining real buffered capture and routing.
     ///
@@ -605,6 +629,7 @@ actor RecognitionSession {
         processor: (@Sendable (BufferedRecording) async -> Void)? = nil
     ) {
         // Omitting the replacement exercises real speech processing up to the injection boundary.
+        asrResourcesForTesting = ASRSessionResources()
         capturesTextOutputForTesting = processor == nil
         capturedTextOutputForTesting = nil
         bufferedResultObserverForTesting = recognitionObserver
@@ -649,6 +674,7 @@ actor RecognitionSession {
         policy: ClipboardOutputPolicy = .cancelProcessed,
         uploadFailed: Bool = false,
         audioSender: Task<Void, Never>? = nil,
+        recordingDuration: TimeInterval = 10,
         batchFallback: @escaping @Sendable () async -> String?
     ) async {
         sessionGeneration &+= 1
@@ -658,7 +684,7 @@ actor RecognitionSession {
         completionIntent = .normal
         clipboardOutputPolicy = policy
         activeProvider = provider
-        recordingStartTime = Date().addingTimeInterval(-10)
+        recordingStartTime = Date().addingTimeInterval(-recordingDuration)
         currentTranscript = .empty
         hasReceivedASRText = false
         speechDetected = true // noise tripped the level-only speech heuristic
@@ -1874,7 +1900,9 @@ actor RecognitionSession {
         self.currentConfig = config
         sessionASRModelLabel = Self.asrModelLabel(for: provider, config: config)
 
-        guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else {
+        guard let client = ASRProviderRegistry.createSessionClient(
+            for: provider, config: config, resources: recognitionResources
+        ) else {
             NSLog("[Session] No client implementation for provider=%@", provider.rawValue)
             SoundFeedback.playError()
             emitRecognitionEvent(
@@ -2808,108 +2836,18 @@ actor RecognitionSession {
             eventConsumptionTask?.cancel()
             eventConsumptionTask = nil
             if let connectingClient {
-                if activeProvider == .doubaoOffline {
-                    // The local runtime has one owner. Release startup before
-                    // replaying the preserved PCM through a fresh session.
-                    await connectingClient.disconnect()
-                    guard ownsSession(myGeneration) else { return }
-                } else {
-                    Task.detached { await connectingClient.disconnect() }
-                }
+                // Managed clients retain any shared lease until their real cleanup returns.
+                Task.detached { await connectingClient.disconnect() }
             }
             DebugFileLogger.log(
                 "stop: streaming pipeline not ready; preserving full audio for startup fallback"
             )
         }
 
-        // Two-phase wait: for streaming providers with short recordings and no
-        // streaming text yet, wait briefly for ASR to respond before deciding to skip.
-        // Phase 1: wait up to 1s for any streaming partial text.
-        // Phase 2: if text arrives, endAudio + wait up to 1s for final result.
+        // Ending input, rather than absence of interim text, establishes whether speech
+        // was recognized. Some realtime adapters emit their first words only during endAudio.
         let provider = activeProvider
         let providerIsStreaming = ASRProviderRegistry.capabilities(for: provider, config: currentConfig).isStreaming
-        if providerIsStreaming && !shouldUseStartupAudioFallback {
-            let duration = recordingStartTime.map { (recordingEndTime ?? Date()).timeIntervalSince($0) } ?? 0
-            let hasStreamingText = !currentTranscript.composedText
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            // Replayed audio has only just reached the provider; missing a live partial is expected.
-            // The offline decoder can produce its first text during EndInput;
-            // absence of an interim result is not evidence that speech was empty.
-            if provider != .doubaoOffline && replayingRecording == nil && duration < 5 && !hasStreamingText {
-                // Phase 1: wait up to 1s for any streaming text
-                DebugFileLogger.log("stop: short recording (\(String(format: "%.1f", duration))s) with no streaming text, waiting for partial")
-                let gotText = await awaitFirstStreamingText(timeout: .seconds(1))
-                guard ownsSession(myGeneration) else { return }
-
-                if !gotText {
-                    // No streaming text after 1s — likely not real speech, fast exit
-                    DebugFileLogger.log("stop: no streaming text after 1s wait, fast exit")
-                    if let client = asrClient {
-                        await client.disconnect()
-                        guard ownsSession(myGeneration) else { return }
-                        self.asrClient = nil
-                    }
-                    eventConsumptionTask?.cancel()
-                    eventConsumptionTask = nil
-                    if case .revise(let prepared) = recordingPurpose {
-                        await ReviseCoordinator.shared.cancel(transactionID: prepared.transactionID)
-                        guard ownsSession(myGeneration) else { return }
-                        emitRecognitionEvent(
-                            .reviseFailed(.instructionEmpty),
-                            ownerGeneration: myGeneration
-                        )
-                        cleanupSessionAfterRevise(myGeneration: myGeneration)
-                        return
-                    }
-                    emitRecognitionEvent(
-                        .processingResult(text: ""),
-                        ownerGeneration: myGeneration
-                    )
-                    emitRecognitionEvent(.completed, ownerGeneration: myGeneration)
-                    if sessionGeneration == myGeneration, state != .idle {
-                        state = .idle
-                        hasEmittedReadyForCurrentSession = false
-                        currentTranscript = .empty
-                        warmUpASRConnection()
-                    }
-                    resetSessionLLMState()
-                    resetAutoStopState()
-                    clearExternalAudioInputState()
-                    restoreVolumeUnlessBufferedCapture()
-                    return
-                }
-
-                // Phase 2: streaming text arrived — endAudio + short wait for final
-                DebugFileLogger.log("stop: streaming text arrived, phase 2 teardown +\(ContinuousClock.now - stopT0)")
-                if let client = asrClient {
-                    _ = await withTimeout(.seconds(3)) {
-                        try await client.endAudio()
-                    }
-                    guard ownsSession(myGeneration) else { return }
-                    let finalResult = await awaitFinalTranscript(timeout: .seconds(1))
-                    guard ownsSession(myGeneration) else { return }
-                    DebugFileLogger.log("stop: phase 2 done, hasFinal=\(finalResult != nil) +\(ContinuousClock.now - stopT0)")
-
-                    // Drain events + disconnect in background so post-teardown can start
-                    let evtTask = eventConsumptionTask
-                    eventConsumptionTask = nil
-                    asrCleanupTask?.cancel()
-                    asrCleanupGeneration = myGeneration
-                    asrCleanupTask = Task { [weak self, myGeneration] in
-                        if let evtTask { _ = await self?.withTimeout(.seconds(3)) { await evtTask.value } }
-                        // Cancellation means a newer session no longer wants to
-                        // wait for the drain; disconnect is still mandatory so
-                        // the previous client's resources cannot be stranded.
-                        await client.disconnect()
-                        DebugFileLogger.log("stop: phase 2 background cleanup done")
-                        await self?.clearASRCleanupTask(generation: myGeneration)
-                    }
-                    self.asrClient = nil
-                }
-                // Fall through to post-teardown (LLM, inject, etc.)
-                // asrClient is nil → the normal teardown block below is skipped.
-            }
-        }
 
         var needsLLM = Self.shouldRunInputModeLLM(
             recordingPurpose: recordingPurpose,
@@ -2945,9 +2883,9 @@ actor RecognitionSession {
         var endAudioSucceeded = false
         if let client = asrClient {
             // Batch clients upload the whole recording here; their HTTP timeout is 120s.
-            let endAudioTimeout: Duration = provider == .doubaoOffline
-                ? DoubaoOfflineLimits.completionTimeout
-                : (providerIsStreaming ? .seconds(3) : .seconds(BatchASRHTTP.requestTimeout + 5))
+            let endAudioTimeout = ASRProviderRegistry.capabilities(
+                for: provider, config: currentConfig
+            ).sessionPolicy.finalizationTimeout
             let endAudioOK = await withTimeout(endAudioTimeout) {
                 try await client.endAudio()
             }
@@ -3022,8 +2960,12 @@ actor RecognitionSession {
         let incompleteReplayUpload = replayingRecording != nil && !audioUploadDrained
         let uploadFailed = uploadFailureFlag?.failed == true || incompleteReplayUpload
         var replayUploadRecovered = !incompleteReplayUpload
+        let capabilities = ASRProviderRegistry.capabilities(for: provider, config: currentConfig)
+        let missingWholeSessionReceipt = capabilities.supportsRealtimeRecognition
+            && !capabilities.acceptsCompletedTranscript(currentTranscript)
+        var wholeSessionRecovered = !missingWholeSessionReceipt
         let hasUsableStreamingResult = !currentTranscript.confirmedSegments.isEmpty
-        let streamingFailed = Self.shouldAttemptBatchFallback(
+        let streamingFailed = missingWholeSessionReceipt || Self.shouldAttemptBatchFallback(
             uploadFailed: uploadFailed,
             asrTeardownClean: asrTeardownClean,
             streamingError: lastStreamingError
@@ -3038,7 +2980,7 @@ actor RecognitionSession {
             streamingError: lastStreamingError
         )
         let needsBatchFallback = streamingFailed
-            && (uploadFailed || lastStreamingError != nil || !hasUsableStreamingResult)
+            && (missingWholeSessionReceipt || uploadFailed || lastStreamingError != nil || !hasUsableStreamingResult)
             && !skipCancelledEmptyRetry
         if streamingFailed && skipCancelledEmptyRetry {
             DebugFileLogger.log("stop: cancelled stream stayed empty through finalization; skipping batch fallback")
@@ -3075,8 +3017,9 @@ actor RecognitionSession {
                         partialText: "",
                         authoritativeText: batchText,
                         isFinal: true
-                    )
+                    ).completingSession()
                     replayUploadRecovered = true
+                    wholeSessionRecovered = true
                     DebugFileLogger.log("stop: batch fallback succeeded, \(batchText.count) chars")
                 } else {
                     guard ownsSession(myGeneration) else { return }
@@ -3085,7 +3028,7 @@ actor RecognitionSession {
             }
             historyASRDurationSeconds = max(0, Date().timeIntervalSince(asrFinishingStartedAt))
         }
-        if !replayUploadRecovered {
+        if !replayUploadRecovered || (!wholeSessionRecovered && !skipCancelledEmptyRetry) {
             await finishIncompleteReplay(generation: myGeneration)
             return
         }
@@ -4323,19 +4266,18 @@ actor RecognitionSession {
 
         case .completed:
             logger.info("ASR stream completed")
-            // Server signaled end-of-stream (e.g. Volcano 0xF0). If we're waiting
-            // for a final transcript, resume now — currentTranscript contains the
-            // last update the server sent before closing.
+            // A closed lifecycle is not a successful transcript receipt. Wake failure
+            // recovery promptly rather than approving a sentence-final or partial result.
             if let cont = finalTranscriptCont {
                 finalTranscriptCont = nil
                 finalTranscriptTimeoutTask?.cancel()
                 finalTranscriptTimeoutTask = nil
                 let text = currentTranscript.displayText
                 DebugFileLogger.log("stop: .completed resumed finalTranscriptCont (\(text.count) chars)")
-                cont.resume(returning: text.isEmpty ? nil : text)
+                cont.resume(returning: isTranscriptEffectivelyFinal && !text.isEmpty ? text : nil)
             }
             if state == .recording {
-                if lastStreamingError != nil || uploadFailureFlag?.failed == true {
+                if lastStreamingError != nil || uploadFailureFlag?.failed == true || !isTranscriptEffectivelyFinal {
                     NSLog("[Session] Server closed ASR after interruption, initiating recovery")
                     DebugFileLogger.log("server completed after streaming interruption")
                     Task {
@@ -4344,7 +4286,7 @@ actor RecognitionSession {
                             expectedGeneration: expectedGeneration
                         )
                     }
-                } else if activeProvider != .grok {
+                } else {
                     NSLog("[Session] Server closed ASR while recording, initiating stop")
                     DebugFileLogger.log("server-initiated stop from recording state")
                     Task {
@@ -5470,8 +5412,7 @@ actor RecognitionSession {
     }
 
     /// Wait for the ASR to emit a finalized transcript, with timeout.
-    /// "Finalized" means either isFinal flag is set, or confirmed segments exist
-    /// with no remaining partial text (Volcano bigmodel_async doesn't send asyncFinal).
+    /// Realtime adapters must provide their explicit successful complete-session receipt.
     private func awaitFinalTranscript(timeout: Duration) async -> String? {
         if isTranscriptEffectivelyFinal {
             return currentTranscript.displayText
@@ -5503,15 +5444,10 @@ actor RecognitionSession {
         }
     }
 
-    /// Whether the current transcript is effectively final.
-    /// Only trust the explicit isFinal flag (asyncFinal from server).
-    /// The previous heuristic (partialText.isEmpty) caused premature triggers
-    /// when the server cleared partials during finalization before sending the
-    /// complete result, losing tail audio that was spoken but not yet transcribed.
-    /// For providers that never send asyncFinal, we fall through to the .completed
-    /// event handler which also resumes the finalTranscriptCont.
+    /// Uses the same completion contract for primary recognition, buffered input and replay.
     private var isTranscriptEffectivelyFinal: Bool {
-        currentTranscript.isFinal
+        ASRProviderRegistry.capabilities(for: activeProvider, config: currentConfig)
+            .acceptsCompletedTranscript(currentTranscript)
     }
 
     /// Wait for the ASR to emit any non-empty streaming text, with timeout.
@@ -5657,22 +5593,31 @@ actor RecognitionSession {
             }
         }
 
-        // Other providers: fresh streaming connection with all audio at once
+        // Replay uses the same resource pool, input format and terminal contract as live capture.
+        let resources = recognitionResources
+        let capabilities = ASRProviderRegistry.capabilities(for: provider, config: config)
+        let options = ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective())
         let resultTask = Task.detached { () -> String? in
-            guard let client = ASRProviderRegistry.createClient(for: provider, config: config) else { return nil }
+            guard let client = ASRProviderRegistry.createSessionClient(
+                for: provider, config: config, resources: resources
+            ) else { return nil }
             do {
-                let options = ASRRequestOptions(
-                    enablePunc: true,
-                    hotwords: provider == .doubaoOffline ? HotwordStorage.loadEffective() : []
-                )
                 try await client.connect(config: config, options: options)
-                try await client.sendAudio(audio)
+                switch capabilities.audioInput {
+                case .pcmData: try await client.sendAudio(audio)
+                case .pcmBuffer:
+                    guard let buffer = AudioCaptureEngine.makePCMBuffer(from: audio) else {
+                        await client.disconnect()
+                        return nil
+                    }
+                    try await client.sendAudioBuffer(buffer)
+                }
                 try await client.endAudio()
 
                 let events = await client.events
                 for await event in events {
                     switch event {
-                    case .transcript(let transcript) where transcript.isFinal:
+                    case .transcript(let transcript) where capabilities.acceptsCompletedTranscript(transcript):
                         await client.disconnect()
                         let text = transcript.authoritativeText.isEmpty
                             ? transcript.composedText : transcript.authoritativeText
@@ -5697,8 +5642,9 @@ actor RecognitionSession {
         }
         // Bound recovery while allowing the local engine to replay a preserved
         // ten-minute recording and initialize its models after a cold start.
-        let fallbackTimeout: Duration = provider == .doubaoOffline
-            ? DoubaoOfflineLimits.replayTimeout : .seconds(90)
+        let policy = capabilities.sessionPolicy
+        var fallbackTimeout = policy.connectionTimeout + policy.finalizationTimeout
+        if case .exclusive = policy.resource { fallbackTimeout += policy.acquisitionTimeout }
         return await withCheckedContinuation { continuation in
             let finished = OSAllocatedUnfairLock(initialState: false)
             Task.detached {
@@ -6203,58 +6149,48 @@ extension RecognitionSession {
                 provider: type(of: config).provider, config: config, options: .init()
             ) else { return nil }
             setup = loaded
-            client = scriptedClient
+            client = ManagedSpeechRecognizer(
+                client: scriptedClient, policy: loaded.capabilities.sessionPolicy,
+                resources: recognitionResources
+            )
         } else if bypassBufferedHardwareForTesting {
             return nil
         } else {
             guard let loaded = loadBufferedASRSetup(),
-                  let created = ASRProviderRegistry.createClient(for: loaded.provider, config: loaded.config) else { return nil }
+                  let created = ASRProviderRegistry.createSessionClient(
+                    for: loaded.provider, config: loaded.config, resources: recognitionResources
+                  ) else { return nil }
             setup = loaded
             client = created
         }
         #else
         guard let loaded = loadBufferedASRSetup(),
-              let created = ASRProviderRegistry.createClient(for: loaded.provider, config: loaded.config) else { return nil }
+              let created = ASRProviderRegistry.createSessionClient(
+                for: loaded.provider, config: loaded.config, resources: recognitionResources
+              ) else { return nil }
         setup = loaded
         client = created
         #endif
         let queue = bufferedRecordings
-        let pendingIDs = queue.snapshot().pendingIDs
-        // Cancelled captures leave bufferedRecognizers immediately. Keep their bounded
-        // native cleanup visible to a new capture until its resources have been released.
-        bufferedLocalASRHandoffs = bufferedLocalASRHandoffs.filter { previousID, recognizer in
-            !recognizer.hasReleasedResources
-                || (recognizer.requiresAudioReplay && pendingIDs.contains(previousID))
-        }
-        let predecessors = bufferedLocalASRHandoffs
-        let recognizer = BufferedSpeechRecognition(
+        return BufferedSpeechRecognition(
             setup: setup, client: client,
-            configuration: .liveCapture(provider: setup.provider, maximumBytes: queue.configuration.maximumSegmentBytes),
-            beforeConnect: { [weak self] in
-                guard setup.provider == .doubaoOffline else { return }
-                guard let self else { throw CancellationError() }
-                try await self.awaitBufferedASRHandoff(id: id, predecessors: predecessors)
-            }
+            configuration: .liveCapture(
+                policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
+            )
         ) { [weak self] transcript in
             if !transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 queue.markSpeech(for: id)
             }
             Task { await self?.receiveBufferedTranscript(transcript, id: id) }
         }
-        if setup.provider == .doubaoOffline { bufferedLocalASRHandoffs[id] = recognizer }
-        return recognizer
     }
 
-    /// Freezes settings for the provider with a verified session-level final receipt.
-    ///
-    /// Other adapters can report utterance-final or socket-close as completion. They retain
-    /// serial recognition until their terminal receipts and resource ownership are verified.
+    /// Freezes any implemented realtime adapter's settings for an independent recording session.
     private func loadBufferedASRSetup() -> BufferedASRSetup? {
         do {
             let provider = try KeychainService.validatedSelectedASRProvider()
-            guard BufferedASRSetup.supports(provider),
-                  let config = try KeychainService.loadASRConfigCheckingKeychain(for: provider),
-                  ASRProviderRegistry.capabilities(for: provider, config: config).isStreaming else { return nil }
+            guard ASRProviderRegistry.entry(for: provider)?.isAvailable == true,
+                  let config = try KeychainService.loadASRConfigCheckingKeychain(for: provider) else { return nil }
             return BufferedASRSetup(
                 provider: provider, config: config,
                 options: ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective(),
@@ -6264,34 +6200,6 @@ extension RecognitionSession {
         } catch {
             DebugFileLogger.log("buffered ASR settings unavailable; retained audio will use the ordered recovery path")
             return nil
-        }
-    }
-
-    /// Leaves the shared local recognizer with earlier ASR work while capture continues buffering.
-    ///
-    /// Args:
-    ///   id: Buffered segment that will acquire the single local model.
-    ///   predecessors: Earlier local segments still releasing resources or awaiting ordered replay.
-    /// Throws:
-    ///   CancellationError: This segment was cancelled or its connection deadline expired.
-    private func awaitBufferedASRHandoff(
-        id: Int, predecessors: [Int: BufferedSpeechRecognition]
-    ) async throws {
-        while true {
-            try Task.checkCancellation()
-            guard bufferedRecognizers[id] != nil else { throw CancellationError() }
-            let olderBufferedASR = bufferedAwaitingRecognitionID.map { $0 != id } ?? false
-            let olderWorkerASR = workerPresentationID != id
-                && [.starting, .recording, .finishing, .recovering, .resetting].contains(state)
-            let pendingIDs = bufferedRecordings.snapshot().pendingIDs
-            let olderLocalASR = predecessors.contains { previousID, recognizer in
-                !recognizer.hasReleasedResources
-                    || (recognizer.requiresAudioReplay && pendingIDs.contains(previousID))
-            }
-            let olderReplayStarting = state == .idle
-                && replayingRecording.map { $0.id != id } == true
-            if !olderBufferedASR && !olderWorkerASR && !olderLocalASR && !olderReplayStarting { return }
-            try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval)
         }
     }
 
@@ -6419,14 +6327,11 @@ extension RecognitionSession {
             if let recognizer {
                 bufferedAwaitingRecognitionID = recording.id
                 let outcome = await recognizer.result()
-                if recognizer.setup.provider == .doubaoOffline {
-                    // Native connect/end/disconnect already have bounded lifetimes. Do not
-                    // restart this same model until the cancelled preview has relinquished it.
-                    while !recognizer.hasReleasedResources,
-                          bufferedRecognizers[recording.id] === recognizer {
-                        do { try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval) }
-                        catch { return }
-                    }
+                // Reuse and full-audio recovery share the same cleanup contract for all adapters.
+                while !recognizer.hasReleasedResources,
+                      bufferedRecognizers[recording.id] === recognizer {
+                    do { try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval) }
+                    catch { return }
                 }
                 bufferedAwaitingRecognitionID = nil
                 // Cancellation can remove a dequeued segment while this await is suspended.
@@ -6481,7 +6386,8 @@ extension RecognitionSession {
         if !text.isEmpty {
             await historyStore.insert(HistoryRecord(
                 id: UUID().uuidString, createdAt: Date(),
-                durationSeconds: replayingRecording?.duration ?? 0,
+                durationSeconds: replayingRecording?.duration
+                    ?? recordingStartTime.map { (recordingEndTime ?? Date()).timeIntervalSince($0) } ?? 0,
                 rawText: text, processingMode: currentMode.name,
                 processedText: nil, finalText: text, status: "stream_partial_saved",
                 characterCount: text.count, asrProvider: activeProvider.displayName,

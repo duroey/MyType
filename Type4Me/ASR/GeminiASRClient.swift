@@ -303,7 +303,8 @@ actor GeminiASRClient: SpeechRecognizer {
                 from: data,
                 confirmedSegments: confirmedSegments,
                 didEndAudio: didEndAudio,
-                hotwords: sessionHotwords
+                hotwords: sessionHotwords,
+                currentPartial: lastTranscript.partialText
             ) {
                 if update.isSetupComplete {
                     Task { await connectionGate?.markSetupComplete() }
@@ -313,20 +314,18 @@ actor GeminiASRClient: SpeechRecognizer {
                 // Dedup before mutating state: applying `confirmedSegments`
                 // first would let an identical repeated final append twice
                 // while the transcript comparison below still saw a change.
-                // An empty sanitized final may be identical to the initial
-                // transcript. It still has to pass through so stopRecording()
-                // receives the completion signal instead of waiting for a
-                // timeout.
-                guard update.transcript != lastTranscript
-                    || (update.transcript.isFinal && didEndAudio)
+                // The session marker also distinguishes a terminal-only receipt
+                // from the preceding segment, including an empty successful result.
+                let transcript = update.transcript
+                guard transcript != lastTranscript || transcript.isSessionFinal
                 else { return }
                 confirmedSegments = update.confirmedSegments
-                lastTranscript = update.transcript
+                lastTranscript = transcript
 
                 logger.info("Gemini transcript update confirmed=\(update.transcript.confirmedSegments.count) partial=\(update.transcript.partialText.count) final=\(update.transcript.isFinal)")
-                emitEvent(.transcript(update.transcript))
+                emitEvent(.transcript(transcript))
 
-                if update.transcript.isFinal && didEndAudio {
+                if transcript.isSessionFinal {
                     didEmitFinal = true
                     emitEvent(.completed)
                     eventContinuation?.finish()

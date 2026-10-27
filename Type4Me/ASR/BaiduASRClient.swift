@@ -41,6 +41,7 @@ actor BaiduASRClient: SpeechRecognizer {
     private var lastTranscript: RecognitionTranscript = .empty
     private var audioPacketCount = 0
     private var didRequestFinish = false
+    private var hadSentenceFailure = false
 
     var events: AsyncStream<RecognitionEvent> {
         if let existing = _events {
@@ -76,6 +77,7 @@ actor BaiduASRClient: SpeechRecognizer {
         lastTranscript = .empty
         audioPacketCount = 0
         didRequestFinish = false
+        hadSentenceFailure = false
 
         try await gate.waitUntilOpen(timeout: .seconds(5))
         try await task.send(.string(BaiduProtocol.buildStartMessage(config: baiduConfig, options: options)))
@@ -111,6 +113,7 @@ actor BaiduASRClient: SpeechRecognizer {
         lastTranscript = .empty
         audioPacketCount = 0
         didRequestFinish = false
+        hadSentenceFailure = false
         logger.info("Baidu realtime ASR disconnected")
     }
 
@@ -131,6 +134,7 @@ actor BaiduASRClient: SpeechRecognizer {
                     let audioPacketCount = await self.audioPacketCount
 
                     if didRequestFinish || audioPacketCount > 0 {
+                        await self.emitSessionFinalAfterCleanClose()
                         await self.emitEvent(.completed)
                     } else {
                         await self.emitEvent(.error(error))
@@ -172,6 +176,7 @@ actor BaiduASRClient: SpeechRecognizer {
                 emitEvent(.transcript(update.transcript))
 
             case .sentenceFailed(let code, let message, let update):
+                hadSentenceFailure = true
                 confirmedSegments = update.confirmedSegments
                 if update.transcript != lastTranscript {
                     lastTranscript = update.transcript
@@ -193,6 +198,34 @@ actor BaiduASRClient: SpeechRecognizer {
 
     private func emitEvent(_ event: RecognitionEvent) {
         eventContinuation?.yield(event)
+    }
+
+    /// Separates the FINISH close handshake from ordinary FIN_TEXT sentence boundaries.
+    ///
+    /// Args:
+    ///   transcript: Latest finalized sentence accumulation.
+    ///   requestedEnd: Whether this client sent FINISH after its audio.
+    ///   closeCode: Native WebSocket close code supplied by URLSession.
+    ///   hadSentenceFailure: Whether any sentence was explicitly rejected by the server.
+    /// Returns:
+    ///   A recording-level final snapshot, or nil when the close does not prove completion.
+    nonisolated static func sessionFinalTranscript(
+        _ transcript: RecognitionTranscript, requestedEnd: Bool,
+        closeCode: URLSessionWebSocketTask.CloseCode, hadSentenceFailure: Bool = false
+    ) -> RecognitionTranscript? {
+        guard requestedEnd, !hadSentenceFailure, closeCode == .normalClosure,
+              transcript.isFinal, transcript.partialText.isEmpty else { return nil }
+        return transcript.completingSession()
+    }
+
+    /// Publishes a final receipt only after the requested normal server close.
+    private func emitSessionFinalAfterCleanClose() {
+        guard let transcript = Self.sessionFinalTranscript(
+            lastTranscript, requestedEnd: didRequestFinish,
+            closeCode: webSocketTask?.closeCode ?? .invalid, hadSentenceFailure: hadSentenceFailure
+        ) else { return }
+        lastTranscript = transcript
+        emitEvent(.transcript(transcript))
     }
 }
 

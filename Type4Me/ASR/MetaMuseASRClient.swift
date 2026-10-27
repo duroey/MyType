@@ -21,6 +21,7 @@ actor MetaMuseASRClient: SpeechRecognizer {
     private var didEndAudio = false
     private var didEmitFinal = false
     private var audioPacketCount = 0
+    private var uploadedPCMBytes = 0
     var events: AsyncStream<RecognitionEvent> {
         if let existing = _events {
             return existing
@@ -62,6 +63,7 @@ actor MetaMuseASRClient: SpeechRecognizer {
         self.didEndAudio = false
         self.didEmitFinal = false
         self.audioPacketCount = 0
+        self.uploadedPCMBytes = 0
 
         // 1. Wait for WebSocket upgrade
         try await gate.waitUntilOpen(timeout: .seconds(5))
@@ -85,6 +87,7 @@ actor MetaMuseASRClient: SpeechRecognizer {
         if data.count <= chunkSize {
             try await task.send(.data(data))
             audioPacketCount += 1
+            uploadedPCMBytes += data.count
         } else {
             var offset = 0
             var chunksSent = 0
@@ -93,6 +96,7 @@ actor MetaMuseASRClient: SpeechRecognizer {
                 let chunk = data.subdata(in: offset..<(offset + length))
                 try await task.send(.data(chunk))
                 audioPacketCount += 1
+                uploadedPCMBytes += chunk.count
                 offset += length
                 chunksSent += 1
                 if chunksSent % 5 == 0 {
@@ -128,6 +132,7 @@ actor MetaMuseASRClient: SpeechRecognizer {
         didEndAudio = false
         didEmitFinal = false
         audioPacketCount = 0
+        uploadedPCMBytes = 0
         logger.info("Meta Muse disconnected")
     }
 
@@ -157,8 +162,8 @@ actor MetaMuseASRClient: SpeechRecognizer {
                 logger.info("Meta Muse session ready: \(sessionId, privacy: .private(mask: .hash))")
                 await connectionGate?.markReady(sessionId: sessionId)
 
-            case .transcript(let text, let isFinal, _):
-                handleTranscriptUpdate(text: text, isFinal: isFinal)
+            case .transcript(let text, let isFinal, let audioProcessedMs):
+                handleTranscriptUpdate(text: text, isFinal: isFinal, audioProcessedMs: audioProcessedMs)
 
             case .error(let error):
                 logger.error("Meta Muse server error: \(error.localizedDescription, privacy: .public)")
@@ -175,7 +180,37 @@ actor MetaMuseASRClient: SpeechRecognizer {
         }
     }
 
-    private func handleTranscriptUpdate(text: String, isFinal: Bool) {
+    /// Checks the end-of-recording receipt against successfully uploaded PCM.
+    ///
+    /// Args:
+    ///   didEndAudio: Whether the caller has requested the push-to-talk end.
+    ///   audioProcessedMs: Server-reported cumulative processed audio duration.
+    ///   uploadedPCMBytes: Bytes accepted by successful binary WebSocket sends.
+    /// Returns:
+    ///   Whether a final transcript can acknowledge this entire recording.
+    ///   Without a duration field, the existing push-to-talk final contract applies.
+    nonisolated static func canCompleteSession(
+        didEndAudio: Bool,
+        audioProcessedMs: Int?,
+        uploadedPCMBytes: Int
+    ) -> Bool {
+        guard didEndAudio, uploadedPCMBytes >= 0 else { return false }
+        guard let audioProcessedMs else { return true }
+        guard audioProcessedMs >= 0 else { return false }
+        // PCM_16KHZ is mono Int16. Round up so a sub-millisecond tail is covered.
+        let bytesPerMillisecond = Int(AudioCaptureEngine.sampleRate) * MemoryLayout<Int16>.size / 1_000
+        let requiredMilliseconds = uploadedPCMBytes / bytesPerMillisecond
+            + (uploadedPCMBytes % bytesPerMillisecond == 0 ? 0 : 1)
+        return audioProcessedMs >= requiredMilliseconds
+    }
+
+    /// Accumulates segment text and completes only when the final covers the upload.
+    ///
+    /// Args:
+    ///   text: Segment text, including an empty terminal acknowledgment.
+    ///   isFinal: Whether this message finalizes a transcript segment.
+    ///   audioProcessedMs: Optional cumulative audio coverage supplied by the server.
+    private func handleTranscriptUpdate(text: String, isFinal: Bool, audioProcessedMs: Int?) {
         if isFinal {
             if !text.isEmpty {
                 if confirmedSegments.last != text {
@@ -189,10 +224,19 @@ actor MetaMuseASRClient: SpeechRecognizer {
                 authoritativeText: confirmedSegments.joined(),
                 isFinal: true
             )
-            lastTranscript = transcript
-            emitEvent(.transcript(transcript))
+            let completesSession = Self.canCompleteSession(
+                didEndAudio: didEndAudio,
+                audioProcessedMs: audioProcessedMs,
+                uploadedPCMBytes: uploadedPCMBytes
+            )
+            if completesSession && audioProcessedMs == nil {
+                logger.debug("Meta Muse final has no audio duration; using push-to-talk end receipt")
+            }
+            let value = completesSession ? transcript.completingSession() : transcript
+            lastTranscript = value
+            emitEvent(.transcript(value))
 
-            if didEndAudio {
+            if completesSession {
                 didEmitFinal = true
                 emitEvent(.completed)
                 eventContinuation?.finish()

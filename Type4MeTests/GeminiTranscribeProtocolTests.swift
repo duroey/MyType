@@ -138,7 +138,8 @@ final class GeminiTranscribeProtocolTests: XCTestCase {
         XCTAssertNil(update)
     }
 
-    func testMakeTranscriptUpdate_dropsPureHotwordFinalAndCompletes() throws {
+    /// Sanitized text does not establish session completion without the turnComplete receipt.
+    func testMakeTranscriptUpdate_dropsPureHotwordFinalWithoutCompletingEarly() throws {
         let json = #"{"serverContent": {"inputTranscription": {"text": "Type4Me Qwen Deepgram"}}}"#
         let update = try XCTUnwrap(try GeminiTranscribeProtocol.makeTranscriptUpdate(
             from: Data(json.utf8),
@@ -147,7 +148,8 @@ final class GeminiTranscribeProtocolTests: XCTestCase {
             hotwords: ["Type4Me", "Qwen", "Deepgram"]
         ))
 
-        XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isSessionFinal)
         XCTAssertEqual(update.transcript.displayText, "")
         XCTAssertTrue(update.confirmedSegments.isEmpty)
     }
@@ -189,7 +191,82 @@ final class GeminiTranscribeProtocolTests: XCTestCase {
         XCTAssertEqual(unwrapped.confirmedSegments, ["Part 1.", " Final sentence."])
         XCTAssertEqual(unwrapped.transcript.partialText, "")
         XCTAssertEqual(unwrapped.transcript.authoritativeText, "Part 1. Final sentence.")
-        XCTAssertTrue(unwrapped.transcript.isFinal)
+        XCTAssertFalse(unwrapped.transcript.isFinal)
+        XCTAssertFalse(unwrapped.transcript.isSessionFinal)
+    }
+
+    /// Verifies a terminal-only turnComplete finalizes every preceding confirmed segment.
+    func testTurnCompleteWithoutTextPreservesAccumulatedRecording() throws {
+        let update = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"turnComplete":true}}"#.utf8),
+            confirmedSegments: ["First sentence.", " Last sentence."], didEndAudio: true
+        ))
+        XCTAssertEqual(update.transcript.displayText, "First sentence. Last sentence.")
+        XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertTrue(update.transcript.isSessionFinal)
+        XCTAssertEqual(update.transcript.partialText, "")
+    }
+
+    /// Verifies the terminal receipt can accompany text and cannot discard its final segment.
+    func testTurnCompleteAndFinalTextInSameMessage() throws {
+        let update = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"inputTranscription":{"text":"Last sentence."},"turnComplete":true}}"#.utf8),
+            confirmedSegments: ["First sentence."], didEndAudio: true
+        ))
+        XCTAssertEqual(update.transcript.displayText, "First sentence. Last sentence.")
+        XCTAssertTrue(update.transcript.isSessionFinal)
+    }
+
+    /// Verifies only a requested end can accept turn completion, including a successful empty recording.
+    func testTurnCompleteBeforeEndIsNotSessionSuccess() throws {
+        let data = Data(#"{"serverContent":{"turnComplete":true}}"#.utf8)
+        XCTAssertNil(try GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: data, confirmedSegments: ["Still speaking"], didEndAudio: false
+        ))
+        let empty = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: data, confirmedSegments: [], didEndAudio: true
+        ))
+        XCTAssertTrue(empty.transcript.isSessionFinal)
+        XCTAssertEqual(empty.transcript.displayText, "")
+    }
+
+    /// Verifies late finalized segments remain visible until the separate turnComplete arrives.
+    func testLateTranscriptionWaitsForTurnComplete() throws {
+        let first = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"inputTranscription":{"text":"First sentence."}}}"#.utf8),
+            confirmedSegments: [], didEndAudio: true
+        ))
+        XCTAssertFalse(first.transcript.isSessionFinal)
+        let second = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"inputTranscription":{"text":"Last sentence."}}}"#.utf8),
+            confirmedSegments: first.confirmedSegments, didEndAudio: true
+        ))
+        XCTAssertFalse(second.transcript.isSessionFinal)
+        let terminal = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"turnComplete":true}}"#.utf8),
+            confirmedSegments: second.confirmedSegments, didEndAudio: true
+        ))
+        XCTAssertTrue(terminal.transcript.isSessionFinal)
+        XCTAssertEqual(terminal.transcript.displayText, "First sentence. Last sentence.")
+    }
+
+    /// Verifies a terminal-only receipt preserves already displayed interim text when no new text accompanies it.
+    func testTurnCompletePreservesLastInterimText() throws {
+        let update = try XCTUnwrap(GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"turnComplete":true}}"#.utf8),
+            confirmedSegments: ["First sentence."], didEndAudio: true,
+            currentPartial: " Last sentence."
+        ))
+        XCTAssertEqual(update.transcript.displayText, "First sentence. Last sentence.")
+        XCTAssertTrue(update.transcript.isSessionFinal)
+    }
+
+    /// Verifies an interrupted turn cannot be upgraded to successful complete recognition.
+    func testInterruptedTurnCannotCompleteSuccessfully() {
+        XCTAssertThrowsError(try GeminiTranscribeProtocol.makeTranscriptUpdate(
+            from: Data(#"{"serverContent":{"turnComplete":true,"interrupted":true}}"#.utf8),
+            confirmedSegments: ["Incomplete"], didEndAudio: true
+        ))
     }
 
     func testMakeTranscriptUpdate_quotaExceededError() {

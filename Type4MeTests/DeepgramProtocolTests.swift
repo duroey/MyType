@@ -124,6 +124,7 @@ final class DeepgramProtocolTests: XCTestCase {
         XCTAssertEqual(update.transcript.partialText, "")
         XCTAssertEqual(update.transcript.authoritativeText, "Hello world")
         XCTAssertTrue(update.transcript.isFinal)
+        XCTAssertFalse(update.transcript.isSessionFinal)
     }
 
     func testUpdateTranscript_ignoresNonTranscriptMessages() throws {
@@ -140,6 +141,47 @@ final class DeepgramProtocolTests: XCTestCase {
         )
 
         XCTAssertNil(update)
+    }
+
+    func testMetadataAcknowledgesAllFinalResultsWithoutTranscriptFields() throws {
+        var confirmedSegments: [String] = []
+        var latestTranscript = RecognitionTranscript.empty
+        for text in ["Hello", "world"] {
+            let event = try XCTUnwrap(DeepgramProtocol.parseServerEvent(
+                from: Data("{\"type\":\"Results\",\"is_final\":true,\"channel\":{\"alternatives\":[{\"transcript\":\"\(text)\"}]}}".utf8),
+                confirmedSegments: confirmedSegments
+            ))
+            guard case .transcript(let update) = event else { return XCTFail("Expected a Results update") }
+            confirmedSegments = update.confirmedSegments
+            latestTranscript = update.transcript
+            XCTAssertFalse(latestTranscript.isSessionFinal)
+            XCTAssertNil(DeepgramProtocol.sessionFinalTranscript(for: event, transcript: latestTranscript, requestedEnd: true))
+        }
+
+        let metadata = try XCTUnwrap(DeepgramProtocol.parseServerEvent(
+            from: Data(#"{"type":"Metadata"}"#.utf8), confirmedSegments: confirmedSegments
+        ))
+        XCTAssertEqual(metadata, .metadata)
+        let complete = try XCTUnwrap(DeepgramProtocol.sessionFinalTranscript(
+            for: metadata, transcript: latestTranscript, requestedEnd: true
+        ))
+        XCTAssertEqual(complete.displayText, "Hello world")
+        XCTAssertTrue(complete.isSessionFinal)
+    }
+
+    func testMetadataCannotCompleteUnrequestedEndOrResidualPartialText() {
+        let confirmed = RecognitionTranscript(confirmedSegments: ["Hello"], partialText: "", authoritativeText: "Hello", isFinal: true)
+        XCTAssertNil(DeepgramProtocol.sessionFinalTranscript(for: .metadata, transcript: confirmed, requestedEnd: false))
+        let partial = RecognitionTranscript(confirmedSegments: ["Hello"], partialText: " unfinished", authoritativeText: "Hello unfinished", isFinal: false)
+        XCTAssertNil(DeepgramProtocol.sessionFinalTranscript(for: .metadata, transcript: partial, requestedEnd: true))
+    }
+
+    func testMetadataCanCompleteGenuinelyEmptyRecording() throws {
+        let complete = try XCTUnwrap(DeepgramProtocol.sessionFinalTranscript(
+            for: .metadata, transcript: .empty, requestedEnd: true
+        ))
+        XCTAssertEqual(complete.displayText, "")
+        XCTAssertTrue(complete.isSessionFinal)
     }
 }
 

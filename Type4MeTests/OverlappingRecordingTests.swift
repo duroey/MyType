@@ -1,5 +1,6 @@
 import XCTest
 import os
+@preconcurrency import AVFoundation
 @testable import Type4Me
 @testable import Type4MeIntelliSenseCore
 
@@ -381,6 +382,15 @@ final class OverlappingRecordingTests: XCTestCase {
         )
     }
 
+    /// Uses the registry as the test matrix, including buffer-based and cached-native adapters.
+    func testEveryRealtimeAdapterStreamsDuringEarlierPolishing() async throws {
+        for (provider, entry) in ASRProviderRegistry.all where entry.isAvailable {
+            let config = try StreamingASRTestFixtures.configuration(for: entry)
+            guard ASRProviderRegistry.capabilities(for: provider, config: config).supportsRealtimeRecognition else { continue }
+            try await assertLiveCaptureDuringPolishing(config: config)
+        }
+    }
+
     /// Buffered offline audio waits for earlier ASR tail processing without losing its live captions.
     func testOfflineCaptureWaitsForEarlierASRBeforeConnecting() async throws {
         let session = RecognitionSession()
@@ -388,6 +398,14 @@ final class OverlappingRecordingTests: XCTestCase {
         let asr = OverlapStreamingASR()
         let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
         await session.prepareBufferedPipelineForTesting { _ in }
+        let resources = ASRSessionResources()
+        await session.setASRResourcesForTesting(resources)
+        let earlierASR = ManagedSpeechRecognizer(
+            client: OverlapStreamingASR(),
+            policy: ASRProviderRegistry.capabilities(for: .doubaoOffline, config: config).sessionPolicy,
+            resources: resources
+        )
+        try await earlierASR.connect(config: config, options: .init())
         await session.setState(.finishing)
         await session.setBufferedRecognizerForTesting { (asr, config) }
         await session.setOnPresentationEvent { event, _ in
@@ -396,12 +414,13 @@ final class OverlappingRecordingTests: XCTestCase {
         let started = await session.startBufferedRecording(mode: .direct)
         XCTAssertTrue(started)
         await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
-        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval * 2)
         let before = await asr.connectCount
         XCTAssertEqual(before, 0, "The earlier recording still owns ASR, even though capture continues")
         let recording = await session.bufferedSnapshotForTesting()
         XCTAssertGreaterThan(recording.retainedBytes, 0)
         await session.setState(.postProcessing)
+        await earlierASR.disconnect()
         await fulfillment(of: [caption], timeout: 1)
         let after = await asr.connectCount
         XCTAssertEqual(after, 1)
@@ -414,6 +433,14 @@ final class OverlappingRecordingTests: XCTestCase {
         let asr = OverlapStreamingASR()
         let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
         await session.prepareBufferedPipelineForTesting { _ in }
+        let resources = ASRSessionResources()
+        await session.setASRResourcesForTesting(resources)
+        let earlierASR = ManagedSpeechRecognizer(
+            client: OverlapStreamingASR(),
+            policy: ASRProviderRegistry.capabilities(for: .doubaoOffline, config: config).sessionPolicy,
+            resources: resources
+        )
+        try await earlierASR.connect(config: config, options: .init())
         await session.setState(.finishing)
         await session.setBufferedRecognizerForTesting { (asr, config) }
         let started = await session.startBufferedRecording(mode: .direct)
@@ -421,7 +448,8 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.appendBufferedAudioForTesting(Data([1, 0]))
         await session.cancelRecording()
         await session.setState(.postProcessing)
-        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        await earlierASR.disconnect()
+        try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval * 2)
         let connects = await asr.connectCount
         XCTAssertEqual(connects, 0)
     }
@@ -448,7 +476,7 @@ final class OverlappingRecordingTests: XCTestCase {
         let secondStarted = await session.startBufferedRecording(mode: .direct)
         XCTAssertTrue(secondStarted)
         await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
-        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval * 2)
         let before = await second.connectCount
         XCTAssertEqual(before, 0, "The earlier sealed capture still owns the single local model")
         await first.finish("较早一段")
@@ -486,7 +514,7 @@ final class OverlappingRecordingTests: XCTestCase {
         let secondStarted = await session.startBufferedRecording(mode: .direct)
         XCTAssertTrue(secondStarted)
         await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
-        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval * 2)
         let before = await second.connectCount
         XCTAssertEqual(before, 0, "A cancelled capture can still be releasing the native model")
         await first.releaseDisconnection()
@@ -516,7 +544,7 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.stopRecording()
         await fulfillment(of: [disconnecting], timeout: 1)
         await session.setState(.idle)
-        try await Task.sleep(for: DoubaoOfflineLimits.bufferedHandoffPollInterval * 2)
+        try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval * 2)
         XCTAssertEqual(processedCount.withLock { $0 }, 0)
         await asr.releaseDisconnection()
         await fulfillment(of: [processed], timeout: 1)
@@ -554,6 +582,12 @@ final class OverlappingRecordingTests: XCTestCase {
         XCTAssertTrue(started)
         await session.appendBufferedAudioForTesting(Data(repeating: 9, count: AudioCaptureEngine.chunkByteSize))
         await fulfillment(of: [caption], timeout: 1)
+        let audioCounts = await (asr.pcmPacketCount, asr.nativeBufferCount)
+        let capabilities = ASRProviderRegistry.capabilities(for: type(of: config).provider, config: config)
+        switch capabilities.audioInput {
+        case .pcmData: XCTAssertGreaterThan(audioCounts.0, 0)
+        case .pcmBuffer: XCTAssertGreaterThan(audioCounts.1, 0)
+        }
         await session.cancelRecording()
         await client.release()
         let result = await task.value
@@ -571,8 +605,11 @@ private actor OverlapStreamingASR: SpeechRecognizer {
     private let onDisconnect: @Sendable () -> Void
     private let holdDisconnect: Bool
     private var disconnectWaiter: CheckedContinuation<Void, Never>?
+    private var heldDisconnection = false
     private let failConnection: Bool
     private(set) var connectCount = 0
+    private(set) var pcmPacketCount = 0
+    private(set) var nativeBufferCount = 0
 
     init(
         failConnection: Bool = false, holdDisconnect: Bool = false,
@@ -591,20 +628,33 @@ private actor OverlapStreamingASR: SpeechRecognizer {
         if failConnection { throw URLError(.cannotConnectToHost) }
     }
     func sendAudio(_ data: Data) async throws {
+        pcmPacketCount += 1
+        emitLiveTranscript()
+    }
+    /// Exercises the Apple-style input path without calling system speech recognition.
+    func sendAudioBuffer(_ buffer: AVAudioPCMBuffer) async throws {
+        nativeBufferCount += 1
+        emitLiveTranscript()
+    }
+    /// Publishes one replaceable caption regardless of the adapter's audio input representation.
+    private func emitLiveTranscript() {
         continuation.yield(.transcript(RecognitionTranscript(
             confirmedSegments: [], partialText: "第二段实时字幕", authoritativeText: "", isFinal: false
         )))
     }
     func endAudio() async throws { onEnd() }
     func finish(_ text: String) {
-        continuation.yield(.transcript(.init(confirmedSegments: [text], partialText: "", authoritativeText: "", isFinal: true)))
+        continuation.yield(.transcript(RecognitionTranscript(
+            confirmedSegments: [text], partialText: "", authoritativeText: "", isFinal: true
+        ).completingSession()))
         continuation.yield(.completed)
     }
     /// Releases the cancelled preview's model handoff without changing the next recording.
     func releaseDisconnection() { disconnectWaiter?.resume(); disconnectWaiter = nil }
     func disconnect() async {
         continuation.finish()
-        if holdDisconnect {
+        if holdDisconnect && !heldDisconnection {
+            heldDisconnection = true
             await withCheckedContinuation { disconnectWaiter = $0; onDisconnect() }
         } else { onDisconnect() }
     }

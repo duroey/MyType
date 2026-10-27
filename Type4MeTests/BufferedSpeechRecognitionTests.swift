@@ -29,18 +29,26 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
     /// A local-model handoff is covered by the connection deadline and cannot connect after timeout.
     func testOfflineHandoffDeadlineRequiresReplayWithoutConnecting() async throws {
         let client = ScriptedBufferedASR()
+        let resources = ASRSessionResources()
+        let resource = ASRResourcePolicy.exclusive("held-test-model")
+        let lease = try await resources.acquire(resource, timeout: .seconds(1))
+        let managed = ManagedSpeechRecognizer(
+            client: client, policy: .init(resource: resource), resources: resources
+        )
         let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: [:]))
         let setup = try XCTUnwrap(BufferedASRSetup(provider: .doubaoOffline, config: config, options: .init()))
         let recognition = BufferedSpeechRecognition(
-            setup: setup, client: client,
+            setup: setup, client: managed,
             configuration: .init(connectionTimeout: .milliseconds(30), finishingTimeout: .seconds(1),
                                  maximumBytes: 64, chunkBytes: 4),
-            beforeConnect: { try await Task.sleep(for: .seconds(1)) }, onTranscript: { _ in }
+            onTranscript: { _ in }
         )
         recognition.append(Data([1, 0, 2, 0]))
         guard case .replayRequired = await recognition.result() else {
             return XCTFail("Timed-out handoff must retain the full-audio recovery path")
         }
+        await managed.disconnect()
+        await resources.release(lease)
         let calls = await client.calls
         XCTAssertFalse(calls.contains("connect"))
     }
@@ -57,7 +65,7 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
             setup: setup, client: client,
             configuration: .init(connectionTimeout: .seconds(1), finishingTimeout: .seconds(1),
                                  maximumBytes: 64, chunkBytes: 4),
-            onTranscript: { if $0.isFinal { final.fulfill() } }
+            onTranscript: { if $0.isFinal && !$0.isSessionFinal { final.fulfill() } }
         )
         let result = Task {
             let outcome = await recognition.result()
@@ -71,9 +79,24 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
         await fulfillment(of: [final], timeout: 1)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertFalse(resolved.withLock { $0 })
-        await client.closeWithoutFinal()
+        await client.finish(text: "完整内容")
         guard case .recognized(let value) = await result.value else { return XCTFail("Expected native completion") }
         XCTAssertEqual(value.transcript.displayText, "完整内容")
+    }
+
+    /// A sentence-final result after endAudio still cannot replace the complete-session receipt.
+    func testSentenceFinalAfterEndAndSocketCloseRequiresReplay() async throws {
+        let ended = expectation(description: "all audio sent")
+        let client = ScriptedBufferedASR(onEnd: { ended.fulfill() })
+        let recognition = try makeRecognition(client)
+        recognition.append(Data([1, 0, 2, 0]))
+        recognition.seal()
+        await fulfillment(of: [ended], timeout: 1)
+        await client.emitSentenceFinal("只确认了一句")
+        await client.closeWithoutFinal()
+        guard case .replayRequired = await recognition.result() else {
+            return XCTFail("A lifecycle close must not hide missing recognition of later audio")
+        }
     }
 
     /// Verifies the final short packet is uploaded before endAudio and recognized only once.
@@ -242,6 +265,7 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
     private var connectWaiter: CheckedContinuation<Void, Never>?
     private var uploadWaiter: CheckedContinuation<Void, Never>?
     private var disconnectWaiter: CheckedContinuation<Void, Never>?
+    private var heldDisconnection = false
     private(set) var calls: [String] = []
     private(set) var audio = Data()
 
@@ -293,10 +317,11 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
     }
 
     func finish(text: String, isFinal: Bool = true) {
-        continuation.yield(.transcript(.init(
+        let transcript = RecognitionTranscript(
             confirmedSegments: isFinal ? [text] : [], partialText: isFinal ? "" : text,
             authoritativeText: "", isFinal: isFinal
-        )))
+        )
+        continuation.yield(.transcript(isFinal ? transcript.completingSession() : transcript))
         continuation.yield(.completed)
     }
 
@@ -314,7 +339,8 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
     func releaseDisconnection() { disconnectWaiter?.resume(); disconnectWaiter = nil }
     func disconnect() async {
         continuation.finish()
-        if holdDisconnect {
+        if holdDisconnect && !heldDisconnection {
+            heldDisconnection = true
             await withCheckedContinuation { disconnectWaiter = $0; onDisconnect() }
         } else { onDisconnect() }
     }

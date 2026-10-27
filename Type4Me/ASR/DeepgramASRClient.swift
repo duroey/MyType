@@ -144,8 +144,13 @@ actor DeepgramASRClient: SpeechRecognizer {
 
     func endAudio() async throws {
         guard let task = webSocketTask else { return }
-        try await task.send(.string(DeepgramProtocol.closeStreamMessage()))
         didRequestClose = true
+        do {
+            try await task.send(.string(DeepgramProtocol.closeStreamMessage()))
+        } catch {
+            didRequestClose = false
+            throw error
+        }
     }
 
     func disconnect() {
@@ -188,6 +193,7 @@ actor DeepgramASRClient: SpeechRecognizer {
                         await self.emitEvent(.error(closeError))
                         await self.emitEvent(.completed)
                     } else if didRequestClose || audioPacketCount > 0 {
+                        await self.emitSessionFinalAfterCleanClose()
                         await self.emitEvent(.completed)
                     } else {
                         await self.emitEvent(.error(error))
@@ -213,10 +219,12 @@ actor DeepgramASRClient: SpeechRecognizer {
                 return
             }
 
-            if let update = try DeepgramProtocol.makeTranscriptUpdate(
+            guard let event = try DeepgramProtocol.parseServerEvent(
                 from: data,
                 confirmedSegments: confirmedSegments
-            ) {
+            ) else { return }
+            switch event {
+            case .transcript(let update):
                 confirmedSegments = update.confirmedSegments
                 guard update.transcript != lastTranscript else { return }
                 lastTranscript = update.transcript
@@ -225,6 +233,16 @@ actor DeepgramASRClient: SpeechRecognizer {
                     "Deepgram transcript update confirmed=\(update.transcript.confirmedSegments.count) partial=\(update.transcript.partialText.count) final=\(update.transcript.isFinal)"
                 )
                 emitEvent(.transcript(update.transcript))
+            case .metadata:
+                guard didRequestClose else { return }
+                if let transcript = DeepgramProtocol.sessionFinalTranscript(
+                    for: event, transcript: lastTranscript, requestedEnd: didRequestClose
+                ) {
+                    lastTranscript = transcript
+                    emitEvent(.transcript(transcript))
+                }
+                emitEvent(.completed)
+                eventContinuation?.finish()
             }
         } catch {
             logger.error("Deepgram decode error: \(String(describing: error), privacy: .public)")
@@ -234,6 +252,33 @@ actor DeepgramASRClient: SpeechRecognizer {
 
     private func emitEvent(_ event: RecognitionEvent) {
         eventContinuation?.yield(event)
+    }
+
+    /// Accepts only a requested, normal server close after all provisional text was finalized.
+    ///
+    /// Args:
+    ///   transcript: Latest complete transcript projection.
+    ///   requestedEnd: Whether this client sent CloseStream after its audio.
+    ///   closeCode: Native WebSocket close code supplied by URLSession.
+    /// Returns:
+    ///   A recording-level final snapshot, or nil for an unproven or truncated close.
+    nonisolated static func sessionFinalTranscript(
+        _ transcript: RecognitionTranscript, requestedEnd: Bool,
+        closeCode: URLSessionWebSocketTask.CloseCode
+    ) -> RecognitionTranscript? {
+        guard requestedEnd, closeCode == .normalClosure,
+              transcript.isFinal, transcript.partialText.isEmpty else { return nil }
+        return transcript.completingSession()
+    }
+
+    /// Emits successful closure evidence without treating transport errors as final recognition.
+    private func emitSessionFinalAfterCleanClose() {
+        guard let transcript = Self.sessionFinalTranscript(
+            lastTranscript, requestedEnd: didRequestClose,
+            closeCode: webSocketTask?.closeCode ?? .invalid
+        ) else { return }
+        lastTranscript = transcript
+        emitEvent(.transcript(transcript))
     }
 }
 

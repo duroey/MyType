@@ -26,15 +26,30 @@ struct ElevenLabsTermsError: Error, LocalizedError {
 struct ElevenLabsTranscriptUpdate: Sendable, Equatable {
     let transcript: RecognitionTranscript
     let confirmedSegments: [String]
+    let isCommitAcknowledgment: Bool
 }
 
 enum ElevenLabsProtocol {
 
     private static let endpoint = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
     private static let sampleRate = 16000
+    static let pcmBytesPerSecond = sampleRate * MemoryLayout<Int16>.size
+    // The official manual-commit guide recommends 20–30 seconds and documents an
+    // automatic commit around 36 seconds. Keep each outstanding window at 20 seconds.
+    // https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies
+    static let manualCommitWindowBytes = 20 * pcmBytesPerSecond
+    static let audioChunkBytes = pcmBytesPerSecond / 5 // 200 ms, within the recommended 0.1–1 s.
+    static let commitTimeout: Duration = .seconds(30)
 
     // MARK: - URL
 
+    /// Builds the realtime endpoint with an explicit manual commit strategy.
+    ///
+    /// Args:
+    ///   config: Provider model and language settings.
+    ///   options: Request-specific keyword hints.
+    /// Returns:
+    ///   The URL for the configured streaming session.
     static func buildWebSocketURL(config: ElevenLabsASRConfig, options: ASRRequestOptions) throws -> URL {
         guard var components = URLComponents(string: endpoint) else {
             throw ElevenLabsProtocolError.invalidEndpoint
@@ -42,6 +57,7 @@ enum ElevenLabsProtocol {
         var queryItems = [
             URLQueryItem(name: "model_id", value: config.model),
             URLQueryItem(name: "audio_format", value: "pcm_16000"),
+            URLQueryItem(name: "commit_strategy", value: "manual"),
             URLQueryItem(name: "no_verbatim", value: "true"),
         ]
         if !config.language.isEmpty {
@@ -100,6 +116,15 @@ enum ElevenLabsProtocol {
         }
     }
 
+    /// Parses segment text without treating throttled or intermediate commits as recording ends.
+    ///
+    /// Args:
+    ///   data: One server WebSocket message.
+    ///   confirmedSegments: Previously acknowledged transcript segments.
+    ///   isFinalCommit: Whether the sole outstanding commit is the user's final commit.
+    ///   languageCode: Language used for punctuation normalization.
+    /// Returns:
+    ///   A text update and explicit commit acknowledgment, or nil for unrelated messages.
     static func makeTranscriptUpdate(
         from data: Data,
         confirmedSegments: [String],
@@ -114,9 +139,9 @@ enum ElevenLabsProtocol {
             guard let text = message.text,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let confirmed = confirmedSegments.joined()
-            // ElevenLabs sends cumulative text — strip the already-confirmed prefix to avoid duplication
-            let partialOnly = stripConfirmedPrefix(from: text, confirmed: confirmed)
-            guard !partialOnly.isEmpty else { return nil }
+            // Partials replace the current segment; each manual commit starts a new segment.
+            // Repeated words from earlier committed segments are genuine new speech.
+            let partialOnly = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let punctuated = ScriptPunctuationNormalizer.normalizeIfNeeded(
                 languageCode: languageCode,
                 text: partialOnly
@@ -128,54 +153,45 @@ enum ElevenLabsProtocol {
                 authoritativeText: (confirmedSegments + [normalized]).joined(),
                 isFinal: false
             )
-            return ElevenLabsTranscriptUpdate(transcript: transcript, confirmedSegments: confirmedSegments)
+            return ElevenLabsTranscriptUpdate(
+                transcript: transcript, confirmedSegments: confirmedSegments, isCommitAcknowledgment: false
+            )
 
         case "committed_transcript":
             let trimmed = message.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let confirmed = confirmedSegments.joined()
             var next = confirmedSegments
             if !trimmed.isEmpty {
-                let newOnly = stripConfirmedPrefix(from: trimmed, confirmed: confirmed)
-                if !newOnly.isEmpty {
-                    let punctuated = ScriptPunctuationNormalizer.normalizeIfNeeded(
-                        languageCode: languageCode,
-                        text: newOnly
-                    )
-                    next.append(normalize(segment: punctuated, after: confirmed))
-                }
+                let punctuated = ScriptPunctuationNormalizer.normalizeIfNeeded(
+                    languageCode: languageCode,
+                    text: trimmed
+                )
+                next.append(normalize(segment: punctuated, after: confirmed))
             }
-            // Mid-stream auto-commits (VAD) use isFinal: false so the session keeps recording.
-            // Only the explicit endAudio() commit uses isFinal: true to trigger injection.
+            // Only the unique endAudio() commit finalizes this complete recording.
+            // Intermediate manual commits retain their text while capture continues.
             let transcript = RecognitionTranscript(
                 confirmedSegments: next,
                 partialText: "",
                 authoritativeText: next.joined(),
                 isFinal: isFinalCommit
             )
-            return ElevenLabsTranscriptUpdate(transcript: transcript, confirmedSegments: next)
+            return ElevenLabsTranscriptUpdate(
+                transcript: transcript, confirmedSegments: next, isCommitAcknowledgment: true
+            )
 
         case "commit_throttled":
-            // VAD already committed all audio before our explicit commit — treat as final.
-            if !confirmedSegments.isEmpty || isFinalCommit {
-                let transcript = RecognitionTranscript(
-                    confirmedSegments: confirmedSegments,
-                    partialText: "",
-                    authoritativeText: confirmedSegments.joined(),
-                    isFinal: true
-                )
-                return ElevenLabsTranscriptUpdate(transcript: transcript, confirmedSegments: confirmedSegments)
-            }
-            return nil
+            // This is a rejected commit, not evidence that the audio was processed.
+            throw ElevenLabsProtocolError.serverError(type: message.messageType, message: message.message)
 
         case "unaccepted_terms":
             // Surface this as a real error — user must accept terms at elevenlabs.io/app/product-terms
             throw ElevenLabsTermsError()
 
-        case "session_time_limit_exceeded", "error":
+        case "session_time_limit_exceeded", "error", "auth_error", "quota_exceeded",
+             "transcriber_error", "input_error", "invalid_request", "rate_limited",
+             "queue_overflow", "resource_exhausted", "insufficient_audio_activity", "chunk_size_exceeded":
             throw ElevenLabsProtocolError.serverError(type: message.messageType, message: message.message)
-
-        case "insufficient_audio_activity", "chunk_size_exceeded":
-            return nil
 
         default:
             return nil
@@ -187,17 +203,6 @@ enum ElevenLabsProtocol {
     private static func jsonString(_ payload: [String: Any]) -> String {
         (try? JSONSerialization.data(withJSONObject: payload))
             .flatMap { String(data: $0, encoding: .utf8) } ?? ""
-    }
-
-    /// Strips the already-confirmed text prefix from `text` if ElevenLabs sends cumulative partials.
-    private static func stripConfirmedPrefix(from text: String, confirmed: String) -> String {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !confirmed.isEmpty else { return t }
-        let c = confirmed.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.hasPrefix(c) {
-            return String(t.dropFirst(c.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return t
     }
 
     private static func normalize(segment: String, after existingText: String) -> String {

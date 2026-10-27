@@ -4,6 +4,29 @@ import XCTest
 
 final class DeepgramWebSocketDelegateTests: XCTestCase {
 
+    /// A sentence-final snapshot becomes session-final only after requested normal closure.
+    func testSessionReceiptRequiresRequestedNormalClose() {
+        let transcript = RecognitionTranscript(
+            confirmedSegments: ["Complete sentence"], partialText: "",
+            authoritativeText: "Complete sentence", isFinal: true
+        )
+        for requestedEnd in [false, true] {
+            for code in [URLSessionWebSocketTask.CloseCode.normalClosure, .goingAway, .noStatusReceived, .invalid] {
+                let result = DeepgramASRClient.sessionFinalTranscript(
+                    transcript, requestedEnd: requestedEnd, closeCode: code
+                )
+                XCTAssertEqual(result?.isSessionFinal == true, requestedEnd && code == .normalClosure)
+            }
+        }
+        let partial = RecognitionTranscript(
+            confirmedSegments: ["Complete sentence"], partialText: " unfinished",
+            authoritativeText: "Complete sentence unfinished", isFinal: false
+        )
+        XCTAssertNil(DeepgramASRClient.sessionFinalTranscript(
+            partial, requestedEnd: true, closeCode: .normalClosure
+        ))
+    }
+
     func testDidCloseWith_beforeHandshakeMarksClosedBeforeHandshakeFailure() async {
         let gate = DeepgramConnectionGate()
         let delegate = DeepgramWebSocketDelegate(connectionGate: gate)

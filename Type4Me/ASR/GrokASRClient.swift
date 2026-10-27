@@ -185,7 +185,8 @@ actor GrokASRClient: SpeechRecognizer {
             if let update = try GrokProtocol.makeTranscriptUpdate(
                 from: data,
                 state: transcriptState,
-                isFinalCommit: pendingFinalCommit
+                isFinalCommit: pendingFinalCommit,
+                currentPartial: lastTranscript.partialText
             ) {
                 if update.serverReady {
                     serverReady = true
@@ -193,12 +194,13 @@ actor GrokASRClient: SpeechRecognizer {
                 }
 
                 transcriptState = update.state
-                guard update.transcript != lastTranscript else { return }
-                lastTranscript = update.transcript
+                let transcript = update.transcript
+                guard transcript != lastTranscript else { return }
+                lastTranscript = transcript
                 logger.info("Grok transcript confirmed=\(update.transcript.confirmedSegments.count) partial=\(update.transcript.partialText.count) final=\(update.transcript.isFinal)")
-                emitEvent(.transcript(update.transcript))
+                emitEvent(.transcript(transcript))
 
-                if update.transcript.isFinal && pendingFinalCommit {
+                if transcript.isSessionFinal {
                     sessionCompleted = true
                     emitEvent(.completed)
                     eventContinuation?.finish()

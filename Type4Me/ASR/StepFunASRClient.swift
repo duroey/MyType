@@ -90,8 +90,13 @@ actor StepFunASRClient: SpeechRecognizer {
 
     func endAudio() async throws {
         guard let transport, !didRequestCommit else { return }
-        try await transport.send(StepFunASRProtocol.buildCommitMessage())
         didRequestCommit = true
+        do {
+            try await transport.send(StepFunASRProtocol.buildCommitMessage())
+        } catch {
+            didRequestCommit = false
+            throw error
+        }
     }
 
     func disconnect() async {
@@ -140,9 +145,10 @@ actor StepFunASRClient: SpeechRecognizer {
                 await readinessGate?.markReady()
 
             case .transcript(let transcript):
-                guard transcript != lastTranscript else { return }
-                lastTranscript = transcript
-                eventContinuation?.yield(.transcript(transcript))
+                let value = transcript.isFinal && didRequestCommit ? transcript.completingSession() : transcript
+                guard value != lastTranscript else { return }
+                lastTranscript = value
+                eventContinuation?.yield(.transcript(value))
                 if transcript.isFinal {
                     finishRecognition()
                 }

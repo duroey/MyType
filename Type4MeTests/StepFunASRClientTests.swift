@@ -24,6 +24,7 @@ final class StepFunASRClientTests: XCTestCase {
         }
         XCTAssertEqual(transcripts.map(\.authoritativeText), ["你好，世", "你好，世界", "你好，世界"])
         XCTAssertEqual(transcripts.map(\.isFinal), [false, false, true])
+        XCTAssertEqual(transcripts.map(\.isSessionFinal), [false, false, true])
         XCTAssertEqual(completedCount(in: events), 1)
 
         let sent = await socket.waitForSentMessages(count: 3)
@@ -74,6 +75,10 @@ final class StepFunASRClientTests: XCTestCase {
             return error as? StepFunASRError
         }
         XCTAssertEqual(errors, [.serverError(code: "invalid_value", message: "bad audio")])
+        XCTAssertFalse(events.contains { event in
+            if case .transcript(let transcript) = event { return transcript.isSessionFinal }
+            return false
+        })
         XCTAssertEqual(completedCount(in: events), 1)
 
         await client.disconnect()
@@ -103,6 +108,10 @@ final class StepFunASRClientTests: XCTestCase {
             guard case .transcript(let transcript) = event else { return nil }
             return transcript
         }.filter(\.isFinal).count, 1)
+        XCTAssertFalse(events.contains { event in
+            if case .transcript(let transcript) = event { return transcript.isSessionFinal }
+            return false
+        }, "A final response before the user's commit is not a complete recording receipt")
     }
 
     func testTransportFailureBeforeReadyFailsConnect() async throws {

@@ -13,28 +13,44 @@ struct ASRProviderCapabilities: Sendable, Equatable {
     /// false if the complete audio is submitted only after releasing the hotkey ("非实时").
     let supportsRealtimeRecognition: Bool
     let audioInput: ASRAudioInputKind
+    let sessionPolicy: ASRSessionPolicy
+
+    /// Separates sentence finality from complete-session success on realtime adapters.
+    ///
+    /// Args:
+    ///   transcript: Latest adapter result, including any explicit session terminal receipt.
+    /// Returns:
+    ///   Whether this result can end recognition and be reused without replaying audio.
+    func acceptsCompletedTranscript(_ transcript: RecognitionTranscript) -> Bool {
+        transcript.isFinal && transcript.partialText.isEmpty
+            && (!supportsRealtimeRecognition || transcript.isSessionFinal)
+    }
 
     static func streaming(
         audioInput: ASRAudioInputKind = .pcmData,
-        supportsRealtimeRecognition: Bool = true
+        supportsRealtimeRecognition: Bool = true,
+        sessionPolicy: ASRSessionPolicy = .init()
     ) -> ASRProviderCapabilities {
         ASRProviderCapabilities(
             isAvailable: true,
             isStreaming: true,
             supportsRealtimeRecognition: supportsRealtimeRecognition,
-            audioInput: audioInput
+            audioInput: audioInput,
+            sessionPolicy: sessionPolicy
         )
     }
 
     static func batch(
         audioInput: ASRAudioInputKind = .pcmData,
-        supportsRealtimeRecognition: Bool = false
+        supportsRealtimeRecognition: Bool = false,
+        sessionPolicy: ASRSessionPolicy = .init(finalizationTimeout: .seconds(180))
     ) -> ASRProviderCapabilities {
         ASRProviderCapabilities(
             isAvailable: true,
             isStreaming: false,
             supportsRealtimeRecognition: supportsRealtimeRecognition,
-            audioInput: audioInput
+            audioInput: audioInput,
+            sessionPolicy: sessionPolicy
         )
     }
 
@@ -42,7 +58,8 @@ struct ASRProviderCapabilities: Sendable, Equatable {
         isAvailable: false,
         isStreaming: true,
         supportsRealtimeRecognition: false,
-        audioInput: .pcmData
+        audioInput: .pcmData,
+        sessionPolicy: .init()
     )
 }
 
@@ -127,7 +144,7 @@ enum ASRProviderRegistry {
             .apple: ProviderEntry(
                 configType: AppleASRConfig.self,
                 createClient: { AppleASRClient() },
-                capabilities: .streaming(audioInput: .pcmBuffer)
+                capabilities: .streaming(audioInput: .pcmBuffer, sessionPolicy: AppleASRConfig.sessionPolicy)
             ),
             .volcano: ProviderEntry(
                 configType: VolcanoASRConfig.self,
@@ -233,7 +250,7 @@ enum ASRProviderRegistry {
         dict[.doubaoOffline] = ProviderEntry(
             configType: DoubaoOfflineASRConfig.self,
             createClient: { DoubaoOfflineASRClient() },
-            capabilities: .streaming()
+            capabilities: .streaming(sessionPolicy: DoubaoOfflineASRConfig.sessionPolicy)
         )
         #else
         dict[.doubaoOffline] = ProviderEntry(
@@ -245,7 +262,9 @@ enum ASRProviderRegistry {
         dict[.sherpa] = ProviderEntry(
             configType: SherpaASRConfig.self,
             createClient: { SenseVoiceASRClient() },
-            capabilities: .batch(supportsRealtimeRecognition: true)
+            capabilities: .batch(
+                supportsRealtimeRecognition: true, sessionPolicy: SherpaASRConfig.sessionPolicy
+            )
         )
         #else
         dict[.sherpa] = ProviderEntry(
@@ -300,6 +319,24 @@ enum ASRProviderRegistry {
         all[provider]?.createClient(mode: recognitionMode(of: config))
     }
 
+    /// Creates a recording session using the same ownership rules for live input and replay.
+    ///
+    /// Args:
+    ///   provider: Adapter whose factory creates the underlying connection.
+    ///   config: Frozen settings and recognition mode for this recording.
+    /// Returns:
+    ///   A managed recognizer, or nil if the adapter has no implementation.
+    static func createSessionClient(
+        for provider: ASRProvider, config: any ASRProviderConfig,
+        resources: ASRSessionResources = .shared
+    ) -> (any SpeechRecognizer)? {
+        guard let client = createClient(for: provider, config: config) else { return nil }
+        return ManagedSpeechRecognizer(
+            client: client, policy: capabilities(for: provider, config: config).sessionPolicy,
+            resources: resources
+        )
+    }
+
     /// Capabilities for the saved recognition mode.
     static func capabilities(for provider: ASRProvider) -> ASRProviderCapabilities {
         capabilities(for: provider, mode: recognitionMode(for: provider))
@@ -311,7 +348,12 @@ enum ASRProviderRegistry {
 
     static func capabilities(for provider: ASRProvider, config: (any ASRProviderConfig)?) -> ASRProviderCapabilities {
         guard let config else { return capabilities(for: provider) }
-        return capabilities(for: provider, mode: recognitionMode(of: config))
+        let base = capabilities(for: provider, mode: recognitionMode(of: config))
+        return ASRProviderCapabilities(
+            isAvailable: base.isAvailable, isStreaming: base.isStreaming,
+            supportsRealtimeRecognition: base.supportsRealtimeRecognition && config.realtimeRecognitionEnabled,
+            audioInput: base.audioInput, sessionPolicy: base.sessionPolicy
+        )
     }
 
     /// Resolves a recording limit from the captured configuration, leaving time to stop capture.

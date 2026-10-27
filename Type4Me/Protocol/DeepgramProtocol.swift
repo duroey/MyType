@@ -16,6 +16,11 @@ struct DeepgramTranscriptUpdate: Sendable, Equatable {
     let confirmedSegments: [String]
 }
 
+enum DeepgramServerEvent: Sendable, Equatable {
+    case transcript(DeepgramTranscriptUpdate)
+    case metadata
+}
+
 enum DeepgramProtocol {
 
     private static let keywordIntensity = 2
@@ -90,9 +95,27 @@ enum DeepgramProtocol {
         from data: Data,
         confirmedSegments: [String]
     ) throws -> DeepgramTranscriptUpdate? {
+        guard let event = try parseServerEvent(from: data, confirmedSegments: confirmedSegments),
+              case .transcript(let update) = event else { return nil }
+        return update
+    }
+
+    /// Parses the CloseStream summary separately from Results sentence boundaries.
+    ///
+    /// Args:
+    ///   data: One server JSON response.
+    ///   confirmedSegments: Earlier confirmed sentence text.
+    /// Returns:
+    ///   A Results update, a Metadata summary, or nil for another server message.
+    /// Throws:
+    ///   Decoding errors for a malformed server response.
+    static func parseServerEvent(
+        from data: Data, confirmedSegments: [String]
+    ) throws -> DeepgramServerEvent? {
         let decoder = JSONDecoder()
         let envelope = try decoder.decode(Envelope.self, from: data)
 
+        if envelope.type == "Metadata" { return .metadata }
         guard envelope.type == "Results" else {
             return nil
         }
@@ -123,10 +146,25 @@ enum DeepgramProtocol {
             authoritativeText: authoritativeText,
             isFinal: isFinal
         )
-        return DeepgramTranscriptUpdate(
+        return .transcript(DeepgramTranscriptUpdate(
             transcript: transcript,
             confirmedSegments: nextConfirmed
-        )
+        ))
+    }
+
+    /// Uses the requested CloseStream summary as recording-level completion evidence.
+    ///
+    /// Args:
+    ///   event: Parsed server event; Results alone cannot finish the recording.
+    ///   transcript: Latest accumulated transcript before the summary.
+    ///   requestedEnd: Whether this client sent CloseStream after its audio.
+    /// Returns:
+    ///   The complete text, or nil for an unsolicited summary or residual partial text.
+    static func sessionFinalTranscript(
+        for event: DeepgramServerEvent, transcript: RecognitionTranscript, requestedEnd: Bool
+    ) -> RecognitionTranscript? {
+        guard case .metadata = event, requestedEnd, transcript.partialText.isEmpty else { return nil }
+        return transcript.completingSession()
     }
 
     private static func normalize(segment: String, after existingText: String) -> String {

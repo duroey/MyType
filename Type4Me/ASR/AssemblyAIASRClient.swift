@@ -222,6 +222,13 @@ actor AssemblyAIASRClient: SpeechRecognizer {
                 return .none
 
             case .termination:
+                if didRequestTerminate {
+                    let transcript = accumulator.transcript.completingSession()
+                    lastTranscript = transcript
+                    emitEvent(.transcript(transcript))
+                    emitEvent(.completed)
+                    eventContinuation?.finish()
+                }
                 return .none
 
             case .speechStarted:

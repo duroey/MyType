@@ -550,7 +550,8 @@ actor VolcASRClient: SpeechRecognizer {
                     result: response.result,
                     isFinal: response.header.flags == .asyncFinal
                 )
-                let transcript = accumulation.transcript
+                let transcript = accumulation.transcript.isFinal && didRequestEnd
+                    ? accumulation.transcript.completingSession() : accumulation.transcript
                 if accumulation.transition == .blankHeld {
                     DebugFileLogger.log(
                         "ASR transcript transition=blankHeld canonical=\(transcript.authoritativeText.count)chars"

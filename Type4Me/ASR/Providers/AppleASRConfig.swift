@@ -3,6 +3,8 @@ import Foundation
 struct AppleASRConfig: ASRProviderConfig, Sendable {
 
     static let provider = ASRProvider.apple
+    /// Serialize system speech tasks while allowing recognition to overlap earlier polishing.
+    static let sessionPolicy = ASRSessionPolicy(resource: .exclusive("apple-speech"))
     static var displayName: String { L("Apple 语音识别", "Apple Speech") }
     static let defaultLocaleIdentifier = "zh-CN"
     static var supportedLocales: [FieldOption] { [

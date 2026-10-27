@@ -45,6 +45,7 @@ actor SenseVoiceASRClient: SpeechRecognizer {
     private var vad: SherpaOnnxVoiceActivityDetectorWrapper?
     private var punctProcessor: SherpaPunctuationProcessor?
     private var streamingPreviewEnabled = true
+    private var finalCalibrationEnabled = true
 
     private var eventContinuation: AsyncStream<RecognitionEvent>.Continuation?
     private var _events: AsyncStream<RecognitionEvent>?
@@ -81,6 +82,7 @@ actor SenseVoiceASRClient: SpeechRecognizer {
     private var finalized = false
     /// Number of confirmed segment decodes currently in flight.
     private var pendingConfirmations = 0
+    private var nativeDecodeTasks: [UUID: Task<Void, Never>] = [:]
     /// Generation counter to invalidate in-flight decode tasks from stale sessions.
     private var generation: Int = 0
     /// Leftover samples from VAD processing (< 512) carried to next sendAudio call.
@@ -242,7 +244,8 @@ actor SenseVoiceASRClient: SpeechRecognizer {
         pendingConfirmations = 0
         generation += 1
         vadResidualSamples = []
-        streamingPreviewEnabled = UserDefaults.standard.object(forKey: "tf_sensevoiceEnabled") as? Bool ?? true
+        streamingPreviewEnabled = sherpaConfig.streamingPreviewEnabled
+        finalCalibrationEnabled = sherpaConfig.finalCalibrationEnabled
 
         if !streamingPreviewEnabled {
             eventContinuation?.yield(.ready)
@@ -411,10 +414,16 @@ actor SenseVoiceASRClient: SpeechRecognizer {
                 let rec = recognizer
                 let punct = punctProcessor
                 let gen = generation
-                Task { [weak self] in
+                let decodeID = UUID()
+                nativeDecodeTasks[decodeID] = Task { [weak self] in
+                    guard !Task.isCancelled else {
+                        await self?.finishNativeDecode(id: decodeID)
+                        return
+                    }
                     let result = rec.decode(samples: samples, sampleRate: 16_000)
                     let segmentText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     await self?.confirmSegment(segmentText, punctProcessor: punct, generation: gen)
+                    await self?.finishNativeDecode(id: decodeID)
                 }
             }
 
@@ -430,10 +439,16 @@ actor SenseVoiceASRClient: SpeechRecognizer {
                 let bufferSnapshot = speechBuffer
                 let rec = recognizer
                 let gen = generation
-                Task { [weak self] in
+                let decodeID = UUID()
+                nativeDecodeTasks[decodeID] = Task { [weak self] in
+                    guard !Task.isCancelled else {
+                        await self?.finishNativeDecode(id: decodeID)
+                        return
+                    }
                     let result = rec.decode(samples: bufferSnapshot, sampleRate: 16_000)
                     let partialText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     await self?.updatePartial(partialText, generation: gen)
+                    await self?.finishNativeDecode(id: decodeID)
                 }
             }
         }
@@ -475,6 +490,7 @@ actor SenseVoiceASRClient: SpeechRecognizer {
             currentPartialText = ""
             emitTranscript(isFinal: true)
             eventContinuation?.yield(.completed)
+            eventContinuation?.finish()
             return
         }
 
@@ -483,11 +499,13 @@ actor SenseVoiceASRClient: SpeechRecognizer {
         // Wait for any in-flight segment confirmations to land (with timeout)
         let waitStart = ContinuousClock.now
         let maxWait = Duration.seconds(3)
+        var sessionConfirmed = true
         while pendingConfirmations > 0 {
             if ContinuousClock.now - waitStart > maxWait {
                 logger.warning("pendingConfirmations timeout (\(self.pendingConfirmations) still pending), proceeding")
                 DebugFileLogger.log("SenseVoice endAudio: pendingConfirmations timeout, \(pendingConfirmations) stuck")
                 pendingConfirmations = 0
+                sessionConfirmed = false
                 break
             }
             try await Task.sleep(for: .milliseconds(20))
@@ -535,11 +553,13 @@ actor SenseVoiceASRClient: SpeechRecognizer {
 
         if let calibratedText = await runQwen3Calibration(fallbackText: confirmedSegments.joined()) {
             confirmedSegments = [calibratedText]
+            sessionConfirmed = true
         }
         allAudioData = Data()
 
-        emitTranscript(isFinal: true)
+        emitTranscript(isFinal: true, sessionConfirmed: sessionConfirmed)
         eventContinuation?.yield(.completed)
+        eventContinuation?.finish()
 
         logger.info("SenseVoiceASR finalized: \(self.confirmedSegments.count) segments, \(self.totalSamplesFed) samples")
     }
@@ -548,6 +568,12 @@ actor SenseVoiceASRClient: SpeechRecognizer {
 
     func disconnect() async {
         generation += 1
+        // Cached recognizers can still be inside non-cancellable native decode. Keep
+        // the managed resource lease until every actual native call has returned.
+        let decoding = Array(nativeDecodeTasks.values)
+        for task in decoding { task.cancel() }
+        for task in decoding { await task.value }
+        nativeDecodeTasks.removeAll()
         eventContinuation?.finish()
         eventContinuation = nil
         _events = nil
@@ -561,10 +587,19 @@ actor SenseVoiceASRClient: SpeechRecognizer {
         calibrationHotwords = []
         vadResidualSamples = []
         streamingPreviewEnabled = true
+        finalCalibrationEnabled = true
         logger.info("SenseVoiceASR disconnected")
     }
 
     // MARK: - Async recognition callbacks
+
+    /// Releases tracking only after the corresponding native decoder has actually returned.
+    ///
+    /// Args:
+    ///   id: Identity of a partial or confirmed native decode task.
+    private func finishNativeDecode(id: UUID) {
+        nativeDecodeTasks.removeValue(forKey: id)
+    }
 
     private func confirmSegment(_ text: String, punctProcessor: SherpaPunctuationProcessor?, generation gen: Int) {
         pendingConfirmations = max(0, pendingConfirmations - 1)
@@ -589,7 +624,12 @@ actor SenseVoiceASRClient: SpeechRecognizer {
 
     // MARK: - Internal
 
-    private func emitTranscript(isFinal: Bool) {
+    /// Emits display text, preserving the distinction between normal flush and incomplete fallback.
+    ///
+    /// Args:
+    ///   isFinal: Whether this is the last displayed text snapshot.
+    ///   sessionConfirmed: Whether all native work or full-audio calibration completed successfully.
+    private func emitTranscript(isFinal: Bool, sessionConfirmed: Bool = false) {
         let composedText = (confirmedSegments + (currentPartialText.isEmpty ? [] : [currentPartialText])).joined()
 
         let transcript = RecognitionTranscript(
@@ -599,7 +639,7 @@ actor SenseVoiceASRClient: SpeechRecognizer {
             isFinal: isFinal
         )
         DebugFileLogger.log("SenseVoice emit: confirmed=\(confirmedSegments.count) partial=\(currentPartialText.count) composed=\(composedText.count) isFinal=\(isFinal)")
-        eventContinuation?.yield(.transcript(transcript))
+        eventContinuation?.yield(.transcript(sessionConfirmed ? transcript.completingSession() : transcript))
     }
 
     // MARK: - Qwen3 Calibration
@@ -613,25 +653,27 @@ actor SenseVoiceASRClient: SpeechRecognizer {
             currentPartialText = ""
             emitTranscript(isFinal: true)
             eventContinuation?.yield(.completed)
+            eventContinuation?.finish()
             return
         }
 
-        if let calibratedText = await runQwen3Calibration(fallbackText: "") {
+        let calibratedText = await runQwen3Calibration(fallbackText: "")
+        if let calibratedText {
             confirmedSegments = [calibratedText]
         } else {
             confirmedSegments = []
         }
         currentPartialText = ""
         allAudioData = Data()
-        emitTranscript(isFinal: true)
+        emitTranscript(isFinal: true, sessionConfirmed: calibratedText != nil)
         eventContinuation?.yield(.completed)
+        eventContinuation?.finish()
         logger.info("Qwen3-only ASR finalized: \(self.confirmedSegments.count) segments, \(self.totalSamplesFed) samples")
     }
 
     private func runQwen3Calibration(fallbackText: String) async -> String? {
-        let qwen3Enabled = UserDefaults.standard.object(forKey: "tf_qwen3FinalEnabled") as? Bool ?? true
-        guard qwen3Enabled, let port = SenseVoiceServerManager.currentQwen3Port, allAudioData.count > 3200 else {
-            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(qwen3Enabled) port=\(SenseVoiceServerManager.currentQwen3Port ?? -1) bytes=\(allAudioData.count)")
+        guard finalCalibrationEnabled, let port = SenseVoiceServerManager.currentQwen3Port, allAudioData.count > 3200 else {
+            DebugFileLogger.log("Qwen3 calibration skipped: enabled=\(finalCalibrationEnabled) port=\(SenseVoiceServerManager.currentQwen3Port ?? -1) bytes=\(allAudioData.count)")
             return nil
         }
 
