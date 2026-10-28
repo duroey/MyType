@@ -23,6 +23,17 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         }
     }
 
+    /// Keeps an intentionally paused input feature visible without claiming readiness.
+    func testPausedFocusNeverReportsCameraReadiness() {
+        let states: [LookToSpeakState] = [.disabled, .waitingForAttention, .attentive, .permissionDenied]
+        for state in states {
+            XCTAssertEqual(
+                LookToSpeakIndicatorPresentation.resolve(state: state, preparing: false, paused: true),
+                .paused
+            )
+        }
+    }
+
     /// Requires both languages for visible guidance and screen-reader-only states.
     func testNoticeAndAccessibleCopyChangesWithTheSuppliedLanguage() {
         let notices: [LookToSpeakIndicatorNotice] = [
@@ -33,7 +44,7 @@ final class LookToSpeakIndicatorTests: XCTestCase {
             XCTAssertFalse(notice.message(language: .en).isEmpty)
             XCTAssertNotEqual(notice.message(language: .zh), notice.message(language: .en))
         }
-        let presentations: [LookToSpeakIndicatorPresentation] = [.standby, .waiting, .preparing, .ready] + notices.map { .notice($0) }
+        let presentations: [LookToSpeakIndicatorPresentation] = [.standby, .paused, .waiting, .preparing, .ready] + notices.map { .notice($0) }
         for presentation in presentations {
             let chinese = presentation.accessibilityLabel(language: .zh)
             let english = presentation.accessibilityLabel(language: .en)

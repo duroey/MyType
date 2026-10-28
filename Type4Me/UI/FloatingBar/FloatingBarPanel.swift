@@ -402,15 +402,20 @@ final class FloatingBarController {
         }
     }
 
-    /// Routes visual waiting and pending admission to the quiet camera-side cue.
-    private var usesLookToSpeakIndicator: Bool {
+    /// Reads the dictation setting without changing an intentional microphone pause.
+    private var isFocusWakeupEnabled: Bool {
         let defaults = UserDefaults.standard
-        let focusEnabled = defaults.object(forKey: "tf_focusWakeupEnabled") == nil
+        return defaults.object(forKey: "tf_focusWakeupEnabled") == nil
             || defaults.bool(forKey: "tf_focusWakeupEnabled")
-        guard focusEnabled, LookToSpeakSettings.isEnabled() else { return false }
+    }
+
+    /// Keeps the feature discoverable when dictation is paused or has no input focus.
+    private var usesLookToSpeakIndicator: Bool {
+        guard LookToSpeakSettings.isEnabled() else { return false }
+        if state.barPhase == .hidden { return true }
+        guard isFocusWakeupEnabled else { return false }
         return state.needsLookToSpeakPreparationGuidance
             || state.barPhase == .focusWaiting
-            || state.barPhase == .hidden
     }
 
     /// Observes semantic changes even when the hidden bar's measured size is unchanged.
@@ -455,6 +460,7 @@ final class FloatingBarController {
         lookToSpeakIndicator.update(
             state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
             preparing: state.needsLookToSpeakPreparationGuidance,
+            paused: !isFocusWakeupEnabled,
             language: AppLanguage.current,
             screen: FloatingBarPanel.screenUnderMouse()
         )

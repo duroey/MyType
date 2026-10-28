@@ -78,6 +78,7 @@ enum LookToSpeakIndicatorNotice: Hashable {
 enum LookToSpeakIndicatorPresentation: Equatable {
     case hidden
     case standby
+    case paused
     case waiting
     case preparing
     case ready
@@ -88,9 +89,11 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     /// Args:
     ///   state: Current visual gate state.
     ///   preparing: Whether automatic recording is still being prepared.
+    ///   paused: Whether automatic dictation is disabled while visual feedback stays enabled.
     /// Returns:
     ///   A discoverable standby/waiting cue, separate from recording readiness.
-    static func resolve(state: LookToSpeakState, preparing: Bool) -> Self {
+    static func resolve(state: LookToSpeakState, preparing: Bool, paused: Bool = false) -> Self {
+        if paused { return .paused }
         if preparing { return .preparing }
         switch state {
         case .disabled: return .standby
@@ -115,6 +118,8 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         case .hidden: return ""
         case .standby:
             return language == .zh ? "注视启动待机" : "Look to Speak standby"
+        case .paused:
+            return language == .zh ? "注视启动已暂停，自动聚焦听写已关闭" : "Look to Speak paused. Focus Auto Dictation is off."
         case .waiting:
             return language == .zh ? "等待关注，尚未开始录音" : "Waiting for attention. Recording has not started."
         case .preparing:
@@ -217,10 +222,11 @@ final class LookToSpeakIndicatorController {
     /// Args:
     ///   state: Current visual gate state.
     ///   preparing: Whether audio admission is still pending; overrides state.
+    ///   paused: Whether automatic dictation is disabled without hiding the indicator.
     ///   language: Current product language supplied by the owner.
     ///   screen: Target display, with a safe main-display fallback when nil.
-    func update(state: LookToSpeakState, preparing: Bool, language: AppLanguage, screen: NSScreen?) {
-        let presentation = LookToSpeakIndicatorPresentation.resolve(state: state, preparing: preparing)
+    func update(state: LookToSpeakState, preparing: Bool, paused: Bool = false, language: AppLanguage, screen: NSScreen?) {
+        let presentation = LookToSpeakIndicatorPresentation.resolve(state: state, preparing: preparing, paused: paused)
         let changed = presentation != requestedPresentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let motionChanged = reduceMotion != newReduceMotion
@@ -251,7 +257,7 @@ final class LookToSpeakIndicatorController {
         requestedPresentation = presentation
         switch presentation {
         case .hidden: break
-        case .standby, .waiting, .preparing, .ready:
+        case .standby, .paused, .waiting, .preparing, .ready:
             present(presentation, acknowledge: presentation == .ready)
         case .notice(let notice):
             present(.waiting, acknowledge: false)
