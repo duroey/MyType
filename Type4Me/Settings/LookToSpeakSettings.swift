@@ -121,6 +121,7 @@ enum LookToSpeakState: Equatable, Sendable {
     case waitingForAttention
     case attentive
     case analysisUnavailable
+    case speakerUnavailable
 
     var title: String { title(english: AppLanguage.current == .en) }
     var help: String { help(english: AppLanguage.current == .en) }
@@ -142,6 +143,7 @@ enum LookToSpeakState: Equatable, Sendable {
         case .waitingForAttention: return english ? "Face the screen to speak" : "面向屏幕后开口"
         case .attentive: return english ? "Ready, start speaking" : "已关注，请开口"
         case .analysisUnavailable: return english ? "Visual signal unavailable" : "暂时无法判断朝向"
+        case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
         }
     }
 
@@ -177,12 +179,16 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "请面向屏幕开口，通过头部朝向及可用眼部信号近似判断关注状态。"
         case .attentive:
             return english
-                ? "Start speaking to begin. After recording starts, you may look at your documents."
-                : "现在开口即可开始；录音开始后可以转头查看文档。"
+                ? "Start speaking. Audio and face motion are checked locally before recording begins; you may then look at your documents."
+                : "开口后会先在本机核对音画再接话；录音开始后可以转头查看文档。"
         case .analysisUnavailable:
             return english
                 ? "Keep your face well lit and facing the screen, or recalibrate the neutral direction."
                 : "请保持面部光线充足并面向屏幕，也可以重新校准正对方向。"
+        case .speakerUnavailable:
+            return english
+                ? "Restart MyType to retry. Automatic recording is paused; your recording shortcut remains available."
+                : "请重启 MyType 后重试。自动接话在此期间暂停，仍可使用原录音快捷键。"
         }
     }
 }

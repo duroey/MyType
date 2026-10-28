@@ -206,12 +206,14 @@ final class FocusWakeupController {
         let focus: FocusSignature?
         let attentionEpoch: Int?
         let speechEvidenceStart: TimeInterval?
+        let speakerSourceGeneration: Int?
     }
 
     private struct PendingAutomaticStart {
         let recipient: AutomaticRecipient
         let focus: FocusSignature?
         let attentionEpoch: Int?
+        let speakerSourceGeneration: Int?
     }
 
     private typealias FocusProbe = FocusWakeupRetentionPolicy<FocusSignature>.Probe
@@ -529,6 +531,7 @@ final class FocusWakeupController {
         guard validatePendingAutomaticStart(),
               let automaticStartClaim, automaticStartClaim.claim() else { return false }
         appState?.isLookToSpeakStartPending = false
+        attentionMonitor.didClaimUtterance()
         return true
     }
 
@@ -608,6 +611,8 @@ final class FocusWakeupController {
         guard let epoch = pendingAutomaticStart.attentionEpoch else {
             return !LookToSpeakSettings.isEnabled()
         }
+        guard let speakerSource = pendingAutomaticStart.speakerSourceGeneration,
+              attentionMonitor.isSpeakerSourceCurrent(generation: speakerSource, now: now) else { return false }
         if let recipient = pendingAutomaticStart.recipient.gazeRecipient {
             return isGazeRoutingReady
                 && isAttentionMonitoringRequested
@@ -653,14 +658,15 @@ final class FocusWakeupController {
             return AutomaticAdmission(
                 recipient: route, focus: route == .gazeAgent ? nil : currentFocus,
                 attentionEpoch: attentionMonitor.gazeAuthorizationEpoch,
-                speechEvidenceStart: evidenceStart
+                speechEvidenceStart: evidenceStart,
+                speakerSourceGeneration: evidenceStart == nil ? nil : attentionMonitor.speakerSourceGeneration
             )
         }
         guard let focus = currentFocus else { return nil }
         guard LookToSpeakSettings.isEnabled() else {
             return AutomaticAdmission(
                 recipient: .legacyDictation, focus: focus,
-                attentionEpoch: nil, speechEvidenceStart: nil
+                attentionEpoch: nil, speechEvidenceStart: nil, speakerSourceGeneration: nil
             )
         }
         guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
@@ -670,7 +676,8 @@ final class FocusWakeupController {
         }
         return AutomaticAdmission(
             recipient: .legacyDictation, focus: focus,
-            attentionEpoch: attentionMonitor.authorizationEpoch, speechEvidenceStart: evidenceStart
+            attentionEpoch: attentionMonitor.authorizationEpoch, speechEvidenceStart: evidenceStart,
+            speakerSourceGeneration: evidenceStart == nil ? nil : attentionMonitor.speakerSourceGeneration
         )
     }
 
@@ -1075,6 +1082,7 @@ final class FocusWakeupController {
         let now = ProcessInfo.processInfo.systemUptime
         lastFrameAt = Date()
         monitorFrameCount += 1
+        attentionMonitor.consumeSpeakerAudio(data, startedAt: startedAt)
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                !pendingAttentionAuthorizationIsCurrent(now: now) {
@@ -1123,8 +1131,8 @@ final class FocusWakeupController {
         // Evidence and frames share the monotonic clock. A complete 20 ms frame
         // must begin inside the current mouth-evidence window before it can replay.
         preRollFrames.append(PreRollFrame(data: data, startedAt: startedAt))
-        if preRollFrames.count > config.preRollFrames {
-            preRollFrames.removeFirst(preRollFrames.count - config.preRollFrames)
+        if preRollFrames.count > effectivePreRollFrames {
+            preRollFrames.removeFirst(preRollFrames.count - effectivePreRollFrames)
         }
 
         let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
@@ -1137,11 +1145,10 @@ final class FocusWakeupController {
                     waitingSpeechEvidenceStart = evidenceStart
                 }
                 preRollFrames.removeAll { $0.startedAt < evidenceStart }
-                guard startedAt >= evidenceStart else {
-                    resetWaitingAudioState(keepingPreRoll: true)
-                    waitingSpeechEvidenceStart = evidenceStart
-                    return
-                }
+                if beginSpeakerConfirmedRecording(evidenceStart: evidenceStart, now: now) { return }
+                // Recognition may arrive after a short phrase has ended. Keep its
+                // original captured PCM instead of requiring a second live RMS onset.
+                if acousticMode != .quiet || quietGate.threshold != nil { return }
             } else {
                 resetWaitingAudioState(keepingPreRoll: true)
                 // Ambient calibration remains available while facing the screen;
@@ -1196,6 +1203,39 @@ final class FocusWakeupController {
         startFocusRecording(initialFrames: initialFrames, triggerThreshold: threshold)
     }
 
+    /// Retains enough original PCM to cover one local audiovisual verification window.
+    private var effectivePreRollFrames: Int {
+        LookToSpeakSettings.isEnabled()
+            ? max(config.preRollFrames, ActiveSpeakerTiming.minimumPreRollFrames) : config.preRollFrames
+    }
+
+    /// Applies the existing energy threshold to the already confirmed speaking interval.
+    ///
+    /// Args:
+    ///   evidenceStart: Actual audiovisual onset including the bounded authorized lead-in.
+    ///   now: Current uptime after the local model has returned its decision.
+    /// Returns:
+    ///   Whether a shared recording request was issued for this original PCM interval.
+    private func beginSpeakerConfirmedRecording(evidenceStart: TimeInterval, now: TimeInterval) -> Bool {
+        guard let lastSpeaking = attentionMonitor.latestSpeakerAt else { return false }
+        let end = min(now, lastSpeaking + ActiveSpeakerPrediction.frameInterval)
+        let levels = preRollFrames.filter { $0.startedAt >= evidenceStart && $0.startedAt <= end }
+            .map { AudioCaptureEngine.pcm16FrameStats(from: $0.data).rms }
+        guard levels.count >= config.speechFrames else { return false }
+        let speechLevels = levels.sorted().suffix(config.speechFrames)
+        let measured = speechLevels.reduce(0, +) / Float(speechLevels.count)
+        let threshold: Float
+        if acousticMode == .quiet {
+            guard let calibrated = quietGate.threshold else { return false }
+            threshold = calibrated
+        } else { threshold = effectiveStartThreshold() }
+        guard measured >= threshold else { return false }
+        lastFocusTriggerRMS = measured
+        DebugFileLogger.log("active-speaker: audiovisual start confirmed; bufferedFrames=\(preRollFrames.count)")
+        startFocusRecording(initialFrames: preRollFrames, triggerThreshold: threshold)
+        return isFocusRecording
+    }
+
     /// Freezes this utterance's receiver before entering the shared recording pipeline.
     ///
     /// Args:
@@ -1228,14 +1268,15 @@ final class FocusWakeupController {
         lastRecordingWasQuiet = acousticMode == .quiet
         resetExternalAudioHandoff()
         pendingAutomaticStart = PendingAutomaticStart(
-            recipient: admission.recipient, focus: admission.focus, attentionEpoch: admission.attentionEpoch
+            recipient: admission.recipient, focus: admission.focus, attentionEpoch: admission.attentionEpoch,
+            speakerSourceGeneration: admission.speakerSourceGeneration
         )
         if let recipient = admission.recipient.gazeRecipient {
             DebugFileLogger.log("gaze-agent: automatic recipient=\(recipient) editableFocus=\(admission.focus != nil)")
         }
         automaticStartClaim = FocusAutomaticStartClaim()
         let handoffCapacity = FocusExternalAudioHandoffCapacityPolicy.frameCapacity(
-            preRollFrames: config.preRollFrames
+            preRollFrames: effectivePreRollFrames
         )
         externalAudioHandoff.beginBuffering(maxBufferedFrames: handoffCapacity)
 

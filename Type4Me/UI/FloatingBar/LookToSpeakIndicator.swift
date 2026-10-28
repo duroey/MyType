@@ -14,6 +14,7 @@ enum LookToSpeakIndicatorNotice: Hashable {
     case cameraUnavailable
     case calibration
     case analysisUnavailable
+    case speakerUnavailable
 
     /// Returns actionable guidance without opening a visible text bubble.
     ///
@@ -33,6 +34,9 @@ enum LookToSpeakIndicatorNotice: Hashable {
             return language == .zh ? "请短暂正对屏幕" : "Face the screen briefly"
         case .analysisUnavailable:
             return language == .zh ? "暂时无法判断朝向" : "Visual direction unavailable"
+        case .speakerUnavailable:
+            return language == .zh ? "本地说话者检测不可用，请重启 MyType 或使用录音快捷键"
+                : "Local speaker detection unavailable. Restart MyType or use your recording shortcut."
         }
     }
 }
@@ -101,6 +105,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         case .cameraUnavailable: return .notice(.cameraUnavailable)
         case .calibrating: return .notice(.calibration)
         case .analysisUnavailable: return .notice(.analysisUnavailable)
+        case .speakerUnavailable: return .notice(.speakerUnavailable)
         }
     }
 

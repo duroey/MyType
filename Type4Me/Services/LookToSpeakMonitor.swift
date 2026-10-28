@@ -26,6 +26,16 @@ final class LookToSpeakMonitor {
     private let gazeCalibration = GazeAgentCalibrationController()
     private var gazeLayoutGeneration: Int?
     private var gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
+    private let activeSpeaker = ActiveSpeakerMonitor()
+    private struct AttentionReading {
+        let timestamp: TimeInterval
+        let attentive: Bool
+        let gazeRecipient: GazeAgentRecipient
+    }
+    private var attentionHistory: [AttentionReading] = []
+    private var speechNotBefore: TimeInterval = 0
+    var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
+    var latestSpeakerAt: TimeInterval? { activeSpeaker.latestSpeechAt }
 
     /// Creates a dormant monitor without requesting camera access or starting capture.
     init() {
@@ -34,6 +44,10 @@ final class LookToSpeakMonitor {
         gate = LookToSpeakGate(configuration: configuration)
         gazeCalibration.onCompletion = { [weak self] result in
             self?.completeGazeCalibration(result)
+        }
+        activeSpeaker.onAvailabilityChange = { [weak self] available in
+            guard let self, self.requested else { return }
+            self.publish(available ? self.gate.state : .speakerUnavailable)
         }
     }
 
@@ -52,6 +66,9 @@ final class LookToSpeakMonitor {
         }
         guard !requested else { return }
         requested = true
+        speechNotBefore = ProcessInfo.processInfo.systemUptime
+        attentionHistory.removeAll(keepingCapacity: true)
+        activeSpeaker.start()
         gazeGate.resetLive()
         gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
         generation &+= 1
@@ -94,6 +111,8 @@ final class LookToSpeakMonitor {
         guard requested, !gazeCalibration.isActive else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         gazeGate.resetLive()
+        speechNotBefore = ProcessInfo.processInfo.systemUptime
+        activeSpeaker.prepareForNextUtterance()
         publish(gate.state)
     }
 
@@ -104,6 +123,8 @@ final class LookToSpeakMonitor {
         timer?.invalidate()
         timer = nil
         camera?.stop()
+        activeSpeaker.stop()
+        attentionHistory.removeAll(keepingCapacity: true)
         if gazeCalibration.isActive {
             if gazeExperimentEnabled {
                 gazeCalibration.interrupt(reason: "camera monitor stopped")
@@ -204,7 +225,7 @@ final class LookToSpeakMonitor {
         return gazeGate.isAttentive(recipient: recipient, now: now)
     }
 
-    /// Requires recent lip changes in addition to a stable calibrated destination.
+    /// Requires a local audiovisual speaking decision for the calibrated destination.
     ///
     /// Args:
     ///   now: Monotonic uptime shared with the waiting audio buffer.
@@ -215,18 +236,58 @@ final class LookToSpeakMonitor {
               AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return false }
         refresh(now: now)
         guard gazeAnchorIsCurrent else { return false }
-        return gazeGate.allowsAutomaticStart(now: now)
+        return gazeSpeechEvidenceStart(now: now) != nil
     }
 
-    /// Supplies the current recipient's lip onset for bounded audio pre-roll.
+    /// Supplies the model-confirmed speaking onset for the measured gaze destination.
     ///
     /// Args:
     ///   now: Monotonic uptime on the capture clock.
     /// Returns:
-    ///   A fresh measured onset, or nil without current visual admission.
+    ///   A confirmed audiovisual onset, or nil without a matching recipient history.
     func gazeSpeechEvidenceStart(now: TimeInterval) -> TimeInterval? {
-        guard allowsGazeAutomaticStart(now: now) else { return nil }
-        return gazeGate.speechEvidenceStart(now: now)
+        guard requested, gazeExperimentEnabled, !isGazeCalibrationActive,
+              isGazeAttentive(recipient: gazeGate.recipient, now: now),
+              let start = activeSpeaker.speechEvidenceStart(now: now),
+              let historical = attention(at: start),
+              historical.gazeRecipient == gazeGate.recipient else { return nil }
+        return max(speechNotBefore, start - ActiveSpeakerTiming.audioLeadIn)
+    }
+
+    /// Feeds the existing microphone stream to the local audiovisual matcher.
+    ///
+    /// Args:
+    ///   data: PCM16 from the already owned focus monitor.
+    ///   startedAt: Actual first-sample uptime, never actor delivery time.
+    func consumeSpeakerAudio(_ data: Data, startedAt: TimeInterval) {
+        guard requested, !gazeCalibration.isActive else { return }
+        activeSpeaker.consumeAudio(data, startedAt: startedAt)
+    }
+
+    /// Freezes admission after claim while leaving warm capture owned by the caller.
+    func didClaimUtterance() { activeSpeaker.didClaimUtterance() }
+
+    /// Validates a proven utterance's capture ownership without requiring continued speech.
+    ///
+    /// Args:
+    ///   generation: Source token frozen with the pending automatic start.
+    ///   now: Current monotonic uptime.
+    /// Returns:
+    ///   Whether camera and audio still belong to that same current source.
+    func isSpeakerSourceCurrent(generation: Int, now: TimeInterval) -> Bool {
+        requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
+    }
+
+    /// Finds attention at the actual speaking onset so model delay cannot reroute a phrase.
+    ///
+    /// Args:
+    ///   timestamp: Model-confirmed onset time inside its synchronized capture window.
+    /// Returns:
+    ///   A nearby earlier attention reading, or nil without measured recipient evidence.
+    private func attention(at timestamp: TimeInterval) -> AttentionReading? {
+        let reading = attentionHistory.last { $0.timestamp <= timestamp + ActiveSpeakerTiming.attentionLookupLead }
+        guard let reading, abs(reading.timestamp - timestamp) <= ActiveSpeakerTiming.attentionMaximumOffset else { return nil }
+        return reading
     }
 
     private var gazeExperimentEnabled: Bool { GazeAgentSettings.isEnabled() && LookToSpeakSettings.isEnabled() }
@@ -282,6 +343,7 @@ final class LookToSpeakMonitor {
     private func updateGazeStatus() {
         guard gazeExperimentEnabled else { publishGaze(.off); return }
         if gazeCalibration.isActive { publishGaze(.calibrating); return }
+        if activeSpeaker.availability == false { publishGaze(.unavailable); return }
         guard gazeGate.hasModel else {
             if case .failed = gazeStatus { return }
             if case .launchBlocked = gazeStatus { return }
@@ -334,20 +396,22 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   now: Current monotonic process uptime.
     /// Returns:
-    ///   True only for fresh attention with recent measured lip changes.
+    ///   True only for measured attention and a synchronized local speaker decision.
     func allowsAutomaticStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        isAttentive(now: now) && gate.allowsAutomaticStart(now: now)
+        speechEvidenceStart(now: now) != nil
     }
 
-    /// Returns the current lip-motion onset for trimming existing audio pre-roll.
+    /// Returns the model-confirmed onset for trimming the original audio pre-roll.
     ///
     /// Args:
     ///   now: Current monotonic process uptime.
     /// Returns:
     ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
     func speechEvidenceStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
-        guard isAttentive(now: now) else { return nil }
-        return gate.speechEvidenceStart(now: now)
+        guard isAttentive(now: now), !gazeCalibration.isActive,
+              let start = activeSpeaker.speechEvidenceStart(now: now),
+              attention(at: start)?.attentive == true else { return nil }
+        return max(speechNotBefore, start - ActiveSpeakerTiming.audioLeadIn)
     }
 
     /// Enqueues camera configuration and Vision on their shared serial worker.
@@ -398,8 +462,22 @@ final class LookToSpeakMonitor {
                 }
                 updateGazeStatus()
             }
+            attentionHistory.append(AttentionReading(
+                timestamp: observation.timestamp,
+                attentive: gate.isAttentive(now: observation.timestamp),
+                gazeRecipient: gazeGate.recipient
+            ))
+            attentionHistory.removeAll { observation.timestamp - $0.timestamp > ActiveSpeakerTiming.contextDuration }
+            if attentionHistory.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
+                attentionHistory.removeFirst()
+            }
             publish(gate.state)
+        case .speakerFrame(let frame):
+            activeSpeaker.consumeVideo(frame)
+        case .speakerUnavailable:
+            activeSpeaker.invalidateSource()
         case .unavailable(let unavailableState):
+            activeSpeaker.invalidateSource()
             gate.invalidate(unavailableState)
             gazeGate.resetLive()
             if gazeExperimentEnabled { publishGaze(.unavailable) }
@@ -446,16 +524,20 @@ final class LookToSpeakMonitor {
 
     /// Publishes semantic state so every visible surface can localize it on demand.
     private func publish(_ newState: LookToSpeakState) {
-        guard state != newState else { return }
-        state = newState
-        onStateChange?(newState)
+        let visibleState: LookToSpeakState = newState == .attentive && activeSpeaker.availability == false
+            ? .speakerUnavailable : newState
+        guard state != visibleState else { return }
+        state = visibleState
+        onStateChange?(visibleState)
     }
 }
 
-/// Queue messages contain only measurements, lifecycle status and a transient device ID.
+/// Queue messages carry bounded in-memory crops and scalar evidence, never file references.
 private enum LookToSpeakCameraEvent: Sendable {
     case started(deviceID: String)
     case observation(LookToSpeakObservation)
+    case speakerFrame(ActiveSpeakerVideoFrame)
+    case speakerUnavailable
     case unavailable(LookToSpeakState)
 }
 
@@ -472,6 +554,9 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var activeGeneration: Int?
     private var configuration = LookToSpeakSettings.Configuration()
     private var lastAnalysisAt: TimeInterval?
+    private var trackedFace: CGRect?
+    private var trackedFaceAt: TimeInterval?
+    private var speakerSourceEpoch = 0
     private var reportedAnalysisFailure = false
 
     /// Creates a worker without opening capture resources.
@@ -535,11 +620,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             session.commitConfiguration()
             if device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-                $0.minFrameRate <= configuration.cameraFramesPerSecond
-                    && configuration.cameraFramesPerSecond <= $0.maxFrameRate
+                $0.minFrameRate <= ActiveSpeakerTiming.framesPerSecond
+                    && ActiveSpeakerTiming.framesPerSecond <= $0.maxFrameRate
             }) {
                 try device.lockForConfiguration()
-                let interval = CMTime(seconds: 1 / configuration.cameraFramesPerSecond,
+                let interval = CMTime(seconds: 1 / ActiveSpeakerTiming.framesPerSecond,
                                       preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 device.activeVideoMinFrameDuration = interval
                 device.activeVideoMaxFrameDuration = interval
@@ -568,7 +653,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
-    /// Analyzes at most the configured rate, dropping late camera frames.
+    /// Analyzes head landmarks at their configured rate and crops real speaker frames.
     ///
     /// Args:
     ///   output: Video output delivering this in-memory frame.
@@ -579,8 +664,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         guard let generation = activeGeneration, isCurrent(generation),
               self.output === output else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard lastAnalysisAt.map({ now - $0 >= 1 / configuration.cameraFramesPerSecond }) ?? true else { return }
-        lastAnalysisAt = now
         guard let timestamp = captureTimestamp(sampleBuffer, now: now),
               let image = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             receive(.unavailable(.analysisUnavailable), generation)
@@ -588,10 +671,23 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
         autoreleasepool {
             do {
-                let observation = try analyze(image, timestamp: timestamp)
-                guard isCurrent(generation) else { return }
-                reportedAnalysisFailure = false
-                receive(.observation(observation), generation)
+                if lastAnalysisAt.map({ timestamp >= $0 }) ?? true {
+                    let observation = try analyze(image, timestamp: timestamp)
+                    lastAnalysisAt = max(lastAnalysisAt ?? timestamp, timestamp - 1 / configuration.cameraFramesPerSecond)
+                        + 1 / configuration.cameraFramesPerSecond
+                    guard isCurrent(generation) else { return }
+                    reportedAnalysisFailure = false
+                    receive(.observation(observation), generation)
+                }
+                if let face = trackedFace, let trackedFaceAt,
+                   timestamp - trackedFaceAt <= ActiveSpeakerTiming.maximumVideoGap,
+                   let pixels = speakerCrop(image, face: face) {
+                    receive(.speakerFrame(ActiveSpeakerVideoFrame(
+                        timestamp: timestamp, grayscale: pixels, sourceEpoch: speakerSourceEpoch
+                    )), generation)
+                } else {
+                    receive(.speakerUnavailable, generation)
+                }
             } catch {
                 if !reportedAnalysisFailure {
                     DebugFileLogger.log("look-to-speak visual analysis failed: \(error.localizedDescription)")
@@ -639,8 +735,23 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         try handler.perform([rectangles])
         let faces = rectangles.results ?? []
         guard faces.count == 1, let face = faces.first else {
+            clearSpeakerTrack()
             return LookToSpeakObservation(timestamp: timestamp, faceCount: faces.count)
         }
+        if Double(face.confidence) >= configuration.confidenceFloor,
+           Double(face.boundingBox.height) >= configuration.minimumFaceHeight {
+            if let trackedFace {
+                let intersection = trackedFace.intersection(face.boundingBox)
+                let unionArea = trackedFace.width * trackedFace.height
+                    + face.boundingBox.width * face.boundingBox.height - intersection.width * intersection.height
+                if intersection.isNull || unionArea <= 0
+                    || intersection.width * intersection.height / unionArea < ActiveSpeakerTiming.minimumTrackOverlap {
+                    speakerSourceEpoch &+= 1
+                }
+            }
+            trackedFace = face.boundingBox
+            trackedFaceAt = timestamp
+        } else { clearSpeakerTrack() }
         let request = VNDetectFaceLandmarksRequest()
         request.revision = VNDetectFaceLandmarksRequestRevision3
         request.inputFaceObservations = [face]
@@ -663,6 +774,58 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             yaw: face.yaw?.doubleValue, pitch: face.pitch?.doubleValue,
             eyeX: eyeX, eyeY: eyeY, mouth: mouth
         )
+    }
+
+    /// Removes the old face source instead of reusing its crop after missing or ambiguous faces.
+    private func clearSpeakerTrack() {
+        if trackedFace != nil { speakerSourceEpoch &+= 1 }
+        trackedFace = nil
+        trackedFaceAt = nil
+    }
+
+    /// Reproduces LR-ASD's lower-central face crop without saving a camera image.
+    ///
+    /// Args:
+    ///   image: Unmirrored BGRA camera buffer whose coordinate orientation is upright.
+    ///   face: Vision face rectangle, normalized from the image's lower-left origin.
+    /// Returns:
+    ///   A bilinearly resized 112-square grayscale crop in upstream 0-to-255 units.
+    private func speakerCrop(_ image: CVPixelBuffer, face: CGRect) -> [UInt8]? {
+        guard CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
+              face.minX.isFinite, face.minY.isFinite, face.width.isFinite, face.height.isFinite,
+              face.width > 0, face.height > 0,
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+        guard let address = CVPixelBufferGetBaseAddress(image) else { return nil }
+        let width = CVPixelBufferGetWidth(image)
+        let height = CVPixelBufferGetHeight(image)
+        let rowBytes = CVPixelBufferGetBytesPerRow(image)
+        guard width > 0, height > 0, rowBytes >= width * 4 else { return nil }
+        let bytes = address.assumingMemoryBound(to: UInt8.self)
+        let scale = max(face.width * CGFloat(width), face.height * CGFloat(height))
+        let centerX = face.midX * CGFloat(width)
+        let centerY = (1 - face.midY) * CGFloat(height) + ActiveSpeakerTiming.faceCropDownwardFraction * scale
+        let cropSide = ActiveSpeakerTiming.faceCropSideFraction * scale
+        let side = ActiveSpeakerVideoFrame.side
+        var crop = [UInt8](repeating: ActiveSpeakerTiming.paddingGray, count: side * side)
+        func gray(_ x: Int, _ y: Int) -> Double {
+            guard x >= 0, y >= 0, x < width, y < height else { return Double(ActiveSpeakerTiming.paddingGray) }
+            let index = y * rowBytes + x * 4
+            return 0.114 * Double(bytes[index]) + 0.587 * Double(bytes[index + 1])
+                + 0.299 * Double(bytes[index + 2])
+        }
+        for y in 0..<side {
+            let sourceY = Double(centerY - cropSide / 2 + (CGFloat(y) + 0.5) * cropSide / CGFloat(side) - 0.5)
+            let y0 = Int(floor(sourceY)), fy = sourceY - Double(y0)
+            for x in 0..<side {
+                let sourceX = Double(centerX - cropSide / 2 + (CGFloat(x) + 0.5) * cropSide / CGFloat(side) - 0.5)
+                let x0 = Int(floor(sourceX)), fx = sourceX - Double(x0)
+                let top = gray(x0, y0) * (1 - fx) + gray(x0 + 1, y0) * fx
+                let bottom = gray(x0, y0 + 1) * (1 - fx) + gray(x0 + 1, y0 + 1) * fx
+                crop[y * side + x] = UInt8(max(0, min(255, (top * (1 - fy) + bottom * fy).rounded())))
+            }
+        }
+        return crop
     }
 
     /// Computes normalized landmark bounds without allocating image copies.
@@ -723,6 +886,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         output = nil
         activeGeneration = nil
         lastAnalysisAt = nil
+        clearSpeakerTrack()
         reportedAnalysisFailure = false
     }
 }

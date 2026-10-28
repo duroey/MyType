@@ -85,6 +85,17 @@ Pinned commit: fbf6eb81ad85e1125ed62027769bcfefc01d3613
 
 ---
 
+LR-ASD (native audio-visual active speaker model)
+Copyright (c) 2025 Liao Junhua
+License: MIT
+Source: https://github.com/Junhua-Liao/LR-ASD
+Pinned commit: 1b6dcd2d8fc2895683de6508ec6294ec47d388ca
+Weights: weight/finetuning_TalkSet.model, converted to Core ML with both pretrained classifier heads.
+Full license: ActiveSpeaker/LR-ASD-LICENSE
+Source and conversion metadata: ActiveSpeaker/source.json
+
+---
+
 Bundled full license texts are in ThirdPartyNotices/ and, when those components
-are included, AGENTSVIEW_LICENSE and Jieba/*_LICENSE. The respective source
+are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE and Jieba/*_LICENSE. The respective source
 repositories provide further component license information.

@@ -1,0 +1,108 @@
+{
+  "model": "LR-ASD",
+  "upstream_repository": "https://github.com/Junhua-Liao/LR-ASD",
+  "upstream_commit": "1b6dcd2d8fc2895683de6508ec6294ec47d388ca",
+  "upstream_checkpoint": "weight/finetuning_TalkSet.model",
+  "license": "MIT",
+  "source_sha256": {
+    "model/Model.py": "7c2225fd03b4de081d2b01463d626371b4c344d72d990daaa47f9e5a2abe6682",
+    "model/Encoder.py": "4d3b03584c6329b5710488cd35192e41ea42e48eb3d5a91afe81a1bedecfe493",
+    "model/Classifier.py": "76d6e0c24a30c216482acc66bc2447b9f3cc86649a842b0c2ae36a646912e0b9",
+    "loss.py": "155200fa5b19dc2405ff5f46c2028db6d3f111e8a3b04d5161af961ec80599aa",
+    "LICENSE": "1ea9714e15424fb28d551675751172ba635b45c9d137a203a9988937e8215931",
+    "README.md": "5ddfb17b1f855c39151d73579cac2e50b311a72eb68c223a414efa3f3ba4ec22",
+    "weight/finetuning_TalkSet.model": "6b4ef53694e874e96cf630198dc479c78aebb3993bbf166aee3d926dfe7d9342"
+  },
+  "input_audio_features": {
+    "shape": [
+      1,
+      100,
+      13
+    ],
+    "dtype": "float32",
+    "sample_rate": 16000,
+    "window_samples": 16240,
+    "mfcc_frames": 100,
+    "numcep": 13,
+    "winlen": 0.025,
+    "winstep": 0.01,
+    "nfilt": 26,
+    "nfft": 512,
+    "preemph": 0.97,
+    "ceplifter": 22,
+    "appendEnergy": true,
+    "winfunc": "rectangular",
+    "highfreq": 8000,
+    "lowfreq": 0
+  },
+  "input_face_frames": {
+    "shape": [
+      1,
+      25,
+      112,
+      112
+    ],
+    "dtype": "float32",
+    "range": [
+      0,
+      255
+    ],
+    "fps": 25,
+    "grayscale": "0.299 R + 0.587 G + 0.114 B",
+    "crop": "square side=0.7*max(faceWidth,faceHeight), center=(faceCenterX,faceCenterY+0.2*maxSide) in downward image coordinates",
+    "normalization_inside_model": "(pixel / 255 - 0.4161) / 0.1688"
+  },
+  "outputs": {
+    "av_speaking": [
+      25
+    ],
+    "visual_speaking": [
+      25
+    ]
+  },
+  "output_semantics": "class-one softmax probabilities from pretrained lossAV.FC and lossV.FC",
+  "minimum_macos": "14.0",
+  "precision": "float32",
+  "noncausal": true,
+  "export_adapters": [
+    "Equivalent 4D audio MaxPool3d(1,1,3) replaced with MaxPool2d(1,3); exact PyTorch equality checked"
+  ],
+  "versions": {
+    "torch": "2.4.1",
+    "coremltools": "8.3.0",
+    "numpy": "1.26.4"
+  },
+  "verification": {
+    "cases": [
+      {
+        "name": "random_audio_and_frames",
+        "maximum_absolute_error": {
+          "av_speaking": 4.0978193283081055e-08,
+          "visual_speaking": 8.940696716308594e-08
+        }
+      },
+      {
+        "name": "synthetic_still_frame_unrelated_audio",
+        "maximum_absolute_error": {
+          "av_speaking": 7.450580596923828e-08,
+          "visual_speaking": 1.7881393432617188e-07
+        }
+      },
+      {
+        "name": "zero_audio_uniform_frame",
+        "maximum_absolute_error": {
+          "av_speaking": 1.0244548320770264e-08,
+          "visual_speaking": 1.7881393432617188e-07
+        }
+      }
+    ],
+    "latency_ms_cpu_only": {
+      "iterations": 10,
+      "median": 60.210937983356416,
+      "minimum": 58.96508297882974,
+      "maximum": 62.06950009800494
+    },
+    "real_face_or_live_audio_accuracy_tested": false,
+    "pool_adapter_maximum_absolute_error": 0.0
+  }
+}

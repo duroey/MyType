@@ -796,8 +796,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             settingsToggleRow(
                 L("注视启动（实验）", "Look to Speak (Experimental)"),
                 subtitle: L(
-                    "聚焦文本框后，面向屏幕并开口才自动开始；开始后可看文档说完。",
-                    "After focusing a text field, face the screen and speak to start. You can look at documents once recording begins."
+                    "聚焦文本框后，面向屏幕开口；在本机确认画面中的人正在说话后开始，之后可看文档说完。",
+                    "Focus a text field, face the screen and speak. Local audio/video checks confirm the visible speaker before recording starts; you may then look away."
                 ),
                 isOn: Binding(
                     get: { lookToSpeakEnabled },

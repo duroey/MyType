@@ -46,6 +46,21 @@ MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-14.0}"
 VARIANT="${VARIANT:-cloud}"    # cloud or local
 ARCH="${ARCH:-universal}"      # arm64 or universal
 BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
+ACTIVE_SPEAKER_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/ActiveSpeaker"
+ACTIVE_SPEAKER_MODEL="$ACTIVE_SPEAKER_SOURCE_DIR/ActiveSpeaker.mlpackage"
+for active_speaker_source in \
+    "$ACTIVE_SPEAKER_MODEL/Manifest.json" \
+    "$ACTIVE_SPEAKER_SOURCE_DIR/LR-ASD-LICENSE" \
+    "$ACTIVE_SPEAKER_SOURCE_DIR/source.json"; do
+    if [ ! -s "$active_speaker_source" ]; then
+        echo "ERROR: Required active-speaker model or notice is missing: $active_speaker_source"
+        exit 1
+    fi
+done
+if ! xcrun --find coremlcompiler >/dev/null 2>&1; then
+    echo "ERROR: Active-speaker packaging requires the Core ML compiler from Xcode."
+    exit 1
+fi
 # Base (development region: en) usage descriptions written to Info.plist.
 # Used on English systems and as fallback for other non-localized languages.
 # Can be overridden via environment variables.
@@ -82,6 +97,37 @@ codesign_macho_tree() {
             codesign_file "$f"
         fi
     done < <(find "$root" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \))
+}
+
+# Compiles the native model before signing, preserving its required bundle subdirectory.
+compile_active_speaker_model() {
+    local resource_dir="$APP_PATH/Contents/Resources/ActiveSpeaker"
+    local compiled_model="$resource_dir/ActiveSpeaker.mlmodelc"
+    local minimum_macos
+    local specification_version
+    mkdir -p "$resource_dir"
+    # This is a generated candidate resource; discard an old compiled copy so a
+    # repeated package cannot retain stale model files from a previous conversion.
+    rm -rf "$compiled_model"
+    if ! xcrun coremlcompiler compile "$ACTIVE_SPEAKER_MODEL" "$resource_dir"; then
+        echo "ERROR: Failed to compile the bundled active-speaker model."
+        exit 1
+    fi
+    if [ ! -s "$compiled_model/coremldata.bin" ] || [ ! -s "$compiled_model/metadata.json" ]; then
+        echo "ERROR: ActiveSpeaker.mlmodelc was not generated at the expected resource path."
+        exit 1
+    fi
+    if ! minimum_macos="$(plutil -extract 0.availability.macOS raw -o - "$compiled_model/metadata.json")" \
+        || ! specification_version="$(plutil -extract 0.specificationVersion raw -o - "$compiled_model/metadata.json")"; then
+        echo "ERROR: Active-speaker compiled metadata is missing its deployment compatibility."
+        exit 1
+    fi
+    if [ "$minimum_macos" != "14.0" ] || [ "$specification_version" != "8" ]; then
+        echo "ERROR: Active-speaker model must retain macOS 14.0 / specification 8 compatibility."
+        exit 1
+    fi
+    cp "$ACTIVE_SPEAKER_SOURCE_DIR/LR-ASD-LICENSE" "$resource_dir/LR-ASD-LICENSE"
+    cp "$ACTIVE_SPEAKER_SOURCE_DIR/source.json" "$resource_dir/source.json"
 }
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
@@ -178,6 +224,7 @@ cp "$PROJECT_DIR/Type4Me/Resources/TextDeliveryConfig.json" "$APP_PATH/Contents/
 cp "$PROJECT_DIR/Type4Me/Resources/ContextCaptureConfig.json" "$APP_PATH/Contents/Resources/ContextCaptureConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/ProperNounReferenceConfig.json" "$APP_PATH/Contents/Resources/ProperNounReferenceConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/BoyaButtonConfig.json" "$APP_PATH/Contents/Resources/BoyaButtonConfig.json"
+compile_active_speaker_model
 # Embed the explicitly selected backend; never pick up an unrelated PATH binary.
 if [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     if [ ! -x "$AGENTSVIEW_BINARY" ] || [ ! -f "${AGENTSVIEW_LICENSE:-}" ]; then
