@@ -68,6 +68,17 @@ struct LookToSpeakGate: Sendable {
         state = reference == nil ? .calibrating : .waitingForAttention
     }
 
+    /// Re-arms speech admission without restarting a healthy visual stream.
+    ///
+    /// Args:
+    ///   now: Monotonic capture-release time; old visual evidence is never renewed.
+    mutating func prepareForNextUtterance(now: TimeInterval) {
+        guard active else { return }
+        expire(now: now)
+        clearMouth()
+        authorizationEpoch &+= 1
+    }
+
     /// Releases live authorization; the pose reference can survive an active utterance.
     ///
     /// Args:

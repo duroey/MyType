@@ -3,6 +3,52 @@ import XCTest
 
 /// Deterministic visual-policy coverage; these tests never open camera or audio input.
 final class LookToSpeakGateTests: XCTestCase {
+    /// Keeps fresh attention for the next segment while rejecting the previous mouth burst.
+    func testNextUtteranceKeepsAttentionAndRequiresNewLipMotion() {
+        var (gate, now) = readyGate()
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
+        XCTAssertTrue(gate.allowsAutomaticStart(now: now))
+        let epoch = gate.authorizationEpoch
+        let releasedAt = now
+
+        gate.prepareForNextUtterance(now: now)
+        XCTAssertTrue(gate.isAttentive(now: now))
+        XCTAssertEqual(gate.state, .attentive)
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.04), now: now)
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
+        XCTAssertTrue(gate.allowsAutomaticStart(now: now))
+        XCTAssertGreaterThanOrEqual(gate.speechEvidenceStart(now: now) ?? 0, releasedAt)
+    }
+
+    /// A warm handoff cannot manufacture fresh attention from an old camera frame.
+    func testNextUtteranceDoesNotRenewStaleVisualEvidence() {
+        var (gate, now) = readyGate()
+        now += 1
+        gate.prepareForNextUtterance(now: now)
+        XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        XCTAssertEqual(gate.state, .analysisUnavailable)
+    }
+
+    /// Explicit shutdown remains authoritative even if a late capture release arrives.
+    func testNextUtteranceCannotReactivateStoppedGate() {
+        var (gate, now) = readyGate()
+        gate.stop()
+        let epoch = gate.authorizationEpoch
+        now += 0.125
+        gate.prepareForNextUtterance(now: now)
+        XCTAssertEqual(gate.state, .disabled)
+        XCTAssertEqual(gate.authorizationEpoch, epoch)
+        XCTAssertFalse(gate.isAttentive(now: now))
+    }
+
     /// Ensures looking toward the screen alone never authorizes recording.
     func testAttentionAndLipMovementAreSeparateRequirements() {
         var (gate, now) = readyGate()

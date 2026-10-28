@@ -21,6 +21,8 @@ final class FocusWakeupControllerTests: XCTestCase {
         await fulfillment(of: [entered], timeout: 2)
         controller.attachExternalAudioDeliveryForTesting(task)
         controller.sessionDidFinish()
+        XCTAssertLessThanOrEqual(controller.rearmDeadlineForTesting, Date(),
+                                 "Normal automatic capture release must not impose another cooldown")
         resume.withLock { $0?.resume(); $0 = nil }
         await task.value
         XCTAssertFalse(cancelled.withLock { $0 }, "Microphone release must not cancel the previous recognition/polishing task")

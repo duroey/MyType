@@ -371,6 +371,9 @@ final class FocusWakeupController {
     private var externalAudioSessionGeneration: Int?
 
     #if DEBUG
+    /// Exposes only the re-arm deadline for hardware-free handoff tests.
+    var rearmDeadlineForTesting: Date { rearmBlockedUntil }
+
     /// Attaches a suspended delivery worker without opening a microphone.
     ///
     /// Args:
@@ -525,7 +528,6 @@ final class FocusWakeupController {
     func commitPendingAutomaticStart() -> Bool {
         guard validatePendingAutomaticStart(),
               let automaticStartClaim, automaticStartClaim.claim() else { return false }
-        stopAttentionMonitoring()
         appState?.isLookToSpeakStartPending = false
         return true
     }
@@ -817,10 +819,15 @@ final class FocusWakeupController {
         // Capture release may precede polishing completion. A second completion must not
         // reset an already rearmed gate or keep extending its cooldown.
         guard isFocusRecording || isManualRecordingPaused else { return }
+        let wasAutomaticRecording = isFocusRecording
         isFocusRecording = false
         isManualRecordingPaused = false
         lastFocusTriggerRMS = nil
-        stopAttentionMonitoring()
+        if wasAutomaticRecording {
+            attentionMonitor.prepareForNextUtterance()
+        } else {
+            stopAttentionMonitoring()
+        }
         resetWaitingAudioState()
         if pendingQuietDeviceChange {
             pendingQuietDeviceChange = false
@@ -830,7 +837,13 @@ final class FocusWakeupController {
         // The delivery pump may be awaiting stopRecording, which also finishes ASR and
         // polishing. Retire its audio ownership without cancelling that ongoing work.
         resetExternalAudioHandoff(cancelDelivery: false)
-        rearmBlockedUntil = Date().addingTimeInterval(config.rearmDelay)
+        if wasAutomaticRecording {
+            rearmBlockedUntil = Date()
+            startAttentionMonitoringIfNeeded()
+            DebugFileLogger.log("focus wakeup: capture released; next automatic utterance armed without cooldown")
+        } else {
+            rearmBlockedUntil = Date().addingTimeInterval(config.rearmDelay)
+        }
     }
 
     /// Marks an RMS-triggered recording as a false start and briefly delays re-arming.
@@ -1260,7 +1273,6 @@ final class FocusWakeupController {
         guard externalAudioHandoff.claimDirectDelivery() != nil else { return }
         pendingAutomaticStart = nil
         externalAudioSessionGeneration = sessionGeneration
-        stopAttentionMonitoring()
         startExternalAudioDeliveryIfNeeded()
     }
 

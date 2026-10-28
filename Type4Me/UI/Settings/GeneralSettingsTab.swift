@@ -808,8 +808,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
             if lookToSpeakEnabled {
                 Text(L(
-                    "相机仅在等待接话或校准时于本机分析，不保存画面。",
-                    "The camera analyzes on this Mac only while waiting for speech or calibrating. No images are saved."
+                    "相机在等待、录音和校准期间于本机分析，不保存画面。",
+                    "The camera analyzes locally while waiting, recording or calibrating. No images are saved."
                 ))
                 .font(.system(size: 10))
                 .foregroundStyle(TF.settingsTextTertiary)

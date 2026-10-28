@@ -3,7 +3,7 @@ import CoreVideo
 import Foundation
 import Vision
 
-/// Owns optional camera attention sensing only while automatic input is waiting.
+/// Owns optional camera attention sensing across waiting and automatic recording.
 @MainActor
 final class LookToSpeakMonitor {
     var onStateChange: ((LookToSpeakState) -> Void)?
@@ -87,6 +87,14 @@ final class LookToSpeakMonitor {
             gate.invalidate(.permissionDenied)
             publish(.permissionDenied)
         }
+    }
+
+    /// Requires fresh speech for the next segment while preserving live visual attention.
+    func prepareForNextUtterance() {
+        guard requested, !gazeCalibration.isActive else { return }
+        gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
+        gazeGate.resetLive()
+        publish(gate.state)
     }
 
     /// Stops the camera and all live evidence while retaining the same-device pose.
