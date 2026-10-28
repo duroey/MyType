@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 struct FloatingBarPanelLayout: Equatable {
@@ -316,12 +317,18 @@ final class FloatingBarController {
 
     let panel: FloatingBarPanel
     private let notchIndicator = NotchIndicatorController()
+    private let lookToSpeakIndicator = LookToSpeakIndicatorController()
     private let state: AppState
     private var currentLayout = FloatingBarPanelLayout.hidden
     private var anchorDisplayID: CGDirectDisplayID?
     private var panelGeneration = 0
     private var panelShrinkTask: Task<Void, Never>?
     private var isSuppressedForManualInput = false
+    private var isUsingLookToSpeakIndicator = false
+    private var feedbackPreferenceObserver: NSObjectProtocol?
+    private var feedbackScreenObserver: NSObjectProtocol?
+    private var feedbackAccessibilityObserver: NSObjectProtocol?
+    private let workspaceNotifications = NSWorkspace.shared.notificationCenter
 
     func setManualInputEditing(_ editing: Bool) {
         isSuppressedForManualInput = editing
@@ -333,7 +340,10 @@ final class FloatingBarController {
             // The editor replaces every recording surface, including the Focus
             // waiting dot, which lives outside this panel.
             notchIndicator.hide()
+            lookToSpeakIndicator.hide(animated: false)
             anchorDisplayID = nil
+        } else {
+            refreshLookToSpeakFeedback()
         }
     }
 
@@ -361,6 +371,87 @@ final class FloatingBarController {
 
         state.onShowPanel = { [weak self] in self?.show() }
         state.onHidePanel = { [weak self] in self?.hide() }
+        observeLookToSpeakFeedback()
+        feedbackPreferenceObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+        }
+        feedbackScreenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+        }
+        feedbackAccessibilityObserver = workspaceNotifications.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+        }
+    }
+
+    deinit {
+        if let feedbackPreferenceObserver {
+            NotificationCenter.default.removeObserver(feedbackPreferenceObserver)
+        }
+        if let feedbackScreenObserver {
+            NotificationCenter.default.removeObserver(feedbackScreenObserver)
+        }
+        if let feedbackAccessibilityObserver {
+            workspaceNotifications.removeObserver(feedbackAccessibilityObserver)
+        }
+    }
+
+    /// Routes visual waiting and pending admission to the quiet camera-side cue.
+    private var usesLookToSpeakIndicator: Bool {
+        state.needsLookToSpeakPreparationGuidance
+            || (state.barPhase == .focusWaiting && LookToSpeakSettings.isEnabled())
+    }
+
+    /// Observes semantic changes even when the hidden bar's measured size is unchanged.
+    private func observeLookToSpeakFeedback() {
+        withObservationTracking {
+            _ = state.barPhase
+            _ = state.lookToSpeakState
+            _ = state.isLookToSpeakStartPending
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.observeLookToSpeakFeedback()
+                self?.refreshLookToSpeakFeedback()
+            }
+        }
+    }
+
+    /// Updates attention feedback and restores the recording bar after admission.
+    private func refreshLookToSpeakFeedback() {
+        guard !isSuppressedForManualInput else {
+            lookToSpeakIndicator.hide(animated: false)
+            return
+        }
+        if usesLookToSpeakIndicator {
+            guard panelGeneration > 0 else { return }
+            presentLookToSpeakIndicator()
+            return
+        }
+        lookToSpeakIndicator.hide(animated: false)
+        guard isUsingLookToSpeakIndicator else { return }
+        isUsingLookToSpeakIndicator = false
+        // The hidden hosting view may still report its previous guidance width.
+        // Start the newly admitted recording at its normal size until it relayouts.
+        currentLayout = .hidden
+        if state.barPhase != .hidden { show() }
+    }
+
+    /// Replaces the waiting capsule without activating a window or changing input state.
+    private func presentLookToSpeakIndicator() {
+        isUsingLookToSpeakIndicator = true
+        hideBarPanelImmediately()
+        notchIndicator.hide(animated: false)
+        lookToSpeakIndicator.update(
+            state: state.lookToSpeakState,
+            preparing: state.needsLookToSpeakPreparationGuidance,
+            language: AppLanguage.current,
+            screen: FloatingBarPanel.screenUnderMouse()
+        )
     }
 
     func updatePanelLayout(_ layout: FloatingBarPanelLayout) {
@@ -368,15 +459,18 @@ final class FloatingBarController {
         currentLayout = layout
         guard !isSuppressedForManualInput else { return }
 
+        if usesLookToSpeakIndicator {
+            presentLookToSpeakIndicator()
+            return
+        }
+        lookToSpeakIndicator.hide(animated: false)
+        isUsingLookToSpeakIndicator = false
         if state.barPhase == .focusWaiting {
-            guard LookToSpeakSettings.isEnabled(userDefaults: .standard) else {
-                hideBarPanelImmediately()
-                if panelGeneration > 0 {
-                    notchIndicator.show()
-                }
-                return
+            hideBarPanelImmediately()
+            if panelGeneration > 0 {
+                notchIndicator.show()
             }
-            notchIndicator.hide(animated: false)
+            return
         }
 
         panel.ignoresMouseEvents = !layout.hasVisibleContent
@@ -404,7 +498,13 @@ final class FloatingBarController {
     func show() {
         guard !isSuppressedForManualInput else { return }
         panelGeneration &+= 1
-        if state.barPhase == .focusWaiting && !LookToSpeakSettings.isEnabled(userDefaults: .standard) {
+        if usesLookToSpeakIndicator {
+            presentLookToSpeakIndicator()
+            return
+        }
+        lookToSpeakIndicator.hide(animated: false)
+        isUsingLookToSpeakIndicator = false
+        if state.barPhase == .focusWaiting {
             hideBarPanelImmediately()
             notchIndicator.show()
             return
@@ -441,6 +541,8 @@ final class FloatingBarController {
     /// Hides the floating panel with a short fade-out animation.
     func hide() {
         notchIndicator.hide()
+        lookToSpeakIndicator.hide()
+        isUsingLookToSpeakIndicator = false
         guard panel.isVisible else { return }
         cancelPendingPanelShrink()
         panel.ignoresMouseEvents = true
