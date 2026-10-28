@@ -150,162 +150,6 @@ final class FloatingBarPanel: NSPanel {
     }
 }
 
-// MARK: - Notch Indicator
-
-/// Two-dot indicator pinned to both sides of the camera notch.
-private final class NotchIndicatorController {
-    private let dotSize: CGFloat = 8
-    private let dotInset: CGFloat = 12
-    private let leftPanel: NSPanel
-    private let rightPanel: NSPanel
-    private let leftLayer: CALayer
-    private let rightLayer: CALayer
-    private var isVisible = false
-    private var generation: UInt = 0
-
-    init() {
-        (leftPanel, leftLayer) = Self.makeDotPanel(size: dotSize)
-        (rightPanel, rightLayer) = Self.makeDotPanel(size: dotSize)
-    }
-
-    /// Shows the two notch-side dots.
-    func show() {
-        generation &+= 1
-        updateFrames()
-        setColor(NSColor(srgbRed: 0.0, green: 0.4, blue: 1.0, alpha: 1.0))
-        guard !isVisible else { return }
-        isVisible = true
-        leftPanel.alphaValue = 0
-        rightPanel.alphaValue = 0
-        leftPanel.orderFrontRegardless()
-        rightPanel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            leftPanel.animator().alphaValue = 1
-            rightPanel.animator().alphaValue = 1
-        }
-    }
-
-    /// Hides the two notch-side dots.
-    ///
-    /// Args:
-    ///   animated: Whether to fade the dots out before ordering the panels out.
-    func hide(animated: Bool = true) {
-        generation &+= 1
-        let expectedGeneration = generation
-        isVisible = false
-        guard leftPanel.isVisible || rightPanel.isVisible else { return }
-        guard animated else {
-            leftPanel.alphaValue = 0
-            rightPanel.alphaValue = 0
-            leftPanel.orderOut(nil)
-            rightPanel.orderOut(nil)
-            return
-        }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.16
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            leftPanel.animator().alphaValue = 0
-            rightPanel.animator().alphaValue = 0
-        }, completionHandler: { [weak self, leftPanel, rightPanel] in
-            guard let self, self.generation == expectedGeneration, !self.isVisible else { return }
-            leftPanel.orderOut(nil)
-            rightPanel.orderOut(nil)
-        })
-    }
-
-    /// Recomputes dot frames from the active screen's notch geometry.
-    private func updateFrames() {
-        guard let screen = Self.activeScreen() else { return }
-        let notch = Self.notchGeometry(on: screen)
-        let y = notch.origin.y + (notch.height - dotSize) / 2
-        let leftX = notch.origin.x - dotInset - dotSize / 2
-        let rightX = notch.maxX + dotInset - dotSize / 2
-        leftPanel.setFrame(NSRect(x: leftX, y: y, width: dotSize, height: dotSize), display: false)
-        rightPanel.setFrame(NSRect(x: rightX, y: y, width: dotSize, height: dotSize), display: false)
-    }
-
-    /// Updates both dot colors.
-    ///
-    /// Args:
-    ///   color: The AppKit color to apply to both dot layers.
-    private func setColor(_ color: NSColor) {
-        leftLayer.backgroundColor = color.cgColor
-        rightLayer.backgroundColor = color.cgColor
-    }
-
-    /// Creates one transparent dot panel.
-    ///
-    /// Args:
-    ///   size: Dot diameter in points.
-    ///
-    /// Returns:
-    ///   A configured non-activating panel and its backing layer.
-    private static func makeDotPanel(size: CGFloat) -> (NSPanel, CALayer) {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: size, height: size),
-            styleMask: [.nonactivatingPanel, .borderless],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .stationary, .ignoresCycle]
-
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: size, height: size))
-        content.wantsLayer = true
-        let layer = content.layer ?? CALayer()
-        content.layer = layer
-        layer.cornerRadius = size / 2
-        layer.masksToBounds = true
-        panel.contentView = content
-        return (panel, layer)
-    }
-
-    /// Returns the screen that should host the notch indicators.
-    ///
-    /// Returns:
-    ///   The screen containing the mouse cursor, or the main screen as fallback.
-    private static func activeScreen() -> NSScreen? {
-        let mouseLocation = NSEvent.mouseLocation
-        return NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-    }
-
-    /// Computes the notch rectangle from macOS auxiliary top areas.
-    ///
-    /// Args:
-    ///   screen: Screen whose notch geometry should be computed.
-    ///
-    /// Returns:
-    ///   A notch rectangle in global screen coordinates.
-    private static func notchGeometry(on screen: NSScreen) -> NSRect {
-        if let left = screen.auxiliaryTopLeftArea,
-           let right = screen.auxiliaryTopRightArea {
-            let notchWidth = right.origin.x - left.maxX
-            if notchWidth > 0 {
-                return NSRect(x: left.maxX, y: left.origin.y, width: notchWidth, height: left.height)
-            }
-        }
-
-        let frame = screen.frame
-        let notchHeight = max(screen.safeAreaInsets.top, 24)
-        let notchWidthFallback: CGFloat = 162
-        return NSRect(
-            x: frame.midX - notchWidthFallback / 2,
-            y: frame.maxY - notchHeight,
-            width: notchWidthFallback,
-            height: notchHeight
-        )
-    }
-}
-
 // MARK: - Controller
 
 /// Manages the floating bar panel lifecycle and keeps its mouse hit area at the
@@ -316,15 +160,15 @@ final class FloatingBarController {
     private static let capsuleShrinkDelay: Duration = .seconds(TF.recordingCapsuleSpringResponse)
 
     let panel: FloatingBarPanel
-    private let notchIndicator = NotchIndicatorController()
     private let lookToSpeakIndicator = LookToSpeakIndicatorController()
+    private let menuBarMonitor = CameraMenuBarMonitor()
     private let state: AppState
     private var currentLayout = FloatingBarPanelLayout.hidden
     private var anchorDisplayID: CGDirectDisplayID?
     private var panelGeneration = 0
     private var panelShrinkTask: Task<Void, Never>?
     private var isSuppressedForManualInput = false
-    private var isUsingLookToSpeakIndicator = false
+    private var isDeferringBarToCompanion = false
     private var feedbackPreferenceObserver: NSObjectProtocol?
     private var feedbackScreenObserver: NSObjectProtocol?
     private var feedbackAccessibilityObserver: NSObjectProtocol?
@@ -337,14 +181,9 @@ final class FloatingBarController {
             cancelPendingPanelShrink()
             panel.ignoresMouseEvents = true
             panel.orderOut(nil)
-            // The editor replaces every recording surface, including the Focus
-            // waiting dot, which lives outside this panel.
-            notchIndicator.hide()
-            lookToSpeakIndicator.hide(animated: false)
             anchorDisplayID = nil
-        } else {
-            refreshLookToSpeakFeedback()
         }
+        refreshLookToSpeakFeedback()
     }
 
     init(state: AppState) {
@@ -371,6 +210,7 @@ final class FloatingBarController {
 
         state.onShowPanel = { [weak self] in self?.show() }
         state.onHidePanel = { [weak self] in self?.hide() }
+        menuBarMonitor.onChange = { [weak self] _ in self?.refreshLookToSpeakFeedback() }
         observeLookToSpeakFeedback()
         feedbackPreferenceObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
@@ -380,13 +220,20 @@ final class FloatingBarController {
         feedbackScreenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+            MainActor.assumeIsolated {
+                self?.menuBarMonitor.refresh()
+                self?.refreshLookToSpeakFeedback()
+            }
         }
         feedbackAccessibilityObserver = workspaceNotifications.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+            MainActor.assumeIsolated {
+                self?.menuBarMonitor.refresh()
+                self?.refreshLookToSpeakFeedback()
+            }
         }
+        menuBarMonitor.start()
         refreshLookToSpeakFeedback()
     }
 
@@ -409,13 +256,9 @@ final class FloatingBarController {
             || defaults.bool(forKey: "tf_focusWakeupEnabled")
     }
 
-    /// Keeps the feature discoverable when dictation is paused or has no input focus.
-    private var usesLookToSpeakIndicator: Bool {
-        guard LookToSpeakSettings.isEnabled() else { return false }
-        if state.barPhase == .hidden { return true }
-        guard isFocusWakeupEnabled else { return false }
-        return state.needsLookToSpeakPreparationGuidance
-            || state.barPhase == .focusWaiting
+    /// Keeps waiting feedback beside the camera while reserving the bar for real capture.
+    private var defersBarToCompanion: Bool {
+        state.needsLookToSpeakPreparationGuidance || state.barPhase == .focusWaiting
     }
 
     /// Observes semantic changes even when the hidden bar's measured size is unchanged.
@@ -434,56 +277,52 @@ final class FloatingBarController {
 
     /// Updates attention feedback and restores the recording bar after admission.
     private func refreshLookToSpeakFeedback() {
-        guard !isSuppressedForManualInput else {
-            lookToSpeakIndicator.hide(animated: false)
+        presentLookToSpeakIndicator()
+        guard !isSuppressedForManualInput else { return }
+        if defersBarToCompanion {
+            isDeferringBarToCompanion = true
+            hideBarPanelImmediately()
             return
         }
-        if usesLookToSpeakIndicator {
-            guard panelGeneration > 0 || state.barPhase == .hidden else { return }
-            presentLookToSpeakIndicator()
-            return
-        }
-        lookToSpeakIndicator.hide(animated: false)
-        guard isUsingLookToSpeakIndicator else { return }
-        isUsingLookToSpeakIndicator = false
+        guard isDeferringBarToCompanion else { return }
+        isDeferringBarToCompanion = false
         // The hidden hosting view may still report its previous guidance width.
         // Start the newly admitted recording at its normal size until it relayouts.
         currentLayout = .hidden
         if state.barPhase != .hidden { show() }
     }
 
-    /// Replaces the waiting capsule without activating a window or changing input state.
+    /// Updates a passive camera-side companion independently of dictation-bar visibility.
     private func presentLookToSpeakIndicator() {
-        isUsingLookToSpeakIndicator = true
-        if state.barPhase != .hidden { hideBarPanelImmediately() }
-        notchIndicator.hide(animated: false)
+        let recording = !isSuppressedForManualInput && state.barPhase == .recording
+        let cameraScreen = NSScreen.screens.first {
+            $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil
+        } ?? NSScreen.main ?? NSScreen.screens.first
         lookToSpeakIndicator.update(
             state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
             preparing: state.needsLookToSpeakPreparationGuidance,
             paused: !isFocusWakeupEnabled,
+            lookEnabled: LookToSpeakSettings.isEnabled(),
+            recording: recording,
+            processing: state.barPhase == .processing || state.barPhase == .recovering,
             language: AppLanguage.current,
-            screen: FloatingBarPanel.screenUnderMouse()
+            screen: cameraScreen,
+            occupiedMenuFrames: menuBarMonitor.occupiedFrames
         )
     }
 
     func updatePanelLayout(_ layout: FloatingBarPanelLayout) {
         let previousLayout = currentLayout
         currentLayout = layout
+        presentLookToSpeakIndicator()
         guard !isSuppressedForManualInput else { return }
 
-        if usesLookToSpeakIndicator {
-            presentLookToSpeakIndicator()
-            return
-        }
-        lookToSpeakIndicator.hide(animated: false)
-        isUsingLookToSpeakIndicator = false
-        if state.barPhase == .focusWaiting {
+        if defersBarToCompanion {
+            isDeferringBarToCompanion = true
             hideBarPanelImmediately()
-            if panelGeneration > 0 {
-                notchIndicator.show()
-            }
             return
         }
+        isDeferringBarToCompanion = false
 
         panel.ignoresMouseEvents = !layout.hasVisibleContent
             || state.barPhase == .hidden
@@ -508,21 +347,15 @@ final class FloatingBarController {
     }
 
     func show() {
+        presentLookToSpeakIndicator()
         guard !isSuppressedForManualInput else { return }
         panelGeneration &+= 1
-        if usesLookToSpeakIndicator {
-            presentLookToSpeakIndicator()
-            return
-        }
-        lookToSpeakIndicator.hide(animated: false)
-        isUsingLookToSpeakIndicator = false
-        if state.barPhase == .focusWaiting {
+        if defersBarToCompanion {
+            isDeferringBarToCompanion = true
             hideBarPanelImmediately()
-            notchIndicator.show()
             return
         }
-
-        notchIndicator.hide(animated: state.barPhase != .focusWaiting)
+        isDeferringBarToCompanion = false
         panel.updateAppearance()
 
         if anchorDisplayID == nil || state.barPhase == .preparing {
@@ -552,15 +385,8 @@ final class FloatingBarController {
 
     /// Hides the floating panel with a short fade-out animation.
     func hide() {
-        notchIndicator.hide()
-        lookToSpeakIndicator.hide()
-        isUsingLookToSpeakIndicator = false
-        if state.barPhase == .hidden {
-            Task { @MainActor [weak self] in
-                guard self?.state.barPhase == .hidden else { return }
-                self?.refreshLookToSpeakFeedback()
-            }
-        }
+        presentLookToSpeakIndicator()
+        isDeferringBarToCompanion = false
         guard panel.isVisible else { return }
         cancelPendingPanelShrink()
         panel.ignoresMouseEvents = true
@@ -580,7 +406,7 @@ final class FloatingBarController {
         })
     }
 
-    /// Immediately removes the regular bar panel before the notch indicator is shown.
+    /// Removes the dictation bar while waiting feedback stays inside the menu strip.
     private func hideBarPanelImmediately() {
         cancelPendingPanelShrink()
         panel.ignoresMouseEvents = true

@@ -1,50 +1,64 @@
 import AppKit
 import QuartzCore
 
-/// Visual constants for the quiet camera-edge acknowledgment.
+/// Drawing and motion tokens for the small camera-side companion.
 private enum LookToSpeakIndicatorStyle {
-    static let canvasWidth: CGFloat = 80
-    static let strokesAreaHeight: CGFloat = 28
-    static let strokeSize = NSSize(width: 18, height: 4)
-    static let readyGap: CGFloat = 8
-    static let neutralGap: CGFloat = 16
-    static let acknowledgmentGap: CGFloat = 24
-    static let readyOpacity: Float = 1
-    static let neutralOpacity: Float = 0.72
-    static let acknowledgmentStartOpacity: Float = 0.38
-    static let acknowledgmentPeakOpacity: Float = 1
-    static let acknowledgmentPeakTime: NSNumber = 0.35
-    static let topInset: CGFloat = 12
-    static let screenInset: CGFloat = 4
+    static let preferredSize = NSSize(width: 30, height: 24)
+    static let compactSize = NSSize(width: 14, height: 18)
+    static let dotDiameter: CGFloat = 6
     static let minimumScale: CGFloat = 1
-    static let noticeGap: CGFloat = 5
-    static let noticeHeight: CGFloat = 26
-    static let noticeHorizontalInset: CGFloat = 12
-    static let noticeCornerRadius: CGFloat = 6
-    static let noticeMaximumWidth: CGFloat = 360
-    static let noticeFontSize: CGFloat = 11
-    static let noticeTextHeight: CGFloat = 17
-    static let lineShadowOpacity: Float = 0.28
-    static let lineShadowRadius: CGFloat = 1
-    static let lineShadowOffset = NSSize(width: 0, height: -1)
-    static let noticeBackgroundAlpha: CGFloat = 0.96
-    static let outlineAlpha: CGFloat = 0.30
-    static let outlinePixelWidth: CGFloat = 0.5
+    static let outlinePixels: CGFloat = 1
+    static let bodyRect = NSRect(x: 2, y: 2, width: 26, height: 20)
+    static let bodyCornerRadius: CGFloat = 10
+    static let leftEyeRect = NSRect(x: 9, y: 11.3, width: 3.4, height: 5.1)
+    static let rightEyeRect = NSRect(x: 17, y: 11.3, width: 3.4, height: 5.1)
+    static let relaxedEyeHeight: CGFloat = 3.9
+    static let listeningEyeHeight: CGFloat = 4.3
+    static let upwardGaze: CGFloat = 1.1
+    static let thinkingGaze: CGFloat = 0.8
+    static let mouthStart = NSPoint(x: 13.4, y: 7.2)
+    static let mouthEnd = NSPoint(x: 18.1, y: 7.2)
+    static let smileControl = NSPoint(x: 15.7, y: 5.5)
+    static let relaxedSmileControl = NSPoint(x: 15.7, y: 6.6)
+    static let mouthLineWidth: CGFloat = 1.1
+    static let thinkingMouth = NSRect(x: 16.7, y: 6.1, width: 2.3, height: 2.4)
+    static let listeningMouth = NSRect(x: 14.5, y: 6.9, width: 3.7, height: 1)
+    static let eyebrowStart = NSPoint(x: 9, y: 18.3)
+    static let eyebrowEnd = NSPoint(x: 12.2, y: 19.1)
+    static let noticeRect = NSRect(x: 23.5, y: 16.5, width: 5, height: 5)
+    static let recordingRect = NSRect(x: 24.6, y: 17.6, width: 3.2, height: 3.2)
+    static let noticeStrokeStart = NSPoint(x: 26, y: 18.4)
+    static let noticeStrokeEnd = NSPoint(x: 26, y: 20)
+    static let noticeDot = NSRect(x: 25.65, y: 17.3, width: 0.7, height: 0.7)
+    static let noticeLineWidth: CGFloat = 0.8
+    static let bodyColor = NSColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.98)
+    static let noticeColor = NSColor(srgbRed: 0.96, green: 0.72, blue: 0.34, alpha: 1)
+    static let recordingColor = NSColor(srgbRed: 1, green: 0.43, blue: 0.39, alpha: 1)
+    static let outlineAlpha: CGFloat = 0.36
+    static let relaxedEyeOpacity: Float = 0.84
+    static let thinkingTilt: CGFloat = -0.045
     static let appearDuration: TimeInterval = 0.16
     static let disappearDuration: TimeInterval = 0.16
-    static let acknowledgmentDuration: TimeInterval = 0.48
-    static let approachDuration: TimeInterval = 0.26
-    static let noticeDelay: Duration = .seconds(0.9)
-    static let noticeVisibleDuration: Duration = .seconds(2.24)
-    static let noticeCooldown: TimeInterval = 30
-    static let badgeCornerRadius: CGFloat = 14
-    static let badgeShadowOpacity: Float = 0.20
-    static let badgeShadowRadius: CGFloat = 3
-    static let badgeBackground = NSColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.96)
-    static let readyBackground = NSColor(srgbRed: 0.08, green: 0.36, blue: 0.50, alpha: 0.98)
+    static let idleInterval: ClosedRange<TimeInterval> = 6...10
+    static let glanceCadence: UInt = 3
+    static let glanceBeat: UInt = 1
+    static let blinkDuration: TimeInterval = 0.42
+    static let blinkValues: [NSNumber] = [1, 1, 0.12, 0.12, 1, 1]
+    static let blinkTimes: [NSNumber] = [0, 0.20, 0.28, 0.40, 0.53, 1]
+    static let glanceDuration: TimeInterval = 0.88
+    static let glanceDistance: CGFloat = 1.1
+    static let glanceValues: [CGFloat] = [0, 0.5, 1, 1, 0]
+    static let glanceTimes: [NSNumber] = [0, 0.25, 0.45, 0.73, 1]
+    static let glanceTilt: CGFloat = 0.055
+    static let tiltValues: [CGFloat] = [0, 1, 1, 0]
+    static let tiltTimes: [NSNumber] = [0, 0.30, 0.68, 1]
+    static let acknowledgmentDuration: TimeInterval = 0.46
+    static let nodDistance: CGFloat = 1.3
+    static let nodValues: [CGFloat] = [0, 1, 0, -0.25, 0]
+    static let nodTimes: [NSNumber] = [0, 0.30, 0.57, 0.76, 1]
 }
 
-/// The small set of useful notices, rather than the camera's full state stream.
+/// Guidance retained for accessibility while the visible companion stays tiny.
 enum LookToSpeakIndicatorNotice: Hashable {
     case cameraPermission
     case permissionDenied
@@ -52,12 +66,12 @@ enum LookToSpeakIndicatorNotice: Hashable {
     case calibration
     case analysisUnavailable
 
-    /// Returns brief, actionable guidance in the language supplied by the caller.
+    /// Returns actionable guidance without opening a visible text bubble.
     ///
     /// Args:
     ///   language: Language currently displayed by the app.
     /// Returns:
-    ///   A single line shown only after the state has remained stable.
+    ///   Localized guidance for assistive technology.
     func message(language: AppLanguage) -> String {
         switch self {
         case .cameraPermission:
@@ -74,25 +88,41 @@ enum LookToSpeakIndicatorNotice: Hashable {
     }
 }
 
-/// A presentation-only mapping that never authorizes audio capture.
+/// A presentation-only mapping that never authorizes recording or camera access.
 enum LookToSpeakIndicatorPresentation: Equatable {
     case hidden
+    case minimal
     case standby
     case paused
     case waiting
     case preparing
     case ready
+    case listening
+    case thinking
     case notice(LookToSpeakIndicatorNotice)
 
-    /// Selects quiet feedback while keeping pending admission distinct from ready.
+    /// Selects the companion's expression from real states supplied by its owner.
     ///
     /// Args:
     ///   state: Current visual gate state.
     ///   preparing: Whether automatic recording is still being prepared.
-    ///   paused: Whether automatic dictation is disabled while visual feedback stays enabled.
+    ///   paused: Whether automatic dictation is disabled while Look remains enabled.
+    ///   lookEnabled: Whether the companion may show its expanded face.
+    ///   recording: Whether the shared recognition session is actually recording.
+    ///   processing: Whether the shared session is actually processing its result.
     /// Returns:
-    ///   A discoverable standby/waiting cue, separate from recording readiness.
-    static func resolve(state: LookToSpeakState, preparing: Bool, paused: Bool = false) -> Self {
+    ///   A visible minimal dot when Look is off, or the current semantic expression.
+    static func resolve(
+        state: LookToSpeakState,
+        preparing: Bool,
+        paused: Bool = false,
+        lookEnabled: Bool = true,
+        recording: Bool = false,
+        processing: Bool = false
+    ) -> Self {
+        if !lookEnabled { return .minimal }
+        if recording { return .listening }
+        if processing { return .thinking }
         if paused { return .paused }
         if preparing { return .preparing }
         switch state {
@@ -107,15 +137,28 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         }
     }
 
-    /// Describes the semantic state for assistive technology without visible copy.
+    /// Restricts the idle task to an expanded companion with motion permitted.
+    ///
+    /// Args:
+    ///   compact: Whether menu occupancy permits only the small status dot.
+    ///   reduceMotion: Whether the user has requested a static interface.
+    /// Returns:
+    ///   Whether a slow, cancelable idle beat may be scheduled.
+    func permitsIdleMotion(compact: Bool, reduceMotion: Bool) -> Bool {
+        self != .hidden && self != .minimal && !compact && !reduceMotion
+    }
+
+    /// Describes the state without equating a paused face with readiness.
     ///
     /// Args:
     ///   language: Language currently displayed by the app.
     /// Returns:
-    ///   A localized label that does not imply recording has already started.
+    ///   A localized label for the complete companion.
     func accessibilityLabel(language: AppLanguage) -> String {
         switch self {
         case .hidden: return ""
+        case .minimal:
+            return language == .zh ? "注视启动已关闭" : "Look to Speak is off"
         case .standby:
             return language == .zh ? "注视启动待机" : "Look to Speak standby"
         case .paused:
@@ -126,57 +169,22 @@ enum LookToSpeakIndicatorPresentation: Equatable {
             return language == .zh ? "正在准备，请继续面向屏幕" : "Preparing, keep facing the screen"
         case .ready:
             return language == .zh ? "看向屏幕开口已就绪，开口后开始录音" : "Look to Speak is ready. Start speaking to begin recording."
+        case .listening:
+            return language == .zh ? "正在听，录音进行中" : "Listening. Recording is in progress."
+        case .thinking:
+            return language == .zh ? "正在处理语音结果" : "Processing your speech"
         case .notice(let notice): return notice.message(language: language)
         }
     }
 }
 
-/// Pure geometry shared by the controller and hardware-free presentation checks.
-enum LookToSpeakIndicatorGeometry {
-    /// Places every pixel of the panel below both the menu bar and notch.
-    ///
-    /// Args:
-    ///   size: Desired content size in points.
-    ///   screenFrame: Entire display rectangle in global coordinates.
-    ///   visibleFrame: Display area available below system chrome.
-    ///   safeAreaTop: Height reserved for a camera notch.
-    ///   menuBarHeight: System menu bar height, including when it auto-hides.
-    ///   anchorX: Camera center, or nil to use the display center.
-    ///   backingScale: Number of physical pixels per point.
-    /// Returns:
-    ///   A pixel-aligned frame below system chrome and within the visible width.
-    static func frame(
-        size: NSSize,
-        screenFrame: NSRect,
-        visibleFrame: NSRect,
-        safeAreaTop: CGFloat,
-        menuBarHeight: CGFloat,
-        anchorX: CGFloat? = nil,
-        backingScale: CGFloat
-    ) -> NSRect {
-        let scale = max(LookToSpeakIndicatorStyle.minimumScale, backingScale)
-        let horizontalInset = LookToSpeakIndicatorStyle.screenInset
-        let width = min(size.width, max(0, visibleFrame.width - horizontalInset * 2))
-        let center = anchorX ?? screenFrame.midX
-        let x = min(max(center - width / 2, visibleFrame.minX + horizontalInset), visibleFrame.maxX - horizontalInset - width)
-        let chromeBottom = min(visibleFrame.maxY, screenFrame.maxY - max(safeAreaTop, menuBarHeight))
-        let top = chromeBottom - LookToSpeakIndicatorStyle.topInset
-        return NSRect(
-            x: (x * scale).rounded() / scale,
-            y: ((top - size.height) * scale).rounded(.down) / scale,
-            width: width,
-            height: size.height
-        )
-    }
-}
-
 @MainActor
 private final class LookToSpeakIndicatorPanel: NSPanel {
-    /// Creates a transparent, passive surface below system menus.
+    /// Creates a passive surface above menu chrome and below open system menus.
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = .floating
+        level = .statusBar
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -191,173 +199,195 @@ private final class LookToSpeakIndicatorPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-/// Owns only visual feedback; its caller owns recording, camera, and preferences.
+/// Owns visual feedback only; the caller owns preferences, camera, and audio.
 @MainActor
 final class LookToSpeakIndicatorController {
     private let panel = LookToSpeakIndicatorPanel()
     private let indicatorView = LookToSpeakIndicatorView()
+    private let workspaceNotifications = NSWorkspace.shared.notificationCenter
     private var requestedPresentation: LookToSpeakIndicatorPresentation?
-    private var visiblePresentation: LookToSpeakIndicatorPresentation?
-    private var language: AppLanguage = .en
-    private var targetScreen: NSScreen?
+    private var compact = true
     private var reduceMotion = false
     private var isPresented = false
     private var generation: UInt = 0
-    private var noticeTask: Task<Void, Never>?
+    private var idleTask: Task<Void, Never>?
     private var visibilityTask: Task<Void, Never>?
-    private var lastNoticeTimes: [LookToSpeakIndicatorNotice: TimeInterval] = [:]
+    private var motionObserver: NSObjectProtocol?
 
-    /// Creates the passive indicator without showing it or reading app preferences.
+    /// Creates the companion without starting a camera, recording, or idle task.
     init() {
         panel.contentView = indicatorView
+        reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        motionObserver = workspaceNotifications.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.motionPreferenceDidChange() }
+        }
     }
 
     deinit {
-        noticeTask?.cancel()
+        idleTask?.cancel()
         visibilityTask?.cancel()
+        if let motionObserver { workspaceNotifications.removeObserver(motionObserver) }
     }
 
-    /// Updates presentation without replaying acknowledgments on repeated frames.
+    /// Updates expressions and placement without replaying a ready acknowledgment.
     ///
     /// Args:
-    ///   state: Current visual gate state.
-    ///   preparing: Whether audio admission is still pending; overrides state.
-    ///   paused: Whether automatic dictation is disabled without hiding the indicator.
+    ///   state: Current visual gate state supplied by the caller.
+    ///   preparing: Whether automatic audio admission is still pending.
+    ///   paused: Whether automatic dictation is disabled while Look stays enabled.
+    ///   lookEnabled: Whether to show a face instead of a static minimal dot.
+    ///   recording: Whether the shared session is actually recording.
+    ///   processing: Whether the shared session is actually processing its result.
     ///   language: Current product language supplied by the owner.
-    ///   screen: Target display, with a safe main-display fallback when nil.
-    func update(state: LookToSpeakState, preparing: Bool, paused: Bool = false, language: AppLanguage, screen: NSScreen?) {
-        let presentation = LookToSpeakIndicatorPresentation.resolve(state: state, preparing: preparing, paused: paused)
-        let changed = presentation != requestedPresentation
+    ///   screen: Target display, with a main-display fallback when nil.
+    ///   occupiedMenuFrames: Known menu item bounds, or nil while layout is unknown.
+    func update(
+        state: LookToSpeakState,
+        preparing: Bool,
+        paused: Bool = false,
+        lookEnabled: Bool = true,
+        recording: Bool = false,
+        processing: Bool = false,
+        language: AppLanguage,
+        screen: NSScreen?,
+        occupiedMenuFrames: [NSRect]? = nil
+    ) {
+        let presentation = LookToSpeakIndicatorPresentation.resolve(
+            state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
+            recording: recording, processing: processing
+        )
+        let changed = requestedPresentation != presentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let motionChanged = reduceMotion != newReduceMotion
-        self.language = language
-        targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
         reduceMotion = newReduceMotion
-        guard targetScreen != nil, presentation != .hidden else {
-            hide(animated: true)
-            return
+        if changed {
+            invalidatePendingWork()
+            requestedPresentation = presentation
         }
-        guard changed else {
-            if motionChanged && reduceMotion {
-                indicatorView.stopCueMotion()
-                indicatorView.finishVisibilityTransition()
-                if !isPresented {
-                    visibilityTask?.cancel()
-                    visibilityTask = nil
-                    panel.orderOut(nil)
-                }
-            }
-            if isPresented {
-                refreshLayout(presentation: visiblePresentation ?? presentation, acknowledge: false, stopMotion: motionChanged)
-            }
+        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first,
+              let layout = CameraCompanionGeometry.layout(
+                preferredSize: presentation == .minimal
+                    ? LookToSpeakIndicatorStyle.compactSize : LookToSpeakIndicatorStyle.preferredSize,
+                compactSize: LookToSpeakIndicatorStyle.compactSize,
+                screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
+                safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: NSStatusBar.system.thickness,
+                auxiliaryLeftArea: screen.auxiliaryTopLeftArea, auxiliaryRightArea: screen.auxiliaryTopRightArea,
+                occupiedMenuFrames: occupiedMenuFrames, backingScale: screen.backingScaleFactor
+              ) else {
+            invalidatePendingWork()
+            dismissPanel(animated: false)
             return
         }
 
-        invalidatePendingWork()
-        requestedPresentation = presentation
-        switch presentation {
-        case .hidden: break
-        case .standby, .paused, .waiting, .preparing, .ready:
-            present(presentation, acknowledge: presentation == .ready)
-        case .notice(let notice):
-            present(.waiting, acknowledge: false)
-            scheduleNotice(notice)
+        let layoutChanged = panel.frame != layout.frame || compact != layout.compact
+        if layoutChanged || motionChanged { invalidatePendingWork() }
+        compact = layout.compact
+        panel.title = language == .zh ? "镜头边的小伙伴" : "Camera companion"
+        panel.setFrame(layout.frame, display: false)
+        indicatorView.frame = NSRect(origin: .zero, size: layout.frame.size)
+        indicatorView.configure(
+            presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
+            acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
+            stopMotion: changed || layoutChanged || motionChanged
+        )
+        visibilityTask?.cancel()
+        visibilityTask = nil
+        if reduceMotion || presentation == .minimal || compact { indicatorView.finishVisibilityTransition() }
+        let newlyPresented = !isPresented || !panel.isVisible
+        if newlyPresented {
+            panel.orderFrontRegardless()
+            indicatorView.setVisible(true, animated: !reduceMotion && presentation != .minimal && !compact)
         }
+        isPresented = true
+        if changed || layoutChanged || newlyPresented {
+            let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
+            let menuBottom = screen.frame.maxY - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+            DebugFileLogger.log(
+                "camera companion: pose=\(presentation) compact=\(compact) frame=\(layout.frame) "
+                    + "cameraLeft=\(cameraLeft) menuBottom=\(menuBottom)"
+            )
+        }
+        scheduleIdleIfNeeded()
     }
 
-    /// Cancels pending feedback so a recording phase can completely own the UI.
+    /// Removes the companion and invalidates every delayed beat or fade callback.
     ///
     /// Args:
-    ///   animated: Whether an already visible mark may fade before dismissal.
+    ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
         invalidatePendingWork()
         requestedPresentation = nil
-        visiblePresentation = nil
         dismissPanel(animated: animated)
     }
 
-    /// Invalidates every delayed callback before applying a new semantic state.
+    /// Invalidates every pending callback before a semantic or layout transition.
     private func invalidatePendingWork() {
         generation &+= 1
-        noticeTask?.cancel()
+        idleTask?.cancel()
         visibilityTask?.cancel()
-        noticeTask = nil
+        idleTask = nil
         visibilityTask = nil
     }
 
-    /// Shows one stable notice after a delay and enforces a per-notice cooldown.
-    ///
-    /// Args:
-    ///   notice: The localized guidance category to schedule.
-    private func scheduleNotice(_ notice: LookToSpeakIndicatorNotice) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if let lastTime = lastNoticeTimes[notice], now - lastTime < LookToSpeakIndicatorStyle.noticeCooldown { return }
+    /// Schedules sparse finite gestures without retaining the controller in sleep.
+    private func scheduleIdleIfNeeded() {
+        guard isPresented,
+              requestedPresentation?.permitsIdleMotion(compact: compact, reduceMotion: reduceMotion) == true else {
+            idleTask?.cancel()
+            idleTask = nil
+            indicatorView.stopCueMotion()
+            return
+        }
+        guard idleTask == nil else { return }
         let expectedGeneration = generation
-        noticeTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: LookToSpeakIndicatorStyle.noticeDelay) } catch { return }
-            guard let self, self.generation == expectedGeneration,
-                  self.requestedPresentation == .notice(notice), !Task.isCancelled else { return }
-            self.lastNoticeTimes[notice] = ProcessInfo.processInfo.systemUptime
-            self.present(.notice(notice), acknowledge: false)
-            do { try await Task.sleep(for: LookToSpeakIndicatorStyle.noticeVisibleDuration) } catch { return }
-            guard self.generation == expectedGeneration, !Task.isCancelled else { return }
-            self.present(.waiting, acknowledge: false)
-            self.noticeTask = nil
+        idleTask = Task { @MainActor [weak self] in
+            var beat: UInt = 0
+            while !Task.isCancelled {
+                let interval = TimeInterval.random(in: LookToSpeakIndicatorStyle.idleInterval)
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+                guard !Task.isCancelled,
+                      self?.performIdleGesture(expectedGeneration: expectedGeneration, beat: beat) == true else { return }
+                beat &+= 1
+            }
         }
     }
 
-    /// Presents a mark or brief notice without activating the app.
+    /// Validates a delayed beat immediately before adding finite layer motion.
     ///
     /// Args:
-    ///   presentation: The requested content, already separated from audio state.
-    ///   acknowledge: Whether this is a new ready interval.
-    private func present(_ presentation: LookToSpeakIndicatorPresentation, acknowledge: Bool) {
-        visibilityTask?.cancel()
-        visibilityTask = nil
-        visiblePresentation = presentation
-        refreshLayout(presentation: presentation, acknowledge: acknowledge, stopMotion: true)
-        isPresented = true
-        panel.orderFrontRegardless()
-        indicatorView.setVisible(true, animated: !reduceMotion)
-        DebugFileLogger.log("attention indicator: presentation=\(presentation) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame))")
+    ///   expectedGeneration: State generation that originally scheduled the beat.
+    ///   beat: Sequence number used to alternate blinks and small camera glances.
+    /// Returns:
+    ///   Whether this task still owns an expanded, visible companion.
+    private func performIdleGesture(expectedGeneration: UInt, beat: UInt) -> Bool {
+        guard generation == expectedGeneration, isPresented,
+              requestedPresentation?.permitsIdleMotion(compact: compact, reduceMotion: reduceMotion) == true else { return false }
+        indicatorView.playIdleGesture(beat: beat)
+        return true
     }
 
-    /// Applies new screen, language, and motion values without restarting timers.
-    ///
-    /// Args:
-    ///   presentation: Currently visible semantic content.
-    ///   acknowledge: Whether to play the single ready acknowledgment.
-    ///   stopMotion: Whether existing cue motion must be brought to rest.
-    private func refreshLayout(presentation: LookToSpeakIndicatorPresentation, acknowledge: Bool, stopMotion: Bool) {
-        guard let screen = targetScreen else { return }
-        panel.title = language == .zh ? "注视启动" : "Look to Speak"
-        if reduceMotion { indicatorView.finishVisibilityTransition() }
-        let widthLimit = max(0, screen.visibleFrame.width - LookToSpeakIndicatorStyle.screenInset * 2)
-        let size = indicatorView.contentSize(presentation: presentation, language: language, widthLimit: widthLimit)
-        let anchorX: CGFloat?
-        if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea, right.minX > left.maxX {
-            anchorX = (left.maxX + right.minX) / 2
-        } else {
-            anchorX = nil
+    /// Stops current motion as soon as the system accessibility preference changes.
+    private func motionPreferenceDidChange() {
+        let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard reduceMotion != newReduceMotion else { return }
+        reduceMotion = newReduceMotion
+        invalidatePendingWork()
+        indicatorView.stopCueMotion()
+        indicatorView.finishVisibilityTransition()
+        guard isPresented else {
+            panel.orderOut(nil)
+            return
         }
-        let frame = LookToSpeakIndicatorGeometry.frame(
-            size: size, screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-            safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: NSStatusBar.system.thickness,
-            anchorX: anchorX, backingScale: screen.backingScaleFactor
-        )
-        panel.setFrame(frame, display: false)
-        indicatorView.frame = NSRect(origin: .zero, size: frame.size)
-        indicatorView.configure(presentation: presentation, language: language, scale: screen.backingScaleFactor,
-                                acknowledge: acknowledge && !reduceMotion, stopMotion: stopMotion || reduceMotion)
-        if let requestedPresentation {
-            indicatorView.setAccessibilityLabel(requestedPresentation.accessibilityLabel(language: language))
-        }
+        indicatorView.setVisible(true, animated: false)
+        scheduleIdleIfNeeded()
     }
 
-    /// Fades out once; a second hide immediately clears a pending dismissal.
+    /// Fades out once while preventing stale dismissal from hiding a newer state.
     ///
     /// Args:
-    ///   animated: Whether a visible mark should use the short exit fade.
+    ///   animated: Whether a visible companion should use the finite exit fade.
     private func dismissPanel(animated: Bool) {
         let wasPresented = isPresented
         isPresented = false
@@ -381,112 +411,88 @@ final class LookToSpeakIndicatorController {
 
 @MainActor
 private final class LookToSpeakIndicatorView: NSView {
-    private let badgeBackground = CALayer()
-    private let leftStroke = CALayer()
-    private let rightStroke = CALayer()
-    private let noticeBackground = CALayer()
-    private let noticeLabel = NSTextField(labelWithString: "")
+    private let characterLayer = CALayer()
+    private let bodyLayer = CAShapeLayer()
+    private let faceLayer = CALayer()
+    private let leftEye = CALayer()
+    private let rightEye = CALayer()
+    private let mouthLayer = CAShapeLayer()
+    private let eyebrowLayer = CAShapeLayer()
+    private let noticeLayer = CAShapeLayer()
+    private let noticeGlyph = CAShapeLayer()
+    private let dotLayer = CAShapeLayer()
     private var presentation: LookToSpeakIndicatorPresentation = .hidden
+    private var compact = true
     private var scale = LookToSpeakIndicatorStyle.minimumScale
+    private var drawingScale: CGFloat = 1
 
-    /// Creates the two marks and a normally hidden single-line notice.
+    /// Builds the dark bean, simple white face, and in-bounds notice corner mark.
     init() {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.opacity = 0
-        badgeBackground.cornerRadius = LookToSpeakIndicatorStyle.badgeCornerRadius
-        badgeBackground.shadowColor = NSColor.black.cgColor
-        badgeBackground.shadowOpacity = LookToSpeakIndicatorStyle.badgeShadowOpacity
-        badgeBackground.shadowRadius = LookToSpeakIndicatorStyle.badgeShadowRadius
-        badgeBackground.shadowOffset = LookToSpeakIndicatorStyle.lineShadowOffset
-        layer?.addSublayer(badgeBackground)
-        for stroke in [leftStroke, rightStroke] {
-            stroke.cornerRadius = LookToSpeakIndicatorStyle.strokeSize.height / 2
-            stroke.shadowColor = NSColor.black.cgColor
-            stroke.shadowOpacity = LookToSpeakIndicatorStyle.lineShadowOpacity
-            stroke.shadowRadius = LookToSpeakIndicatorStyle.lineShadowRadius
-            stroke.shadowOffset = LookToSpeakIndicatorStyle.lineShadowOffset
-            layer?.addSublayer(stroke)
-        }
-        noticeBackground.cornerRadius = LookToSpeakIndicatorStyle.noticeCornerRadius
-        layer?.addSublayer(noticeBackground)
-        noticeLabel.font = .systemFont(ofSize: LookToSpeakIndicatorStyle.noticeFontSize, weight: .medium)
-        noticeLabel.alignment = .center
-        noticeLabel.lineBreakMode = .byTruncatingTail
-        noticeLabel.maximumNumberOfLines = 1
-        noticeLabel.setAccessibilityElement(false)
-        addSubview(noticeLabel)
-        setAccessibilityRole(.staticText)
+        layer?.masksToBounds = true
+        layer?.addSublayer(characterLayer)
+        characterLayer.addSublayer(bodyLayer)
+        characterLayer.addSublayer(faceLayer)
+        for eye in [leftEye, rightEye] { faceLayer.addSublayer(eye) }
+        faceLayer.addSublayer(mouthLayer)
+        faceLayer.addSublayer(eyebrowLayer)
+        characterLayer.addSublayer(noticeLayer)
+        characterLayer.addSublayer(noticeGlyph)
+        layer?.addSublayer(dotLayer)
+        for shape in [mouthLayer, eyebrowLayer, noticeGlyph] { shape.lineCap = .round }
+        setAccessibilityRole(.image)
     }
 
-    /// Rejects archive-based creation because this view is configured in code.
+    /// Rejects archive-based creation because the companion is configured in code.
     required init?(coder: NSCoder) { return nil }
 
-    /// Measures the optional notice without constructing a window or reading state.
+    /// Updates a stable expression without interrupting an unchanged idle gesture.
     ///
     /// Args:
-    ///   presentation: Content whose dimensions are needed.
-    ///   language: Language to use for text measurement.
-    ///   widthLimit: Available display width after safe horizontal insets.
-    /// Returns:
-    ///   A compact transparent canvas, enlarged only for a temporary notice.
-    func contentSize(presentation: LookToSpeakIndicatorPresentation, language: AppLanguage, widthLimit: CGFloat) -> NSSize {
-        guard case .notice(let notice) = presentation else {
-            return NSSize(width: min(widthLimit, LookToSpeakIndicatorStyle.canvasWidth), height: LookToSpeakIndicatorStyle.strokesAreaHeight)
-        }
-        let font = NSFont.systemFont(ofSize: LookToSpeakIndicatorStyle.noticeFontSize, weight: .medium)
-        let width = (notice.message(language: language) as NSString).size(withAttributes: [.font: font]).width
-        return NSSize(
-            width: min(widthLimit, LookToSpeakIndicatorStyle.noticeMaximumWidth,
-                       max(LookToSpeakIndicatorStyle.canvasWidth, ceil(width) + LookToSpeakIndicatorStyle.noticeHorizontalInset * 2)),
-            height: LookToSpeakIndicatorStyle.strokesAreaHeight + LookToSpeakIndicatorStyle.noticeGap + LookToSpeakIndicatorStyle.noticeHeight
-        )
-    }
-
-    /// Updates semantic content while keeping repeated state frames visually still.
-    ///
-    /// Args:
-    ///   presentation: Content to render.
-    ///   language: Language for both visible and accessible labels.
-    ///   scale: Display backing scale used for crisp physical-pixel outlines.
-    ///   acknowledge: Whether to bring the two ready marks together once.
-    ///   stopMotion: Whether to stop an acknowledgment already in progress.
-    func configure(presentation: LookToSpeakIndicatorPresentation, language: AppLanguage, scale: CGFloat,
-                   acknowledge: Bool, stopMotion: Bool) {
+    ///   presentation: Semantic expression to render.
+    ///   language: Language for the complete accessible label.
+    ///   compact: Whether available menu space permits only a small status dot.
+    ///   scale: Number of physical pixels per display point.
+    ///   acknowledge: Whether to play one nod for a new ready interval.
+    ///   stopMotion: Whether previous finite gestures must be brought to rest.
+    func configure(
+        presentation: LookToSpeakIndicatorPresentation,
+        language: AppLanguage,
+        compact: Bool,
+        scale: CGFloat,
+        acknowledge: Bool,
+        stopMotion: Bool
+    ) {
         self.presentation = presentation
+        self.compact = compact
         self.scale = max(LookToSpeakIndicatorStyle.minimumScale, scale)
         if stopMotion { stopCueMotion() }
-        if case .notice(let notice) = presentation {
-            noticeLabel.stringValue = notice.message(language: language)
-            noticeLabel.isHidden = false
-            noticeBackground.isHidden = false
-        } else {
-            noticeLabel.isHidden = true
-            noticeBackground.isHidden = true
-        }
         setAccessibilityElement(presentation != .hidden)
         setAccessibilityLabel(presentation.accessibilityLabel(language: language))
-        layoutMarks()
+        layoutCharacter()
         refreshColors()
         if acknowledge { acknowledgeReady() }
     }
 
-    /// Stops finite cue animations and leaves both marks at their model values.
+    /// Stops all finite character gestures at their static model-layer poses.
     func stopCueMotion() {
-        leftStroke.removeAllAnimations()
-        rightStroke.removeAllAnimations()
+        for mark in [characterLayer, faceLayer, leftEye, rightEye, mouthLayer, eyebrowLayer, noticeLayer, noticeGlyph] {
+            mark.removeAllAnimations()
+        }
     }
 
-    /// Settles an active fade immediately when the user requests reduced motion.
+    /// Settles an active visibility transition immediately for reduced motion.
     func finishVisibilityTransition() {
         layer?.removeAnimation(forKey: "visibility")
     }
 
-    /// Changes overall opacity using a single cancelable compositor animation.
+    /// Changes opacity with a single finite, replaceable compositor animation.
     ///
     /// Args:
-    ///   visible: Target visibility.
-    ///   animated: Whether to apply the short appearance or disappearance fade.
+    ///   visible: Requested visibility after the transition.
+    ///   animated: Whether a short fade is permitted.
     func setVisible(_ visible: Bool, animated: Bool) {
         guard let layer else { return }
         let start = layer.presentation()?.opacity ?? layer.opacity
@@ -504,85 +510,224 @@ private final class LookToSpeakIndicatorView: NSView {
         layer.add(animation, forKey: "visibility")
     }
 
-    override func layout() {
-        super.layout()
-        layoutMarks()
+    /// Plays one blink, occasionally paired with a small glance toward the camera.
+    ///
+    /// Args:
+    ///   beat: Sparse idle sequence number supplied by the controller.
+    func playIdleGesture(beat: UInt) {
+        guard !compact, presentation != .minimal, presentation != .hidden else { return }
+        for eye in [leftEye, rightEye] {
+            let blink = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            blink.values = LookToSpeakIndicatorStyle.blinkValues
+            blink.keyTimes = LookToSpeakIndicatorStyle.blinkTimes
+            blink.duration = LookToSpeakIndicatorStyle.blinkDuration
+            eye.add(blink, forKey: "idleBlink")
+        }
+        guard presentation != .listening,
+              beat % LookToSpeakIndicatorStyle.glanceCadence == LookToSpeakIndicatorStyle.glanceBeat else { return }
+        let glance = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        glance.values = LookToSpeakIndicatorStyle.glanceValues.map {
+            NSNumber(value: Double($0 * LookToSpeakIndicatorStyle.glanceDistance * drawingScale))
+        }
+        glance.keyTimes = LookToSpeakIndicatorStyle.glanceTimes
+        glance.duration = LookToSpeakIndicatorStyle.glanceDuration
+        glance.isAdditive = true
+        glance.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        faceLayer.add(glance, forKey: "idleGlance")
+        let tilt = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        tilt.values = LookToSpeakIndicatorStyle.tiltValues.map {
+            NSNumber(value: Double($0 * LookToSpeakIndicatorStyle.glanceTilt))
+        }
+        tilt.keyTimes = LookToSpeakIndicatorStyle.tiltTimes
+        tilt.duration = LookToSpeakIndicatorStyle.glanceDuration
+        tilt.isAdditive = true
+        tilt.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        characterLayer.add(tilt, forKey: "idleTilt")
     }
 
+    /// Recomputes all drawing bounds when the menu strip clamps the canvas height.
+    override func layout() {
+        super.layout()
+        layoutCharacter()
+    }
+
+    /// Refreshes resolved colors without restarting any motion.
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshColors()
     }
 
-    /// Aligns both marks and the optional notice with the panel's fixed top edge.
-    private func layoutMarks() {
-        let gap = presentation == .ready ? LookToSpeakIndicatorStyle.readyGap : LookToSpeakIndicatorStyle.neutralGap
-        let size = LookToSpeakIndicatorStyle.strokeSize
-        let y = bounds.maxY - LookToSpeakIndicatorStyle.strokesAreaHeight / 2 - size.height / 2
+    /// Draws entirely within the canvas without depending on a shadow.
+    private func layoutCharacter() {
+        let canvas = LookToSpeakIndicatorStyle.preferredSize
+        drawingScale = max(0, min(1, bounds.width / canvas.width, bounds.height / canvas.height))
+        let dotOnly = compact || presentation == .minimal
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        badgeBackground.frame = NSRect(
-            x: (bounds.width - LookToSpeakIndicatorStyle.canvasWidth) / 2,
-            y: bounds.maxY - LookToSpeakIndicatorStyle.strokesAreaHeight,
-            width: LookToSpeakIndicatorStyle.canvasWidth,
-            height: LookToSpeakIndicatorStyle.strokesAreaHeight
+        characterLayer.isHidden = dotOnly || presentation == .hidden
+        dotLayer.isHidden = !dotOnly || presentation == .hidden
+        characterLayer.transform = CATransform3DIdentity
+        characterLayer.frame = NSRect(
+            x: (bounds.width - canvas.width * drawingScale) / 2,
+            y: (bounds.height - canvas.height * drawingScale) / 2,
+            width: canvas.width * drawingScale, height: canvas.height * drawingScale
         )
-        leftStroke.frame = NSRect(x: bounds.midX - gap / 2 - size.width, y: y, width: size.width, height: size.height)
-        rightStroke.frame = NSRect(x: bounds.midX + gap / 2, y: y, width: size.width, height: size.height)
-        noticeBackground.frame = NSRect(x: 0, y: 0, width: bounds.width, height: LookToSpeakIndicatorStyle.noticeHeight)
+        characterLayer.transform = CATransform3DMakeRotation(
+            presentation == .thinking ? LookToSpeakIndicatorStyle.thinkingTilt : 0, 0, 0, 1
+        )
+        bodyLayer.frame = scaled(LookToSpeakIndicatorStyle.bodyRect)
+        bodyLayer.path = CGPath(
+            roundedRect: NSRect(origin: .zero, size: bodyLayer.bounds.size),
+            cornerWidth: LookToSpeakIndicatorStyle.bodyCornerRadius * drawingScale,
+            cornerHeight: LookToSpeakIndicatorStyle.bodyCornerRadius * drawingScale, transform: nil
+        )
+        faceLayer.frame = NSRect(origin: .zero, size: characterLayer.bounds.size)
+        layoutFace()
+        layoutNotice()
+        dotLayer.frame = bounds
+        let dotDiameter = min(LookToSpeakIndicatorStyle.dotDiameter, bounds.width, bounds.height)
+        dotLayer.path = CGPath(ellipseIn: NSRect(
+            x: bounds.midX - dotDiameter / 2, y: bounds.midY - dotDiameter / 2,
+            width: dotDiameter, height: dotDiameter
+        ), transform: nil)
         CATransaction.commit()
-        noticeLabel.frame = NSRect(
-            x: LookToSpeakIndicatorStyle.noticeHorizontalInset,
-            y: (LookToSpeakIndicatorStyle.noticeHeight - LookToSpeakIndicatorStyle.noticeTextHeight) / 2,
-            width: max(0, bounds.width - LookToSpeakIndicatorStyle.noticeHorizontalInset * 2),
-            height: LookToSpeakIndicatorStyle.noticeTextHeight
+    }
+
+    /// Gives paused, listening, and thinking faces distinct quiet static poses.
+    private func layoutFace() {
+        var left = LookToSpeakIndicatorStyle.leftEyeRect
+        var right = LookToSpeakIndicatorStyle.rightEyeRect
+        if presentation == .paused {
+            left.size.height = LookToSpeakIndicatorStyle.relaxedEyeHeight
+            right.size.height = LookToSpeakIndicatorStyle.relaxedEyeHeight
+        } else if presentation == .listening {
+            left.size.height = LookToSpeakIndicatorStyle.listeningEyeHeight
+            right.size.height = LookToSpeakIndicatorStyle.listeningEyeHeight
+        } else if presentation == .thinking || presentation == .preparing {
+            left.origin.y += LookToSpeakIndicatorStyle.upwardGaze
+            right.origin.y += LookToSpeakIndicatorStyle.upwardGaze
+            left.origin.x += LookToSpeakIndicatorStyle.thinkingGaze
+            right.origin.x += LookToSpeakIndicatorStyle.thinkingGaze
+        }
+        leftEye.frame = scaled(left)
+        rightEye.frame = scaled(right)
+        leftEye.cornerRadius = leftEye.bounds.width / 2
+        rightEye.cornerRadius = rightEye.bounds.width / 2
+        mouthLayer.frame = faceLayer.bounds
+        let mouth = CGMutablePath()
+        if presentation == .thinking || presentation == .preparing {
+            mouth.addEllipse(in: scaled(LookToSpeakIndicatorStyle.thinkingMouth))
+        } else if presentation == .listening {
+            let rect = scaled(LookToSpeakIndicatorStyle.listeningMouth)
+            mouth.addRoundedRect(in: rect, cornerWidth: rect.height / 2, cornerHeight: rect.height / 2)
+        } else {
+            mouth.move(to: scaled(LookToSpeakIndicatorStyle.mouthStart))
+            mouth.addQuadCurve(
+                to: scaled(LookToSpeakIndicatorStyle.mouthEnd),
+                control: scaled(presentation == .ready ? LookToSpeakIndicatorStyle.smileControl : LookToSpeakIndicatorStyle.relaxedSmileControl)
+            )
+        }
+        mouthLayer.path = mouth
+        eyebrowLayer.frame = faceLayer.bounds
+        let eyebrow = CGMutablePath()
+        eyebrow.move(to: scaled(LookToSpeakIndicatorStyle.eyebrowStart))
+        eyebrow.addLine(to: scaled(LookToSpeakIndicatorStyle.eyebrowEnd))
+        eyebrowLayer.path = eyebrow
+        eyebrowLayer.isHidden = presentation != .thinking && presentation != .preparing
+    }
+
+    /// Replaces text notices with a tiny corner mark and a complete AX label.
+    private func layoutNotice() {
+        let isNotice: Bool
+        if case .notice = presentation { isNotice = true } else { isNotice = false }
+        noticeLayer.frame = characterLayer.bounds
+        noticeGlyph.frame = characterLayer.bounds
+        noticeLayer.isHidden = !isNotice && presentation != .listening
+        noticeGlyph.isHidden = !isNotice
+        noticeLayer.path = CGPath(
+            ellipseIn: scaled(presentation == .listening ? LookToSpeakIndicatorStyle.recordingRect : LookToSpeakIndicatorStyle.noticeRect),
+            transform: nil
+        )
+        let glyph = CGMutablePath()
+        glyph.move(to: scaled(LookToSpeakIndicatorStyle.noticeStrokeStart))
+        glyph.addLine(to: scaled(LookToSpeakIndicatorStyle.noticeStrokeEnd))
+        glyph.addEllipse(in: scaled(LookToSpeakIndicatorStyle.noticeDot))
+        noticeGlyph.path = glyph
+    }
+
+    /// Scales a design-space rectangle and aligns it with physical pixels.
+    ///
+    /// Args:
+    ///   rect: Rectangle in the preferred-size design canvas.
+    /// Returns:
+    ///   Rectangle scaled for the available menu strip.
+    private func scaled(_ rect: NSRect) -> NSRect {
+        NSRect(
+            x: (rect.minX * drawingScale * scale).rounded() / scale,
+            y: (rect.minY * drawingScale * scale).rounded() / scale,
+            width: (rect.width * drawingScale * scale).rounded() / scale,
+            height: (rect.height * drawingScale * scale).rounded() / scale
         )
     }
 
-    /// Resolves system appearance colors for crisp strokes on light and dark apps.
+    /// Applies the same design-space scale to a path control point.
+    ///
+    /// Args:
+    ///   point: Point in the preferred-size design canvas.
+    /// Returns:
+    ///   Point scaled for the available menu strip.
+    private func scaled(_ point: NSPoint) -> NSPoint {
+        NSPoint(x: point.x * drawingScale, y: point.y * drawingScale)
+    }
+
+    /// Keeps the bean and eyes legible on light and dark menu bar backgrounds.
     private func refreshColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            let layers: [CALayer] = [
+                characterLayer, bodyLayer, faceLayer, leftEye, rightEye, mouthLayer,
+                eyebrowLayer, noticeLayer, noticeGlyph, dotLayer,
+            ]
             layer?.contentsScale = scale
-            badgeBackground.contentsScale = scale
-            badgeBackground.backgroundColor = (presentation == .ready
-                ? LookToSpeakIndicatorStyle.readyBackground : LookToSpeakIndicatorStyle.badgeBackground).cgColor
-            badgeBackground.borderWidth = LookToSpeakIndicatorStyle.outlinePixelWidth / scale
-            badgeBackground.borderColor = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor
-            for stroke in [leftStroke, rightStroke] {
-                stroke.contentsScale = scale
-                stroke.backgroundColor = NSColor.white.cgColor
-                stroke.opacity = presentation == .ready ? LookToSpeakIndicatorStyle.readyOpacity : LookToSpeakIndicatorStyle.neutralOpacity
-                stroke.borderWidth = LookToSpeakIndicatorStyle.outlinePixelWidth / scale
-                stroke.borderColor = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor
+            for mark in layers { mark.contentsScale = scale }
+            let outline = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor
+            bodyLayer.fillColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
+            bodyLayer.strokeColor = outline
+            bodyLayer.lineWidth = LookToSpeakIndicatorStyle.outlinePixels / scale
+            dotLayer.fillColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
+            if compact && presentation == .listening { dotLayer.fillColor = LookToSpeakIndicatorStyle.recordingColor.cgColor }
+            if compact, case .notice = presentation { dotLayer.fillColor = LookToSpeakIndicatorStyle.noticeColor.cgColor }
+            dotLayer.strokeColor = outline
+            dotLayer.lineWidth = LookToSpeakIndicatorStyle.outlinePixels / scale
+            for eye in [leftEye, rightEye] {
+                eye.backgroundColor = NSColor.white.cgColor
+                eye.opacity = presentation == .paused ? LookToSpeakIndicatorStyle.relaxedEyeOpacity : 1
             }
-            noticeBackground.contentsScale = scale
-            noticeBackground.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(LookToSpeakIndicatorStyle.noticeBackgroundAlpha).cgColor
-            noticeBackground.borderWidth = 1 / scale
-            noticeBackground.borderColor = NSColor.separatorColor.cgColor
+            mouthLayer.fillColor = presentation == .listening ? NSColor.white.cgColor : nil
+            mouthLayer.strokeColor = NSColor.white.cgColor
+            mouthLayer.lineWidth = max(1 / scale, LookToSpeakIndicatorStyle.mouthLineWidth * drawingScale)
+            eyebrowLayer.fillColor = nil
+            eyebrowLayer.strokeColor = NSColor.white.cgColor
+            eyebrowLayer.lineWidth = mouthLayer.lineWidth
+            noticeLayer.fillColor = (presentation == .listening ? LookToSpeakIndicatorStyle.recordingColor : LookToSpeakIndicatorStyle.noticeColor).cgColor
+            noticeGlyph.fillColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
+            noticeGlyph.strokeColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
+            noticeGlyph.lineWidth = LookToSpeakIndicatorStyle.noticeLineWidth * drawingScale
             CATransaction.commit()
-            noticeLabel.textColor = .labelColor
         }
     }
 
-    /// Plays one inward movement and one brightness accent, then stays still.
+    /// Plays one small upward nod when a new ready interval is first presented.
     private func acknowledgeReady() {
-        let shift = (LookToSpeakIndicatorStyle.acknowledgmentGap - LookToSpeakIndicatorStyle.readyGap) / 2
-        for (stroke, offset) in [(leftStroke, -shift), (rightStroke, shift)] {
-            let position = CABasicAnimation(keyPath: "position.x")
-            position.fromValue = stroke.position.x + offset
-            position.toValue = stroke.position.x
-            position.duration = LookToSpeakIndicatorStyle.approachDuration
-            position.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            stroke.add(position, forKey: "acknowledgmentPosition")
-            let brightness = CAKeyframeAnimation(keyPath: "opacity")
-            brightness.values = [LookToSpeakIndicatorStyle.acknowledgmentStartOpacity,
-                                 LookToSpeakIndicatorStyle.acknowledgmentPeakOpacity, LookToSpeakIndicatorStyle.readyOpacity]
-            brightness.keyTimes = [0, LookToSpeakIndicatorStyle.acknowledgmentPeakTime, 1]
-            brightness.duration = LookToSpeakIndicatorStyle.acknowledgmentDuration
-            brightness.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            stroke.add(brightness, forKey: "acknowledgmentBrightness")
+        let nod = CAKeyframeAnimation(keyPath: "transform.translation.y")
+        nod.values = LookToSpeakIndicatorStyle.nodValues.map {
+            NSNumber(value: Double($0 * LookToSpeakIndicatorStyle.nodDistance * drawingScale))
         }
+        nod.keyTimes = LookToSpeakIndicatorStyle.nodTimes
+        nod.duration = LookToSpeakIndicatorStyle.acknowledgmentDuration
+        nod.isAdditive = true
+        nod.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        characterLayer.add(nod, forKey: "readyNod")
     }
 }

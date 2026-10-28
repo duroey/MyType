@@ -1,0 +1,89 @@
+import AppKit
+
+struct CameraCompanionLayout: Equatable {
+    let frame: NSRect
+    let compact: Bool
+}
+
+/// Keeps the companion inside the menu strip, immediately left of the camera.
+enum CameraCompanionGeometry {
+    private enum Configuration {
+        static let cameraGap: CGFloat = 8
+        static let edgeInset: CGFloat = 4
+        static let verticalInset: CGFloat = 2
+        static let menuClearance: CGFloat = 3
+        static let visibleMenuFraction: CGFloat = 0.5
+    }
+
+    /// Selects a full character, a small dot, or no safe placement.
+    ///
+    /// Args:
+    ///   preferredSize: Character canvas requested by the renderer.
+    ///   compactSize: Quiet fallback canvas when menu space is limited.
+    ///   screenFrame: Display bounds in AppKit coordinates.
+    ///   visibleFrame: Available area used to detect a hidden non-notched menu bar.
+    ///   safeAreaTop: Height reserved for the physical camera notch.
+    ///   menuBarHeight: Normal system menu strip height.
+    ///   auxiliaryLeftArea: Menu area left of a physical notch, when available.
+    ///   auxiliaryRightArea: Corresponding right area, used to validate the notch.
+    ///   occupiedMenuFrames: Current app menu item bounds; nil means unknown.
+    ///   backingScale: Physical pixels per point.
+    /// Returns:
+    ///   A placement wholly inside the menu strip without known menu collisions.
+    static func layout(
+        preferredSize: NSSize,
+        compactSize: NSSize,
+        screenFrame: NSRect,
+        visibleFrame: NSRect,
+        safeAreaTop: CGFloat,
+        menuBarHeight: CGFloat,
+        auxiliaryLeftArea: NSRect?,
+        auxiliaryRightArea: NSRect?,
+        occupiedMenuFrames: [NSRect]?,
+        backingScale: CGFloat
+    ) -> CameraCompanionLayout? {
+        guard screenFrame.width > 0, screenFrame.height > 0,
+              menuBarHeight.isFinite, menuBarHeight > 0,
+              safeAreaTop.isFinite, backingScale.isFinite, backingScale > 0 else { return nil }
+        let notchLeft: CGFloat
+        let hasNotch: Bool
+        if let left = auxiliaryLeftArea, let right = auxiliaryRightArea,
+           left.maxX < right.minX, left.height > 0, right.height > 0 {
+            notchLeft = left.maxX
+            hasNotch = true
+        } else {
+            notchLeft = screenFrame.midX
+            hasNotch = false
+        }
+        if !hasNotch,
+           screenFrame.maxY - visibleFrame.maxY < menuBarHeight * Configuration.visibleMenuFraction {
+            return nil
+        }
+        let height = min(screenFrame.height, max(safeAreaTop, menuBarHeight))
+        let strip = NSRect(x: screenFrame.minX, y: screenFrame.maxY - height,
+                           width: screenFrame.width, height: height)
+        let menuFrames = occupiedMenuFrames?.filter { $0.intersects(strip) && $0.width > 0 && $0.height > 0 }
+        let known = occupiedMenuFrames != nil
+            && (occupiedMenuFrames?.isEmpty == true || menuFrames?.isEmpty == false)
+        guard known else { return nil }
+
+        func candidate(_ size: NSSize, compact: Bool) -> CameraCompanionLayout? {
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+            let width = ceil(size.width * backingScale) / backingScale
+            let canvasHeight = floor(min(size.height, height - Configuration.verticalInset * 2) * backingScale) / backingScale
+            guard canvasHeight > 0 else { return nil }
+            let right = floor((notchLeft - Configuration.cameraGap) * backingScale) / backingScale
+            let y = ((strip.midY - canvasHeight / 2) * backingScale).rounded() / backingScale
+            let frame = NSRect(x: right - width, y: y, width: width, height: canvasHeight)
+            guard frame.minX >= strip.minX + Configuration.edgeInset,
+                  frame.minY >= strip.minY, frame.maxY <= strip.maxY,
+                  !(menuFrames ?? []).contains(where: {
+                      $0.insetBy(dx: -Configuration.menuClearance, dy: -Configuration.menuClearance).intersects(frame)
+                  }) else { return nil }
+            return CameraCompanionLayout(frame: frame, compact: compact)
+        }
+
+        if let preferred = candidate(preferredSize, compact: false) { return preferred }
+        return candidate(compactSize, compact: true)
+    }
+}
