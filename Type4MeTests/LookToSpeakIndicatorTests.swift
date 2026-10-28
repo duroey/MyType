@@ -16,7 +16,7 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: .attentive, preparing: false), .ready)
     }
 
-    /// Leaves a visible static point whenever Look is off, even during audio work.
+    /// Keeps a quiet resting puppy whenever Look is off, even during audio work.
     func testLookOffOverridesEveryExpressionAndNeverPermitsIdleMotion() {
         for state in states {
             for preparing in [false, true] {
