@@ -139,12 +139,57 @@ struct FocusExternalAudioHandoffBuffer {
     }
 }
 
+/// Commits one automatic utterance before handing its audio to the shared session.
+final class FocusAutomaticStartClaim: @unchecked Sendable {
+    private enum State { case pending, claimed, cancelled }
+    private let lock = NSLock()
+    private var state = State.pending
+
+    var isClaimed: Bool { lock.withLock { state == .claimed } }
+    var isCancelled: Bool { lock.withLock { state == .cancelled } }
+
+    /// Commits admission once, without reviving a cancelled pending utterance.
+    ///
+    /// Returns:
+    ///   True after admission owns the utterance; false when cancellation won.
+    @discardableResult
+    func claim() -> Bool {
+        lock.withLock {
+            guard state != .cancelled else { return false }
+            state = .claimed
+            return true
+        }
+    }
+
+    /// Revokes an unclaimed request atomically, preserving a completed claim.
+    ///
+    /// Returns:
+    ///   True when cancellation owns the boundary; false after admission committed.
+    func cancelUnlessClaimed() -> Bool {
+        lock.withLock {
+            guard state != .claimed else { return false }
+            state = .cancelled
+            return true
+        }
+    }
+}
+
 @MainActor
 final class FocusWakeupController {
     private struct FocusSignature: Equatable {
         let pid: pid_t
         let role: String
         let identity: String
+    }
+
+    private struct PreRollFrame {
+        let data: Data
+        let startedAt: TimeInterval
+    }
+
+    private struct PendingAutomaticStart {
+        let focus: FocusSignature
+        let attentionEpoch: Int?
     }
 
     private typealias FocusProbe = FocusWakeupRetentionPolicy<FocusSignature>.Probe
@@ -233,6 +278,13 @@ final class FocusWakeupController {
     var onRecordingStartRequested: ((ProcessingMode, [Data], Float, Bool) -> Bool)?
     var onRecordingCancellationRequested: (() -> Void)?
     private let monitorAudio = FocusAudioMonitor()
+    private let attentionMonitor = LookToSpeakMonitor()
+    private var isAttentionMonitoringRequested = false
+    private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
+    private var waitingAttentionEpoch: Int?
+    private var waitingSpeechEvidenceStart: TimeInterval?
+    private var pendingAutomaticStart: PendingAutomaticStart?
+    private var automaticStartClaim: FocusAutomaticStartClaim?
     private var timer: Timer?
     private var currentFocus: FocusSignature?
     private var isMonitoringAudio: Bool { monitorAudio.state == .running }
@@ -241,7 +293,7 @@ final class FocusWakeupController {
     private var isStartGatePausedByEscape = false
     private var rearmBlockedUntil = Date.distantPast
     private var rmsWindow: [Float] = []
-    private var preRollFrames: [Data] = []
+    private var preRollFrames: [PreRollFrame] = []
     private var consecutiveSpeechFrames = 0
     private var monitorStartedAt: Date?
     private var lastFrameAt: Date?
@@ -319,6 +371,168 @@ final class FocusWakeupController {
         self.focusRetentionPolicy = FocusWakeupRetentionPolicy(config: config.focusRetentionConfig)
         self.appState = appState
         self.session = session
+        attentionMonitor.onStateChange = { [weak self] state in
+            self?.attentionStateDidChange(state)
+        }
+    }
+
+    /// Applies the optional attention preference without interrupting claimed audio.
+    func lookToSpeakSettingDidChange() {
+        cancelPendingAutomaticStart(reason: "attention setting changed")
+        let needsDormantOptOut = !isAttentionMonitoringRequested && !LookToSpeakSettings.isEnabled()
+        stopAttentionMonitoring()
+        if needsDormantOptOut { attentionMonitor.stop() }
+        resetWaitingAudioState()
+        startAttentionMonitoringIfNeeded()
+    }
+
+    /// Resets the next waiting period's attention reference without reopening active capture.
+    func recalibrateAttention() {
+        cancelPendingAutomaticStart(reason: "attention recalibration requested")
+        resetWaitingAudioState()
+        attentionMonitor.recalibrate()
+        startAttentionMonitoringIfNeeded()
+    }
+
+    /// Checks that a queued automatic start still owns its original attention window.
+    ///
+    /// Returns:
+    ///   True when the pending request may enter the shared recognition session.
+    ///   Attention-enabled starts also require fresh, unchanged editable focus.
+    func validatePendingAutomaticStart() -> Bool {
+        guard isFocusRecording,
+              externalAudioHandoff.phase == .buffering,
+              let pendingAutomaticStart, let automaticStartClaim else { return false }
+        if automaticStartClaim.isClaimed { return true }
+        guard !automaticStartClaim.isCancelled else { return false }
+        let valid: Bool
+        if pendingAutomaticStart.attentionEpoch == nil {
+            valid = pendingAttentionAuthorizationIsCurrent()
+        } else if case .editable(let focus, _) = currentFocusProbe() {
+            valid = focus == pendingAutomaticStart.focus && pendingAttentionAuthorizationIsCurrent()
+        } else {
+            valid = false
+        }
+        return valid || !automaticStartClaim.cancelUnlessClaimed()
+    }
+
+    /// Starts accepting this utterance after a final synchronous admission check.
+    ///
+    /// Returns:
+    ///   True once complete audio is owned by the handoff and attention no longer
+    ///   constrains this utterance. Session claim subsequently transfers that audio.
+    func commitPendingAutomaticStart() -> Bool {
+        guard validatePendingAutomaticStart(),
+              let automaticStartClaim, automaticStartClaim.claim() else { return false }
+        stopAttentionMonitoring()
+        appState?.isLookToSpeakStartPending = false
+        return true
+    }
+
+    /// Opens the camera once for an eligible waiting or queued automatic start.
+    private func startAttentionMonitoringIfNeeded() {
+        guard LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
+              automaticStartClaim?.isClaimed != true,
+              currentFocus != nil, !isManualRecordingPaused, !isStartGatePausedByEscape,
+              monitorAudio.state != .failed, monitorAudio.state != .stopping,
+              Date() >= rearmBlockedUntil,
+              !isFocusRecording || externalAudioHandoff.phase == .buffering else { return }
+        guard !isAttentionMonitoringRequested else { return }
+        maximumAdmissionAudioAge = LookToSpeakSettings.Configuration.load().audioMaximumAge
+        isAttentionMonitoringRequested = true
+        waitingAttentionEpoch = nil
+        resetWaitingAudioState()
+        attentionMonitor.start()
+    }
+
+    /// Releases camera ownership without affecting a claimed recognition stream.
+    private func stopAttentionMonitoring() {
+        let wasRequested = isAttentionMonitoringRequested
+        isAttentionMonitoringRequested = false
+        waitingAttentionEpoch = nil
+        waitingSpeechEvidenceStart = nil
+        if wasRequested { attentionMonitor.stop() }
+        appState?.lookToSpeakState = .disabled
+    }
+
+    /// Publishes camera state and invalidates audio from interrupted attention windows.
+    ///
+    /// Args:
+    ///   state: Latest semantic state from the local attention monitor.
+    private func attentionStateDidChange(_ state: LookToSpeakState) {
+        guard isAttentionMonitoringRequested else {
+            appState?.lookToSpeakState = .disabled
+            return
+        }
+        appState?.lookToSpeakState = state
+        // Sensor getters may publish a stale-state transition synchronously. Leave
+        // queued cancellation to the frame/poll paths so final validation only returns.
+        guard !isFocusRecording else { return }
+        guard state == .attentive else {
+            resetWaitingAudioState()
+            waitingAttentionEpoch = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let isAttentive = attentionMonitor.isAttentive(now: now)
+        if !isAttentive || waitingAttentionEpoch != attentionMonitor.authorizationEpoch {
+            resetWaitingAudioState()
+            waitingAttentionEpoch = isAttentive ? attentionMonitor.authorizationEpoch : nil
+        }
+    }
+
+    /// Checks continuity while a short utterance waits for the shared pipeline.
+    ///
+    /// Args:
+    ///   now: Monotonic time used to reject stale visual evidence.
+    ///
+    /// Returns:
+    ///   True while the frozen focus and attention epoch remain valid. Recent mouth
+    ///   motion is deliberately not required again after the initial trigger.
+    private func pendingAttentionAuthorizationIsCurrent(
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Bool {
+        guard let pendingAutomaticStart else { return false }
+        if automaticStartClaim?.isClaimed == true { return true }
+        guard automaticStartClaim?.isCancelled != true else { return false }
+        guard let epoch = pendingAutomaticStart.attentionEpoch else {
+            return !LookToSpeakSettings.isEnabled()
+        }
+        return LookToSpeakSettings.isEnabled()
+            && isAttentionMonitoringRequested
+            && currentFocus == pendingAutomaticStart.focus
+            && attentionMonitor.authorizationEpoch == epoch
+            && attentionMonitor.isAttentive(now: now)
+    }
+
+    /// Discards a queued utterance permanently after its start authorization is lost.
+    ///
+    /// Args:
+    ///   reason: Bounded diagnostic reason without audio or image contents.
+    private func cancelPendingAutomaticStart(reason: String) {
+        guard isFocusRecording, externalAudioHandoff.phase == .buffering,
+              automaticStartClaim?.cancelUnlessClaimed() != false else { return }
+        isFocusRecording = false
+        lastFocusTriggerRMS = nil
+        resetExternalAudioHandoff()
+        resetWaitingAudioState()
+        stopAttentionMonitoring()
+        rearmBlockedUntil = Date().addingTimeInterval(config.rearmDelay)
+        DebugFileLogger.log("focus wakeup: queued automatic start cancelled reason=\(reason)")
+        onRecordingCancellationRequested?()
+    }
+
+    /// Clears speech-onset history while preserving a valid quiet-mode calibration.
+    ///
+    /// Args:
+    ///   keepingPreRoll: Keeps only the bounded attentive candidate frames until
+    ///     current mouth evidence can select the authorized part of that buffer.
+    private func resetWaitingAudioState(keepingPreRoll: Bool = false) {
+        rmsWindow.removeAll(keepingCapacity: true)
+        if !keepingPreRoll { preRollFrames.removeAll(keepingCapacity: true) }
+        consecutiveSpeechFrames = 0
+        waitingSpeechEvidenceStart = nil
+        quietGate.rearm()
     }
 
     /// Returns whether a mode can be used by focus-triggered dictation.
@@ -367,6 +581,7 @@ final class FocusWakeupController {
         focusRetentionPolicy.updateConfig(config.focusRetentionConfig)
         isStartGatePausedByEscape = false
         guard config.enabled else {
+            stopAttentionMonitoring()
             DebugFileLogger.log("focus wakeup disabled")
             return
         }
@@ -438,7 +653,8 @@ final class FocusWakeupController {
         isFocusRecording = false
         isManualRecordingPaused = false
         lastFocusTriggerRMS = nil
-        quietGate.rearm()
+        stopAttentionMonitoring()
+        resetWaitingAudioState()
         if pendingQuietDeviceChange {
             pendingQuietDeviceChange = false
             quietGate = QuietWakeupGate()
@@ -454,11 +670,12 @@ final class FocusWakeupController {
     func sessionDidFalseStart() {
         isFocusRecording = false
         isManualRecordingPaused = false
+        stopAttentionMonitoring()
+        resetWaitingAudioState()
         if !lastRecordingWasQuiet, let triggerRMS = lastFocusTriggerRMS {
             _ = FalseStartRMSProfileStore.record(triggerRMS, source: "focus")
         }
         lastFocusTriggerRMS = nil
-        quietGate.rearm()
         resetExternalAudioHandoff()
         rearmBlockedUntil = Date().addingTimeInterval(config.falseStartCooldown)
         DebugFileLogger.log(
@@ -475,12 +692,21 @@ final class FocusWakeupController {
             stopAudioMonitoring(hideWaiting: true)
             return
         }
-        guard !isManualRecordingPaused, !isFocusRecording else { return }
+        guard !isManualRecordingPaused else { return }
+        if isFocusRecording {
+            if externalAudioHandoff.phase == .buffering,
+               pendingAutomaticStart?.attentionEpoch != nil,
+               !validatePendingAutomaticStart() {
+                cancelPendingAutomaticStart(reason: "queued focus or attention changed")
+            }
+            return
+        }
         guard Date() >= rearmBlockedUntil else { return }
 
         let decision = focusRetentionPolicy.update(currentFocusProbe(), at: Date())
         switch decision {
         case .arm(let focus):
+            if LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
             currentFocus = focus
             DebugFileLogger.log(
                 "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
@@ -489,6 +715,7 @@ final class FocusWakeupController {
 
         case .keep(let focus):
             currentFocus = focus
+            startAttentionMonitoringIfNeeded()
             if !isMonitoringAudio {
                 DebugFileLogger.log("focus wakeup: editable focus retained pid=\(focus.pid) role=\(focus.role)")
                 startAudioMonitoring()
@@ -512,6 +739,7 @@ final class FocusWakeupController {
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
     private func startAudioMonitoring() {
+        startAttentionMonitoringIfNeeded()
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(
@@ -522,19 +750,22 @@ final class FocusWakeupController {
         // Polls may continue while hardware is starting, stopping, or failed.
         // Coalesce them instead of repeatedly opening the same audio device.
         guard monitorAudio.state == .idle else { return }
-        rmsWindow = []
-        preRollFrames = []
-        consecutiveSpeechFrames = 0
+        resetWaitingAudioState()
         monitorStartedAt = nil
         lastFrameAt = nil
         monitorFrameCount = 0
         monitorAudio.start(
             deviceUID: AudioInputDevicePreferenceStore.resolvedCachedDeviceUID(),
-            onFrame: { [weak self] data in self?.handleMonitorAudio(data) },
+            onTimestampedFrame: { [weak self] data, startedAt in
+                self?.handleMonitorAudio(data, startedAt: startedAt)
+            },
             onReady: { [weak self] in self?.audioMonitorDidStart() },
             onFailure: { [weak self] error in
                 DebugFileLogger.log("focus wakeup: local RMS monitor suspended error=\(error)")
-                guard let self, !self.isManualRecordingPaused else { return }
+                guard let self else { return }
+                self.stopAttentionMonitoring()
+                self.resetWaitingAudioState()
+                guard !self.isManualRecordingPaused else { return }
                 if self.appState?.barPhase == .hidden || self.appState?.barPhase == .focusWaiting {
                     self.appState?.showError(AudioCaptureError.converterCreationFailed.localizedDescription)
                 }
@@ -546,6 +777,7 @@ final class FocusWakeupController {
     private func audioMonitorDidStart() {
         guard config.enabled, currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape else {
+            stopAttentionMonitoring()
             monitorAudio.stop()
             return
         }
@@ -618,13 +850,12 @@ final class FocusWakeupController {
     /// Args:
     ///   hideWaiting: Whether a visible focus-waiting bar should be hidden.
     private func stopAudioMonitoring(hideWaiting: Bool = false) {
+        stopAttentionMonitoring()
         appState?.quietCalibrationSecondsRemaining = 0
         if quietGate.threshold == nil { quietGate = QuietWakeupGate() }
         let wasActive = monitorAudio.state == .starting || isMonitoringAudio
         monitorAudio.stop()
-        rmsWindow = []
-        preRollFrames = []
-        consecutiveSpeechFrames = 0
+        resetWaitingAudioState()
         monitorStartedAt = nil
         lastFrameAt = nil
         monitorFrameCount = 0
@@ -640,10 +871,17 @@ final class FocusWakeupController {
     ///
     /// Args:
     ///   data: PCM16 little-endian audio bytes captured from the selected microphone.
-    private func handleMonitorAudio(_ data: Data) {
+    ///   startedAt: Monotonic start of this 20 ms frame, frozen before main-actor delivery.
+    private func handleMonitorAudio(_ data: Data, startedAt: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
         lastFrameAt = Date()
         monitorFrameCount += 1
         if isFocusRecording {
+            if externalAudioHandoff.phase == .buffering,
+               !pendingAttentionAuthorizationIsCurrent(now: now) {
+                cancelPendingAutomaticStart(reason: "queued attention expired")
+                return
+            }
             if externalAudioHandoff.route(data) == .queuedForDirectDelivery {
                 startExternalAudioDeliveryIfNeeded()
             }
@@ -658,18 +896,56 @@ final class FocusWakeupController {
             acousticMode = requestedMode
             quietDeviceUID = deviceUID
             quietGate = QuietWakeupGate()
-            rmsWindow = []
-            consecutiveSpeechFrames = 0
-            preRollFrames = []
+            resetWaitingAudioState()
         }
 
-        preRollFrames.append(data)
+        let requiresAttention = LookToSpeakSettings.isEnabled()
+        if requiresAttention {
+            guard startedAt.isFinite, startedAt >= 0, now >= startedAt,
+                  now - startedAt <= maximumAdmissionAudioAge else {
+                resetWaitingAudioState()
+                return
+            }
+            guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else {
+                resetWaitingAudioState()
+                waitingAttentionEpoch = nil
+                return
+            }
+            if waitingAttentionEpoch != attentionMonitor.authorizationEpoch {
+                resetWaitingAudioState()
+                waitingAttentionEpoch = attentionMonitor.authorizationEpoch
+            }
+        }
+
+        // Evidence and frames share the monotonic clock. A complete 20 ms frame
+        // must begin inside the current mouth-evidence window before it can replay.
+        preRollFrames.append(PreRollFrame(data: data, startedAt: startedAt))
         if preRollFrames.count > config.preRollFrames {
             preRollFrames.removeFirst(preRollFrames.count - config.preRollFrames)
         }
 
         let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
         let rms = stats.rms
+        if requiresAttention {
+            if attentionMonitor.allowsAutomaticStart(now: now),
+               let evidenceStart = attentionMonitor.speechEvidenceStart(now: now) {
+                if waitingSpeechEvidenceStart != evidenceStart {
+                    resetWaitingAudioState(keepingPreRoll: true)
+                    waitingSpeechEvidenceStart = evidenceStart
+                }
+                preRollFrames.removeAll { $0.startedAt < evidenceStart }
+                guard startedAt >= evidenceStart else {
+                    resetWaitingAudioState(keepingPreRoll: true)
+                    waitingSpeechEvidenceStart = evidenceStart
+                    return
+                }
+            } else {
+                resetWaitingAudioState(keepingPreRoll: true)
+                // Ambient calibration remains available while facing the screen;
+                // speech-onset counters never accumulate before mouth evidence.
+                guard acousticMode == .quiet, quietGate.threshold == nil else { return }
+            }
+        }
         if acousticMode == .quiet {
             let wasCalibrating = quietGate.threshold == nil
             let triggered = quietGate.consume(rms)
@@ -720,17 +996,34 @@ final class FocusWakeupController {
     /// Starts an automatic direct dictation session for the current editable focus.
     ///
     /// Args:
-    ///   initialFrames: PCM16 20ms frames captured immediately before RMS trigger.
+    ///   initialFrames: Timestamped PCM16 frames captured immediately before RMS trigger.
     ///   triggerThreshold: RMS threshold that caused this focus recording to start.
-    private func startFocusRecording(initialFrames: [Data], triggerThreshold: Float) {
-        guard !isFocusRecording else { return }
-        let initialChunks = Self.chunkAudioFrames(initialFrames)
-        rmsWindow = []
-        preRollFrames = []
-        consecutiveSpeechFrames = 0
+    private func startFocusRecording(initialFrames: [PreRollFrame], triggerThreshold: Float) {
+        guard !isFocusRecording, let focus = currentFocus else { return }
+        let initialAudio: [Data]
+        let attentionEpoch: Int?
+        if LookToSpeakSettings.isEnabled() {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard isAttentionMonitoringRequested,
+                  attentionMonitor.allowsAutomaticStart(now: now),
+                  let evidenceStart = attentionMonitor.speechEvidenceStart(now: now) else {
+                resetWaitingAudioState()
+                lastFocusTriggerRMS = nil
+                return
+            }
+            initialAudio = initialFrames.filter { $0.startedAt >= evidenceStart }.map(\.data)
+            attentionEpoch = attentionMonitor.authorizationEpoch
+        } else {
+            initialAudio = initialFrames.map(\.data)
+            attentionEpoch = nil
+        }
+        let initialChunks = Self.chunkAudioFrames(initialAudio)
+        resetWaitingAudioState()
         isFocusRecording = true
         lastRecordingWasQuiet = acousticMode == .quiet
         resetExternalAudioHandoff()
+        pendingAutomaticStart = PendingAutomaticStart(focus: focus, attentionEpoch: attentionEpoch)
+        automaticStartClaim = FocusAutomaticStartClaim()
         let handoffCapacity = FocusExternalAudioHandoffCapacityPolicy.frameCapacity(
             preRollFrames: config.preRollFrames
         )
@@ -765,7 +1058,9 @@ final class FocusWakeupController {
             return
         }
         guard externalAudioHandoff.claimDirectDelivery() != nil else { return }
+        pendingAutomaticStart = nil
         externalAudioSessionGeneration = sessionGeneration
+        stopAttentionMonitoring()
         startExternalAudioDeliveryIfNeeded()
     }
 
@@ -818,6 +1113,9 @@ final class FocusWakeupController {
     ///   cancelDelivery: False on normal capture release, because the delivery task may
     ///     still be finishing recognition and polishing. Owner checks stop it taking new frames.
     private func resetExternalAudioHandoff(cancelDelivery: Bool = true) {
+        pendingAutomaticStart = nil
+        _ = automaticStartClaim?.cancelUnlessClaimed()
+        automaticStartClaim = nil
         if cancelDelivery { externalAudioDeliveryTask?.cancel() }
         externalAudioDeliveryTask = nil
         externalAudioDeliveryTaskGeneration = nil

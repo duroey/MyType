@@ -396,6 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           self.recordingStartGate.allowsStart(token: token),
                           self.recordingEventSupersessionGate.finishDraining(token: token) else { continue }
                     if externalAudio {
+                        self.appState.isLookToSpeakStartPending = false
                         self.focusWakeupController?.sessionDidClaimExternalAudioInput(sessionGeneration: presentationID)
                     }
 
@@ -694,6 +695,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in
                 self?.syncFocusWakeupState()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .lookToSpeakSettingDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.lookToSpeakSettingDidChange()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .lookToSpeakRecalibrationRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.recalibrateAttention()
             }
         }
 
@@ -1457,6 +1478,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Commits an automatic utterance after waiting for the shared recording pipeline.
+    ///
+    /// Args:
+    ///   source: Origin of the pending recording request.
+    ///   startToken: Token owning the pending request and its presentation.
+    ///
+    /// Returns:
+    ///   True for manual requests or a newly admitted automatic recording.
+    private func admitPendingFocusWakeupStart(
+        source: RecordingStartSource,
+        startToken: Int
+    ) -> Bool {
+        guard source == .focusWakeup else { return true }
+        guard focusWakeupController?.commitPendingAutomaticStart() == true else {
+            DebugFileLogger.log("focus wakeup: queued start discarded after focus or attention changed")
+            if cancelRecordingStartAttempt(token: startToken) {
+                appState.cancel()
+                focusWakeupController?.sessionDidFinish()
+                hotkeyManager.resetActiveState()
+            }
+            return false
+        }
+        return true
+    }
+
     /// Starts a standard recording through the shared session pipeline.
     ///
     /// Args:
@@ -1537,6 +1583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             appState.selectModeForRecording(effectiveMode)
         }
+        appState.isLookToSpeakStartPending = source == .focusWakeup && LookToSpeakSettings.isEnabled()
         appState.startRecording()
 
         pendingRecordingStartTask = Task { @MainActor [weak self] in
@@ -1550,6 +1597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onClaimed = { [weak self, weak focusController] generation in
                     Task { @MainActor [weak self, weak focusController] in
                         guard self?.recordingStartGate.allowsStart(token: startToken) == true else { return }
+                        self?.appState.isLookToSpeakStartPending = false
                         focusController?.sessionDidClaimExternalAudioInput(sessionGeneration: generation)
                     }
                 }
@@ -1562,6 +1610,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // its presentation. Draining earlier leaves a gap for an old finalized event.
                 guard !Task.isCancelled,
                       self.recordingStartGate.allowsStart(token: startToken) else { return }
+                guard self.admitPendingFocusWakeupStart(
+                    source: source, startToken: startToken
+                ) else { return }
                 let eventContinuation = self.recognitionEventContinuation
                 let started = await self.session.startBufferedRecording(
                     mode: effectiveMode, initialAudioChunks: initialAudioChunks,
@@ -1615,6 +1666,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
+            guard self.admitPendingFocusWakeupStart(
+                source: source, startToken: startToken
+            ) else { return }
             await self.session.startRecording(
                 mode: effectiveMode,
                 requestedAt: recordingRequestedAt,

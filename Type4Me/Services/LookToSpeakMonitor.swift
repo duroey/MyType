@@ -1,0 +1,488 @@
+import AVFoundation
+import CoreVideo
+import Foundation
+import Vision
+
+/// Owns optional camera attention sensing only while automatic input is waiting.
+@MainActor
+final class LookToSpeakMonitor {
+    var onStateChange: ((LookToSpeakState) -> Void)?
+    private(set) var state: LookToSpeakState = .disabled
+    var authorizationEpoch: Int { gate.authorizationEpoch }
+
+    private var configuration: LookToSpeakSettings.Configuration
+    private var gate: LookToSpeakGate
+    private var camera: LookToSpeakCameraWorker?
+    private var timer: Timer?
+    private var generation = 0
+    private var requested = false
+    private var cameraDeviceID: String?
+
+    /// Creates a dormant monitor without requesting camera access or starting capture.
+    init() {
+        let configuration = LookToSpeakSettings.Configuration.load()
+        self.configuration = configuration
+        gate = LookToSpeakGate(configuration: configuration)
+    }
+
+    deinit {
+        timer?.invalidate()
+        camera?.stop()
+    }
+
+    /// Starts visual admission after explicit opt-in, with cancellable permission work.
+    func start() {
+        guard LookToSpeakSettings.isEnabled() else {
+            stop()
+            gate.stop(clearReference: true)
+            cameraDeviceID = nil
+            return
+        }
+        guard !requested else { return }
+        requested = true
+        generation &+= 1
+        let currentGeneration = generation
+        let newConfiguration = LookToSpeakSettings.Configuration.load()
+        if configuration != newConfiguration {
+            configuration = newConfiguration
+            gate = LookToSpeakGate(configuration: newConfiguration, authorizationEpoch: gate.authorizationEpoch)
+            cameraDeviceID = nil
+        }
+        gate.start(now: ProcessInfo.processInfo.systemUptime)
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            startCamera(generation: currentGeneration)
+        case .notDetermined:
+            publish(.requestingPermission)
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self, self.requested, self.generation == currentGeneration,
+                          LookToSpeakSettings.isEnabled() else { return }
+                    if granted {
+                        self.startCamera(generation: currentGeneration)
+                    } else {
+                        self.gate.invalidate(.permissionDenied)
+                        self.publish(.permissionDenied)
+                    }
+                }
+            }
+        case .denied, .restricted:
+            gate.invalidate(.permissionDenied)
+            publish(.permissionDenied)
+        @unknown default:
+            gate.invalidate(.permissionDenied)
+            publish(.permissionDenied)
+        }
+    }
+
+    /// Stops the camera and all live evidence while retaining the same-device pose.
+    func stop() {
+        requested = false
+        generation &+= 1
+        timer?.invalidate()
+        timer = nil
+        camera?.stop()
+        let optedOut = !LookToSpeakSettings.isEnabled()
+        gate.stop(clearReference: optedOut)
+        if optedOut { cameraDeviceID = nil }
+        publish(.disabled)
+    }
+
+    /// Requests a fresh neutral direction without any audio or environmental gate.
+    func recalibrate() {
+        gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
+        let needsCameraRecovery = state == .cameraUnavailable || state == .analysisUnavailable
+            || state == .permissionDenied
+        if requested, LookToSpeakSettings.isEnabled(),
+           AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+           needsCameraRecovery {
+            generation &+= 1
+            gate.start(now: ProcessInfo.processInfo.systemUptime)
+            startCamera(generation: generation)
+            return
+        }
+        if requested, state != .requestingPermission,
+           state != .permissionDenied, state != .cameraUnavailable {
+            publish(gate.state)
+        }
+    }
+
+    /// Checks fresh continuous attention without requiring ongoing mouth movement.
+    ///
+    /// Args:
+    ///   now: Current monotonic uptime on the same clock as existing audio frames.
+    /// Returns:
+    ///   Whether the current attention interval still authorizes a pending start.
+    func isAttentive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard requested else { return false }
+        refresh(now: now)
+        return LookToSpeakSettings.isEnabled()
+            && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+            && gate.isAttentive(now: now)
+    }
+
+    /// Checks whether a new automatic recording has current visual speech evidence.
+    ///
+    /// Args:
+    ///   now: Current monotonic process uptime.
+    /// Returns:
+    ///   True only for fresh attention with recent measured lip changes.
+    func allowsAutomaticStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        isAttentive(now: now) && gate.allowsAutomaticStart(now: now)
+    }
+
+    /// Returns the current lip-motion onset for trimming existing audio pre-roll.
+    ///
+    /// Args:
+    ///   now: Current monotonic process uptime.
+    /// Returns:
+    ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
+    func speechEvidenceStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
+        guard isAttentive(now: now) else { return nil }
+        return gate.speechEvidenceStart(now: now)
+    }
+
+    /// Enqueues camera configuration and Vision on their shared serial worker.
+    private func startCamera(generation currentGeneration: Int) {
+        guard requested, generation == currentGeneration, LookToSpeakSettings.isEnabled() else { return }
+        if camera == nil {
+            camera = LookToSpeakCameraWorker { [weak self] event, eventGeneration in
+                Task { @MainActor [weak self] in
+                    self?.receive(event, generation: eventGeneration)
+                }
+            }
+        }
+        publish(gate.hasReference ? .waitingForAttention : .calibrating)
+        camera?.start(generation: currentGeneration, configuration: configuration)
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: configuration.statusPollInterval, repeats: true) {
+            [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh(now: ProcessInfo.processInfo.systemUptime)
+            }
+        }
+    }
+
+    /// Rejects frames and startup results belonging to an earlier waiting period.
+    private func receive(_ event: LookToSpeakCameraEvent, generation eventGeneration: Int) {
+        guard requested, eventGeneration == generation else { return }
+        guard LookToSpeakSettings.isEnabled() else {
+            stop()
+            return
+        }
+        switch event {
+        case .started(let deviceID):
+            if let cameraDeviceID, cameraDeviceID != deviceID {
+                gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
+            }
+            cameraDeviceID = deviceID
+            publish(gate.hasReference ? .waitingForAttention : .calibrating)
+        case .observation(let observation):
+            gate.consume(observation, now: ProcessInfo.processInfo.systemUptime)
+            publish(gate.state)
+        case .unavailable(let unavailableState):
+            gate.invalidate(unavailableState)
+            publish(unavailableState)
+        }
+    }
+
+    /// Revokes stale frames promptly, including when no further callbacks arrive.
+    private func refresh(now: TimeInterval) {
+        guard requested else { return }
+        guard LookToSpeakSettings.isEnabled() else {
+            stop()
+            return
+        }
+        guard state != .requestingPermission, state != .permissionDenied,
+              state != .cameraUnavailable else { return }
+        if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+            gate.invalidate(.permissionDenied)
+            camera?.stop()
+            publish(.permissionDenied)
+            return
+        }
+        gate.expire(now: now)
+        publish(gate.state)
+    }
+
+    /// Publishes semantic state so every visible surface can localize it on demand.
+    private func publish(_ newState: LookToSpeakState) {
+        guard state != newState else { return }
+        state = newState
+        onStateChange?(newState)
+    }
+}
+
+/// Queue messages contain only measurements, lifecycle status and a transient device ID.
+private enum LookToSpeakCameraEvent: Sendable {
+    case started(deviceID: String)
+    case observation(LookToSpeakObservation)
+    case unavailable(LookToSpeakState)
+}
+
+/// Serial camera/Vision owner; it never creates an audio input or stores images.
+private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
+    AVCaptureVideoDataOutputSampleBufferDelegate {
+    private let queue = DispatchQueue(label: "com.mytype.look-to-speak.camera", qos: .userInitiated)
+    private let requestLock = NSLock()
+    private var requestedGeneration: Int?
+    private let receive: @Sendable (LookToSpeakCameraEvent, Int) -> Void
+    private var session: AVCaptureSession?
+    private var output: AVCaptureVideoDataOutput?
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var activeGeneration: Int?
+    private var configuration = LookToSpeakSettings.Configuration()
+    private var lastAnalysisAt: TimeInterval?
+    private var reportedAnalysisFailure = false
+
+    /// Creates a worker without opening capture resources.
+    ///
+    /// Args:
+    ///   receive: Callback receiving scalar evidence and its session generation.
+    init(receive: @escaping @Sendable (LookToSpeakCameraEvent, Int) -> Void) {
+        self.receive = receive
+    }
+
+    /// Requests startup, cancellable before any queued configuration begins.
+    ///
+    /// Args:
+    ///   generation: Current waiting-period generation owned by the main actor.
+    ///   configuration: Capture rate and visual policy thresholds.
+    func start(generation: Int, configuration: LookToSpeakSettings.Configuration) {
+        requestLock.withLock { requestedGeneration = generation }
+        queue.async { [self] in
+            tearDown()
+            guard isCurrent(generation), configuration.isValid else { return }
+            self.configuration = configuration
+            configure(generation: generation)
+        }
+    }
+
+    /// Cancels pending startup immediately and releases capture on its owning queue.
+    func stop() {
+        requestLock.withLock { requestedGeneration = nil }
+        queue.async { [self] in tearDown() }
+    }
+
+    /// Configures a video-only graph and keeps blocking capture startup off the UI.
+    private func configure(generation: Int) {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            receive(.unavailable(.permissionDenied), generation)
+            return
+        }
+        guard let device = AVCaptureDevice.default(for: .video) else {
+            receive(.unavailable(.cameraUnavailable), generation)
+            return
+        }
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            let session = AVCaptureSession()
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            session.beginConfiguration()
+            if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+            guard session.canAddInput(input), session.canAddOutput(output) else {
+                session.commitConfiguration()
+                receive(.unavailable(.cameraUnavailable), generation)
+                return
+            }
+            session.addInput(input)
+            session.addOutput(output)
+            output.setSampleBufferDelegate(self, queue: queue)
+            if let connection = output.connection(with: .video), connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+            session.commitConfiguration()
+            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+                $0.minFrameRate <= configuration.cameraFramesPerSecond
+                    && configuration.cameraFramesPerSecond <= $0.maxFrameRate
+            }) {
+                try device.lockForConfiguration()
+                let interval = CMTime(seconds: 1 / configuration.cameraFramesPerSecond,
+                                      preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+                device.activeVideoMinFrameDuration = interval
+                device.activeVideoMaxFrameDuration = interval
+                device.unlockForConfiguration()
+            }
+            guard isCurrent(generation) else {
+                output.setSampleBufferDelegate(nil, queue: nil)
+                return
+            }
+            self.session = session
+            self.output = output
+            activeGeneration = generation
+            lastAnalysisAt = nil
+            installObservers(session: session, generation: generation)
+            session.startRunning()
+            guard isCurrent(generation), session.isRunning else {
+                if isCurrent(generation) { receive(.unavailable(.cameraUnavailable), generation) }
+                tearDown()
+                return
+            }
+            receive(.started(deviceID: device.uniqueID), generation)
+        } catch {
+            tearDown()
+            DebugFileLogger.log("look-to-speak camera configuration failed: \(error.localizedDescription)")
+            receive(.unavailable(.cameraUnavailable), generation)
+        }
+    }
+
+    /// Analyzes at most the configured rate, dropping late camera frames.
+    ///
+    /// Args:
+    ///   output: Video output delivering this in-memory frame.
+    ///   sampleBuffer: Frame retained only during this synchronous analysis.
+    ///   connection: Camera connection supplying the sample.
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let generation = activeGeneration, isCurrent(generation),
+              self.output === output else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard lastAnalysisAt.map({ now - $0 >= 1 / configuration.cameraFramesPerSecond }) ?? true else { return }
+        lastAnalysisAt = now
+        guard let timestamp = captureTimestamp(sampleBuffer, now: now),
+              let image = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            receive(.unavailable(.analysisUnavailable), generation)
+            return
+        }
+        autoreleasepool {
+            do {
+                let observation = try analyze(image, timestamp: timestamp)
+                guard isCurrent(generation) else { return }
+                reportedAnalysisFailure = false
+                receive(.observation(observation), generation)
+            } catch {
+                if !reportedAnalysisFailure {
+                    DebugFileLogger.log("look-to-speak visual analysis failed: \(error.localizedDescription)")
+                    reportedAnalysisFailure = true
+                }
+                receive(.unavailable(.analysisUnavailable), generation)
+            }
+        }
+    }
+
+    /// Converts actual capture time into uptime, rejecting delayed or invalid frames.
+    ///
+    /// Args:
+    ///   sampleBuffer: Camera frame whose PTS uses the session synchronization clock.
+    ///   now: Process uptime measured immediately before this conversion.
+    /// Returns:
+    ///   Capture uptime, or nil if clock conversion fails or this frame is too old.
+    private func captureTimestamp(_ sampleBuffer: CMSampleBuffer, now: TimeInterval) -> TimeInterval? {
+        guard let clock = session?.synchronizationClock else { return nil }
+        let presentation = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard presentation.isNumeric else { return nil }
+        let hostClock = CMClockGetHostTimeClock()
+        let hostPresentation = CMSyncConvertTime(presentation, from: clock, to: hostClock)
+        guard hostPresentation.isNumeric else { return nil }
+        let age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(hostClock), hostPresentation))
+        guard age.isFinite, age >= 0, age <= configuration.visualMaximumAge else { return nil }
+        let timestamp = now - age
+        return timestamp.isFinite && timestamp >= 0 ? timestamp : nil
+    }
+
+    /// Uses the current face detector before landmark analysis so pitch is available.
+    ///
+    /// Args:
+    ///   image: Upright camera frame that remains in memory only for this call.
+    ///   timestamp: Monotonic timestamp captured before analysis begins.
+    /// Returns:
+    ///   Scalar visual evidence without choosing an identity among multiple faces.
+    /// Throws:
+    ///   A Vision error when the frame cannot be analyzed.
+    private func analyze(_ image: CVPixelBuffer, timestamp: TimeInterval) throws -> LookToSpeakObservation {
+        let handler = VNImageRequestHandler(cvPixelBuffer: image, orientation: .up)
+        let rectangles = VNDetectFaceRectanglesRequest()
+        rectangles.revision = VNDetectFaceRectanglesRequestRevision3
+        // Landmarks' implicit older detector can omit pitch; always detect explicitly first.
+        try handler.perform([rectangles])
+        let faces = rectangles.results ?? []
+        guard faces.count == 1, let face = faces.first else {
+            return LookToSpeakObservation(timestamp: timestamp, faceCount: faces.count)
+        }
+        let request = VNDetectFaceLandmarksRequest()
+        request.revision = VNDetectFaceLandmarksRequestRevision3
+        request.inputFaceObservations = [face]
+        try handler.perform([request])
+        let landmarks = request.results?.first?.landmarks
+        let left = pupilPosition(eye: landmarks?.leftEye, pupil: landmarks?.leftPupil)
+        let right = pupilPosition(eye: landmarks?.rightEye, pupil: landmarks?.rightPupil)
+        let eyeX = left.flatMap { a in right.map { b in Double((a.x + b.x) / 2) } }
+        let eyeY = left.flatMap { a in right.map { b in Double((a.y + b.y) / 2) } }
+        var mouth: Double?
+        if let lips = bounds(of: landmarks?.innerLips), lips.width > CGFloat.ulpOfOne {
+            let width = lips.width * face.boundingBox.width * CGFloat(CVPixelBufferGetWidth(image))
+            let height = lips.height * face.boundingBox.height * CGFloat(CVPixelBufferGetHeight(image))
+            if width > CGFloat.ulpOfOne { mouth = Double(height / width) }
+        }
+        return LookToSpeakObservation(
+            timestamp: timestamp, faceCount: 1,
+            confidence: Double(face.confidence), faceHeight: Double(face.boundingBox.height),
+            yaw: face.yaw?.doubleValue, pitch: face.pitch?.doubleValue,
+            eyeX: eyeX, eyeY: eyeY, mouth: mouth
+        )
+    }
+
+    /// Computes normalized landmark bounds without allocating image copies.
+    private func bounds(of region: VNFaceLandmarkRegion2D?) -> CGRect? {
+        guard let region, region.pointCount > 0 else { return nil }
+        let points = region.normalizedPoints
+        guard let minX = points.map(\.x).min(), let maxX = points.map(\.x).max(),
+              let minY = points.map(\.y).min(), let maxY = points.map(\.y).max() else { return nil }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// Normalizes a pupil inside its eye, preserving missing or invalid evidence.
+    private func pupilPosition(eye: VNFaceLandmarkRegion2D?, pupil: VNFaceLandmarkRegion2D?) -> CGPoint? {
+        guard let eye = bounds(of: eye), eye.width > CGFloat.ulpOfOne, eye.height > CGFloat.ulpOfOne,
+              let pupil, pupil.pointCount > 0 else { return nil }
+        let point = pupil.normalizedPoints[0]
+        let result = CGPoint(x: (point.x - eye.minX) / eye.width, y: (point.y - eye.minY) / eye.height)
+        return result.x.isFinite && result.y.isFinite ? result : nil
+    }
+
+    /// Watches resource loss on the same serial queue as capture and Vision.
+    private func installObservers(session: AVCaptureSession, generation: Int) {
+        let names: [Notification.Name] = [
+            .AVCaptureSessionRuntimeError, .AVCaptureSessionWasInterrupted, .AVCaptureSessionDidStopRunning,
+        ]
+        for name in names {
+            let token = NotificationCenter.default.addObserver(forName: name, object: session, queue: nil) {
+                [weak self, weak session] _ in
+                guard let self else { return }
+                self.queue.async { [self, weak session] in
+                    guard self.isCurrent(generation), let session, self.session === session else { return }
+                    self.receive(.unavailable(.cameraUnavailable), generation)
+                    self.tearDown()
+                }
+            }
+            sessionObservers.append(token)
+        }
+    }
+
+    /// Checks cancellation metadata without touching camera state across queues.
+    private func isCurrent(_ generation: Int) -> Bool {
+        requestLock.withLock { requestedGeneration == generation }
+    }
+
+    /// Detaches the graph and immediately discards all image-producing resources.
+    private func tearDown() {
+        for token in sessionObservers { NotificationCenter.default.removeObserver(token) }
+        sessionObservers.removeAll()
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        if let session {
+            if session.isRunning { session.stopRunning() }
+            session.beginConfiguration()
+            for input in session.inputs { session.removeInput(input) }
+            for output in session.outputs { session.removeOutput(output) }
+            session.commitConfiguration()
+        }
+        session = nil
+        output = nil
+        activeGeneration = nil
+        lastAnalysisAt = nil
+        reportedAnalysisFailure = false
+    }
+}

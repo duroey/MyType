@@ -1,0 +1,247 @@
+import XCTest
+@testable import Type4Me
+
+/// Deterministic visual-policy coverage; these tests never open camera or audio input.
+final class LookToSpeakGateTests: XCTestCase {
+    /// Ensures looking toward the screen alone never authorizes recording.
+    func testAttentionAndLipMovementAreSeparateRequirements() {
+        var (gate, now) = readyGate()
+        XCTAssertTrue(gate.isAttentive(now: now))
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        let epoch = gate.authorizationEpoch
+
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
+        XCTAssertTrue(gate.allowsAutomaticStart(now: now))
+        XCTAssertEqual(gate.speechEvidenceStart(now: now) ?? -1, now - 0.125, accuracy: 0.0001)
+        XCTAssertEqual(gate.authorizationEpoch, epoch)
+
+        for _ in 0..<4 {
+            now += 0.125
+            gate.consume(observation(at: now, mouth: 0.12), now: now)
+        }
+        XCTAssertTrue(gate.isAttentive(now: now))
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now), "A stationary open mouth cannot renew admission.")
+        XCTAssertNil(gate.speechEvidenceStart(now: now))
+        XCTAssertEqual(gate.authorizationEpoch, epoch, "Lip-motion expiry does not revoke continuous attention.")
+    }
+
+    /// Keeps a later lip-motion burst from reusing an earlier sound episode's onset.
+    func testNewLipBurstGetsANewBoundedOnset() {
+        var (gate, now) = readyGate()
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
+        let firstOnset = gate.speechEvidenceStart(now: now)
+        XCTAssertNotNil(firstOnset)
+
+        for _ in 0..<5 {
+            now += 0.125
+            gate.consume(observation(at: now, mouth: 0.12), now: now)
+        }
+        XCTAssertNil(gate.speechEvidenceStart(now: now))
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.04), now: now)
+        guard let onset = gate.speechEvidenceStart(now: now) else {
+            return XCTFail("A new measured mouth change should create a new burst.")
+        }
+        XCTAssertGreaterThan(onset, firstOnset ?? 0)
+        XCTAssertGreaterThanOrEqual(onset, now - LookToSpeakSettings.Configuration().mouthOnsetMaximumLead)
+    }
+
+    /// Revokes one authorization interval once and requires a fresh stable return.
+    func testLookingAwayClearsSpeechEvidenceAndAdvancesEpochOnce() {
+        var (gate, now) = readyGate()
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
+        XCTAssertTrue(gate.allowsAutomaticStart(now: now))
+        let epoch = gate.authorizationEpoch
+
+        for index in 0..<2 {
+            now += 0.125
+            gate.consume(observation(at: now, yaw: 0.9), now: now)
+            XCTAssertFalse(gate.isAttentive(now: now))
+            XCTAssertNil(gate.speechEvidenceStart(now: now))
+            XCTAssertEqual(gate.authorizationEpoch, epoch + 1, "Rejection \(index) is the same lost interval.")
+        }
+        for _ in 0..<3 {
+            now += 0.125
+            gate.consume(observation(at: now), now: now)
+        }
+        XCTAssertTrue(gate.isAttentive(now: now))
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+    }
+
+    /// Makes no-face, multiple-face and missing-pose observations fail closed.
+    func testAmbiguousAndMissingVisualEvidenceCannotAuthorize() {
+        for faceCount in [0, 2] {
+            var (gate, now) = readyGate()
+            now += 0.125
+            gate.consume(LookToSpeakObservation(timestamp: now, faceCount: faceCount), now: now)
+            XCTAssertFalse(gate.isAttentive(now: now))
+            XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+            XCTAssertEqual(gate.state, .waitingForFace)
+        }
+        var (gate, now) = readyGate()
+        now += 0.125
+        var missingPitch = observation(at: now)
+        missingPitch.pitch = nil
+        gate.consume(missingPitch, now: now)
+        XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertEqual(gate.state, .analysisUnavailable)
+    }
+
+    /// Requires fresh actual frame times and never extends a stale authorization.
+    func testStaleAndFutureFramesFailClosed() {
+        var (gate, now) = readyGate()
+        let epoch = gate.authorizationEpoch
+        now += 1
+        XCTAssertFalse(gate.isAttentive(now: now))
+        gate.expire(now: now)
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+        gate.expire(now: now + 0.125)
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+
+        gate.consume(observation(at: now + 1, mouth: 0.12), now: now)
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        XCTAssertEqual(gate.state, .analysisUnavailable)
+    }
+
+    /// Retains only the same-device pose across camera pauses, never authorization.
+    func testStopAndRestartPreserveReferenceButDiscardLiveEvidence() {
+        var (gate, now) = readyGate()
+        let epoch = gate.authorizationEpoch
+        gate.stop()
+        XCTAssertTrue(gate.hasReference)
+        XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+        now += 2
+        gate.start(now: now)
+        XCTAssertEqual(gate.state, .waitingForAttention)
+        XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertNil(gate.speechEvidenceStart(now: now))
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 2)
+
+        for index in 0..<3 {
+            let time = now + Double(index) * 0.125
+            gate.consume(observation(at: time), now: time)
+        }
+        XCTAssertTrue(gate.isAttentive(now: now + 0.25), "Restart should not require another neutral-pose calibration.")
+        gate.stop(clearReference: true)
+        XCTAssertFalse(gate.hasReference)
+    }
+
+    /// Recalibration and camera changes erase both the reference and the old epoch.
+    func testRecalibrationRequiresANewReference() {
+        var (gate, now) = readyGate()
+        let epoch = gate.authorizationEpoch
+        now += 0.125
+        gate.recalibrate(now: now)
+        XCTAssertFalse(gate.hasReference)
+        XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertEqual(gate.state, .calibrating)
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+        gate.expire(now: now + 0.125)
+        XCTAssertEqual(gate.state, .calibrating, "The first-frame startup window should retain useful guidance.")
+    }
+
+    /// Uses available eye signals without inventing pupil coordinates when absent.
+    func testEyeDirectionIsUsedWhenAvailable() {
+        var (gate, now) = readyGate()
+        now += 0.125
+        var turnedEyes = observation(at: now)
+        turnedEyes.eyeX = 0.95
+        gate.consume(turnedEyes, now: now)
+        XCTAssertFalse(gate.isAttentive(now: now))
+
+        for _ in 0..<3 {
+            now += 0.125
+            var withoutPupils = observation(at: now)
+            withoutPupils.eyeX = nil
+            withoutPupils.eyeY = nil
+            gate.consume(withoutPupils, now: now)
+        }
+        XCTAssertTrue(gate.isAttentive(now: now))
+    }
+
+    /// Rejects a stable side-facing calibration and duplicate frame timestamps.
+    func testCalibrationRequiresDistinctStableFrontalFrames() {
+        var configuration = testConfiguration()
+        configuration.calibrationMinimumSamples = 3
+        var gate = LookToSpeakGate(configuration: configuration)
+        gate.start(now: 10)
+        for index in 0..<8 {
+            let time = 10 + Double(index) * 0.125
+            gate.consume(observation(at: time, yaw: 0.9), now: time)
+        }
+        XCTAssertFalse(gate.hasReference)
+        for _ in 0..<8 {
+            gate.consume(observation(at: 11), now: 11)
+        }
+        XCTAssertFalse(gate.hasReference, "Repeated processing of one frame cannot complete calibration.")
+    }
+
+    /// Keeps invalid direct settings closed and optional preferences disabled by default.
+    func testInvalidConfigurationAndExplicitOptIn() {
+        var configuration = testConfiguration()
+        configuration.visualMaximumAge = .nan
+        var gate = LookToSpeakGate(configuration: configuration)
+        gate.start(now: 10)
+        gate.consume(observation(at: 10), now: 10)
+        XCTAssertFalse(gate.isAttentive(now: 10))
+
+        let suite = "LookToSpeakGateTests.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("Cannot create isolated defaults.") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(LookToSpeakSettings.isEnabled(userDefaults: defaults))
+        defaults.set(true, forKey: LookToSpeakSettings.enabledKey)
+        XCTAssertTrue(LookToSpeakSettings.isEnabled(userDefaults: defaults))
+        defaults.set(Double.infinity, forKey: "tf_lookToSpeakMouthWindow")
+        XCTAssertTrue(LookToSpeakSettings.Configuration.load(userDefaults: defaults).isValid)
+    }
+
+    /// Supplies Chinese and English for every persistent visual status surface.
+    func testAllStatesHaveBothProductLanguages() {
+        let states: [LookToSpeakState] = [
+            .disabled, .requestingPermission, .permissionDenied, .cameraUnavailable,
+            .calibrating, .waitingForFace, .waitingForAttention, .attentive, .analysisUnavailable,
+        ]
+        for state in states {
+            XCTAssertFalse(state.title(english: false).isEmpty)
+            XCTAssertFalse(state.title(english: true).isEmpty)
+            XCTAssertNotEqual(state.title(english: false), state.title(english: true))
+            XCTAssertNotEqual(state.help(english: false), state.help(english: true))
+        }
+    }
+
+    /// Creates short deterministic timing values without involving capture hardware.
+    private func testConfiguration() -> LookToSpeakSettings.Configuration {
+        var configuration = LookToSpeakSettings.Configuration()
+        configuration.calibrationDuration = 0.25
+        configuration.calibrationMinimumSamples = 3
+        configuration.attentionHold = 0.25
+        return configuration
+    }
+
+    /// Builds a fresh, attentive policy from a stable frontal pose and static mouth.
+    private func readyGate() -> (LookToSpeakGate, TimeInterval) {
+        var gate = LookToSpeakGate(configuration: testConfiguration())
+        gate.start(now: 10)
+        let now = 10.75
+        for index in 0...6 {
+            let time = 10 + Double(index) * 0.125
+            gate.consume(observation(at: time), now: time)
+        }
+        XCTAssertTrue(gate.hasReference)
+        XCTAssertTrue(gate.isAttentive(now: now))
+        return (gate, now)
+    }
+
+    /// Supplies only scalar face measurements so test execution cannot access images.
+    private func observation(at timestamp: TimeInterval, yaw: Double = 0, mouth: Double = 0.04)
+        -> LookToSpeakObservation {
+        LookToSpeakObservation(timestamp: timestamp, faceCount: 1, confidence: 0.99,
+                               faceHeight: 0.4, yaw: yaw, pitch: 0,
+                               eyeX: 0.5, eyeY: 0.5, mouth: mouth)
+    }
+}

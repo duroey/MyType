@@ -34,27 +34,32 @@ final class FocusAudioMonitor {
 
     typealias FrameHandler = @Sendable (Data) -> Void
     typealias StartCapture = @Sendable (String?, @escaping FrameHandler) throws -> Void
+    typealias TimestampedFrameHandler = @Sendable (Data, TimeInterval?) -> Void
+    typealias TimestampedStartCapture = @Sendable (String?, @escaping TimestampedFrameHandler) throws -> Void
 
     private(set) var state: State = .idle
     private let configuration: Configuration
     private let queue = DispatchQueue(label: "com.mytype.focus-audio-lifecycle", qos: .userInitiated)
-    private let startCapture: StartCapture
+    private let startCapture: TimestampedStartCapture
     private let stopCapture: @Sendable () -> Void
     private var generation = 0
     private var cleanupPending = false
     private var watchdog: Task<Void, Never>?
     private var frameHandler: ((Data) -> Void)?
+    private var timestampedFrameHandler: ((Data, TimeInterval) -> Void)?
     private var readyHandler: (() -> Void)?
     private var failureHandler: ((Error) -> Void)?
 
     /// Creates a monitor whose real capture engine is accessed only on its worker queue.
     convenience init() {
         let engine = AudioCaptureEngine()
+        // Waiting audio is bounded by the controller's pre-roll, not a full recording.
+        engine.retainsRecordedAudio = false
         self.init(
             configuration: .load(),
-            startCapture: { deviceUID, onFrame in
+            startTimestampedCapture: { deviceUID, onFrame in
                 engine.selectedDeviceUID = deviceUID
-                engine.onAudioFrame = onFrame
+                engine.onTimestampedAudioFrame = onFrame
                 try engine.start()
             },
             stopCapture: { engine.stop() }
@@ -67,13 +72,33 @@ final class FocusAudioMonitor {
     ///   configuration: Lifecycle deadlines and release polling cadence.
     ///   startCapture: Blocking startup implementation, executed off the main thread.
     ///   stopCapture: Blocking cleanup implementation, serialized after startup.
-    init(
+    convenience init(
         configuration: Configuration,
         startCapture: @escaping StartCapture,
         stopCapture: @escaping @Sendable () -> Void
     ) {
+        self.init(
+            configuration: configuration,
+            startTimestampedCapture: { deviceUID, handler in
+                try startCapture(deviceUID) { frame in handler(frame, nil) }
+            },
+            stopCapture: stopCapture
+        )
+    }
+
+    /// Creates a monitor preserving hardware capture timestamps across actor delivery.
+    ///
+    /// Args:
+    ///   configuration: Lifecycle deadlines and release polling cadence.
+    ///   startTimestampedCapture: Blocking capture returning actual frame-start uptime.
+    ///   stopCapture: Hardware cleanup serialized after startup.
+    init(
+        configuration: Configuration,
+        startTimestampedCapture: @escaping TimestampedStartCapture,
+        stopCapture: @escaping @Sendable () -> Void
+    ) {
         self.configuration = configuration
-        self.startCapture = startCapture
+        self.startCapture = startTimestampedCapture
         self.stopCapture = stopCapture
     }
 
@@ -82,6 +107,8 @@ final class FocusAudioMonitor {
     /// Args:
     ///   deviceUID: Frozen microphone selection for this attempt.
     ///   onFrame: Main-actor consumer of frames from a ready, uncancelled capture.
+    ///   onTimestampedFrame: Optional consumer also receiving frame-start uptime,
+    ///     captured before scheduling delivery onto the main actor. Replaces onFrame.
     ///   onReady: Notification after synchronous hardware startup actually returns.
     ///   onFailure: Notification of startup errors or lifecycle timeouts.
     ///
@@ -90,7 +117,8 @@ final class FocusAudioMonitor {
     @discardableResult
     func start(
         deviceUID: String?,
-        onFrame: @escaping (Data) -> Void,
+        onFrame: @escaping (Data) -> Void = { _ in },
+        onTimestampedFrame: ((Data, TimeInterval) -> Void)? = nil,
         onReady: @escaping () -> Void,
         onFailure: @escaping (Error) -> Void
     ) -> Bool {
@@ -99,16 +127,21 @@ final class FocusAudioMonitor {
         let owner = generation
         state = .starting
         frameHandler = onFrame
+        timestampedFrameHandler = onTimestampedFrame
         readyHandler = onReady
         failureHandler = onFailure
         startWatchdog(owner: owner)
         DebugFileLogger.log("focus audio: start queued generation=\(owner)")
         queue.async { [startCapture] in
             let result = Result {
-                try startCapture(deviceUID) { [weak self] frame in
+                try startCapture(deviceUID) { [weak self] frame, startedAt in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == owner, self.state == .running else { return }
-                        self.frameHandler?(frame)
+                        if let timestampedFrameHandler = self.timestampedFrameHandler {
+                            timestampedFrameHandler(frame, startedAt ?? .nan)
+                        } else {
+                            self.frameHandler?(frame)
+                        }
                     }
                 }
             }
@@ -179,6 +212,7 @@ final class FocusAudioMonitor {
         watchdog?.cancel()
         watchdog = nil
         frameHandler = nil
+        timestampedFrameHandler = nil
         readyHandler = nil
         cleanupPending = true
         if !preserveFailure { state = .stopping }

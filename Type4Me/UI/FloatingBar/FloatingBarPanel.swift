@@ -47,6 +47,24 @@ struct FloatingBarPanelLayout: Equatable {
         )
         return FloatingBarPanelLayout(contentSize: size, capsuleSize: size)
     }
+
+    /// Measures the passive attention status using the same spacing as its view.
+    ///
+    /// Args:
+    ///   message: Localized guidance for the current attention state.
+    ///
+    /// Returns:
+    ///   A compact capsule layout that fits the displayed status.
+    static func lookToSpeakWaiting(message: String) -> FloatingBarPanelLayout {
+        let font = NSFont.systemFont(ofSize: TF.compactTranscriptFontSize, weight: .medium)
+        let textWidth = ceil((message as NSString).size(withAttributes: [.font: font]).width)
+        let chromeWidth = FocusWaitingDot.size + TF.recordingControlGap + 2 * TF.compactTranscriptHorizontalInset
+        let size = NSSize(
+            width: min(TF.compactStatusMaxWidth, textWidth + chromeWidth),
+            height: TF.compactIndicatorHeight
+        )
+        return FloatingBarPanelLayout(contentSize: size, capsuleSize: size)
+    }
 }
 
 // MARK: - NSPanel Subclass
@@ -350,7 +368,20 @@ final class FloatingBarController {
         currentLayout = layout
         guard !isSuppressedForManualInput else { return }
 
-        panel.ignoresMouseEvents = !layout.hasVisibleContent || state.barPhase == .hidden
+        if state.barPhase == .focusWaiting {
+            guard LookToSpeakSettings.isEnabled(userDefaults: .standard) else {
+                hideBarPanelImmediately()
+                if panelGeneration > 0 {
+                    notchIndicator.show()
+                }
+                return
+            }
+            notchIndicator.hide(animated: false)
+        }
+
+        panel.ignoresMouseEvents = !layout.hasVisibleContent
+            || state.barPhase == .hidden
+            || state.barPhase == .focusWaiting
 
         // Let the existing fade-out finish at its current size. Mouse events are
         // already disabled above, so the disappearing panel cannot block clicks.
@@ -373,13 +404,13 @@ final class FloatingBarController {
     func show() {
         guard !isSuppressedForManualInput else { return }
         panelGeneration &+= 1
-        if state.barPhase == .focusWaiting {
+        if state.barPhase == .focusWaiting && !LookToSpeakSettings.isEnabled(userDefaults: .standard) {
             hideBarPanelImmediately()
             notchIndicator.show()
             return
         }
 
-        notchIndicator.hide()
+        notchIndicator.hide(animated: state.barPhase != .focusWaiting)
         panel.updateAppearance()
 
         if anchorDisplayID == nil || state.barPhase == .preparing {
@@ -395,7 +426,7 @@ final class FloatingBarController {
         }
 
         resizePanel(from: currentLayout, to: layout, display: panel.isVisible)
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = state.barPhase == .focusWaiting
 
         panel.contentView?.layer?.removeAllAnimations()
         panel.alphaValue = 0
@@ -439,6 +470,9 @@ final class FloatingBarController {
     }
 
     private func layoutForShow() -> FloatingBarPanelLayout {
+        if state.barPhase == .focusWaiting && LookToSpeakSettings.isEnabled(userDefaults: .standard) {
+            return .lookToSpeakWaiting(message: state.lookToSpeakWaitingMessage(for: AppLanguage.current))
+        }
         if currentLayout.hasVisibleContent {
             return currentLayout
         }

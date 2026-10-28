@@ -9,6 +9,22 @@ private enum FloatingBarTopOverlay: Equatable {
     case mode
 }
 
+/// Measures the temporary preparation message without clipping either language.
+///
+/// Args:
+///   text: Localized preparation guidance shown before visual admission is claimed.
+///
+/// Returns:
+///   The compact capsule width including its existing text insets.
+func compactLookToSpeakPreparationWidth(for text: String) -> CGFloat {
+    let font = NSFont.systemFont(ofSize: TF.compactTranscriptFontSize, weight: .medium)
+    let textWidth = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    return min(
+        TF.compactStatusMaxWidth,
+        max(TF.compactIndicatorWidth, textWidth + 2 * TF.compactTranscriptHorizontalInset)
+    )
+}
+
 func recordingActionHorizontalOffset(
     _ action: RecordingControlAction,
     capsuleWidth: CGFloat,
@@ -34,6 +50,8 @@ func recordingActionHorizontalOffset(
 @MainActor
 protocol FloatingBarState: AnyObject, Observable {
     var barPhase: FloatingBarPhase { get }
+    var lookToSpeakState: LookToSpeakState { get }
+    var isLookToSpeakStartPending: Bool { get }
     var segments: [TranscriptionSegment] { get }
     var audioLevel: AudioLevelMeter { get }
     var currentMode: ProcessingMode { get }
@@ -56,6 +74,48 @@ protocol FloatingBarState: AnyObject, Observable {
 }
 
 extension FloatingBarState {
+    /// Keeps existing previews independent of the optional camera feature.
+    var lookToSpeakState: LookToSpeakState { .disabled }
+    var isLookToSpeakStartPending: Bool { false }
+
+    /// Distinguishes visual admission preparation from recording and camera calibration.
+    var needsLookToSpeakPreparationGuidance: Bool {
+        barPhase == .preparing && isLookToSpeakStartPending
+    }
+
+    /// Renders the recording placeholder for the current admission stage.
+    ///
+    /// Args:
+    ///   language: Interface language selected by the floating-bar view.
+    ///
+    /// Returns:
+    ///   Preparation guidance until admission is claimed, then the existing prompt.
+    func recordingPlaceholder(for language: AppLanguage) -> String {
+        if needsLookToSpeakPreparationGuidance {
+            return language == .zh
+                ? "正在准备，请继续面向屏幕"
+                : "Preparing, keep facing the screen"
+        }
+        if activityKind == .revise {
+            return language == .zh ? "说说你想怎么改" : "Say how to revise"
+        }
+        return language == .zh ? "倾听中" : "Listening"
+    }
+
+    /// Renders the current attention state for a persistent waiting indicator.
+    ///
+    /// Args:
+    ///   language: Interface language selected by the floating-bar view.
+    ///
+    /// Returns:
+    ///   Localized guidance without changing the semantic attention state.
+    func lookToSpeakWaitingMessage(for language: AppLanguage) -> String {
+        guard lookToSpeakState != .disabled else {
+            return language == .zh ? "等待注视检测" : "Waiting for attention check"
+        }
+        return lookToSpeakState.title(english: language == .en)
+    }
+
     /// Provides unchanged feedback for states without semantic routing results.
     ///
     /// Args:
@@ -126,8 +186,9 @@ struct FloatingBarPresentation: Equatable {
 
 /// Dark or Light themed floating transcription bar.
 ///
-/// Design: state changes are immediate; recording starts directly in the full
-/// listening UI even while the audio service is still preparing internally.
+/// Design: state changes are immediate. Attention-gated automatic starts keep
+/// preparation guidance visible until admission is claimed; other starts keep
+/// the existing listening presentation while audio prepares internally.
 /// - Recording: static dot + live text + completion/cancellation controls
 /// - Processing: selected background effect + centered status text
 /// - Done: immediate feedback message
@@ -178,11 +239,24 @@ struct FloatingBarView<S: FloatingBarState>: View {
     @AppStorage(RecordingMetadataDisplayPreference.showModelNameKey)
     private var showModelName = RecordingMetadataDisplayPreference.showModelNameDefault
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
+    @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
 
     // MARK: - Presentation Resolution
 
     private var visibleFeedbackMessage: String {
         state.feedbackMessage(for: AppLanguage(rawValue: language) ?? .en)
+    }
+
+    private var focusWaitingMessage: String {
+        state.lookToSpeakWaitingMessage(for: AppLanguage(rawValue: language) ?? .en)
+    }
+
+    private var focusWaitingLayout: FloatingBarPanelLayout {
+        .lookToSpeakWaiting(message: focusWaitingMessage)
+    }
+
+    private var recordingPlaceholder: String {
+        state.recordingPlaceholder(for: AppLanguage(rawValue: language) ?? .en)
     }
 
     private var effectiveTheme: RecordingTheme {
@@ -267,7 +341,8 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     private var usesCompactExpandedRecordingLayout: Bool {
-        usesCompactRecordingLayout && effectiveShowsLiveTranscript
+        usesCompactRecordingLayout
+            && (effectiveShowsLiveTranscript || state.needsLookToSpeakPreparationGuidance)
     }
 
     // MARK: - Transcript Popup
@@ -321,6 +396,9 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     private var capsuleHeight: CGFloat {
+        if state.barPhase == .focusWaiting && lookToSpeakEnabled {
+            return TF.compactIndicatorHeight
+        }
         guard usesCompactPresentation else { return TF.barHeight }
         return usesCompactExpandedRecordingLayout
             ? TF.compactTranscriptExpandedHeight
@@ -337,7 +415,11 @@ struct FloatingBarView<S: FloatingBarState>: View {
         let iconWidth: CGFloat = 18.0
 
         switch state.barPhase {
-        case .focusWaiting, .preparing, .recording, .hidden:
+        case .focusWaiting:
+            return lookToSpeakEnabled
+                ? focusWaitingLayout.contentSize.width
+                : TF.compactIndicatorWidth
+        case .preparing, .recording, .hidden:
             return TF.compactIndicatorWidth
         case .processing, .recovering:
             let textW = measure(state.effectiveProcessingLabel)
@@ -357,7 +439,15 @@ struct FloatingBarView<S: FloatingBarState>: View {
 
     private var compactCapsuleWidth: CGFloat {
         switch state.barPhase {
-        case .focusWaiting, .preparing, .recording:
+        case .focusWaiting:
+            return lookToSpeakEnabled
+                ? focusWaitingLayout.contentSize.width
+                : TF.compactIndicatorWidth
+        case .preparing:
+            return state.needsLookToSpeakPreparationGuidance
+                ? compactLookToSpeakPreparationWidth(for: recordingPlaceholder)
+                : TF.compactIndicatorWidth
+        case .recording:
             return TF.compactIndicatorWidth
         case .processing, .recovering, .done, .error:
             return min(TF.compactStatusMaxWidth, max(44.0, compactStatusIntrinsicWidth))
@@ -367,8 +457,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     private var baseRecordingWidth: CGFloat {
-        let placeholder = state.activityKind == .revise ? L("说说你想怎么改", "Say how to revise") : L("倾听中", "Listening")
-        return max(TF.barWidthCompact, measureText(placeholder) + currentRecordingChromeWidth)
+        max(TF.barWidthCompact, measureText(recordingPlaceholder) + currentRecordingChromeWidth)
     }
 
     /// Monotonic target width for the recording capsule during a live-transcript
@@ -384,7 +473,9 @@ struct FloatingBarView<S: FloatingBarState>: View {
         }
         switch state.barPhase {
         case .focusWaiting:
-            return 8
+            return lookToSpeakEnabled
+                ? focusWaitingLayout.contentSize.width
+                : 8
         case .preparing:
             return baseRecordingWidth
         case .recording:
@@ -543,7 +634,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
 
     @ViewBuilder
     private var capsuleBar: some View {
-        if state.barPhase == .focusWaiting {
+        if state.barPhase == .focusWaiting && !lookToSpeakEnabled {
             FocusWaitingDot()
                 .frame(width: 8, height: 8)
                 .shadow(color: TF.focusWaiting.opacity(0.45), radius: 2, x: 0, y: 0)
@@ -604,8 +695,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
         ZStack {
             switch state.barPhase {
             case .focusWaiting:
-                FocusWaitingDot()
-                    .frame(maxWidth: .infinity)
+                focusWaitingContent
             case .preparing, .recording:
                 compactRecordingContent
                     .transition(.identity)
@@ -634,8 +724,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
         ZStack {
             switch state.barPhase {
             case .focusWaiting:
-                FocusWaitingDot()
-                    .frame(maxWidth: .infinity)
+                focusWaitingContent
             case .preparing, .recording:
                 recordingContent
                     .transition(.identity)
@@ -659,6 +748,26 @@ struct FloatingBarView<S: FloatingBarState>: View {
         .animation(nil, value: state.barPhase)
     }
 
+    @ViewBuilder
+    private var focusWaitingContent: some View {
+        if lookToSpeakEnabled {
+            HStack(spacing: TF.recordingControlGap) {
+                FocusWaitingDot()
+                Text(focusWaitingMessage)
+                    .font(.system(size: TF.compactTranscriptFontSize, weight: .medium))
+                    .foregroundStyle(effectiveTheme == .light ? TF.floatingTextLight : TF.floatingText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, TF.compactTranscriptHorizontalInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(focusWaitingMessage)
+        } else {
+            FocusWaitingDot()
+                .frame(maxWidth: .infinity)
+        }
+    }
+
     private var compactRecordingControls: some View {
         HStack(spacing: 0) {
             if effectiveShowsCompactFinishButton {
@@ -678,12 +787,27 @@ struct FloatingBarView<S: FloatingBarState>: View {
                 Spacer().frame(width: TF.recordingEdgeInset)
             }
         }
-        .frame(width: TF.compactIndicatorWidth, height: TF.compactIndicatorHeight)
+        .frame(
+            width: state.needsLookToSpeakPreparationGuidance ? capsuleWidth : TF.compactIndicatorWidth,
+            height: TF.compactIndicatorHeight
+        )
     }
 
     @ViewBuilder
     private var compactRecordingContent: some View {
-        if effectiveShowsLiveTranscript {
+        if state.needsLookToSpeakPreparationGuidance {
+            VStack(spacing: 0) {
+                Text(recordingPlaceholder)
+                    .font(.system(size: TF.compactTranscriptFontSize, weight: .medium))
+                    .foregroundStyle(effectiveTheme == .light ? TF.floatingTextLight : TF.floatingText)
+                    .lineLimit(1)
+                    .padding(.horizontal, TF.compactTranscriptHorizontalInset)
+                    .frame(width: capsuleWidth, height: TF.compactTranscriptLaneHeight)
+                    .accessibilityLabel(recordingPlaceholder)
+                compactRecordingControls
+            }
+            .frame(width: capsuleWidth, height: TF.compactTranscriptExpandedHeight)
+        } else if effectiveShowsLiveTranscript {
             VStack(spacing: 0) {
                 CompactLiveTranscriptRow(text: state.transcriptionText, theme: effectiveTheme)
                 compactRecordingControls
@@ -896,7 +1020,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
 
     @ViewBuilder
     private var recordingTextContent: some View {
-        if effectiveShowsLiveTranscript && !state.segments.isEmpty {
+        if !state.needsLookToSpeakPreparationGuidance && effectiveShowsLiveTranscript && !state.segments.isEmpty {
             Text(state.transcriptionText)
                 .font(.system(size: 14, weight: .medium))
                 .foregroundStyle(effectiveTheme == .light ? TF.floatingTextLight : TF.floatingText)
@@ -911,8 +1035,11 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     private var recordingDisplayText: String {
+        if state.needsLookToSpeakPreparationGuidance {
+            return recordingPlaceholder
+        }
         guard effectiveShowsLiveTranscript, !state.segments.isEmpty else {
-            return state.activityKind == .revise ? L("说说你想怎么改", "Say how to revise") : L("倾听中", "Listening")
+            return recordingPlaceholder
         }
         return state.transcriptionText
     }
@@ -1178,7 +1305,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
             doneStartDate = nil
             recordingActionLocked = false
         case .preparing:
-            recordingPeakWidth = baseRecordingWidth
+            recordingPeakWidth = state.needsLookToSpeakPreparationGuidance ? TF.barHeight : baseRecordingWidth
             processingStartDate = nil
             doneStartDate = nil
             recordingActionLocked = false
@@ -1599,11 +1726,12 @@ private struct TranscriptPopup: View {
 
 /// Blue status dot shown while focus-triggered recording is armed.
 struct FocusWaitingDot: View {
+    static let size: CGFloat = 8
 
     var body: some View {
         Circle()
             .fill(TF.focusWaiting)
-            .frame(width: 8, height: 8)
+            .frame(width: Self.size, height: Self.size)
     }
 }
 

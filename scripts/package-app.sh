@@ -50,12 +50,14 @@ BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
 # Used on English systems and as fallback for other non-localized languages.
 # Can be overridden via environment variables.
 MICROPHONE_USAGE_DESCRIPTION="${MICROPHONE_USAGE_DESCRIPTION:-mytype needs microphone access to capture your voice for transcription.}"
+CAMERA_USAGE_DESCRIPTION="${CAMERA_USAGE_DESCRIPTION:-MyType uses the camera locally to detect when you face the screen and speak before starting automatic dictation. Camera frames are not saved or uploaded.}"
 SPEECH_RECOGNITION_USAGE_DESCRIPTION="${SPEECH_RECOGNITION_USAGE_DESCRIPTION:-mytype needs speech recognition access to transcribe your voice into text.}"
 APPLE_EVENTS_USAGE_DESCRIPTION="${APPLE_EVENTS_USAGE_DESCRIPTION:-mytype needs permission to control other applications to perform automation actions.}"
 
 # Simplified Chinese (zh-Hans) usage descriptions written to zh-Hans.lproj/InfoPlist.strings.
 # Used on Chinese systems. Can be overridden via environment variables.
 ZH_HANS_MICROPHONE_USAGE_DESCRIPTION="${ZH_HANS_MICROPHONE_USAGE_DESCRIPTION:-${MICROPHONE_USAGE_DESCRIPTION_ZH_HANS:-mytype 需要访问麦克风以录制语音并将其转换为文本。}}"
+ZH_HANS_CAMERA_USAGE_DESCRIPTION="${ZH_HANS_CAMERA_USAGE_DESCRIPTION:-MyType 在本机通过摄像头判断你是否面向屏幕并开口，再启动自动听写。摄像头画面不会保存或上传。}"
 ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION="${ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION:-${SPEECH_RECOGNITION_USAGE_DESCRIPTION_ZH_HANS:-mytype 需要语音识别权限以将你的语音转写为文字。}}"
 ZH_HANS_APPLE_EVENTS_USAGE_DESCRIPTION="${ZH_HANS_APPLE_EVENTS_USAGE_DESCRIPTION:-${APPLE_EVENTS_USAGE_DESCRIPTION_ZH_HANS:-mytype 需要控制其他应用程序以执行系统自动化操作。}}"
 INFO_PLIST="$APP_PATH/Contents/Info.plist"
@@ -227,6 +229,8 @@ cat >"$INFO_PLIST" <<EOF
     <string>${MIN_SYSTEM_VERSION}</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>${MICROPHONE_USAGE_DESCRIPTION}</string>
+    <key>NSCameraUsageDescription</key>
+    <string>${CAMERA_USAGE_DESCRIPTION}</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>${SPEECH_RECOGNITION_USAGE_DESCRIPTION}</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -306,6 +310,8 @@ cat >"$APP_PATH/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<EOF
 /* mytype 权限用途说明（简体中文） */
 
 "NSMicrophoneUsageDescription" = "${ZH_HANS_MICROPHONE_USAGE_DESCRIPTION}";
+
+"NSCameraUsageDescription" = "${ZH_HANS_CAMERA_USAGE_DESCRIPTION}";
 
 "NSSpeechRecognitionUsageDescription" = "${ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION}";
 

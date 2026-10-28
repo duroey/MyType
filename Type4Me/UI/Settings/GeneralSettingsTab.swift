@@ -41,6 +41,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     }
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage("tf_focusWakeupEnabled") private var focusWakeupEnabled = true
+    @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
@@ -51,6 +52,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     @State private var hasMic = false
     @State private var hasAccessibility = false
+    @State private var cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    @State private var isRequestingCameraPermission = false
     @State private var availableMicrophones: [AudioInputDevice] = []
     @State private var availableSpeakers: [(uid: String, name: String)] = []
     @State private var isCalibratingNoise = false
@@ -130,6 +133,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 crossModeFinishRow
                 SettingsDivider()
                 focusWakeupRow
+                SettingsDivider()
+                lookToSpeakRow
                 SettingsDivider()
                 focusAcousticModeRow
                 SettingsDivider()
@@ -345,6 +350,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshLauncherApplications()
+            refreshLookToSpeakCameraAuthorization()
         }
         .onReceive(NotificationCenter.default.publisher(for: .agentActivityRoutingFinished)) { notification in
             if let result = notification.object as? AgentRouterResult {
@@ -782,6 +788,117 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             )
         }
         .padding(.vertical, 6)
+    }
+
+    private var lookToSpeakRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            settingsToggleRow(
+                L("注视启动（实验）", "Look to Speak (Experimental)"),
+                subtitle: L(
+                    "聚焦文本框后，面向屏幕并开口才自动开始；开始后可看文档说完。",
+                    "After focusing a text field, face the screen and speak to start. You can look at documents once recording begins."
+                ),
+                isOn: Binding(
+                    get: { lookToSpeakEnabled },
+                    set: { applyLookToSpeakSetting(enabled: $0) }
+                ),
+                isEnabled: focusWakeupEnabled
+            )
+
+            if lookToSpeakEnabled {
+                Text(L(
+                    "相机仅在等待输入时于本机分析朝向，不保存画面。",
+                    "The camera analyzes your direction on this Mac only while waiting for input. No images are saved."
+                ))
+                .font(.system(size: 10))
+                .foregroundStyle(TF.settingsTextTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                if !focusWakeupEnabled {
+                    Text(L("开启自动聚焦听写后生效。", "Takes effect when Focus Auto Dictation is on."))
+                        .font(.system(size: 10))
+                        .foregroundStyle(TF.settingsTextSecondary)
+                }
+
+                if isRequestingCameraPermission {
+                    Text(LookToSpeakState.requestingPermission.title(english: language == "en"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(TF.settingsTextSecondary)
+                } else if cameraAuthorizationStatus != .authorized {
+                    Text(L(
+                        "需要摄像头权限才能自动开始。请在系统设置中允许访问摄像头。",
+                        "Camera permission is required to start automatically. Allow camera access in System Settings."
+                    ))
+                    .font(.system(size: 10))
+                    .foregroundStyle(TF.settingsTextSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Button(L("打开摄像头权限设置", "Open Camera Settings")) {
+                        openCameraPrivacySettings()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(TF.settingsAccentBlue)
+                } else if appState.lookToSpeakState != .disabled {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(appState.lookToSpeakState.title(english: language == "en"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(TF.settingsTextSecondary)
+                        Text(appState.lookToSpeakState.help(english: language == "en"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(TF.settingsTextTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Button(L("重新校准朝向", "Recalibrate Direction")) {
+                    NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TF.settingsAccentBlue)
+                .disabled(cameraAuthorizationStatus != .authorized || isRequestingCameraPermission)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    /// Updates attention gating and requests camera access only after the user enables it.
+    ///
+    /// Args:
+    ///   enabled: New value chosen using the Look to Speak switch.
+    private func applyLookToSpeakSetting(enabled: Bool) {
+        lookToSpeakEnabled = enabled
+        NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
+        guard enabled else { return }
+
+        cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        guard cameraAuthorizationStatus == .notDetermined, !isRequestingCameraPermission else { return }
+
+        isRequestingCameraPermission = true
+        AVCaptureDevice.requestAccess(for: .video) { _ in
+            Task { @MainActor in
+                isRequestingCameraPermission = false
+                cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
+            }
+        }
+    }
+
+    /// Refreshes permission after returning from System Settings without opening the camera.
+    private func refreshLookToSpeakCameraAuthorization() {
+        let updatedStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        guard updatedStatus != cameraAuthorizationStatus else { return }
+        cameraAuthorizationStatus = updatedStatus
+        if lookToSpeakEnabled {
+            NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
+        }
+    }
+
+    /// Opens the macOS privacy page where the user can grant camera access.
+    private func openCameraPrivacySettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") else { return }
+        NSWorkspace.shared.open(url)
     }
 
     /// Selects the next focus recording's acoustic policy without interrupting audio.

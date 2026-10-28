@@ -1472,12 +1472,15 @@ final class AudioLevelMeter: @unchecked Sendable {
 @MainActor
 final class AppState {
     var quietCalibrationSecondsRemaining = 0
+    var lookToSpeakState: LookToSpeakState = .disabled
+    var isLookToSpeakStartPending = false
     private static let stalePartialTranscriptThresholdMs = 500
 
     // MARK: Floating Bar
 
     var barPhase: FloatingBarPhase = .hidden {
         didSet {
+            if barPhase != .preparing { isLookToSpeakStartPending = false }
             if barPhase != .done && barPhase != .error { agentRoutingResult = nil }
         }
     }
