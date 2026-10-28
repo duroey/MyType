@@ -33,11 +33,15 @@ final class CameraMenuBarMonitor {
         running = true
         menuOwnerObservation = NSWorkspace.shared.observe(\.menuBarOwningApplication, options: [.new]) {
             [weak self] _, _ in
-            Task { @MainActor [weak self] in self?.refresh() }
+            Task { @MainActor [weak self] in self?.refresh(invalidate: false) }
         }
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             tokens.append(notifications.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.refresh(invalidate: false)
+                    self.onChange?(self.occupiedFrames)
+                }
             })
         }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: Configuration.refreshInterval, repeats: true) { [weak self] _ in
@@ -62,7 +66,7 @@ final class CameraMenuBarMonitor {
               let primaryTop = NSScreen.screens.first?.frame.maxY else { return }
         generation &+= 1
         pending = (generation, pid, primaryTop)
-        if invalidate {
+        if invalidate || snapshotOwnerPID != pid {
             occupiedFrames = nil
             snapshotOwnerPID = nil
             onChange?(nil)

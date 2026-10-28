@@ -149,6 +149,25 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
         if notify, wasActive { onCompletion?(nil) }
     }
 
+    /// Stops an invalid round while retaining its guide for an explicit retry.
+    ///
+    /// Args:
+    ///   reason: Bounded lifecycle diagnostic without sensor measurements.
+    func interrupt(reason: String) {
+        guard isActive else { return }
+        DebugFileLogger.log("gaze-agent: calibration interrupted reason=\(reason); guide retained")
+        isActive = false
+        timer?.invalidate()
+        timer = nil
+        marker?.orderOut(nil)
+        marker = nil
+        training.removeAll()
+        validation.removeAll()
+        presentation.result = false
+        presentation.error = .interrupted
+        onCompletion?(.failure(.interrupted))
+    }
+
     /// Treats the system close button as cancellation of an unfinished round.
     ///
     /// Args:
@@ -310,7 +329,14 @@ private struct GazeAgentCalibrationGuide: View {
             HStack {
                 Button(presentation.result == nil ? L("取消", "Cancel") : L("完成", "Done"), action: onClose)
                 Spacer()
-                if !presentation.started { Button(L("开始校准", "Start calibration"), action: onStart).buttonStyle(.borderedProminent) }
+                if presentation.result == false {
+                    Button(L("重新开始", "Try again")) {
+                        NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if !presentation.started {
+                    Button(L("开始校准", "Start calibration"), action: onStart).buttonStyle(.borderedProminent)
+                }
             }
         }.padding(22).frame(width: GazeAgentCalibrationTiming.panelSize.width,
                            height: GazeAgentCalibrationTiming.panelSize.height)

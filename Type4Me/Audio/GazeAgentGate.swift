@@ -69,6 +69,7 @@ struct GazeAgentConfiguration: Equatable, Sendable {
 /// Calibration failures are semantic values; observations and images are never logged.
 enum GazeAgentCalibrationError: Error, Equatable, Sendable {
     case invalidConfiguration
+    case interrupted
     case insufficientTrainingSamples(GazeAgentTarget)
     case insufficientValidationSamples(GazeAgentTarget)
     case invalidSamples(GazeAgentTarget)

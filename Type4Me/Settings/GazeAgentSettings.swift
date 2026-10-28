@@ -99,6 +99,8 @@ enum GazeAgentStatus: Equatable {
                 return english ? "Could not distinguish the puppy from other positions" : "暂时分不清小狗和其他位置"
             case .invalidConfiguration:
                 return english ? "Calibration unavailable" : "暂时无法校准"
+            case .interrupted:
+                return english ? "Calibration was interrupted" : "校准已中断"
             }
         case .unavailable: return english ? "Camera or puppy position unavailable" : "摄像头或小狗位置暂不可用"
         }
@@ -131,6 +133,9 @@ enum GazeAgentStatus: Equatable {
             return issue.help(english: english)
         case .failed(let error):
             switch error {
+            case .interrupted:
+                return english ? "Keep the puppy visible and try calibration again."
+                    : "请保持小狗可见，然后重新开始校准。"
             case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:
                 return english ? "Not enough clear eye samples were captured. Improve face lighting and keep both eyes visible, then retry. Use your recording shortcut, or turn off this experiment to restore ordinary automatic dictation."
                     : "这轮没有采集到足够清晰的眼部信号。请改善面部光线，让双眼清晰可见后重试；也可用录音快捷键，或关闭此实验恢复普通自动听写。"

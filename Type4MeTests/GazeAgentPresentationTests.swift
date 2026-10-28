@@ -32,7 +32,7 @@ final class GazeAgentPresentationTests: XCTestCase {
     func testRecipientStatusRendersBothLanguagesOnDemand() {
         let statuses: [GazeAgentStatus] = [
             .off, .needsCalibration, .calibrating, .ready, .agent, .dictation,
-            .uncertain, .failed(.targetsOverlap), .unavailable,
+            .uncertain, .failed(.targetsOverlap), .failed(.interrupted), .unavailable,
         ]
         for status in statuses {
             XCTAssertFalse(status.title(english: false).isEmpty)

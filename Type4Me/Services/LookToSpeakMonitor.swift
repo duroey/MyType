@@ -96,7 +96,13 @@ final class LookToSpeakMonitor {
         timer?.invalidate()
         timer = nil
         camera?.stop()
-        if gazeCalibration.isActive { gazeCalibration.dismiss() }
+        if gazeCalibration.isActive {
+            if gazeExperimentEnabled {
+                gazeCalibration.interrupt(reason: "camera monitor stopped")
+            } else {
+                gazeCalibration.dismiss()
+            }
+        }
         gazeGate.resetLive()
         let optedOut = !LookToSpeakSettings.isEnabled()
         gate.stop(clearReference: optedOut)
@@ -150,7 +156,13 @@ final class LookToSpeakMonitor {
 
     /// Discards recipient calibration when its opt-in, camera, or anchor changes.
     func invalidateGazeCalibration() {
-        if gazeCalibration.isActive { gazeCalibration.dismiss() }
+        if gazeCalibration.isActive {
+            if gazeExperimentEnabled {
+                gazeCalibration.interrupt(reason: "calibration anchor changed")
+            } else {
+                gazeCalibration.dismiss()
+            }
+        }
         gazeGate.clearModel()
         gazeLayoutGeneration = nil
         publishGaze(gazeExperimentEnabled ? .needsCalibration : .off)
