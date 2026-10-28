@@ -11,12 +11,12 @@ enum CameraCompanionPuppyStyle {
     static let minimumBackingScale: CGFloat = 1
     static let motionInset: CGFloat = 0.9
     static let compactInset: CGFloat = 0.6
-    static let compactHeadBounds = NSRect(x: 4, y: 0, width: 28, height: 24)
+    static let compactHeadBounds = NSRect(x: 10, y: 0, width: 25, height: 21)
     static let compactSignalSpace: CGFloat = 5.2
-    static let headPivot = NSPoint(x: 18, y: 8)
-    static let leftEarPivot = NSPoint(x: 10, y: 19)
-    static let rightEarPivot = NSPoint(x: 26, y: 19)
-    static let tailPivot = NSPoint(x: 8, y: 5)
+    static let headPivot = NSPoint(x: 17, y: 11)
+    static let leftEarPivot = NSPoint(x: 15, y: 21)
+    static let rightEarPivot = NSPoint(x: 24, y: 21)
+    static let tailPivot = NSPoint(x: 9, y: 5)
     static let bodyLineWidth: CGFloat = 0.8
     static let headLineWidth: CGFloat = 0.85
     static let tailLineWidth: CGFloat = 3
@@ -29,9 +29,10 @@ enum CameraCompanionPuppyStyle {
     static let eyeColor = NSColor(srgbRed: 0.953, green: 0.929, blue: 0.882, alpha: 1)
     static let lightOutline = NSColor(srgbRed: 0.420, green: 0.408, blue: 0.435, alpha: 1)
     static let darkOutline = NSColor(srgbRed: 0.570, green: 0.553, blue: 0.580, alpha: 1)
-    static let eyeSize = NSSize(width: 3.8, height: 5)
-    static let eyeCenters = [NSPoint(x: 13.2, y: 15.5), NSPoint(x: 23.3, y: 15.5)]
-    static let pupilRect = NSRect(x: 1.6, y: 1.1, width: 1.4, height: 2.6)
+    static let eyeSize = NSSize(width: 3.2, height: 4)
+    static let eyeWidthScales: [CGFloat] = [1, 0.7]
+    static let eyeCenters = [NSPoint(x: 19.2, y: 17.4), NSPoint(x: 24.7, y: 17)]
+    static let pupilRect = NSRect(x: 1.4, y: 0.8, width: 1.1, height: 2.2)
     static let relaxedEyeOpening: CGFloat = 0.56
     static let restingHeadOffset: CGFloat = -1
     static let listeningHeadOffset = NSPoint(x: 1.1, y: 0.55)
@@ -39,7 +40,7 @@ enum CameraCompanionPuppyStyle {
     static let thinkingHeadTilt: CGFloat = 0.08
     static let thinkingPupilOffset = NSPoint(x: 0.15, y: 0.55)
     static let signalSize = NSSize(width: 7, height: 4)
-    static let fullSignalOrigin = NSPoint(x: 15.5, y: 1.6)
+    static let fullSignalOrigin = NSPoint(x: 10.5, y: 5.5)
     static let compactSignalBottom: CGFloat = 0.8
     static let signalBars = [
         NSRect(x: 0, y: 0.9, width: 1.2, height: 2.2),
@@ -75,101 +76,131 @@ enum CameraCompanionPuppyStyle {
     static let poseTransitionDuration: TimeInterval = 0.32
 }
 
-/// Native vector paths transcribed from the approved 36-by-28 original SVG.
+/// Original short-coated puppy, sitting in three-quarter view within a 36-by-28 canvas.
 private enum CameraCompanionPuppyPaths {
     static let tail = make { p in
-        p.move(to: .init(x: 8, y: 23))
-        p.addCurve(to: .init(x: 3, y: 15), control1: .init(x: 2, y: 25), control2: .init(x: 0, y: 19))
+        p.move(to: .init(x: 9, y: 23))
+        p.addCurve(to: .init(x: 4, y: 15), control1: .init(x: 2, y: 24), control2: .init(x: 1, y: 18))
     }
     static let tailTip = make { p in
-        p.move(to: .init(x: 3, y: 15))
-        p.addQuadCurve(to: .init(x: 2, y: 18), control: .init(x: 1, y: 17))
+        p.move(to: .init(x: 4, y: 15))
+        p.addQuadCurve(to: .init(x: 2.6, y: 18), control: .init(x: 2, y: 15.5))
     }
     static let body = make { p in
-        p.move(to: .init(x: 10, y: 17))
-        p.addQuadCurve(to: .init(x: 8, y: 24), control: .init(x: 7, y: 19))
-        p.addQuadCurve(to: .init(x: 29, y: 25), control: .init(x: 15, y: 28))
-        p.addQuadCurve(to: .init(x: 28, y: 17), control: .init(x: 32, y: 21))
+        p.move(to: .init(x: 12, y: 13))
+        p.addQuadCurve(to: .init(x: 22, y: 17), control: .init(x: 18, y: 12))
+        p.addLine(to: .init(x: 24, y: 23))
+        p.addQuadCurve(to: .init(x: 19, y: 26), control: .init(x: 25, y: 26))
+        p.addLine(to: .init(x: 9, y: 26))
+        p.addQuadCurve(to: .init(x: 8, y: 21), control: .init(x: 6, y: 24))
+        p.addLine(to: .init(x: 9, y: 17))
         p.closeSubpath()
     }
     static let saddle = make { p in
-        p.move(to: .init(x: 11, y: 17))
-        p.addQuadCurve(to: .init(x: 29, y: 18), control: .init(x: 20, y: 14))
-        p.addLine(to: .init(x: 29, y: 22))
-        p.addQuadCurve(to: .init(x: 11, y: 21), control: .init(x: 21, y: 20))
+        p.move(to: .init(x: 12, y: 14))
+        p.addQuadCurve(to: .init(x: 21, y: 17), control: .init(x: 17, y: 12))
+        p.addLine(to: .init(x: 21.5, y: 21))
+        p.addQuadCurve(to: .init(x: 10, y: 22), control: .init(x: 17, y: 19))
+        p.addLine(to: .init(x: 9, y: 18))
         p.closeSubpath()
     }
     static let leftEar = make { p in
-        p.move(to: .init(x: 8, y: 11)); p.addLine(to: .init(x: 6, y: 2))
-        p.addQuadCurve(to: .init(x: 8, y: 1), control: .init(x: 6, y: 0))
-        p.addLine(to: .init(x: 15, y: 8))
+        p.move(to: .init(x: 14, y: 9))
+        p.addQuadCurve(to: .init(x: 12, y: 2), control: .init(x: 11.5, y: 5))
+        p.addQuadCurve(to: .init(x: 14, y: 2), control: .init(x: 12.5, y: 0.7))
+        p.addLine(to: .init(x: 19, y: 7))
+        p.closeSubpath()
     }
     static let rightEar = make { p in
-        p.move(to: .init(x: 23, y: 8)); p.addLine(to: .init(x: 29, y: 1))
-        p.addQuadCurve(to: .init(x: 30, y: 3), control: .init(x: 31, y: 0))
-        p.addLine(to: .init(x: 29, y: 12))
+        p.move(to: .init(x: 22, y: 7))
+        p.addLine(to: .init(x: 24, y: 2.8))
+        p.addQuadCurve(to: .init(x: 26, y: 4), control: .init(x: 25, y: 2))
+        p.addLine(to: .init(x: 27, y: 9))
+        p.closeSubpath()
     }
     static let leftInnerEar = make { p in
-        p.move(to: .init(x: 8, y: 4)); p.addLine(to: .init(x: 9.5, y: 9)); p.addLine(to: .init(x: 12, y: 8))
+        p.move(to: .init(x: 13.5, y: 3.9))
+        p.addLine(to: .init(x: 14.8, y: 7.1))
+        p.addLine(to: .init(x: 17, y: 7.3))
         p.closeSubpath()
     }
     static let rightInnerEar = make { p in
-        p.move(to: .init(x: 28, y: 4)); p.addLine(to: .init(x: 24.5, y: 8)); p.addLine(to: .init(x: 27.5, y: 9))
+        p.move(to: .init(x: 24.4, y: 4.5))
+        p.addLine(to: .init(x: 23.8, y: 7.3))
+        p.addLine(to: .init(x: 25.7, y: 7.7))
         p.closeSubpath()
     }
     static let head = make { p in
-        p.move(to: .init(x: 8, y: 10))
-        p.addQuadCurve(to: .init(x: 18, y: 7), control: .init(x: 11, y: 6))
-        p.addQuadCurve(to: .init(x: 29, y: 10), control: .init(x: 26, y: 6))
-        p.addQuadCurve(to: .init(x: 30, y: 16), control: .init(x: 31, y: 12))
-        p.addLine(to: .init(x: 32, y: 17)); p.addLine(to: .init(x: 29, y: 18)); p.addLine(to: .init(x: 30, y: 20))
-        p.addQuadCurve(to: .init(x: 18, y: 22), control: .init(x: 25, y: 24))
-        p.addQuadCurve(to: .init(x: 6, y: 20), control: .init(x: 11, y: 24))
-        p.addLine(to: .init(x: 7, y: 18)); p.addLine(to: .init(x: 4, y: 17)); p.addLine(to: .init(x: 6, y: 16))
-        p.addQuadCurve(to: .init(x: 8, y: 10), control: .init(x: 5, y: 13))
+        p.move(to: .init(x: 14, y: 7.7))
+        p.addQuadCurve(to: .init(x: 22.4, y: 6.7), control: .init(x: 18, y: 5))
+        p.addQuadCurve(to: .init(x: 27.7, y: 10.6), control: .init(x: 26.8, y: 7.8))
+        p.addLine(to: .init(x: 32.4, y: 12))
+        p.addQuadCurve(to: .init(x: 32, y: 15.6), control: .init(x: 34, y: 13.2))
+        p.addLine(to: .init(x: 27.1, y: 17.2))
+        p.addQuadCurve(to: .init(x: 19.3, y: 18.3), control: .init(x: 24, y: 20))
+        p.addLine(to: .init(x: 15.6, y: 17.5))
+        p.addQuadCurve(to: .init(x: 11.8, y: 12), control: .init(x: 11.1, y: 15.9))
+        p.addLine(to: .init(x: 12.6, y: 9.2))
         p.closeSubpath()
     }
     static let tuft = make { p in
-        p.move(to: .init(x: 13, y: 7)); p.addQuadCurve(to: .init(x: 23, y: 7), control: .init(x: 18, y: 5))
-        p.addLine(to: .init(x: 21, y: 8.5)); p.addLine(to: .init(x: 18, y: 7.8)); p.addLine(to: .init(x: 15, y: 8.5))
+        p.move(to: .init(x: 16, y: 7.2))
+        p.addQuadCurve(to: .init(x: 22.4, y: 7.1), control: .init(x: 19.1, y: 5.8))
+        p.addLine(to: .init(x: 20.6, y: 8.1))
+        p.addLine(to: .init(x: 18.2, y: 7.5))
         p.closeSubpath()
     }
     static let brows = make { p in
-        p.move(to: .init(x: 11.5, y: 9.2)); p.addQuadCurve(to: .init(x: 14.5, y: 9.2), control: .init(x: 13, y: 8.2))
-        p.move(to: .init(x: 21.8, y: 9.2)); p.addQuadCurve(to: .init(x: 24.8, y: 9.2), control: .init(x: 23.3, y: 8.2))
+        p.move(to: .init(x: 17.6, y: 8.7))
+        p.addQuadCurve(to: .init(x: 20.5, y: 8.6), control: .init(x: 19, y: 8))
+        p.move(to: .init(x: 23.4, y: 8.9))
+        p.addQuadCurve(to: .init(x: 25.3, y: 9), control: .init(x: 24.4, y: 8.4))
     }
     static let closedEyes = make { p in
-        p.move(to: .init(x: 11.4, y: 12.4)); p.addQuadCurve(to: .init(x: 15, y: 12.4), control: .init(x: 13.2, y: 14))
-        p.move(to: .init(x: 21.5, y: 12.4)); p.addQuadCurve(to: .init(x: 25.1, y: 12.4), control: .init(x: 23.3, y: 14))
+        p.move(to: .init(x: 17.6, y: 10.6))
+        p.addQuadCurve(to: .init(x: 20.8, y: 10.6), control: .init(x: 19.2, y: 12))
+        p.move(to: .init(x: 23.7, y: 11))
+        p.addQuadCurve(to: .init(x: 25.7, y: 11), control: .init(x: 24.7, y: 12.1))
     }
     static let muzzle = make { p in
-        p.move(to: .init(x: 14, y: 16)); p.addQuadCurve(to: .init(x: 23, y: 16), control: .init(x: 18.5, y: 14))
-        p.addQuadCurve(to: .init(x: 22, y: 20.6), control: .init(x: 26, y: 20))
-        p.addQuadCurve(to: .init(x: 14.8, y: 20.6), control: .init(x: 18.5, y: 22))
-        p.addQuadCurve(to: .init(x: 14, y: 16), control: .init(x: 11, y: 20))
+        p.move(to: .init(x: 26.3, y: 12))
+        p.addQuadCurve(to: .init(x: 32.2, y: 12.3), control: .init(x: 29.3, y: 10.9))
+        p.addQuadCurve(to: .init(x: 31.4, y: 15.5), control: .init(x: 34, y: 13.4))
+        p.addLine(to: .init(x: 27.6, y: 16.7))
+        p.addQuadCurve(to: .init(x: 26.3, y: 12), control: .init(x: 25.5, y: 15))
         p.closeSubpath()
     }
     static let nose = make { p in
-        p.move(to: .init(x: 16, y: 16.8)); p.addQuadCurve(to: .init(x: 21, y: 16.8), control: .init(x: 18.5, y: 15.7))
-        p.addQuadCurve(to: .init(x: 18.5, y: 19), control: .init(x: 20.8, y: 19))
-        p.addQuadCurve(to: .init(x: 16, y: 16.8), control: .init(x: 16.2, y: 19))
+        p.move(to: .init(x: 31.1, y: 12))
+        p.addQuadCurve(to: .init(x: 33.1, y: 12.6), control: .init(x: 32.5, y: 11.6))
+        p.addQuadCurve(to: .init(x: 32.2, y: 14.2), control: .init(x: 33.5, y: 13.6))
+        p.addQuadCurve(to: .init(x: 31.1, y: 12), control: .init(x: 30.9, y: 13.9))
         p.closeSubpath()
     }
     static let mouth = make { p in
-        p.move(to: .init(x: 18.5, y: 19)); p.addLine(to: .init(x: 18.5, y: 19.6))
-        p.addQuadCurve(to: .init(x: 14.8, y: 19.5), control: .init(x: 16.7, y: 21.2))
-        p.move(to: .init(x: 18.5, y: 19.6))
-        p.addQuadCurve(to: .init(x: 22.2, y: 19.5), control: .init(x: 20.3, y: 21.2))
+        p.move(to: .init(x: 31.7, y: 14.4))
+        p.addQuadCurve(to: .init(x: 27.4, y: 15.6), control: .init(x: 30.7, y: 16))
     }
     static let paws = make { p in
-        p.addEllipse(in: .init(x: 8.1, y: 23.1, width: 6.8, height: 4))
-        p.addEllipse(in: .init(x: 24, y: 23.1, width: 6.8, height: 4))
+        p.move(to: .init(x: 8.4, y: 24.5))
+        p.addQuadCurve(to: .init(x: 13.8, y: 24.5), control: .init(x: 11, y: 23.7))
+        p.addQuadCurve(to: .init(x: 12.8, y: 26.5), control: .init(x: 14.8, y: 26.5))
+        p.addLine(to: .init(x: 8.9, y: 26.5))
+        p.addQuadCurve(to: .init(x: 8.4, y: 24.5), control: .init(x: 7.6, y: 26))
+        p.closeSubpath()
+        p.move(to: .init(x: 18, y: 24.2))
+        p.addQuadCurve(to: .init(x: 22.2, y: 24.3), control: .init(x: 20, y: 23.7))
+        p.addLine(to: .init(x: 23.8, y: 25.6))
+        p.addQuadCurve(to: .init(x: 21.9, y: 26.6), control: .init(x: 24.2, y: 26.6))
+        p.addLine(to: .init(x: 18.8, y: 26.6))
+        p.addQuadCurve(to: .init(x: 18, y: 24.2), control: .init(x: 17.2, y: 26.2))
+        p.closeSubpath()
     }
 
     /// Converts the SVG's downward Y axis once while preserving its original path.
     ///
     /// Args:
-    ///   build: Commands expressed in the approved SVG's design coordinates.
+    ///   build: Commands expressed in the original SVG's design coordinates.
     /// Returns:
     ///   A native path in AppKit's upward Y coordinate system.
     private static func make(_ build: (CGMutablePath) -> Void) -> CGPath {
@@ -221,7 +252,7 @@ final class CameraCompanionPuppyView: NSView {
     private var eyeOpening: CGFloat = 1
     private var renderedSize = NSSize.zero
 
-    /// Builds the approved puppy from native vector shapes with no image resources.
+    /// Builds the side-sitting puppy from native vector shapes with no image resources.
     init() {
         super.init(frame: .zero)
         wantsLayer = true
@@ -424,7 +455,7 @@ final class CameraCompanionPuppyView: NSView {
         refreshColors()
     }
 
-    /// Assigns the approved vector paths once and preserves their SVG stroke styles.
+    /// Assigns the original vector paths once and preserves their SVG stroke styles.
     private func configurePaths() {
         let assignments: [(CAShapeLayer, CGPath)] = [
             (tail, CameraCompanionPuppyPaths.tail), (tailTip, CameraCompanionPuppyPaths.tailTip),
@@ -540,7 +571,9 @@ final class CameraCompanionPuppyView: NSView {
             eyeLayers[index].transform = CATransform3DIdentity
             eyeLayers[index].bounds = NSRect(origin: .zero, size: size)
             eyeLayers[index].position = CameraCompanionPuppyStyle.eyeCenters[index]
-            eyeLayers[index].setAffineTransform(CGAffineTransform(scaleX: 1, y: eyeOpening))
+            eyeLayers[index].setAffineTransform(CGAffineTransform(
+                scaleX: CameraCompanionPuppyStyle.eyeWidthScales[index], y: eyeOpening
+            ))
             eyeLayers[index].isHidden = sleeping
             eyeWhites[index].frame = eyeLayers[index].bounds
             eyeWhites[index].path = CGPath(ellipseIn: eyeWhites[index].bounds, transform: nil)
