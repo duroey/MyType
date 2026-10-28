@@ -76,13 +76,22 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         paused: Bool = false,
         lookEnabled: Bool = true,
         recording: Bool = false,
-        processing: Bool = false
+        processing: Bool = false,
+        gazeStatus: GazeAgentStatus = .off
     ) -> Self {
         if !lookEnabled { return .minimal }
         if recording { return .listening }
         if processing { return .thinking }
         if paused { return .paused }
         if preparing { return .preparing }
+        if gazeStatus != .off {
+            switch gazeStatus {
+            case .agent: return .ready
+            case .calibrating, .failed: return .notice(.calibration)
+            case .unavailable: return .notice(.analysisUnavailable)
+            default: return .waiting
+            }
+        }
         switch state {
         case .disabled: return .standby
         case .waitingForFace, .waitingForAttention: return .waiting
@@ -209,13 +218,14 @@ final class LookToSpeakIndicatorController {
         lookEnabled: Bool = true,
         recording: Bool = false,
         processing: Bool = false,
+        gazeStatus: GazeAgentStatus = .off,
         language: AppLanguage,
         screen: NSScreen?,
         occupiedMenuFrames: [NSRect]? = nil
     ) {
         let presentation = LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
-            recording: recording, processing: processing
+            recording: recording, processing: processing, gazeStatus: gazeStatus
         )
         let changed = requestedPresentation != presentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -237,6 +247,7 @@ final class LookToSpeakIndicatorController {
               ) else {
             invalidatePendingWork()
             dismissPanel(animated: false)
+            GazeAgentCompanionLocation.update(frame: nil, screen: nil)
             return
         }
 
@@ -264,6 +275,10 @@ final class LookToSpeakIndicatorController {
             indicatorView.setVisible(true, animated: !reduceMotion && presentation != .minimal && !compact)
         }
         isPresented = true
+        GazeAgentCompanionLocation.update(frame: layout.frame, screen: screen)
+        if gazeStatus != .off && !recording && !processing {
+            indicatorView.setAccessibilityLabel(gazeStatus.title(english: language == .en))
+        }
         if changed || layoutChanged || newlyPresented {
             let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
             let menuBottom = screen.frame.maxY - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
@@ -280,6 +295,7 @@ final class LookToSpeakIndicatorController {
     /// Args:
     ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
+        GazeAgentCompanionLocation.update(frame: nil, screen: nil)
         invalidatePendingWork()
         requestedPresentation = nil
         dismissPanel(animated: animated)

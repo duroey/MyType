@@ -266,6 +266,7 @@ final class FloatingBarController {
         withObservationTracking {
             _ = state.barPhase
             _ = state.lookToSpeakState
+            _ = state.gazeAgentStatus
             _ = state.isLookToSpeakStartPending
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -305,6 +306,7 @@ final class FloatingBarController {
             lookEnabled: LookToSpeakSettings.isEnabled(),
             recording: recording,
             processing: state.barPhase == .processing || state.barPhase == .recovering,
+            gazeStatus: state.gazeAgentStatus,
             language: AppLanguage.current,
             screen: cameraScreen,
             occupiedMenuFrames: menuBarMonitor.occupiedFrames

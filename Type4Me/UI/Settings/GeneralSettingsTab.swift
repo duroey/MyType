@@ -42,6 +42,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage("tf_focusWakeupEnabled") private var focusWakeupEnabled = true
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
+    @AppStorage(GazeAgentSettings.enabledKey) private var gazeAgentEnabled = GazeAgentSettings.enabledDefault
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
@@ -807,8 +808,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
             if lookToSpeakEnabled {
                 Text(L(
-                    "相机仅在等待输入时于本机分析朝向，不保存画面。",
-                    "The camera analyzes your direction on this Mac only while waiting for input. No images are saved."
+                    "相机仅在等待接话或校准时于本机分析，不保存画面。",
+                    "The camera analyzes on this Mac only while waiting for speech or calibrating. No images are saved."
                 ))
                 .font(.system(size: 10))
                 .foregroundStyle(TF.settingsTextTertiary)
@@ -858,9 +859,46 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(TF.settingsAccentBlue)
                 .disabled(cameraAuthorizationStatus != .authorized || isRequestingCameraPermission)
+
+                SettingsDivider()
+                gazeAgentControls
             }
         }
         .padding(.vertical, 6)
+    }
+
+    /// Exposes the explicit opt-in and calibration action beside existing Look settings.
+    private var gazeAgentControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            settingsToggleRow(
+                L("看小狗接话（实验）", "Look at Puppy (Experimental)"),
+                subtitle: L(
+                    "看小狗开口进入 Agent；看其他位置按原规则听写。需要单独校准目光。",
+                    "Look at the puppy and speak for Agent requests; elsewhere, use ordinary dictation. Separate gaze calibration is required."
+                ),
+                isOn: Binding(get: { gazeAgentEnabled }, set: { enabled in
+                    gazeAgentEnabled = enabled
+                    NotificationCenter.default.post(name: .gazeAgentSettingDidChange, object: nil)
+                    if enabled { NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil) }
+                }),
+                isEnabled: gazeAgentEnabled || (focusWakeupEnabled && cameraAuthorizationStatus == .authorized)
+            )
+            if gazeAgentEnabled {
+                Text(appState.gazeAgentStatus.title(english: language == "en"))
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(TF.settingsTextSecondary)
+                Text(appState.gazeAgentStatus.help(english: language == "en"))
+                    .font(.system(size: 10)).foregroundStyle(TF.settingsTextTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(L("校准小狗位置", "Calibrate Puppy Position")) {
+                    NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
+                }
+                .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TF.settingsAccentBlue)
+                .disabled(!focusWakeupEnabled || cameraAuthorizationStatus != .authorized
+                          || appState.gazeAgentStatus == .calibrating || appState.barPhase == .recording
+                          || appState.barPhase == .processing || appState.barPhase == .preparing)
+            }
+        }
     }
 
     /// Updates attention gating and requests camera access only after the user enables it.

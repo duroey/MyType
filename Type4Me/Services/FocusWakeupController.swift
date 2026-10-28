@@ -187,8 +187,30 @@ final class FocusWakeupController {
         let startedAt: TimeInterval
     }
 
+    private enum AutomaticRecipient: Equatable {
+        case legacyDictation
+        case gazeDictation
+        case gazeAgent
+
+        var gazeRecipient: GazeAgentRecipient? {
+            switch self {
+            case .legacyDictation: return nil
+            case .gazeDictation: return .dictation
+            case .gazeAgent: return .agent
+            }
+        }
+    }
+
+    private struct AutomaticAdmission {
+        let recipient: AutomaticRecipient
+        let focus: FocusSignature?
+        let attentionEpoch: Int?
+        let speechEvidenceStart: TimeInterval?
+    }
+
     private struct PendingAutomaticStart {
-        let focus: FocusSignature
+        let recipient: AutomaticRecipient
+        let focus: FocusSignature?
         let attentionEpoch: Int?
     }
 
@@ -282,6 +304,7 @@ final class FocusWakeupController {
     private var isAttentionMonitoringRequested = false
     private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
     private var waitingAttentionEpoch: Int?
+    private var waitingAutomaticRecipient: AutomaticRecipient?
     private var waitingSpeechEvidenceStart: TimeInterval?
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
@@ -374,6 +397,9 @@ final class FocusWakeupController {
         attentionMonitor.onStateChange = { [weak self] state in
             self?.attentionStateDidChange(state)
         }
+        attentionMonitor.onGazeStateChange = { [weak self] state in
+            self?.gazeStateDidChange(state)
+        }
     }
 
     /// Applies the optional attention preference without interrupting claimed audio.
@@ -382,8 +408,58 @@ final class FocusWakeupController {
         let needsDormantOptOut = !isAttentionMonitoringRequested && !LookToSpeakSettings.isEnabled()
         stopAttentionMonitoring()
         if needsDormantOptOut { attentionMonitor.stop() }
+        if !LookToSpeakSettings.isEnabled() { attentionMonitor.invalidateGazeCalibration() }
         resetWaitingAudioState()
         startAttentionMonitoringIfNeeded()
+    }
+
+    /// Applies the explicit gaze-routing preference without interrupting claimed audio.
+    func gazeAgentSettingDidChange() {
+        cancelPendingAutomaticStart(reason: "gaze routing setting changed")
+        stopAttentionMonitoring()
+        if !GazeAgentSettings.isEnabled() || !LookToSpeakSettings.isEnabled() {
+            attentionMonitor.invalidateGazeCalibration()
+        }
+        resetWaitingAudioState()
+        checkFocusedElement()
+    }
+
+    /// Starts a camera-only calibration after the user chooses its settings action.
+    func beginGazeCalibration() {
+        guard config.enabled, LookToSpeakSettings.isEnabled(), GazeAgentSettings.isEnabled(),
+              !isManualRecordingPaused, automaticStartClaim?.isClaimed != true else { return }
+        cancelPendingAutomaticStart(reason: "gaze calibration requested")
+        resetWaitingAudioState()
+        stopAudioMonitoring(hideWaiting: true, preservingAttention: true)
+        attentionMonitor.beginGazeCalibration()
+        startAttentionMonitoringIfNeeded()
+    }
+
+    /// Returns whether the experimental recipient model may control this waiting period.
+    private var isGazeRoutingReady: Bool {
+        config.enabled && LookToSpeakSettings.isEnabled() && GazeAgentSettings.isEnabled()
+            && attentionMonitor.hasGazeCalibration && !attentionMonitor.isGazeCalibrationActive
+    }
+
+    /// Keeps one monitor available without inventing an editable input for Agent speech.
+    private var hasAutomaticListeningContext: Bool {
+        currentFocus != nil || isGazeRoutingReady
+    }
+
+    /// Publishes gaze feedback and clears unclaimed audio on recipient transitions.
+    ///
+    /// Args:
+    ///   state: Local calibration or live-recipient state from the visual monitor.
+    private func gazeStateDidChange(_ state: GazeAgentStatus) {
+        appState?.gazeAgentStatus = state
+        guard !isFocusRecording else { return }
+        if attentionMonitor.isGazeCalibrationActive {
+            stopAudioMonitoring(hideWaiting: true, preservingAttention: true)
+        } else if isGazeRoutingReady {
+            resetWaitingAudioState()
+            waitingAttentionEpoch = nil
+            waitingAutomaticRecipient = nil
+        }
     }
 
     /// Resets the next waiting period's attention reference without reopening active capture.
@@ -398,7 +474,8 @@ final class FocusWakeupController {
     ///
     /// Returns:
     ///   True when the pending request may enter the shared recognition session.
-    ///   Attention-enabled starts also require fresh, unchanged editable focus.
+    ///   Text starts require unchanged editable focus; Agent starts require their
+    ///   frozen gaze authorization without inventing an input field.
     func validatePendingAutomaticStart() -> Bool {
         guard isFocusRecording,
               externalAudioHandoff.phase == .buffering,
@@ -406,7 +483,9 @@ final class FocusWakeupController {
         if automaticStartClaim.isClaimed { return true }
         guard !automaticStartClaim.isCancelled else { return false }
         let valid: Bool
-        if pendingAutomaticStart.attentionEpoch == nil {
+        if pendingAutomaticStart.recipient == .gazeAgent {
+            valid = pendingAttentionAuthorizationIsCurrent()
+        } else if pendingAutomaticStart.attentionEpoch == nil {
             valid = pendingAttentionAuthorizationIsCurrent()
         } else if case .editable(let focus, _) = currentFocusProbe() {
             valid = focus == pendingAutomaticStart.focus && pendingAttentionAuthorizationIsCurrent()
@@ -433,9 +512,12 @@ final class FocusWakeupController {
     private func startAttentionMonitoringIfNeeded() {
         guard LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
               automaticStartClaim?.isClaimed != true,
-              currentFocus != nil, !isManualRecordingPaused, !isStartGatePausedByEscape,
-              monitorAudio.state != .failed, monitorAudio.state != .stopping,
-              Date() >= rearmBlockedUntil,
+              currentFocus != nil || isGazeRoutingReady || attentionMonitor.isGazeCalibrationActive,
+              !isManualRecordingPaused,
+              !isStartGatePausedByEscape || attentionMonitor.isGazeCalibrationActive,
+              attentionMonitor.isGazeCalibrationActive
+                || (monitorAudio.state != .failed && monitorAudio.state != .stopping),
+              attentionMonitor.isGazeCalibrationActive || Date() >= rearmBlockedUntil,
               !isFocusRecording || externalAudioHandoff.phase == .buffering else { return }
         guard !isAttentionMonitoringRequested else { return }
         maximumAdmissionAudioAge = LookToSpeakSettings.Configuration.load().audioMaximumAge
@@ -450,6 +532,7 @@ final class FocusWakeupController {
         let wasRequested = isAttentionMonitoringRequested
         isAttentionMonitoringRequested = false
         waitingAttentionEpoch = nil
+        waitingAutomaticRecipient = nil
         waitingSpeechEvidenceStart = nil
         if wasRequested { attentionMonitor.stop() }
         appState?.lookToSpeakState = .disabled
@@ -468,6 +551,9 @@ final class FocusWakeupController {
         // Sensor getters may publish a stale-state transition synchronously. Leave
         // queued cancellation to the frame/poll paths so final validation only returns.
         guard !isFocusRecording else { return }
+        // The dedicated recipient gate owns admission once calibrated. A separate
+        // neutral-pose update must not discard its otherwise authorized PCM frames.
+        guard !isGazeRoutingReady, !attentionMonitor.isGazeCalibrationActive else { return }
         guard state == .attentive else {
             resetWaitingAudioState()
             waitingAttentionEpoch = nil
@@ -498,11 +584,70 @@ final class FocusWakeupController {
         guard let epoch = pendingAutomaticStart.attentionEpoch else {
             return !LookToSpeakSettings.isEnabled()
         }
+        if let recipient = pendingAutomaticStart.recipient.gazeRecipient {
+            return isGazeRoutingReady
+                && isAttentionMonitoringRequested
+                && attentionMonitor.gazeAuthorizationEpoch == epoch
+                && attentionMonitor.isGazeAttentive(recipient: recipient, now: now)
+                && (recipient == .agent || currentFocus == pendingAutomaticStart.focus)
+        }
         return LookToSpeakSettings.isEnabled()
             && isAttentionMonitoringRequested
             && currentFocus == pendingAutomaticStart.focus
             && attentionMonitor.authorizationEpoch == epoch
             && attentionMonitor.isAttentive(now: now)
+    }
+
+    /// Resolves one fresh recipient without allowing an uncertain gaze to become text.
+    ///
+    /// Args:
+    ///   now: Monotonic process uptime shared by the audio and camera evidence.
+    ///   requiringSpeech: Whether fresh lip motion must accompany the visual recipient.
+    /// Returns:
+    ///   A frozen candidate, or nil while no eligible receiver can accept an utterance.
+    private func automaticAdmission(now: TimeInterval, requiringSpeech: Bool) -> AutomaticAdmission? {
+        guard !attentionMonitor.isGazeCalibrationActive else { return nil }
+        if LookToSpeakSettings.isEnabled(), GazeAgentSettings.isEnabled() {
+            guard isGazeRoutingReady else { return nil }
+            guard isAttentionMonitoringRequested else { return nil }
+            let recipient = attentionMonitor.gazeRecipient(now: now)
+            let route: AutomaticRecipient
+            switch recipient {
+            case .agent:
+                route = .gazeAgent
+            case .dictation:
+                guard currentFocus != nil else { return nil }
+                route = .gazeDictation
+            case .uncertain:
+                return nil
+            }
+            guard attentionMonitor.isGazeAttentive(recipient: recipient, now: now) else { return nil }
+            let evidenceStart = attentionMonitor.gazeSpeechEvidenceStart(now: now)
+            if requiringSpeech {
+                guard attentionMonitor.allowsGazeAutomaticStart(now: now), evidenceStart != nil else { return nil }
+            }
+            return AutomaticAdmission(
+                recipient: route, focus: route == .gazeAgent ? nil : currentFocus,
+                attentionEpoch: attentionMonitor.gazeAuthorizationEpoch,
+                speechEvidenceStart: evidenceStart
+            )
+        }
+        guard let focus = currentFocus else { return nil }
+        guard LookToSpeakSettings.isEnabled() else {
+            return AutomaticAdmission(
+                recipient: .legacyDictation, focus: focus,
+                attentionEpoch: nil, speechEvidenceStart: nil
+            )
+        }
+        guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
+        let evidenceStart = attentionMonitor.speechEvidenceStart(now: now)
+        if requiringSpeech {
+            guard attentionMonitor.allowsAutomaticStart(now: now), evidenceStart != nil else { return nil }
+        }
+        return AutomaticAdmission(
+            recipient: .legacyDictation, focus: focus,
+            attentionEpoch: attentionMonitor.authorizationEpoch, speechEvidenceStart: evidenceStart
+        )
     }
 
     /// Discards a queued utterance permanently after its start authorization is lost.
@@ -688,11 +833,16 @@ final class FocusWakeupController {
     /// Starts or stops the local RMS monitor according to the current focus state.
     private func checkFocusedElement() {
         guard config.enabled else { return }
+        guard !isManualRecordingPaused else { return }
+        if attentionMonitor.isGazeCalibrationActive {
+            stopAudioMonitoring(hideWaiting: true, preservingAttention: true)
+            startAttentionMonitoringIfNeeded()
+            return
+        }
         guard !isStartGatePausedByEscape else {
             stopAudioMonitoring(hideWaiting: true)
             return
         }
-        guard !isManualRecordingPaused else { return }
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                pendingAutomaticStart?.attentionEpoch != nil,
@@ -729,17 +879,30 @@ final class FocusWakeupController {
                 DebugFileLogger.log("focus wakeup: editable focus lost")
             }
             currentFocus = nil
-            stopAudioMonitoring(hideWaiting: true)
+            refreshUnfocusedAgentMonitoring()
 
         case .none:
             currentFocus = nil
-            stopAudioMonitoring(hideWaiting: true)
+            refreshUnfocusedAgentMonitoring()
         }
+    }
+
+    /// Retains one input stream for a calibrated Agent without showing a typing target.
+    private func refreshUnfocusedAgentMonitoring() {
+        guard isGazeRoutingReady else {
+            stopAudioMonitoring(hideWaiting: true)
+            return
+        }
+        if appState?.barPhase == .focusWaiting { appState?.cancel() }
+        startAudioMonitoring()
+        recoverStaleAudioMonitoringIfNeeded()
     }
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
     private func startAudioMonitoring() {
         startAttentionMonitoringIfNeeded()
+        guard hasAutomaticListeningContext, !attentionMonitor.isGazeCalibrationActive,
+              !isManualRecordingPaused, !isStartGatePausedByEscape else { return }
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(
@@ -775,14 +938,14 @@ final class FocusWakeupController {
 
     /// Publishes readiness only after the background driver has actually started.
     private func audioMonitorDidStart() {
-        guard config.enabled, currentFocus != nil,
+        guard config.enabled, hasAutomaticListeningContext, !attentionMonitor.isGazeCalibrationActive,
               !isManualRecordingPaused, !isStartGatePausedByEscape else {
             stopAttentionMonitoring()
             monitorAudio.stop()
             return
         }
         monitorStartedAt = Date()
-        if appState?.barPhase != .processing { appState?.showFocusWaiting() }
+        if currentFocus != nil, appState?.barPhase != .processing { appState?.showFocusWaiting() }
         let threshold = resolveStartThreshold()
         let speechLow = threshold.speechLowRMS.map { String(Int($0)) } ?? "nil"
         let falseStartHigh = threshold.falseStartHighRMS.map { String(Int($0)) } ?? "nil"
@@ -849,8 +1012,9 @@ final class FocusWakeupController {
     ///
     /// Args:
     ///   hideWaiting: Whether a visible focus-waiting bar should be hidden.
-    private func stopAudioMonitoring(hideWaiting: Bool = false) {
-        stopAttentionMonitoring()
+    ///   preservingAttention: Whether an explicit camera-only calibration still owns video.
+    private func stopAudioMonitoring(hideWaiting: Bool = false, preservingAttention: Bool = false) {
+        if !preservingAttention { stopAttentionMonitoring() }
         appState?.quietCalibrationSecondsRemaining = 0
         if quietGate.threshold == nil { quietGate = QuietWakeupGate() }
         let wasActive = monitorAudio.state == .starting || isMonitoringAudio
@@ -887,7 +1051,8 @@ final class FocusWakeupController {
             }
             return
         }
-        guard currentFocus != nil, !isManualRecordingPaused else { return }
+        guard hasAutomaticListeningContext, !isManualRecordingPaused, !isStartGatePausedByEscape,
+              !attentionMonitor.isGazeCalibrationActive else { return }
         guard Date() >= rearmBlockedUntil else { return }
 
         let requestedMode = FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey))
@@ -906,14 +1071,17 @@ final class FocusWakeupController {
                 resetWaitingAudioState()
                 return
             }
-            guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else {
+            guard let admission = automaticAdmission(now: now, requiringSpeech: false) else {
                 resetWaitingAudioState()
                 waitingAttentionEpoch = nil
+                waitingAutomaticRecipient = nil
                 return
             }
-            if waitingAttentionEpoch != attentionMonitor.authorizationEpoch {
+            if waitingAttentionEpoch != admission.attentionEpoch
+                || waitingAutomaticRecipient != admission.recipient {
                 resetWaitingAudioState()
-                waitingAttentionEpoch = attentionMonitor.authorizationEpoch
+                waitingAttentionEpoch = admission.attentionEpoch
+                waitingAutomaticRecipient = admission.recipient
             }
         }
 
@@ -927,8 +1095,8 @@ final class FocusWakeupController {
         let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
         let rms = stats.rms
         if requiresAttention {
-            if attentionMonitor.allowsAutomaticStart(now: now),
-               let evidenceStart = attentionMonitor.speechEvidenceStart(now: now) {
+            if let admission = automaticAdmission(now: now, requiringSpeech: true),
+               let evidenceStart = admission.speechEvidenceStart {
                 if waitingSpeechEvidenceStart != evidenceStart {
                     resetWaitingAudioState(keepingPreRoll: true)
                     waitingSpeechEvidenceStart = evidenceStart
@@ -993,47 +1161,57 @@ final class FocusWakeupController {
         startFocusRecording(initialFrames: initialFrames, triggerThreshold: threshold)
     }
 
-    /// Starts an automatic direct dictation session for the current editable focus.
+    /// Freezes this utterance's receiver before entering the shared recording pipeline.
     ///
     /// Args:
     ///   initialFrames: Timestamped PCM16 frames captured immediately before RMS trigger.
     ///   triggerThreshold: RMS threshold that caused this focus recording to start.
     private func startFocusRecording(initialFrames: [PreRollFrame], triggerThreshold: Float) {
-        guard !isFocusRecording, let focus = currentFocus else { return }
+        guard !isFocusRecording else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let admission = automaticAdmission(
+            now: now, requiringSpeech: LookToSpeakSettings.isEnabled()
+        ) else {
+            resetWaitingAudioState()
+            lastFocusTriggerRMS = nil
+            return
+        }
         let initialAudio: [Data]
-        let attentionEpoch: Int?
         if LookToSpeakSettings.isEnabled() {
-            let now = ProcessInfo.processInfo.systemUptime
-            guard isAttentionMonitoringRequested,
-                  attentionMonitor.allowsAutomaticStart(now: now),
-                  let evidenceStart = attentionMonitor.speechEvidenceStart(now: now) else {
+            guard let evidenceStart = admission.speechEvidenceStart else {
                 resetWaitingAudioState()
                 lastFocusTriggerRMS = nil
                 return
             }
             initialAudio = initialFrames.filter { $0.startedAt >= evidenceStart }.map(\.data)
-            attentionEpoch = attentionMonitor.authorizationEpoch
         } else {
             initialAudio = initialFrames.map(\.data)
-            attentionEpoch = nil
         }
         let initialChunks = Self.chunkAudioFrames(initialAudio)
         resetWaitingAudioState()
         isFocusRecording = true
         lastRecordingWasQuiet = acousticMode == .quiet
         resetExternalAudioHandoff()
-        pendingAutomaticStart = PendingAutomaticStart(focus: focus, attentionEpoch: attentionEpoch)
+        pendingAutomaticStart = PendingAutomaticStart(
+            recipient: admission.recipient, focus: admission.focus, attentionEpoch: admission.attentionEpoch
+        )
+        if let recipient = admission.recipient.gazeRecipient {
+            DebugFileLogger.log("gaze-agent: automatic recipient=\(recipient) editableFocus=\(admission.focus != nil)")
+        }
         automaticStartClaim = FocusAutomaticStartClaim()
         let handoffCapacity = FocusExternalAudioHandoffCapacityPolicy.frameCapacity(
             preRollFrames: config.preRollFrames
         )
         externalAudioHandoff.beginBuffering(maxBufferedFrames: handoffCapacity)
 
-        let mode = Self.resolvedFocusWakeupMode(
-            modes: ModeStorage().load(),
-            storedModeId: UserDefaults.standard.string(forKey: Self.focusWakeupModeIdKey),
-            provider: KeychainService.selectedASRProvider
-        )
+        let modes = ModeStorage().load()
+        let mode = admission.recipient == .gazeAgent
+            ? modes.first(where: { $0.id == ProcessingMode.agentRouterModeId }) ?? ProcessingMode.agentRouterMode
+            : Self.resolvedFocusWakeupMode(
+                modes: modes,
+                storedModeId: UserDefaults.standard.string(forKey: Self.focusWakeupModeIdKey),
+                provider: KeychainService.selectedASRProvider
+            )
         guard onRecordingStartRequested?(mode, initialChunks, triggerThreshold, lastRecordingWasQuiet) == true else {
             DebugFileLogger.log("focus wakeup: shared recording start gate rejected request")
             sessionDidFinish()

@@ -1,0 +1,140 @@
+import AppKit
+import Foundation
+
+/// Opt-in preferences for the calibrated, in-memory Agent recipient experiment.
+enum GazeAgentSettings {
+    static let enabledKey = "tf_gazeAgentEnabled"
+    static let enabledDefault = false
+
+    /// Reads the user's choice without changing existing dictation preferences.
+    ///
+    /// Args:
+    ///   defaults: Preference store containing the experiment switch.
+    /// Returns:
+    ///   Whether the user has explicitly enabled gaze-based Agent routing.
+    static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: enabledKey) != nil ? defaults.bool(forKey: enabledKey) : enabledDefault
+    }
+}
+
+/// Semantic UI state; neither calibration features nor camera images are persisted.
+enum GazeAgentStatus: Equatable {
+    case off
+    case needsCalibration
+    case calibrating
+    case ready
+    case agent
+    case dictation
+    case uncertain
+    case failed(GazeAgentCalibrationError)
+    case unavailable
+
+    /// Renders a short status for the current product language.
+    ///
+    /// Args:
+    ///   english: Whether the visible surface uses English.
+    /// Returns:
+    ///   A status that distinguishes Agent readiness from recording.
+    func title(english: Bool) -> String {
+        switch self {
+        case .off: return english ? "Look at Puppy is off" : "看小狗接话已关闭"
+        case .needsCalibration: return english ? "Calibrate where the puppy is" : "请先校准小狗位置"
+        case .calibrating: return english ? "Learning where you look" : "正在校准目光"
+        case .ready: return english ? "Calibration ready" : "校准已就绪"
+        case .agent: return english ? "Puppy is ready for an Agent request" : "小狗接上眼神了，可以向 Agent 说话"
+        case .dictation: return english ? "Ordinary dictation" : "普通听写"
+        case .uncertain: return english ? "Waiting for a clear look" : "暂未接上眼神"
+        case .failed(let error):
+            switch error {
+            case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:
+                return english ? "Eye signals were not clear enough" : "眼部信号还不够清晰"
+            case .unstablePose:
+                return english ? "Your sitting position changed during calibration" : "校准时坐姿变化较大"
+            case .targetsOverlap, .validationFailed:
+                return english ? "Could not distinguish the puppy from other positions" : "暂时分不清小狗和其他位置"
+            case .invalidConfiguration:
+                return english ? "Calibration unavailable" : "暂时无法校准"
+            }
+        case .unavailable: return english ? "Camera or puppy position unavailable" : "摄像头或小狗位置暂不可用"
+        }
+    }
+
+    /// Explains the current experiment state without promising exact eye tracking.
+    ///
+    /// Args:
+    ///   english: Whether the visible surface uses English.
+    /// Returns:
+    ///   Actionable guidance rendered at display time.
+    func help(english: Bool) -> String {
+        switch self {
+        case .off:
+            return english ? "Enable and calibrate to address the Agent by looking at the puppy."
+                : "开启并校准后，看小狗开口就交给 Agent。"
+        case .needsCalibration:
+            return english ? "Calibrate three marked positions without speaking. Until then, use your recording shortcut or turn off this experiment for ordinary automatic dictation. Calibration lasts for this app session."
+                : "跟着标记看三个位置，不必说话。校准前可用录音快捷键，或关闭此实验恢复普通自动听写；校准仅在本次运行保留。"
+        case .calibrating:
+            return english ? "Automatic recording is paused. Keep your head steady and follow the marker."
+                : "自动接话已暂停。保持坐姿，跟着标记转动眼睛。"
+        case .ready, .agent, .dictation:
+            return english ? "Look at the puppy for Agent requests; look elsewhere for ordinary dictation into a focused text field. Each utterance keeps its initial destination."
+                : "看小狗向 Agent 说话；看其他位置按原规则听写到当前文本框。一句话开始后可以看文档说完。"
+        case .uncertain:
+            return english ? "No new recording starts while the destination is unclear. Look at the puppy again, or recalibrate if you moved."
+                : "分不清去向时不会开始新录音。再看一下小狗；换了坐姿可以重新校准。"
+        case .failed(let error):
+            switch error {
+            case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:
+                return english ? "Not enough clear eye samples were captured. Improve face lighting and keep both eyes visible, then retry. Use your recording shortcut, or turn off this experiment to restore ordinary automatic dictation."
+                    : "这轮没有采集到足够清晰的眼部信号。请改善面部光线，让双眼清晰可见后重试；也可用录音快捷键，或关闭此实验恢复普通自动听写。"
+            case .unstablePose:
+                return english ? "Keep your head steady and move only your eyes while following the markers. Use your recording shortcut, or turn off this experiment for ordinary automatic dictation."
+                    : "请保持头部稳定，跟着标记转动眼睛后重试；也可用录音快捷键，或关闭此实验恢复普通自动听写。"
+            default:
+                return english ? "The separate validation round did not support reliable routing. Use your recording shortcut, or turn off this experiment to restore ordinary automatic dictation."
+                    : "单独核对的结果还不足以可靠判断是否在看小狗；可用录音快捷键，或关闭此实验恢复普通自动听写。"
+            }
+        case .unavailable:
+            return english ? "Keep the puppy visible beside the camera and check camera access."
+                : "请让小狗显示在摄像头旁，并检查摄像头权限。"
+        }
+    }
+}
+
+/// Shares only the actual visible companion geometry with the camera owner.
+@MainActor
+enum GazeAgentCompanionLocation {
+    private(set) static var frame: NSRect?
+    private(set) static var screen: NSScreen?
+    private(set) static var generation = 0
+    private(set) static var visibilityGeneration = 0
+    private static var lastVisibleFrame: NSRect?
+    private static var lastDisplayID: NSNumber?
+    private static var lastScreenFrame: NSRect?
+
+    /// Updates the calibration anchor after a real layout or visibility change.
+    ///
+    /// Args:
+    ///   frame: Visible puppy bounds, or nil when it cannot be displayed safely.
+    ///   screen: Display on which those AppKit coordinates are valid.
+    static func update(frame: NSRect?, screen: NSScreen?) {
+        let nextDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        if (self.frame == nil) != (frame == nil) { visibilityGeneration &+= 1 }
+        self.frame = frame
+        self.screen = screen
+        // A transient menu-layout lookup may hide the puppy. Retain the model's
+        // anchor until the next visible geometry proves it actually moved.
+        guard let frame, let screen else { return }
+        if lastVisibleFrame != frame || lastDisplayID != nextDisplay || lastScreenFrame != screen.frame {
+            lastVisibleFrame = frame
+            lastDisplayID = nextDisplay
+            lastScreenFrame = screen.frame
+            generation &+= 1
+        }
+    }
+}
+
+extension Notification.Name {
+    static let gazeAgentSettingDidChange = Notification.Name("MyTypeGazeAgentSettingDidChange")
+    static let gazeAgentCalibrationRequested = Notification.Name("MyTypeGazeAgentCalibrationRequested")
+}

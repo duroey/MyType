@@ -719,6 +719,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
+            forName: .gazeAgentSettingDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.focusWakeupController?.gazeAgentSettingDidChange() }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .gazeAgentCalibrationRequested, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.focusWakeupController?.beginGazeCalibration() }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .rememberedMicrophoneProfileDidChange,
             object: nil,
             queue: .main

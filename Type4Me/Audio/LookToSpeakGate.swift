@@ -6,6 +6,8 @@ struct LookToSpeakObservation: Equatable, Sendable {
     let faceCount: Int
     var confidence: Double = 0
     var faceHeight: Double = 0
+    var faceCenterX: Double?
+    var faceCenterY: Double?
     var yaw: Double?
     var pitch: Double?
     var eyeX: Double?
