@@ -25,15 +25,24 @@ private enum LookToSpeakIndicatorStyle {
     static let listeningMouth = NSRect(x: 14.5, y: 6.9, width: 3.7, height: 1)
     static let eyebrowStart = NSPoint(x: 9, y: 18.3)
     static let eyebrowEnd = NSPoint(x: 12.2, y: 19.1)
-    static let noticeRect = NSRect(x: 23.5, y: 16.5, width: 5, height: 5)
-    static let recordingRect = NSRect(x: 24.6, y: 17.6, width: 3.2, height: 3.2)
-    static let noticeStrokeStart = NSPoint(x: 26, y: 18.4)
-    static let noticeStrokeEnd = NSPoint(x: 26, y: 20)
-    static let noticeDot = NSRect(x: 25.65, y: 17.3, width: 0.7, height: 0.7)
-    static let noticeLineWidth: CGFloat = 0.8
+    static let signalSize = NSSize(width: 14, height: 14)
+    static let listeningBars = [
+        NSRect(x: 0.5, y: 4, width: 3, height: 6),
+        NSRect(x: 5.5, y: 1, width: 3, height: 12),
+        NSRect(x: 10.5, y: 3, width: 3, height: 8),
+    ]
+    static let listeningDuration: TimeInterval = 0.86
+    static let listeningValues: [[NSNumber]] = [
+        [1, 0.45, 0.8, 0.6, 1], [1, 0.75, 0.45, 0.85, 1], [1, 0.5, 0.95, 0.55, 1],
+    ]
+    static let listeningTimes: [NSNumber] = [0, 0.25, 0.5, 0.75, 1]
+    static let signalOutlineWidth: CGFloat = 0.5
+    static let noticeStrokeStart = NSPoint(x: 7, y: 5.5)
+    static let noticeStrokeEnd = NSPoint(x: 7, y: 12)
+    static let noticeDot = NSRect(x: 6, y: 1, width: 2, height: 2)
+    static let noticeLineWidth: CGFloat = 2.4
     static let bodyColor = NSColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.98)
     static let noticeColor = NSColor(srgbRed: 0.96, green: 0.72, blue: 0.34, alpha: 1)
-    static let recordingColor = NSColor(srgbRed: 1, green: 0.43, blue: 0.39, alpha: 1)
     static let outlineAlpha: CGFloat = 0.36
     static let relaxedEyeOpacity: Float = 0.84
     static let thinkingTilt: CGFloat = -0.045
@@ -56,6 +65,13 @@ private enum LookToSpeakIndicatorStyle {
     static let nodDistance: CGFloat = 1.3
     static let nodValues: [CGFloat] = [0, 1, 0, -0.25, 0]
     static let nodTimes: [NSNumber] = [0, 0.30, 0.57, 0.76, 1]
+}
+
+/// Shape carries state so listening does not depend on a tiny red/yellow distinction.
+enum LookToSpeakIndicatorCue: Equatable {
+    case face
+    case listening
+    case attention
 }
 
 /// Guidance retained for accessibility while the visible companion stays tiny.
@@ -101,6 +117,15 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case thinking
     case notice(LookToSpeakIndicatorNotice)
 
+    /// Uses a whole-face waveform only for capture and a large exclamation for actionable failures.
+    var visualCue: LookToSpeakIndicatorCue {
+        switch self {
+        case .listening: return .listening
+        case .notice(.cameraPermission), .notice(.permissionDenied), .notice(.cameraUnavailable): return .attention
+        default: return .face
+        }
+    }
+
     /// Selects the companion's expression from real states supplied by its owner.
     ///
     /// Args:
@@ -145,7 +170,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     /// Returns:
     ///   Whether a slow, cancelable idle beat may be scheduled.
     func permitsIdleMotion(compact: Bool, reduceMotion: Bool) -> Bool {
-        self != .hidden && self != .minimal && !compact && !reduceMotion
+        self != .hidden && self != .minimal && visualCue == .face && !compact && !reduceMotion
     }
 
     /// Describes the state without equating a paused face with readiness.
@@ -206,6 +231,7 @@ final class LookToSpeakIndicatorController {
     private let indicatorView = LookToSpeakIndicatorView()
     private let workspaceNotifications = NSWorkspace.shared.notificationCenter
     private var requestedPresentation: LookToSpeakIndicatorPresentation?
+    private var requestedLayout: CameraCompanionLayout?
     private var compact = true
     private var reduceMotion = false
     private var isPresented = false
@@ -281,14 +307,18 @@ final class LookToSpeakIndicatorController {
             return
         }
 
-        let layoutChanged = panel.frame != layout.frame || compact != layout.compact
+        // WindowServer may round half-point origins; compare requested geometry
+        // so repeated state updates do not restart an unchanged listening cue.
+        let layoutChanged = requestedLayout != layout
         if layoutChanged || motionChanged { invalidatePendingWork() }
+        requestedLayout = layout
         compact = layout.compact
         panel.title = language == .zh ? "镜头边的小伙伴" : "Camera companion"
-        panel.setFrame(layout.frame, display: false)
+        if layoutChanged { panel.setFrame(layout.frame, display: false) }
         indicatorView.frame = NSRect(origin: .zero, size: layout.frame.size)
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
+            reduceMotion: reduceMotion,
             acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
             stopMotion: changed || layoutChanged || motionChanged
         )
@@ -337,7 +367,6 @@ final class LookToSpeakIndicatorController {
               requestedPresentation?.permitsIdleMotion(compact: compact, reduceMotion: reduceMotion) == true else {
             idleTask?.cancel()
             idleTask = nil
-            indicatorView.stopCueMotion()
             return
         }
         guard idleTask == nil else { return }
@@ -381,6 +410,7 @@ final class LookToSpeakIndicatorController {
             return
         }
         indicatorView.setVisible(true, animated: false)
+        indicatorView.updateStateMotion(reduceMotion: reduceMotion)
         scheduleIdleIfNeeded()
     }
 
@@ -418,15 +448,15 @@ private final class LookToSpeakIndicatorView: NSView {
     private let rightEye = CALayer()
     private let mouthLayer = CAShapeLayer()
     private let eyebrowLayer = CAShapeLayer()
-    private let noticeLayer = CAShapeLayer()
     private let noticeGlyph = CAShapeLayer()
     private let dotLayer = CAShapeLayer()
+    private let listeningBars = LookToSpeakIndicatorStyle.listeningBars.map { _ in CAShapeLayer() }
     private var presentation: LookToSpeakIndicatorPresentation = .hidden
     private var compact = true
     private var scale = LookToSpeakIndicatorStyle.minimumScale
     private var drawingScale: CGFloat = 1
 
-    /// Builds the dark bean, simple white face, and in-bounds notice corner mark.
+    /// Builds the dark bean and full-size shape signals without a colored corner dot.
     init() {
         super.init(frame: .zero)
         wantsLayer = true
@@ -438,9 +468,9 @@ private final class LookToSpeakIndicatorView: NSView {
         for eye in [leftEye, rightEye] { faceLayer.addSublayer(eye) }
         faceLayer.addSublayer(mouthLayer)
         faceLayer.addSublayer(eyebrowLayer)
-        characterLayer.addSublayer(noticeLayer)
-        characterLayer.addSublayer(noticeGlyph)
         layer?.addSublayer(dotLayer)
+        for bar in listeningBars { layer?.addSublayer(bar) }
+        layer?.addSublayer(noticeGlyph)
         for shape in [mouthLayer, eyebrowLayer, noticeGlyph] { shape.lineCap = .round }
         setAccessibilityRole(.image)
     }
@@ -455,6 +485,7 @@ private final class LookToSpeakIndicatorView: NSView {
     ///   language: Language for the complete accessible label.
     ///   compact: Whether available menu space permits only a small status dot.
     ///   scale: Number of physical pixels per display point.
+    ///   reduceMotion: Whether state signals must remain static.
     ///   acknowledge: Whether to play one nod for a new ready interval.
     ///   stopMotion: Whether previous finite gestures must be brought to rest.
     func configure(
@@ -462,6 +493,7 @@ private final class LookToSpeakIndicatorView: NSView {
         language: AppLanguage,
         compact: Bool,
         scale: CGFloat,
+        reduceMotion: Bool,
         acknowledge: Bool,
         stopMotion: Bool
     ) {
@@ -473,13 +505,35 @@ private final class LookToSpeakIndicatorView: NSView {
         setAccessibilityLabel(presentation.accessibilityLabel(language: language))
         layoutCharacter()
         refreshColors()
+        updateStateMotion(reduceMotion: reduceMotion)
         if acknowledge { acknowledgeReady() }
     }
 
     /// Stops all finite character gestures at their static model-layer poses.
     func stopCueMotion() {
-        for mark in [characterLayer, faceLayer, leftEye, rightEye, mouthLayer, eyebrowLayer, noticeLayer, noticeGlyph] {
+        for mark in [characterLayer, faceLayer, leftEye, rightEye, mouthLayer, eyebrowLayer, noticeGlyph] + listeningBars {
             mark.removeAllAnimations()
+        }
+    }
+
+    /// Animates a recording-state symbol without claiming that bar height measures sound level.
+    ///
+    /// Args:
+    ///   reduceMotion: Keeps a recognizable static waveform when motion is disabled.
+    func updateStateMotion(reduceMotion: Bool) {
+        for (index, bar) in listeningBars.enumerated() {
+            guard presentation.visualCue == .listening, !reduceMotion else {
+                bar.removeAnimation(forKey: "listening")
+                continue
+            }
+            guard bar.animation(forKey: "listening") == nil else { continue }
+            let motion = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            motion.values = LookToSpeakIndicatorStyle.listeningValues[index]
+            motion.keyTimes = LookToSpeakIndicatorStyle.listeningTimes
+            motion.duration = LookToSpeakIndicatorStyle.listeningDuration
+            motion.repeatCount = .infinity
+            motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            bar.add(motion, forKey: "listening")
         }
     }
 
@@ -495,6 +549,7 @@ private final class LookToSpeakIndicatorView: NSView {
     ///   animated: Whether a short fade is permitted.
     func setVisible(_ visible: Bool, animated: Bool) {
         guard let layer else { return }
+        if !visible { stopCueMotion() }
         let start = layer.presentation()?.opacity ?? layer.opacity
         layer.removeAnimation(forKey: "visibility")
         CATransaction.begin()
@@ -562,10 +617,12 @@ private final class LookToSpeakIndicatorView: NSView {
         let canvas = LookToSpeakIndicatorStyle.preferredSize
         drawingScale = max(0, min(1, bounds.width / canvas.width, bounds.height / canvas.height))
         let dotOnly = compact || presentation == .minimal
+        let signal = presentation.visualCue != .face && presentation != .hidden
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         characterLayer.isHidden = dotOnly || presentation == .hidden
         dotLayer.isHidden = !dotOnly || presentation == .hidden
+        faceLayer.isHidden = signal
         characterLayer.transform = CATransform3DIdentity
         characterLayer.frame = NSRect(
             x: (bounds.width - canvas.width * drawingScale) / 2,
@@ -583,13 +640,20 @@ private final class LookToSpeakIndicatorView: NSView {
         )
         faceLayer.frame = NSRect(origin: .zero, size: characterLayer.bounds.size)
         layoutFace()
-        layoutNotice()
+        layoutSignal()
         dotLayer.frame = bounds
         let dotDiameter = min(LookToSpeakIndicatorStyle.dotDiameter, bounds.width, bounds.height)
-        dotLayer.path = CGPath(ellipseIn: NSRect(
-            x: bounds.midX - dotDiameter / 2, y: bounds.midY - dotDiameter / 2,
-            width: dotDiameter, height: dotDiameter
-        ), transform: nil)
+        if signal {
+            dotLayer.path = CGPath(
+                roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                cornerWidth: bounds.width / 2, cornerHeight: bounds.width / 2, transform: nil
+            )
+        } else {
+            dotLayer.path = CGPath(ellipseIn: NSRect(
+                x: bounds.midX - dotDiameter / 2, y: bounds.midY - dotDiameter / 2,
+                width: dotDiameter, height: dotDiameter
+            ), transform: nil)
+        }
         CATransaction.commit()
     }
 
@@ -636,22 +700,23 @@ private final class LookToSpeakIndicatorView: NSView {
         eyebrowLayer.isHidden = presentation != .thinking && presentation != .preparing
     }
 
-    /// Replaces text notices with a tiny corner mark and a complete AX label.
-    private func layoutNotice() {
-        let isNotice: Bool
-        if case .notice = presentation { isNotice = true } else { isNotice = false }
-        noticeLayer.frame = characterLayer.bounds
-        noticeGlyph.frame = characterLayer.bounds
-        noticeLayer.isHidden = !isNotice && presentation != .listening
-        noticeGlyph.isHidden = !isNotice
-        noticeLayer.path = CGPath(
-            ellipseIn: scaled(presentation == .listening ? LookToSpeakIndicatorStyle.recordingRect : LookToSpeakIndicatorStyle.noticeRect),
-            transform: nil
-        )
+    /// Centers distinct, legible symbols; transient visual uncertainty keeps the normal face.
+    private func layoutSignal() {
+        let size = LookToSpeakIndicatorStyle.signalSize
+        let origin = NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2)
+        for (index, bar) in listeningBars.enumerated() {
+            bar.isHidden = presentation.visualCue != .listening
+            let rect = LookToSpeakIndicatorStyle.listeningBars[index].offsetBy(dx: origin.x, dy: origin.y)
+            bar.frame = rect
+            bar.path = CGPath(roundedRect: NSRect(origin: .zero, size: rect.size),
+                              cornerWidth: rect.width / 2, cornerHeight: rect.width / 2, transform: nil)
+        }
+        noticeGlyph.frame = NSRect(origin: origin, size: size)
+        noticeGlyph.isHidden = presentation.visualCue != .attention
         let glyph = CGMutablePath()
-        glyph.move(to: scaled(LookToSpeakIndicatorStyle.noticeStrokeStart))
-        glyph.addLine(to: scaled(LookToSpeakIndicatorStyle.noticeStrokeEnd))
-        glyph.addEllipse(in: scaled(LookToSpeakIndicatorStyle.noticeDot))
+        glyph.move(to: LookToSpeakIndicatorStyle.noticeStrokeStart)
+        glyph.addLine(to: LookToSpeakIndicatorStyle.noticeStrokeEnd)
+        glyph.addEllipse(in: LookToSpeakIndicatorStyle.noticeDot)
         noticeGlyph.path = glyph
     }
 
@@ -687,8 +752,8 @@ private final class LookToSpeakIndicatorView: NSView {
             CATransaction.setDisableActions(true)
             let layers: [CALayer] = [
                 characterLayer, bodyLayer, faceLayer, leftEye, rightEye, mouthLayer,
-                eyebrowLayer, noticeLayer, noticeGlyph, dotLayer,
-            ]
+                eyebrowLayer, noticeGlyph, dotLayer,
+            ] + listeningBars
             layer?.contentsScale = scale
             for mark in layers { mark.contentsScale = scale }
             let outline = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor
@@ -696,8 +761,6 @@ private final class LookToSpeakIndicatorView: NSView {
             bodyLayer.strokeColor = outline
             bodyLayer.lineWidth = LookToSpeakIndicatorStyle.outlinePixels / scale
             dotLayer.fillColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
-            if compact && presentation == .listening { dotLayer.fillColor = LookToSpeakIndicatorStyle.recordingColor.cgColor }
-            if compact, case .notice = presentation { dotLayer.fillColor = LookToSpeakIndicatorStyle.noticeColor.cgColor }
             dotLayer.strokeColor = outline
             dotLayer.lineWidth = LookToSpeakIndicatorStyle.outlinePixels / scale
             for eye in [leftEye, rightEye] {
@@ -710,10 +773,14 @@ private final class LookToSpeakIndicatorView: NSView {
             eyebrowLayer.fillColor = nil
             eyebrowLayer.strokeColor = NSColor.white.cgColor
             eyebrowLayer.lineWidth = mouthLayer.lineWidth
-            noticeLayer.fillColor = (presentation == .listening ? LookToSpeakIndicatorStyle.recordingColor : LookToSpeakIndicatorStyle.noticeColor).cgColor
-            noticeGlyph.fillColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
-            noticeGlyph.strokeColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
-            noticeGlyph.lineWidth = LookToSpeakIndicatorStyle.noticeLineWidth * drawingScale
+            for bar in listeningBars {
+                bar.fillColor = NSColor.white.cgColor
+                bar.strokeColor = LookToSpeakIndicatorStyle.bodyColor.cgColor
+                bar.lineWidth = LookToSpeakIndicatorStyle.signalOutlineWidth
+            }
+            noticeGlyph.fillColor = LookToSpeakIndicatorStyle.noticeColor.cgColor
+            noticeGlyph.strokeColor = LookToSpeakIndicatorStyle.noticeColor.cgColor
+            noticeGlyph.lineWidth = LookToSpeakIndicatorStyle.noticeLineWidth
             CATransaction.commit()
         }
     }

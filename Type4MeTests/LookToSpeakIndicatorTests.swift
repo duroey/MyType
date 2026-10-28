@@ -80,10 +80,22 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         }
     }
 
+    /// Separates capture from camera notices by shape, including reduced menu space.
+    func testOnlyActualCaptureUsesTheWaveformAndTransientNoticesKeepTheFace() {
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.listening.visualCue, .listening)
+        for presentation in [LookToSpeakIndicatorPresentation.ready, .waiting, .preparing, .thinking,
+                             .minimal, .notice(.calibration), .notice(.analysisUnavailable)] {
+            XCTAssertEqual(presentation.visualCue, .face)
+        }
+        for notice in [LookToSpeakIndicatorNotice.cameraPermission, .permissionDenied, .cameraUnavailable] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.notice(notice).visualCue, .attention)
+        }
+    }
+
     /// Prevents motion in compact menu space and immediately respects reduced motion.
     func testIdleMotionRequiresAnExpandedFaceAndMotionPermission() {
         let faces: [LookToSpeakIndicatorPresentation] = [
-            .standby, .paused, .waiting, .preparing, .ready, .listening, .thinking, .notice(.calibration),
+            .standby, .paused, .waiting, .preparing, .ready, .thinking, .notice(.calibration),
         ]
         for presentation in faces {
             XCTAssertTrue(presentation.permitsIdleMotion(compact: false, reduceMotion: false))
@@ -92,6 +104,8 @@ final class LookToSpeakIndicatorTests: XCTestCase {
             XCTAssertFalse(presentation.permitsIdleMotion(compact: true, reduceMotion: true))
         }
         XCTAssertFalse(LookToSpeakIndicatorPresentation.hidden.permitsIdleMotion(compact: false, reduceMotion: false))
+        XCTAssertFalse(LookToSpeakIndicatorPresentation.listening.permitsIdleMotion(compact: false, reduceMotion: false))
+        XCTAssertFalse(LookToSpeakIndicatorPresentation.notice(.cameraUnavailable).permitsIdleMotion(compact: false, reduceMotion: false))
     }
 
     /// Requires both languages for all expressions and corner-mark notices.
