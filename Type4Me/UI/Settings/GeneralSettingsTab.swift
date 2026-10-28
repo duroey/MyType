@@ -802,7 +802,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     get: { lookToSpeakEnabled },
                     set: { applyLookToSpeakSetting(enabled: $0) }
                 ),
-                isEnabled: focusWakeupEnabled
+                isEnabled: focusWakeupEnabled || lookToSpeakEnabled
             )
 
             if lookToSpeakEnabled {
