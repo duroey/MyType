@@ -3,10 +3,11 @@ import XCTest
 @testable import Type4Me
 
 final class LookToSpeakIndicatorTests: XCTestCase {
-    /// Keeps ordinary waiting invisible and reserves ready feedback for attention.
-    func testOrdinaryWaitingHasNoPersistentStatusSurface() {
-        for state in [LookToSpeakState.disabled, .waitingForFace, .waitingForAttention] {
-            XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: state, preparing: false), .hidden)
+    /// Keeps the enabled feature discoverable before attention is acquired.
+    func testStandbyAndWaitingRetainAVisibleStatusSurface() {
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: .disabled, preparing: false), .standby)
+        for state in [LookToSpeakState.waitingForFace, .waitingForAttention] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: state, preparing: false), .waiting)
         }
         XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: .attentive, preparing: false), .ready)
     }
@@ -32,7 +33,7 @@ final class LookToSpeakIndicatorTests: XCTestCase {
             XCTAssertFalse(notice.message(language: .en).isEmpty)
             XCTAssertNotEqual(notice.message(language: .zh), notice.message(language: .en))
         }
-        let presentations: [LookToSpeakIndicatorPresentation] = [.preparing, .ready] + notices.map { .notice($0) }
+        let presentations: [LookToSpeakIndicatorPresentation] = [.standby, .waiting, .preparing, .ready] + notices.map { .notice($0) }
         for presentation in presentations {
             let chinese = presentation.accessibilityLabel(language: .zh)
             let english = presentation.accessibilityLabel(language: .en)

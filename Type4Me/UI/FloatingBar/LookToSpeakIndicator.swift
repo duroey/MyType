@@ -3,18 +3,18 @@ import QuartzCore
 
 /// Visual constants for the quiet camera-edge acknowledgment.
 private enum LookToSpeakIndicatorStyle {
-    static let canvasWidth: CGFloat = 72
-    static let strokesAreaHeight: CGFloat = 18
-    static let strokeSize = NSSize(width: 13, height: 2.5)
-    static let readyGap: CGFloat = 7
-    static let neutralGap: CGFloat = 13
-    static let acknowledgmentGap: CGFloat = 19
-    static let readyOpacity: Float = 0.72
-    static let neutralOpacity: Float = 0.46
+    static let canvasWidth: CGFloat = 80
+    static let strokesAreaHeight: CGFloat = 28
+    static let strokeSize = NSSize(width: 18, height: 4)
+    static let readyGap: CGFloat = 8
+    static let neutralGap: CGFloat = 16
+    static let acknowledgmentGap: CGFloat = 24
+    static let readyOpacity: Float = 1
+    static let neutralOpacity: Float = 0.72
     static let acknowledgmentStartOpacity: Float = 0.38
     static let acknowledgmentPeakOpacity: Float = 1
     static let acknowledgmentPeakTime: NSNumber = 0.35
-    static let topInset: CGFloat = 6
+    static let topInset: CGFloat = 12
     static let screenInset: CGFloat = 4
     static let minimumScale: CGFloat = 1
     static let noticeGap: CGFloat = 5
@@ -37,10 +37,11 @@ private enum LookToSpeakIndicatorStyle {
     static let noticeDelay: Duration = .seconds(0.9)
     static let noticeVisibleDuration: Duration = .seconds(2.24)
     static let noticeCooldown: TimeInterval = 30
-    static let readyLight = NSColor(srgbRed: 0.25, green: 0.42, blue: 0.38, alpha: 1)
-    static let readyDark = NSColor(srgbRed: 0.73, green: 0.85, blue: 0.80, alpha: 1)
-    static let neutralLight = NSColor(srgbRed: 0.39, green: 0.42, blue: 0.43, alpha: 1)
-    static let neutralDark = NSColor(srgbRed: 0.79, green: 0.82, blue: 0.83, alpha: 1)
+    static let badgeCornerRadius: CGFloat = 14
+    static let badgeShadowOpacity: Float = 0.20
+    static let badgeShadowRadius: CGFloat = 3
+    static let badgeBackground = NSColor(srgbRed: 0.10, green: 0.12, blue: 0.15, alpha: 0.96)
+    static let readyBackground = NSColor(srgbRed: 0.08, green: 0.36, blue: 0.50, alpha: 0.98)
 }
 
 /// The small set of useful notices, rather than the camera's full state stream.
@@ -76,6 +77,8 @@ enum LookToSpeakIndicatorNotice: Hashable {
 /// A presentation-only mapping that never authorizes audio capture.
 enum LookToSpeakIndicatorPresentation: Equatable {
     case hidden
+    case standby
+    case waiting
     case preparing
     case ready
     case notice(LookToSpeakIndicatorNotice)
@@ -86,11 +89,12 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     ///   state: Current visual gate state.
     ///   preparing: Whether automatic recording is still being prepared.
     /// Returns:
-    ///   The presentation to request; ordinary waiting has no visible surface.
+    ///   A discoverable standby/waiting cue, separate from recording readiness.
     static func resolve(state: LookToSpeakState, preparing: Bool) -> Self {
         if preparing { return .preparing }
         switch state {
-        case .disabled, .waitingForFace, .waitingForAttention: return .hidden
+        case .disabled: return .standby
+        case .waitingForFace, .waitingForAttention: return .waiting
         case .attentive: return .ready
         case .requestingPermission: return .notice(.cameraPermission)
         case .permissionDenied: return .notice(.permissionDenied)
@@ -109,6 +113,10 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     func accessibilityLabel(language: AppLanguage) -> String {
         switch self {
         case .hidden: return ""
+        case .standby:
+            return language == .zh ? "注视启动待机" : "Look to Speak standby"
+        case .waiting:
+            return language == .zh ? "等待关注，尚未开始录音" : "Waiting for attention. Recording has not started."
         case .preparing:
             return language == .zh ? "正在准备，请继续面向屏幕" : "Preparing, keep facing the screen"
         case .ready:
@@ -184,6 +192,7 @@ final class LookToSpeakIndicatorController {
     private let panel = LookToSpeakIndicatorPanel()
     private let indicatorView = LookToSpeakIndicatorView()
     private var requestedPresentation: LookToSpeakIndicatorPresentation?
+    private var visiblePresentation: LookToSpeakIndicatorPresentation?
     private var language: AppLanguage = .en
     private var targetScreen: NSScreen?
     private var reduceMotion = false
@@ -233,7 +242,7 @@ final class LookToSpeakIndicatorController {
                 }
             }
             if isPresented {
-                refreshLayout(presentation: presentation, acknowledge: false, stopMotion: motionChanged)
+                refreshLayout(presentation: visiblePresentation ?? presentation, acknowledge: false, stopMotion: motionChanged)
             }
             return
         }
@@ -242,10 +251,10 @@ final class LookToSpeakIndicatorController {
         requestedPresentation = presentation
         switch presentation {
         case .hidden: break
-        case .preparing, .ready:
+        case .standby, .waiting, .preparing, .ready:
             present(presentation, acknowledge: presentation == .ready)
         case .notice(let notice):
-            dismissPanel(animated: true)
+            present(.waiting, acknowledge: false)
             scheduleNotice(notice)
         }
     }
@@ -257,6 +266,7 @@ final class LookToSpeakIndicatorController {
     func hide(animated: Bool = true) {
         invalidatePendingWork()
         requestedPresentation = nil
+        visiblePresentation = nil
         dismissPanel(animated: animated)
     }
 
@@ -285,7 +295,7 @@ final class LookToSpeakIndicatorController {
             self.present(.notice(notice), acknowledge: false)
             do { try await Task.sleep(for: LookToSpeakIndicatorStyle.noticeVisibleDuration) } catch { return }
             guard self.generation == expectedGeneration, !Task.isCancelled else { return }
-            self.dismissPanel(animated: true)
+            self.present(.waiting, acknowledge: false)
             self.noticeTask = nil
         }
     }
@@ -298,10 +308,12 @@ final class LookToSpeakIndicatorController {
     private func present(_ presentation: LookToSpeakIndicatorPresentation, acknowledge: Bool) {
         visibilityTask?.cancel()
         visibilityTask = nil
+        visiblePresentation = presentation
         refreshLayout(presentation: presentation, acknowledge: acknowledge, stopMotion: true)
         isPresented = true
         panel.orderFrontRegardless()
         indicatorView.setVisible(true, animated: !reduceMotion)
+        DebugFileLogger.log("attention indicator: presentation=\(presentation) visible=\(panel.isVisible) frame=\(NSStringFromRect(panel.frame))")
     }
 
     /// Applies new screen, language, and motion values without restarting timers.
@@ -312,6 +324,7 @@ final class LookToSpeakIndicatorController {
     ///   stopMotion: Whether existing cue motion must be brought to rest.
     private func refreshLayout(presentation: LookToSpeakIndicatorPresentation, acknowledge: Bool, stopMotion: Bool) {
         guard let screen = targetScreen else { return }
+        panel.title = language == .zh ? "注视启动" : "Look to Speak"
         if reduceMotion { indicatorView.finishVisibilityTransition() }
         let widthLimit = max(0, screen.visibleFrame.width - LookToSpeakIndicatorStyle.screenInset * 2)
         let size = indicatorView.contentSize(presentation: presentation, language: language, widthLimit: widthLimit)
@@ -330,6 +343,9 @@ final class LookToSpeakIndicatorController {
         indicatorView.frame = NSRect(origin: .zero, size: frame.size)
         indicatorView.configure(presentation: presentation, language: language, scale: screen.backingScaleFactor,
                                 acknowledge: acknowledge && !reduceMotion, stopMotion: stopMotion || reduceMotion)
+        if let requestedPresentation {
+            indicatorView.setAccessibilityLabel(requestedPresentation.accessibilityLabel(language: language))
+        }
     }
 
     /// Fades out once; a second hide immediately clears a pending dismissal.
@@ -359,6 +375,7 @@ final class LookToSpeakIndicatorController {
 
 @MainActor
 private final class LookToSpeakIndicatorView: NSView {
+    private let badgeBackground = CALayer()
     private let leftStroke = CALayer()
     private let rightStroke = CALayer()
     private let noticeBackground = CALayer()
@@ -371,6 +388,12 @@ private final class LookToSpeakIndicatorView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.opacity = 0
+        badgeBackground.cornerRadius = LookToSpeakIndicatorStyle.badgeCornerRadius
+        badgeBackground.shadowColor = NSColor.black.cgColor
+        badgeBackground.shadowOpacity = LookToSpeakIndicatorStyle.badgeShadowOpacity
+        badgeBackground.shadowRadius = LookToSpeakIndicatorStyle.badgeShadowRadius
+        badgeBackground.shadowOffset = LookToSpeakIndicatorStyle.lineShadowOffset
+        layer?.addSublayer(badgeBackground)
         for stroke in [leftStroke, rightStroke] {
             stroke.cornerRadius = LookToSpeakIndicatorStyle.strokeSize.height / 2
             stroke.shadowColor = NSColor.black.cgColor
@@ -492,6 +515,12 @@ private final class LookToSpeakIndicatorView: NSView {
         let y = bounds.maxY - LookToSpeakIndicatorStyle.strokesAreaHeight / 2 - size.height / 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        badgeBackground.frame = NSRect(
+            x: (bounds.width - LookToSpeakIndicatorStyle.canvasWidth) / 2,
+            y: bounds.maxY - LookToSpeakIndicatorStyle.strokesAreaHeight,
+            width: LookToSpeakIndicatorStyle.canvasWidth,
+            height: LookToSpeakIndicatorStyle.strokesAreaHeight
+        )
         leftStroke.frame = NSRect(x: bounds.midX - gap / 2 - size.width, y: y, width: size.width, height: size.height)
         rightStroke.frame = NSRect(x: bounds.midX + gap / 2, y: y, width: size.width, height: size.height)
         noticeBackground.frame = NSRect(x: 0, y: 0, width: bounds.width, height: LookToSpeakIndicatorStyle.noticeHeight)
@@ -506,17 +535,18 @@ private final class LookToSpeakIndicatorView: NSView {
 
     /// Resolves system appearance colors for crisp strokes on light and dark apps.
     private func refreshColors() {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let color = presentation == .ready
-            ? (dark ? LookToSpeakIndicatorStyle.readyDark : LookToSpeakIndicatorStyle.readyLight)
-            : (dark ? LookToSpeakIndicatorStyle.neutralDark : LookToSpeakIndicatorStyle.neutralLight)
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.contentsScale = scale
+            badgeBackground.contentsScale = scale
+            badgeBackground.backgroundColor = (presentation == .ready
+                ? LookToSpeakIndicatorStyle.readyBackground : LookToSpeakIndicatorStyle.badgeBackground).cgColor
+            badgeBackground.borderWidth = LookToSpeakIndicatorStyle.outlinePixelWidth / scale
+            badgeBackground.borderColor = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor
             for stroke in [leftStroke, rightStroke] {
                 stroke.contentsScale = scale
-                stroke.backgroundColor = color.cgColor
+                stroke.backgroundColor = NSColor.white.cgColor
                 stroke.opacity = presentation == .ready ? LookToSpeakIndicatorStyle.readyOpacity : LookToSpeakIndicatorStyle.neutralOpacity
                 stroke.borderWidth = LookToSpeakIndicatorStyle.outlinePixelWidth / scale
                 stroke.borderColor = NSColor.white.withAlphaComponent(LookToSpeakIndicatorStyle.outlineAlpha).cgColor

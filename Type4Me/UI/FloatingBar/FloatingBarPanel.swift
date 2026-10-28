@@ -387,6 +387,7 @@ final class FloatingBarController {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
         }
+        refreshLookToSpeakFeedback()
     }
 
     deinit {
@@ -403,8 +404,13 @@ final class FloatingBarController {
 
     /// Routes visual waiting and pending admission to the quiet camera-side cue.
     private var usesLookToSpeakIndicator: Bool {
-        state.needsLookToSpeakPreparationGuidance
-            || (state.barPhase == .focusWaiting && LookToSpeakSettings.isEnabled())
+        let defaults = UserDefaults.standard
+        let focusEnabled = defaults.object(forKey: "tf_focusWakeupEnabled") == nil
+            || defaults.bool(forKey: "tf_focusWakeupEnabled")
+        guard focusEnabled, LookToSpeakSettings.isEnabled() else { return false }
+        return state.needsLookToSpeakPreparationGuidance
+            || state.barPhase == .focusWaiting
+            || state.barPhase == .hidden
     }
 
     /// Observes semantic changes even when the hidden bar's measured size is unchanged.
@@ -428,7 +434,7 @@ final class FloatingBarController {
             return
         }
         if usesLookToSpeakIndicator {
-            guard panelGeneration > 0 else { return }
+            guard panelGeneration > 0 || state.barPhase == .hidden else { return }
             presentLookToSpeakIndicator()
             return
         }
@@ -444,10 +450,10 @@ final class FloatingBarController {
     /// Replaces the waiting capsule without activating a window or changing input state.
     private func presentLookToSpeakIndicator() {
         isUsingLookToSpeakIndicator = true
-        hideBarPanelImmediately()
+        if state.barPhase != .hidden { hideBarPanelImmediately() }
         notchIndicator.hide(animated: false)
         lookToSpeakIndicator.update(
-            state: state.lookToSpeakState,
+            state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
             preparing: state.needsLookToSpeakPreparationGuidance,
             language: AppLanguage.current,
             screen: FloatingBarPanel.screenUnderMouse()
@@ -543,6 +549,12 @@ final class FloatingBarController {
         notchIndicator.hide()
         lookToSpeakIndicator.hide()
         isUsingLookToSpeakIndicator = false
+        if state.barPhase == .hidden {
+            Task { @MainActor [weak self] in
+                guard self?.state.barPhase == .hidden else { return }
+                self?.refreshLookToSpeakFeedback()
+            }
+        }
         guard panel.isVisible else { return }
         cancelPendingPanelShrink()
         panel.ignoresMouseEvents = true
