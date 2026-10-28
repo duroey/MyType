@@ -424,6 +424,9 @@ final class FocusWakeupController {
         checkFocusedElement()
     }
 
+    /// Reports whether an existing guide already owns a calibration round.
+    var isGazeCalibrationActive: Bool { attentionMonitor.isGazeCalibrationActive }
+
     /// Starts a camera-only calibration after the user chooses its settings action.
     func beginGazeCalibration() {
         DebugFileLogger.log(

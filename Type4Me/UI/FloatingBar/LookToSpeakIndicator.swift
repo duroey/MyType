@@ -290,6 +290,17 @@ final class LookToSpeakIndicatorController {
         scheduleIdleIfNeeded()
     }
 
+    /// Publishes the actual visible window after its safe menu layout is ready.
+    ///
+    /// Returns:
+    ///   True when calibration can bind to a real, visible companion window.
+    func publishVisibleCalibrationAnchor() -> Bool {
+        guard isPresented, panel.isVisible, requestedLayout != nil,
+              let screen = panel.screen, screen.frame.contains(panel.frame) else { return false }
+        GazeAgentCompanionLocation.update(frame: panel.frame, screen: screen)
+        return true
+    }
+
     /// Removes the companion and invalidates every delayed beat or fade callback.
     ///
     /// Args:

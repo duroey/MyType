@@ -293,6 +293,18 @@ final class FloatingBarController {
         if state.barPhase != .hidden { show() }
     }
 
+    /// Resolves current menu geometry before an explicit calibration reads its anchor.
+    ///
+    /// Returns:
+    ///   True after a real companion window has supplied its current screen position.
+    func prepareGazeCalibrationAnchor() async -> Bool {
+        guard await menuBarMonitor.refreshForCalibration(), !Task.isCancelled else { return false }
+        presentLookToSpeakIndicator()
+        let ready = lookToSpeakIndicator.publishVisibleCalibrationAnchor()
+        DebugFileLogger.log("gaze-agent: visible companion anchor prepared ready=\(ready)")
+        return ready
+    }
+
     /// Updates a passive camera-side companion independently of dictation-bar visibility.
     private func presentLookToSpeakIndicator() {
         let recording = !isSuppressedForManualInput && state.barPhase == .recording
