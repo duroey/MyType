@@ -49,7 +49,10 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
     /// Args:
     ///   companionFrame: Visible puppy bounds in AppKit screen coordinates.
     ///   screen: Display containing that companion.
-    func show(companionFrame: NSRect, screen: NSScreen) {
+    /// Returns:
+    ///   True when the native guide became visible.
+    @discardableResult
+    func show(companionFrame: NSRect, screen: NSScreen) -> Bool {
         dismiss(notify: false)
         self.companionFrame = companionFrame
         screenFrame = screen.frame
@@ -61,10 +64,12 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
         let frame = NSRect(x: screen.visibleFrame.midX - size.width / 2,
                            y: screen.visibleFrame.minY + screen.visibleFrame.height * 0.20,
                            width: size.width, height: size.height)
-        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel],
+        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
         panel.title = AppLanguage.current == .en ? "Look at Puppy calibration" : "看小狗接话校准"
         panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -77,7 +82,23 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
             }
         ))
         self.panel = panel
+        let visible = bringToFront()
+        DebugFileLogger.log("gaze-agent: calibration guide presented visible=\(visible)")
+        if !visible { dismiss(notify: false) }
+        return visible
+    }
+
+    /// Recovers an existing guide without discarding an in-progress calibration round.
+    ///
+    /// Returns:
+    ///   True when the retained native window is visible after the explicit request.
+    @discardableResult
+    func bringToFront() -> Bool {
+        guard let panel else { return false }
+        panel.makeKeyAndOrderFront(nil)
         panel.orderFrontRegardless()
+        NSApp.activate(ignoringOtherApps: true)
+        return panel.isVisible
     }
 
     /// Retains distinct, valid scalar samples only after the target settles.
@@ -113,6 +134,9 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
     ///   notify: Whether cancellation should release the camera owner's calibration state.
     func dismiss(notify: Bool = true) {
         let wasActive = isActive
+        if wasActive {
+            DebugFileLogger.log("gaze-agent: calibration guide dismissed notify=\(notify)")
+        }
         isActive = false
         timer?.invalidate()
         timer = nil
@@ -133,6 +157,7 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
 
     /// Starts a fresh learning round followed by a different validation order.
     private func beginRound() {
+        DebugFileLogger.log("gaze-agent: calibration sampling started")
         training.removeAll()
         validation.removeAll()
         lastSampleAt = nil

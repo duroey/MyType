@@ -17,6 +17,49 @@ enum GazeAgentSettings {
     }
 }
 
+/// Explains why an explicit calibration request could not open its guide.
+enum GazeAgentCalibrationLaunchIssue: String, CaseIterable, Equatable, Sendable {
+    case automaticDictationDisabled
+    case lookToSpeakDisabled
+    case gazeAgentDisabled
+    case recordingBusy
+    case companionUnavailable
+    case windowUnavailable
+    case controllerUnavailable
+
+    /// Returns the action that lets the user retry an explicit calibration request.
+    ///
+    /// Args:
+    ///   english: Whether the visible settings surface uses English.
+    /// Returns:
+    ///   Localized guidance without exposing internal state or sensor measurements.
+    func help(english: Bool) -> String {
+        switch self {
+        case .automaticDictationDisabled:
+            return english ? "Turn on Focus Auto Dictation, then retry calibration."
+                : "请先开启自动聚焦听写，再重试校准。"
+        case .lookToSpeakDisabled:
+            return english ? "Turn on Look to Speak, then retry calibration."
+                : "请先开启注视启动，再重试校准。"
+        case .gazeAgentDisabled:
+            return english ? "Turn on Look at Puppy, then retry calibration."
+                : "请先开启看小狗接话，再重试校准。"
+        case .recordingBusy:
+            return english ? "Finish the current recording, then retry calibration."
+                : "请先结束当前录音，再重试校准。"
+        case .companionUnavailable:
+            return english ? "Keep the puppy visible beside the camera, then retry calibration."
+                : "请让小狗显示在摄像头旁，再重试校准。"
+        case .windowUnavailable:
+            return english ? "The calibration window could not be shown. Try opening it again."
+                : "校准窗口未能显示，请再点一次校准。"
+        case .controllerUnavailable:
+            return english ? "Calibration is not ready yet. Reopen MyType and try again."
+                : "校准暂未就绪，请重新打开 MyType 后重试。"
+        }
+    }
+}
+
 /// Semantic UI state; neither calibration features nor camera images are persisted.
 enum GazeAgentStatus: Equatable {
     case off
@@ -27,6 +70,7 @@ enum GazeAgentStatus: Equatable {
     case dictation
     case uncertain
     case failed(GazeAgentCalibrationError)
+    case launchBlocked(GazeAgentCalibrationLaunchIssue)
     case unavailable
 
     /// Renders a short status for the current product language.
@@ -44,6 +88,7 @@ enum GazeAgentStatus: Equatable {
         case .agent: return english ? "Puppy is ready for an Agent request" : "小狗接上眼神了，可以向 Agent 说话"
         case .dictation: return english ? "Ordinary dictation" : "普通听写"
         case .uncertain: return english ? "Waiting for a clear look" : "暂未接上眼神"
+        case .launchBlocked: return english ? "Calibration could not start" : "暂时无法打开校准"
         case .failed(let error):
             switch error {
             case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:
@@ -82,6 +127,8 @@ enum GazeAgentStatus: Equatable {
         case .uncertain:
             return english ? "No new recording starts while the destination is unclear. Look at the puppy again, or recalibrate if you moved."
                 : "分不清去向时不会开始新录音。再看一下小狗；换了坐姿可以重新校准。"
+        case .launchBlocked(let issue):
+            return issue.help(english: english)
         case .failed(let error):
             switch error {
             case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:

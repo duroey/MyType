@@ -879,7 +879,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 isOn: Binding(get: { gazeAgentEnabled }, set: { enabled in
                     gazeAgentEnabled = enabled
                     NotificationCenter.default.post(name: .gazeAgentSettingDidChange, object: nil)
-                    if enabled { NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil) }
+                    if enabled { requestGazeCalibration() }
                 }),
                 isEnabled: gazeAgentEnabled || (focusWakeupEnabled && cameraAuthorizationStatus == .authorized)
             )
@@ -890,15 +890,21 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     .font(.system(size: 10)).foregroundStyle(TF.settingsTextTertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 Button(L("校准小狗位置", "Calibrate Puppy Position")) {
-                    NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
+                    requestGazeCalibration()
                 }
                 .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(TF.settingsAccentBlue)
                 .disabled(!focusWakeupEnabled || cameraAuthorizationStatus != .authorized
-                          || appState.gazeAgentStatus == .calibrating || appState.barPhase == .recording
+                          || appState.barPhase == .recording
                           || appState.barPhase == .processing || appState.barPhase == .preparing)
             }
         }
+    }
+
+    /// Sends an explicit calibration request without changing recognition settings.
+    private func requestGazeCalibration() {
+        DebugFileLogger.log("gaze-agent: calibration requested from settings")
+        NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
     }
 
     /// Updates attention gating and requests camera access only after the user enables it.

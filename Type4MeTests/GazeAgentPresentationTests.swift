@@ -41,4 +41,18 @@ final class GazeAgentPresentationTests: XCTestCase {
             XCTAssertNotEqual(status.help(english: false), status.help(english: true))
         }
     }
+
+    /// Keeps every refused launch actionable without presenting false gaze readiness.
+    func testLaunchIssuesOfferBilingualRecoveryGuidance() {
+        for issue in GazeAgentCalibrationLaunchIssue.allCases {
+            let status = GazeAgentStatus.launchBlocked(issue)
+            XCTAssertFalse(status.help(english: false).isEmpty)
+            XCTAssertFalse(status.help(english: true).isEmpty)
+            XCTAssertNotEqual(status.help(english: false), status.help(english: true))
+            XCTAssertNotEqual(status.title(english: false), status.title(english: true))
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(
+                state: .attentive, preparing: false, gazeStatus: status
+            ), .waiting)
+        }
+    }
 }

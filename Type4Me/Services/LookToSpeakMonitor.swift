@@ -107,18 +107,45 @@ final class LookToSpeakMonitor {
     }
 
     /// Presents explicit calibration without requiring editable text focus.
-    func beginGazeCalibration() {
+    ///
+    /// Returns:
+    ///   True when a new or existing guide was brought into view.
+    @discardableResult
+    func beginGazeCalibration() -> Bool {
+        if gazeCalibration.isActive {
+            guard gazeCalibration.bringToFront() else {
+                reportGazeCalibrationLaunchIssue(.windowUnavailable)
+                return false
+            }
+            publishGaze(.calibrating)
+            return true
+        }
         guard gazeExperimentEnabled,
               let frame = GazeAgentCompanionLocation.frame,
               let screen = GazeAgentCompanionLocation.screen else {
-            publishGaze(.unavailable)
-            return
+            reportGazeCalibrationLaunchIssue(
+                gazeExperimentEnabled ? .companionUnavailable : .gazeAgentDisabled
+            )
+            return false
         }
         gazeGate.clearModel()
         gazeLayoutGeneration = GazeAgentCompanionLocation.generation
         gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
-        gazeCalibration.show(companionFrame: frame, screen: screen)
+        guard gazeCalibration.show(companionFrame: frame, screen: screen) else {
+            reportGazeCalibrationLaunchIssue(.windowUnavailable)
+            return false
+        }
         publishGaze(.calibrating)
+        return true
+    }
+
+    /// Keeps an explicit launch failure visible instead of silently returning.
+    ///
+    /// Args:
+    ///   issue: Semantic reason rendered by the existing bilingual settings surface.
+    func reportGazeCalibrationLaunchIssue(_ issue: GazeAgentCalibrationLaunchIssue) {
+        DebugFileLogger.log("gaze-agent: calibration launch blocked reason=\(issue.rawValue)")
+        publishGaze(.launchBlocked(issue))
     }
 
     /// Discards recipient calibration when its opt-in, camera, or anchor changes.
@@ -237,6 +264,7 @@ final class LookToSpeakMonitor {
         if gazeCalibration.isActive { publishGaze(.calibrating); return }
         guard gazeGate.hasModel else {
             if case .failed = gazeStatus { return }
+            if case .launchBlocked = gazeStatus { return }
             publishGaze(.needsCalibration)
             return
         }

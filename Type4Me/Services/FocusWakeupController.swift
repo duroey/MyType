@@ -426,12 +426,31 @@ final class FocusWakeupController {
 
     /// Starts a camera-only calibration after the user chooses its settings action.
     func beginGazeCalibration() {
-        guard config.enabled, LookToSpeakSettings.isEnabled(), GazeAgentSettings.isEnabled(),
-              !isManualRecordingPaused, automaticStartClaim?.isClaimed != true else { return }
+        DebugFileLogger.log(
+            "gaze-agent: calibration request received focusEnabled=\(config.enabled) "
+                + "lookEnabled=\(LookToSpeakSettings.isEnabled()) gazeEnabled=\(GazeAgentSettings.isEnabled()) "
+                + "manualPaused=\(isManualRecordingPaused) claimed=\(automaticStartClaim?.isClaimed == true)"
+        )
+        guard config.enabled else {
+            attentionMonitor.reportGazeCalibrationLaunchIssue(.automaticDictationDisabled)
+            return
+        }
+        guard LookToSpeakSettings.isEnabled() else {
+            attentionMonitor.reportGazeCalibrationLaunchIssue(.lookToSpeakDisabled)
+            return
+        }
+        guard GazeAgentSettings.isEnabled() else {
+            attentionMonitor.reportGazeCalibrationLaunchIssue(.gazeAgentDisabled)
+            return
+        }
+        guard !isManualRecordingPaused, automaticStartClaim?.isClaimed != true else {
+            attentionMonitor.reportGazeCalibrationLaunchIssue(.recordingBusy)
+            return
+        }
         cancelPendingAutomaticStart(reason: "gaze calibration requested")
         resetWaitingAudioState()
         stopAudioMonitoring(hideWaiting: true, preservingAttention: true)
-        attentionMonitor.beginGazeCalibration()
+        guard attentionMonitor.beginGazeCalibration() else { return }
         startAttentionMonitoringIfNeeded()
     }
 

@@ -727,7 +727,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             forName: .gazeAgentCalibrationRequested, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.focusWakeupController?.beginGazeCalibration() }
+            MainActor.assumeIsolated {
+                DebugFileLogger.log("gaze-agent: calibration request dispatched to application")
+                guard let controller = self?.focusWakeupController else {
+                    self?.appState.gazeAgentStatus = .launchBlocked(.controllerUnavailable)
+                    DebugFileLogger.log("gaze-agent: calibration launch blocked reason=controllerUnavailable")
+                    return
+                }
+                controller.beginGazeCalibration()
+            }
         }
 
         NotificationCenter.default.addObserver(
