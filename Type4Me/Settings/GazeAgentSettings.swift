@@ -153,36 +153,54 @@ enum GazeAgentStatus: Equatable {
     }
 }
 
+/// Tracks physical target continuity using metadata, without opening a window or camera.
+struct GazeAgentAnchorState {
+    private(set) var frame: NSRect?
+    private(set) var generation = 0
+    private(set) var visibilityGeneration = 0
+    private var lastVisibleFrame: NSRect?
+    private var lastDisplayID: UInt32?
+    private var lastScreenFrame: NSRect?
+
+    /// Versions actual movement separately from losing and regaining visibility.
+    ///
+    /// Args:
+    ///   frame: Physical character bounds after WindowServer has placed the window.
+    ///   displayID: Identifier of the display containing those coordinates.
+    ///   screenFrame: Display coordinate space, or nil while the anchor is unavailable.
+    mutating func update(frame: NSRect?, displayID: UInt32?, screenFrame: NSRect?) {
+        if (self.frame == nil) != (frame == nil) { visibilityGeneration &+= 1 }
+        self.frame = frame
+        // A missing menu snapshot revokes live visibility while retaining the
+        // last physical position for the separate geometry comparison.
+        guard let frame, let screenFrame else { return }
+        if lastVisibleFrame != frame || lastDisplayID != displayID || lastScreenFrame != screenFrame {
+            lastVisibleFrame = frame
+            lastDisplayID = displayID
+            lastScreenFrame = screenFrame
+            generation &+= 1
+        }
+    }
+}
+
 /// Shares only the actual visible companion geometry with the camera owner.
 @MainActor
 enum GazeAgentCompanionLocation {
-    private(set) static var frame: NSRect?
+    private static var anchor = GazeAgentAnchorState()
+    static var frame: NSRect? { anchor.frame }
+    static var generation: Int { anchor.generation }
+    static var visibilityGeneration: Int { anchor.visibilityGeneration }
     private(set) static var screen: NSScreen?
-    private(set) static var generation = 0
-    private(set) static var visibilityGeneration = 0
-    private static var lastVisibleFrame: NSRect?
-    private static var lastDisplayID: NSNumber?
-    private static var lastScreenFrame: NSRect?
 
-    /// Updates the calibration anchor after a real layout or visibility change.
+    /// Publishes physical window metadata without storing camera measurements.
     ///
     /// Args:
-    ///   frame: Visible puppy bounds, or nil when it cannot be displayed safely.
-    ///   screen: Display on which those AppKit coordinates are valid.
+    ///   frame: Visible character bounds, or nil when safe placement is unavailable.
+    ///   screen: Actual display on which those AppKit coordinates are valid.
     static func update(frame: NSRect?, screen: NSScreen?) {
-        let nextDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        if (self.frame == nil) != (frame == nil) { visibilityGeneration &+= 1 }
-        self.frame = frame
         self.screen = screen
-        // A transient menu-layout lookup may hide the puppy. Retain the model's
-        // anchor until the next visible geometry proves it actually moved.
-        guard let frame, let screen else { return }
-        if lastVisibleFrame != frame || lastDisplayID != nextDisplay || lastScreenFrame != screen.frame {
-            lastVisibleFrame = frame
-            lastDisplayID = nextDisplay
-            lastScreenFrame = screen.frame
-            generation &+= 1
-        }
+        let display = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        anchor.update(frame: frame, displayID: display?.uint32Value, screenFrame: screen?.frame)
     }
 }
 

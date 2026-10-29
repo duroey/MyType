@@ -166,6 +166,10 @@ final class LookToSpeakMonitor {
         gazeGate.clearModel()
         gazeLayoutGeneration = GazeAgentCompanionLocation.generation
         gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
+        DebugFileLogger.log(
+            "gaze-agent: calibration anchor bound frame=\(frame) "
+                + "layoutVersion=\(gazeLayoutGeneration ?? -1) visibilityVersion=\(gazeVisibilityGeneration)"
+        )
         guard gazeCalibration.show(companionFrame: frame, screen: screen) else {
             reportGazeCalibrationLaunchIssue(.windowUnavailable)
             return false
@@ -184,10 +188,13 @@ final class LookToSpeakMonitor {
     }
 
     /// Discards recipient calibration when its opt-in, camera, or anchor changes.
-    func invalidateGazeCalibration() {
+    ///
+    /// Args:
+    ///   reason: Bounded lifecycle cause without camera measurements or user content.
+    func invalidateGazeCalibration(reason: String = "gaze settings changed") {
         if gazeCalibration.isActive {
             if gazeExperimentEnabled {
-                gazeCalibration.interrupt(reason: "calibration anchor changed")
+                gazeCalibration.interrupt(reason: reason)
             } else {
                 gazeCalibration.dismiss()
             }
@@ -446,7 +453,7 @@ final class LookToSpeakMonitor {
         case .started(let deviceID):
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
-                invalidateGazeCalibration()
+                invalidateGazeCalibration(reason: "camera source changed")
             }
             cameraDeviceID = deviceID
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
@@ -491,16 +498,16 @@ final class LookToSpeakMonitor {
         if gazeVisibilityGeneration != GazeAgentCompanionLocation.visibilityGeneration {
             gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
             gazeGate.resetLive()
-            if gazeCalibration.isActive { invalidateGazeCalibration() }
+            if gazeCalibration.isActive { invalidateGazeCalibration(reason: "companion visibility changed") }
         }
         if GazeAgentCompanionLocation.frame == nil { gazeGate.resetLive() }
         if gazeCalibration.isActive, GazeAgentCompanionLocation.frame == nil {
-            invalidateGazeCalibration()
+            invalidateGazeCalibration(reason: "companion target unavailable")
         }
         if gazeExperimentEnabled,
            (gazeGate.hasModel || gazeCalibration.isActive),
            gazeLayoutGeneration != GazeAgentCompanionLocation.generation {
-            invalidateGazeCalibration()
+            invalidateGazeCalibration(reason: "companion geometry changed")
         }
         guard LookToSpeakSettings.isEnabled() else {
             stop()

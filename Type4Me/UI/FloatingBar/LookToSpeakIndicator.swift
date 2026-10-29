@@ -330,8 +330,8 @@ final class LookToSpeakIndicatorController {
         updateSurface()
         panel.title = "Personal Agent"
         if layoutChanged { panel.setFrame(layout.frame, display: false) }
-        let puppyFrame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge)
-        indicatorView.frame = NSRect(origin: .zero, size: puppyFrame.size)
+        let puppySize = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge).size
+        indicatorView.frame = NSRect(origin: .zero, size: puppySize)
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
@@ -347,10 +347,8 @@ final class LookToSpeakIndicatorController {
             indicatorView.setVisible(true, animated: !reduceMotion && presentation != .minimal && !compact)
         }
         isPresented = true
-        GazeAgentCompanionLocation.update(frame: puppyFrame, screen: screen)
-        CameraCompanionControlState.shared.publish(frame: puppyFrame, statusBadge: requestedBadge,
-                                                  displayedBadge: currentBadge)
-        onAnchorChange?(puppyFrame)
+        let previousAnchorVersion = GazeAgentCompanionLocation.generation
+        guard let puppyFrame = publishVisibleAnchor() else { return }
         let semanticTitle = interactionFeedback?.title
             ?? (gazeStatus != .off && !recording && !processing
                 ? gazeStatus.title(english: language == .en) : presentation.accessibilityLabel(language: language))
@@ -364,12 +362,13 @@ final class LookToSpeakIndicatorController {
         indicatorView.toolTip = ["Personal Agent", semanticTitle, phaseDescription, status,
                                 interactionFeedback?.help ?? gazeStatus.help(english: language == .en), action]
             .filter { !$0.isEmpty }.joined(separator: "\n")
-        if changed || layoutChanged || newlyPresented {
+        if changed || layoutChanged || newlyPresented || previousAnchorVersion != GazeAgentCompanionLocation.generation {
             let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
             let menuBottom = screen.frame.maxY - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
             DebugFileLogger.log(
                 "camera companion: pose=\(presentation) compact=\(compact) frame=\(layout.frame) "
                     + "cameraLeft=\(cameraLeft) menuBottom=\(menuBottom) puppyFrame=\(puppyFrame)"
+                    + " actualFrame=\(panel.frame) anchorVersion=\(GazeAgentCompanionLocation.generation)"
             )
         }
         scheduleIdleIfNeeded()
@@ -380,14 +379,31 @@ final class LookToSpeakIndicatorController {
     /// Returns:
     ///   True when calibration can bind to a real, visible companion window.
     func publishVisibleCalibrationAnchor() -> Bool {
+        publishVisibleAnchor() != nil
+    }
+
+    /// Uses the same placed window for normal feedback, calibration and the inbox.
+    ///
+    /// WindowServer may round a fractional requested origin. Publishing that request
+    /// again after calibration has bound to the actual window would invent movement.
+    ///
+    /// Returns:
+    ///   The physical character bounds, or nil while no reliable visible anchor exists.
+    private func publishVisibleAnchor() -> NSRect? {
         guard isPresented, panel.isVisible, requestedLayout != nil,
-              let screen = panel.screen, screen.frame.contains(panel.frame) else { return false }
+              let screen = panel.screen, screen.frame.contains(panel.frame) else {
+            GazeAgentCompanionLocation.update(frame: nil, screen: nil)
+            CameraCompanionControlState.shared.publish(frame: nil)
+            onAnchorChange?(nil)
+            return nil
+        }
         let frame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel.frame, badge: currentBadge)
+        indicatorView.frame = NSRect(origin: .zero, size: frame.size)
         GazeAgentCompanionLocation.update(frame: frame, screen: screen)
         CameraCompanionControlState.shared.publish(frame: frame, statusBadge: requestedBadge,
                                                   displayedBadge: currentBadge)
         onAnchorChange?(frame)
-        return true
+        return frame
     }
 
     /// Removes the companion and invalidates every delayed beat or fade callback.
