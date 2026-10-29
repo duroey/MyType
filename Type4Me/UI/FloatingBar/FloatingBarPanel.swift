@@ -412,7 +412,22 @@ final class FloatingBarController {
 
         // Wait for the view's matching-phase measurement instead of briefly
         // exposing the fallback size or the preceding status capsule.
-        guard currentLayoutPhase == state.barPhase, currentLayout.hasVisibleContent else { return }
+        guard currentLayoutPhase == state.barPhase, currentLayout.hasVisibleContent else {
+            guard state.barPhase != .hidden else {
+                isPresentationRequested = false
+                return
+            }
+            // A hidden hosting view may defer its callbacks until its window is
+            // ordered in. Mount it transparently without intercepting input;
+            // the matching layout callback performs the only visible reveal.
+            if !panel.isVisible {
+                panel.ignoresMouseEvents = true
+                panel.alphaValue = 0
+                panel.orderFrontRegardless()
+            }
+            panel.contentView?.layoutSubtreeIfNeeded()
+            return
+        }
         isPresentationRequested = false
 
         let wasVisible = panel.isVisible
