@@ -222,7 +222,8 @@ final class FloatingBarController {
         feedbackPreferenceObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshLookToSpeakFeedback() }
+            // Font/layout initialization can post defaults changes inside another SwiftUI render.
+            Task { @MainActor [weak self] in self?.refreshLookToSpeakFeedback() }
         }
         feedbackScreenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
