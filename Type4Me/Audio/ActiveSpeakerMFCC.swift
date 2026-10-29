@@ -8,8 +8,8 @@ import Foundation
 /// than normalized floating-point audio. No samples or features are persisted.
 final class ActiveSpeakerMFCC {
     static let sampleRate = 16_000
-    static let requiredSampleCount = 16_240
-    static let frameCount = 100
+    static let requiredSampleCount = ActiveSpeakerWindow.reference.sampleCount
+    static let frameCount = ActiveSpeakerWindow.reference.audioFrameCount
     static let coefficientCount = 13
 
     enum Failure: Error, Equatable {
@@ -20,8 +20,8 @@ final class ActiveSpeakerMFCC {
 
     /// Fixed preprocessing parameters used by the upstream pretrained model.
     private enum Configuration {
-        static let frameLength = 400
-        static let frameStep = 160
+        static let frameLength = ActiveSpeakerWindow.audioFrameLength
+        static let frameStep = ActiveSpeakerWindow.audioFrameStep
         static let dftLength = 512
         static let spectrumLength = dftLength / 2 + 1
         static let filterCount = 26
@@ -40,7 +40,8 @@ final class ActiveSpeakerMFCC {
     private let dftSetup: vDSP_DFT_SetupD
     private let filters: [MelFilter]
     private let cepstralWeights: [[Double]]
-    private var emphasized = [Double](repeating: 0, count: requiredSampleCount)
+    private let window: ActiveSpeakerWindow
+    private var emphasized: [Double]
     private var inputReal = [Double](repeating: 0, count: Configuration.dftLength)
     private let inputImaginary = [Double](repeating: 0, count: Configuration.dftLength)
     private var outputReal = [Double](repeating: 0, count: Configuration.dftLength)
@@ -50,9 +51,13 @@ final class ActiveSpeakerMFCC {
 
     /// Prepares reusable transforms without opening an audio input or model.
     ///
+    /// Args:
+    ///   window: Explicit responsive or reference tensor contract.
     /// Throws:
     ///   Failure.dftSetupUnavailable if Accelerate cannot construct the fixed DFT.
-    init() throws {
+    init(window: ActiveSpeakerWindow = .reference) throws {
+        self.window = window
+        emphasized = [Double](repeating: 0, count: window.sampleCount)
         guard let setup = vDSP_DFT_zop_CreateSetupD(
             nil, vDSP_Length(Configuration.dftLength), .FORWARD
         ) else { throw Failure.dftSetupUnavailable }
@@ -63,27 +68,27 @@ final class ActiveSpeakerMFCC {
 
     deinit { vDSP_DFT_DestroySetupD(dftSetup) }
 
-    /// Converts a complete mono PCM16 window to row-major 100-by-13 MFCCs.
+    /// Converts a complete mono PCM16 window to its configured row-major MFCCs.
     ///
     /// Args:
-    ///   samples: Exactly 16,240 contiguous 16 kHz samples in original Int16 units.
+    ///   samples: Exactly window.sampleCount contiguous 16 kHz samples in Int16 units.
     /// Returns:
     ///   Finite Float coefficients with log frame energy replacing coefficient zero.
     /// Throws:
     ///   Failure.invalidSampleCount for a partial or oversized window, or
     ///   Failure.nonFiniteFeature when an internal transform produces invalid data.
     func extract(_ samples: [Int16]) throws -> [Float] {
-        guard samples.count == Self.requiredSampleCount else {
-            throw Failure.invalidSampleCount(expected: Self.requiredSampleCount, actual: samples.count)
+        guard samples.count == window.sampleCount else {
+            throw Failure.invalidSampleCount(expected: window.sampleCount, actual: samples.count)
         }
         emphasized[0] = Double(samples[0])
-        for index in 1..<Self.requiredSampleCount {
+        for index in 1..<window.sampleCount {
             emphasized[index] = Double(samples[index])
                 - Configuration.preemphasis * Double(samples[index - 1])
         }
 
-        var coefficients = [Float](repeating: 0, count: Self.frameCount * Self.coefficientCount)
-        for frame in 0..<Self.frameCount {
+        var coefficients = [Float](repeating: 0, count: window.audioFrameCount * Self.coefficientCount)
+        for frame in 0..<window.audioFrameCount {
             let firstSample = frame * Configuration.frameStep
             for offset in 0..<Configuration.frameLength {
                 inputReal[offset] = emphasized[firstSample + offset]

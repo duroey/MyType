@@ -191,6 +191,17 @@ struct LookToSpeakGate: Sendable {
             } == true
     }
 
+    /// Returns the measured beginning of the currently stable screen-attention interval.
+    ///
+    /// Args:
+    ///   now: Current monotonic time used to reject expired or future visual evidence.
+    /// Returns:
+    ///   The first continuously matching pose, including the hold before readiness, or nil without
+    ///   current attention. This interval is independent of lip movement and utterance rearming.
+    func attentionIntervalStart(now: TimeInterval) -> TimeInterval? {
+        isAttentive(now: now) ? attentionSince : nil
+    }
+
     /// Requires recent lip changes only for admission of a new automatic utterance.
     ///
     /// Args:

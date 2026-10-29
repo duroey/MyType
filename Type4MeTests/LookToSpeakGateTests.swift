@@ -3,6 +3,75 @@ import XCTest
 
 /// Deterministic visual-policy coverage; these tests never open camera or audio input.
 final class LookToSpeakGateTests: XCTestCase {
+    /// A qualified interval starts at the first continuously matching pose, before its hold completes.
+    func testAttentionIntervalIncludesTheStableHoldBeforeReadiness() {
+        var gate = LookToSpeakGate(configuration: testConfiguration())
+        gate.start(now: 10)
+        for index in 0...2 {
+            let time = 10 + Double(index) * 0.125
+            gate.consume(observation(at: time), now: time)
+        }
+        XCTAssertTrue(gate.hasReference)
+        XCTAssertNil(gate.attentionIntervalStart(now: 10.25))
+        gate.consume(observation(at: 10.375), now: 10.375)
+        XCTAssertNil(gate.attentionIntervalStart(now: 10.375))
+        gate.consume(observation(at: 10.5), now: 10.5)
+
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.5) ?? -1, 10.25, accuracy: 0.000001)
+        XCTAssertFalse(gate.allowsAutomaticStart(now: 10.5))
+        gate.consume(observation(at: 10.625), now: 10.625)
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.625) ?? -1, 10.25, accuracy: 0.000001)
+    }
+
+    /// Returning from a look away creates a different measured interval after a fresh hold.
+    func testAttentionIntervalRestartsAfterLookingAway() {
+        var (gate, now) = readyGate()
+        let previousStart = gate.attentionIntervalStart(now: now) ?? -1
+        now += 0.125
+        gate.consume(observation(at: now, yaw: 0.9), now: now)
+        XCTAssertNil(gate.attentionIntervalStart(now: now))
+        now += 0.125
+        let returnStartedAt = now
+        for index in 0...2 {
+            let time = returnStartedAt + Double(index) * 0.125
+            gate.consume(observation(at: time), now: time)
+            if index < 2 { XCTAssertNil(gate.attentionIntervalStart(now: time)) }
+        }
+
+        XCTAssertEqual(gate.attentionIntervalStart(now: returnStartedAt + 0.25) ?? -1,
+                       returnStartedAt, accuracy: 0.000001)
+        XCTAssertGreaterThan(returnStartedAt, previousStart)
+    }
+
+    /// Read-only interval queries cannot revive stale, stopped or future visual evidence.
+    func testAttentionIntervalRejectsStaleInvalidAndStoppedEvidence() {
+        var (gate, now) = readyGate()
+        XCTAssertNotNil(gate.attentionIntervalStart(now: now))
+        let epoch = gate.authorizationEpoch
+        for queryTime in [TimeInterval.nan, .infinity, now - 1, now + 1] {
+            XCTAssertNil(gate.attentionIntervalStart(now: queryTime))
+        }
+        XCTAssertEqual(gate.authorizationEpoch, epoch)
+        gate.stop()
+        XCTAssertNil(gate.attentionIntervalStart(now: now))
+        now += 2
+        gate.start(now: now)
+        XCTAssertNil(gate.attentionIntervalStart(now: now))
+    }
+
+    /// Warm utterance release preserves screen attention without changing its original start.
+    func testNextUtteranceKeepsTheMeasuredAttentionInterval() {
+        var (gate, now) = readyGate()
+        let start = gate.attentionIntervalStart(now: now)
+        let epoch = gate.authorizationEpoch
+        now += 0.125
+        gate.prepareForNextUtterance(now: now)
+
+        XCTAssertEqual(gate.attentionIntervalStart(now: now), start)
+        XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
+        XCTAssertLessThan(start ?? .infinity, now)
+    }
+
     /// Keeps fresh attention for the next segment while rejecting the previous mouth burst.
     func testNextUtteranceKeepsAttentionAndRequiresNewLipMotion() {
         var (gate, now) = readyGate()
@@ -185,6 +254,7 @@ final class LookToSpeakGateTests: XCTestCase {
         gate.recalibrate(now: now)
         XCTAssertFalse(gate.hasReference)
         XCTAssertFalse(gate.isAttentive(now: now))
+        XCTAssertNil(gate.attentionIntervalStart(now: now))
         XCTAssertEqual(gate.state, .calibrating)
         XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
         gate.expire(now: now + 0.125)

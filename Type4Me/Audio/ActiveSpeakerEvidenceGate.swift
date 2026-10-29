@@ -1,8 +1,21 @@
 import Foundation
 
+/// Explicit tensor contracts for responsive inference and the original offline reference.
+enum ActiveSpeakerWindow: Int, Sendable {
+    case responsive = 10
+    case reference = 25
+
+    static let audioFrameLength = 400
+    static let audioFrameStep = 160
+    static let audioFramesPerVideoFrame = 4
+
+    var audioFrameCount: Int { rawValue * Self.audioFramesPerVideoFrame }
+    var sampleCount: Int { (audioFrameCount - 1) * Self.audioFrameStep + Self.audioFrameLength }
+}
+
 /// Frame-level audiovisual predictions from one synchronized, fixed-size model window.
 struct ActiveSpeakerPrediction: Equatable, Sendable {
-    static let frameCount = 25
+    static let maximumFrameCount = ActiveSpeakerWindow.reference.rawValue
     static let frameInterval: TimeInterval = 0.04
 
     let windowStartedAt: TimeInterval
@@ -10,21 +23,42 @@ struct ActiveSpeakerPrediction: Equatable, Sendable {
     let visualSpeaking: [Float]
     let analyzedAt: TimeInterval
     let sourceEpoch: Int
+    let window: ActiveSpeakerWindow
+
+    /// Creates explicitly shaped evidence without inferring a valid shape from arbitrary arrays.
+    ///
+    /// Args:
+    ///   windowStartedAt: Capture uptime of the first video frame.
+    ///   avSpeaking: Audio-visual probabilities, one per video frame.
+    ///   visualSpeaking: Visual-only probabilities for the same frames.
+    ///   analyzedAt: Actual model completion uptime.
+    ///   sourceEpoch: Camera and audio ownership generation.
+    ///   window: Tensor contract; the original offline reference remains the default.
+    init(
+        windowStartedAt: TimeInterval, avSpeaking: [Float], visualSpeaking: [Float],
+        analyzedAt: TimeInterval, sourceEpoch: Int, window: ActiveSpeakerWindow = .reference
+    ) {
+        self.windowStartedAt = windowStartedAt
+        self.avSpeaking = avSpeaking
+        self.visualSpeaking = visualSpeaking
+        self.analyzedAt = analyzedAt
+        self.sourceEpoch = sourceEpoch
+        self.window = window
+    }
 }
 
 /// Admits speech only when the same recent frames support audio and visible speaking.
 struct ActiveSpeakerEvidenceGate: Sendable {
     /// Engineering starting values; live false accepts and rejects require validation.
     struct Configuration: Equatable, Sendable {
-        static let predictionFrameCount = ActiveSpeakerPrediction.frameCount
+        static let predictionFrameCount = ActiveSpeakerPrediction.maximumFrameCount
         static let videoFrameInterval = ActiveSpeakerPrediction.frameInterval
 
         var avSpeakingThreshold: Float = 0.8
         var visualSpeakingThreshold: Float = 0.6
-        // The model needs roughly one second of audiovisual context. Retain a
-        // short command spoken near the start of that first completed window;
-        // its original positive-frame time still limits the evidence lifetime.
-        var recentFrameCount = ActiveSpeakerPrediction.frameCount
+        // Retain a short command near the beginning of either supported window;
+        // its original frame time still limits the evidence lifetime.
+        var recentFrameCount = ActiveSpeakerPrediction.maximumFrameCount
         var minimumPositiveFrames = 3
         var maximumPredictionAge: TimeInterval = 0.45
         var maximumPositiveAge: TimeInterval = 1.2
@@ -34,7 +68,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
             avSpeakingThreshold.isFinite && avSpeakingThreshold > 0 && avSpeakingThreshold <= 1
                 && visualSpeakingThreshold.isFinite && visualSpeakingThreshold > 0
                 && visualSpeakingThreshold <= 1
-                && (2...ActiveSpeakerPrediction.frameCount).contains(recentFrameCount)
+                && (2...ActiveSpeakerPrediction.maximumFrameCount).contains(recentFrameCount)
                 && (2...recentFrameCount).contains(minimumPositiveFrames)
                 && maximumPredictionAge.isFinite && maximumPredictionAge > 0
                 && maximumPositiveAge.isFinite && maximumPositiveAge > 0
@@ -42,10 +76,12 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     }
 
     private let configuration: Configuration
+    private let expectedWindow: ActiveSpeakerWindow
     private var acceptedSourceEpoch: Int?
     private var latestWindowStartedAt: TimeInterval?
     private var latestWindowEndedAt: TimeInterval?
     private var latestAnalyzedAt: TimeInterval?
+    private var latestJointPositiveTimes: [TimeInterval] = []
     private var notBefore: TimeInterval = 0
     private var resetBoundaryIsValid = true
     private var authorized = false
@@ -57,8 +93,10 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     ///
     /// Args:
     ///   configuration: Explicit probability, frame-count, and freshness limits.
-    init(configuration: Configuration = .init()) {
+    ///   expectedWindow: One tensor contract bound to this gate's entire lifetime.
+    init(configuration: Configuration = .init(), expectedWindow: ActiveSpeakerWindow = .reference) {
         self.configuration = configuration
+        self.expectedWindow = expectedWindow
     }
 
     /// Consumes one ordered model result whose modalities describe the same video frames.
@@ -88,17 +126,18 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         // A newer source remains authoritative even when its first model result
         // is malformed. An older source must not revive as a fallback afterward.
         acceptedSourceEpoch = prediction.sourceEpoch
-        guard prediction.windowStartedAt.isFinite, prediction.windowStartedAt >= 0,
+        guard prediction.window == expectedWindow,
+              prediction.windowStartedAt.isFinite, prediction.windowStartedAt >= 0,
               prediction.analyzedAt.isFinite,
-              prediction.avSpeaking.count == ActiveSpeakerPrediction.frameCount,
-              prediction.visualSpeaking.count == ActiveSpeakerPrediction.frameCount,
+              prediction.avSpeaking.count == prediction.window.rawValue,
+              prediction.visualSpeaking.count == prediction.window.rawValue,
               prediction.avSpeaking.allSatisfy(Self.isProbability),
               prediction.visualSpeaking.allSatisfy(Self.isProbability) else {
             revoke()
             return
         }
         let windowEndedAt = prediction.windowStartedAt
-            + Double(ActiveSpeakerPrediction.frameCount - 1) * ActiveSpeakerPrediction.frameInterval
+            + Double(prediction.window.rawValue - 1) * ActiveSpeakerPrediction.frameInterval
         guard windowEndedAt.isFinite,
               prediction.analyzedAt >= windowEndedAt,
               isFresh(prediction.analyzedAt, maximumAge: configuration.maximumPredictionAge, now: now),
@@ -118,8 +157,8 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         latestWindowEndedAt = windowEndedAt
         latestAnalyzedAt = prediction.analyzedAt
 
-        let firstRecentIndex = ActiveSpeakerPrediction.frameCount - configuration.recentFrameCount
-        let jointPositiveTimes = (firstRecentIndex..<ActiveSpeakerPrediction.frameCount).compactMap {
+        let firstRecentIndex = max(0, prediction.window.rawValue - configuration.recentFrameCount)
+        let jointPositiveTimes = (firstRecentIndex..<prediction.window.rawValue).compactMap {
             index -> TimeInterval? in
             let timestamp = prediction.windowStartedAt + Double(index) * ActiveSpeakerPrediction.frameInterval
             guard timestamp >= notBefore,
@@ -134,6 +173,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
             revoke()
             return
         }
+        latestJointPositiveTimes = jointPositiveTimes
         if !authorized {
             authorizationEpoch &+= 1
             speechStartedAt = firstPositiveAt
@@ -196,6 +236,23 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         isAuthorized(now: now) ? speechStartedAt : nil
     }
 
+    /// Finds a speaking quorum inside the latest window and the caller's attention interval.
+    ///
+    /// Args:
+    ///   now: Current monotonic time used to validate the existing prediction's freshness.
+    ///   boundary: Inclusive measured attention or utterance boundary; it cannot lower a reset boundary.
+    /// Returns:
+    ///   The earliest qualifying frame when this one validated window still has enough joint positives.
+    ///   A failed query neither changes authorization nor combines frames from overlapping windows.
+    func speechEvidenceStart(now: TimeInterval, notBefore boundary: TimeInterval) -> TimeInterval? {
+        guard boundary.isFinite, boundary >= 0, boundary <= now,
+              isAuthorized(now: now) else { return nil }
+        let lowerBound = max(notBefore, boundary)
+        let qualifyingTimes = latestJointPositiveTimes.filter { $0 >= lowerBound }
+        guard qualifyingTimes.count >= configuration.minimumPositiveFrames else { return nil }
+        return qualifyingTimes.first
+    }
+
     /// Clears live evidence once, while retaining replay protection and reset boundaries.
     ///
     /// Args:
@@ -207,6 +264,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         authorized = false
         speechStartedAt = nil
         latestSpeechAt = nil
+        latestJointPositiveTimes.removeAll(keepingCapacity: true)
     }
 
     /// Validates a probability without clamping invalid model output into acceptance.

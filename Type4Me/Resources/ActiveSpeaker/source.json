@@ -16,13 +16,13 @@
   "input_audio_features": {
     "shape": [
       1,
-      100,
+      40,
       13
     ],
     "dtype": "float32",
     "sample_rate": 16000,
-    "window_samples": 16240,
-    "mfcc_frames": 100,
+    "window_samples": 6640,
+    "mfcc_frames": 40,
     "numcep": 13,
     "winlen": 0.025,
     "winstep": 0.01,
@@ -32,13 +32,13 @@
     "ceplifter": 22,
     "appendEnergy": true,
     "winfunc": "rectangular",
-    "highfreq": 8000,
-    "lowfreq": 0
+    "lowfreq": 0,
+    "highfreq": 8000
   },
   "input_face_frames": {
     "shape": [
       1,
-      25,
+      10,
       112,
       112
     ],
@@ -54,10 +54,10 @@
   },
   "outputs": {
     "av_speaking": [
-      25
+      10
     ],
     "visual_speaking": [
-      25
+      10
     ]
   },
   "output_semantics": "class-one softmax probabilities from pretrained lossAV.FC and lossV.FC",
@@ -77,32 +77,32 @@
       {
         "name": "random_audio_and_frames",
         "maximum_absolute_error": {
-          "av_speaking": 4.0978193283081055e-08,
+          "av_speaking": 7.450580596923828e-08,
           "visual_speaking": 8.940696716308594e-08
         }
       },
       {
         "name": "synthetic_still_frame_unrelated_audio",
         "maximum_absolute_error": {
-          "av_speaking": 7.450580596923828e-08,
+          "av_speaking": 1.1920928955078125e-07,
           "visual_speaking": 1.7881393432617188e-07
         }
       },
       {
         "name": "zero_audio_uniform_frame",
         "maximum_absolute_error": {
-          "av_speaking": 1.0244548320770264e-08,
-          "visual_speaking": 1.7881393432617188e-07
+          "av_speaking": 8.568167686462402e-08,
+          "visual_speaking": 1.6391277313232422e-07
         }
       }
     ],
+    "pool_adapter_maximum_absolute_error": 0.0,
     "latency_ms_cpu_only": {
       "iterations": 10,
-      "median": 60.210937983356416,
-      "minimum": 58.96508297882974,
-      "maximum": 62.06950009800494
+      "median": 23.308708507101983,
+      "minimum": 22.71295804530382,
+      "maximum": 24.34970799367875
     },
-    "real_face_or_live_audio_accuracy_tested": false,
-    "pool_adapter_maximum_absolute_error": 0.0
+    "real_face_or_live_audio_accuracy_tested": false
   }
 }

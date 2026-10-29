@@ -18,11 +18,14 @@ final class LookToSpeakMonitor {
     private var requested = false
     private var cameraDeviceID: String?
     private let activeSpeaker = ActiveSpeakerMonitor()
-    private struct AttentionReading {
-        let timestamp: TimeInterval
-        let attentive: Bool
+    private struct SpeechAdmission {
+        let attentionEpoch: Int
+        let sourceGeneration: Int
+        let speakerEpoch: Int
+        let notBefore: TimeInterval
+        let audioStartedAt: TimeInterval
     }
-    private var attentionHistory: [AttentionReading] = []
+    private var speechAdmission: SpeechAdmission?
     private var speechNotBefore: TimeInterval = 0
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
     var latestSpeakerAt: TimeInterval? { activeSpeaker.latestSpeechAt }
@@ -54,7 +57,7 @@ final class LookToSpeakMonitor {
         guard !requested else { return }
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
-        attentionHistory.removeAll(keepingCapacity: true)
+        speechAdmission = nil
         activeSpeaker.start()
         generation &+= 1
         let currentGeneration = generation
@@ -96,6 +99,7 @@ final class LookToSpeakMonitor {
         guard requested else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = ProcessInfo.processInfo.systemUptime
+        speechAdmission = nil
         activeSpeaker.prepareForNextUtterance()
         publish(gate.state)
     }
@@ -108,7 +112,7 @@ final class LookToSpeakMonitor {
         timer = nil
         camera?.stop()
         activeSpeaker.stop()
-        attentionHistory.removeAll(keepingCapacity: true)
+        speechAdmission = nil
         let optedOut = !LookToSpeakSettings.isEnabled()
         gate.stop(clearReference: optedOut)
         if optedOut { cameraDeviceID = nil }
@@ -137,18 +141,6 @@ final class LookToSpeakMonitor {
     ///   Whether camera and audio still belong to that same current source.
     func isSpeakerSourceCurrent(generation: Int, now: TimeInterval) -> Bool {
         requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
-    }
-
-    /// Requires screen attention at the actual speaking onset despite model delay.
-    ///
-    /// Args:
-    ///   timestamp: Model-confirmed onset time inside its synchronized capture window.
-    /// Returns:
-    ///   A nearby earlier screen-attention reading, or nil without fresh evidence.
-    private func attention(at timestamp: TimeInterval) -> AttentionReading? {
-        let reading = attentionHistory.last { $0.timestamp <= timestamp + ActiveSpeakerTiming.attentionLookupLead }
-        guard let reading, abs(reading.timestamp - timestamp) <= ActiveSpeakerTiming.attentionMaximumOffset else { return nil }
-        return reading
     }
 
     /// Requests a fresh neutral direction without any audio or environmental gate.
@@ -194,17 +186,34 @@ final class LookToSpeakMonitor {
         speechEvidenceStart(now: now) != nil
     }
 
-    /// Returns the model-confirmed onset for trimming the original audio pre-roll.
+    /// Aligns current speaker evidence with the continuous, verified attention interval.
     ///
     /// Args:
     ///   now: Current monotonic process uptime.
+    ///   notBefore: Capture boundary of the current editable destination.
     /// Returns:
     ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
-    func speechEvidenceStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
-        guard isAttentive(now: now),
-              let start = activeSpeaker.speechEvidenceStart(now: now),
-              attention(at: start)?.attentive == true else { return nil }
-        return max(speechNotBefore, start - ActiveSpeakerTiming.audioLeadIn)
+    func speechEvidenceStart(
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
+    ) -> TimeInterval? {
+        guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
+              let attentionStart = gate.attentionIntervalStart(now: now) else { return nil }
+        let boundary = max(max(speechNotBefore, activeSpeaker.evidenceNotBefore), max(attentionStart, notBefore))
+        guard let start = activeSpeaker.speechEvidenceStart(now: now, notBefore: boundary) else { return nil }
+        if let speechAdmission, speechAdmission.attentionEpoch == gate.authorizationEpoch,
+           speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
+           speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch,
+           speechAdmission.notBefore == boundary {
+            return speechAdmission.audioStartedAt
+        }
+        // Stable attention proves the entire measured interval, including its
+        // initial dwell. Keep the first accepted onset as overlapping windows slide.
+        let audioStartedAt = max(boundary, start - ActiveSpeakerTiming.audioLeadIn)
+        speechAdmission = SpeechAdmission(
+            attentionEpoch: gate.authorizationEpoch, sourceGeneration: activeSpeaker.sourceGeneration,
+            speakerEpoch: activeSpeaker.authorizationEpoch, notBefore: boundary, audioStartedAt: audioStartedAt
+        )
+        return audioStartedAt
     }
 
     /// Enqueues camera configuration and Vision on their shared serial worker.
@@ -244,14 +253,6 @@ final class LookToSpeakMonitor {
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
         case .observation(let observation):
             gate.consume(observation, now: ProcessInfo.processInfo.systemUptime)
-            attentionHistory.append(AttentionReading(
-                timestamp: observation.timestamp,
-                attentive: gate.isAttentive(now: observation.timestamp)
-            ))
-            attentionHistory.removeAll { observation.timestamp - $0.timestamp > ActiveSpeakerTiming.contextDuration }
-            if attentionHistory.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
-                attentionHistory.removeFirst()
-            }
             publish(gate.state)
         case .speakerFrame(let frame):
             activeSpeaker.consumeVideo(frame)

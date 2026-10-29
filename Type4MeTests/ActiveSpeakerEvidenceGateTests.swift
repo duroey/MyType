@@ -3,6 +3,61 @@ import XCTest
 
 /// Pure prediction fixtures exercise admission; no camera, microphone, or model runs.
 final class ActiveSpeakerEvidenceGateTests: XCTestCase {
+    /// The responsive model uses real 415 ms audio with ten aligned camera frames.
+    func testResponsiveWindowHasExplicitShortCaptureContract() throws {
+        XCTAssertEqual(ActiveSpeakerWindow.responsive.rawValue, 10)
+        XCTAssertEqual(ActiveSpeakerWindow.responsive.audioFrameCount, 40)
+        XCTAssertEqual(ActiveSpeakerWindow.responsive.sampleCount, 6_640)
+        let features = try ActiveSpeakerMFCC(window: .responsive)
+            .extract(Array(repeating: Int16(0), count: ActiveSpeakerWindow.responsive.sampleCount))
+        XCTAssertEqual(features.count, 40 * ActiveSpeakerMFCC.coefficientCount)
+        XCTAssertTrue(features.allSatisfy(\.isFinite))
+    }
+
+    /// A short model window retains both thresholds and the same three-frame quorum.
+    func testResponsiveWindowRequiresAlignedThreeFrameQuorum() {
+        for positiveCount in 0...3 {
+            var gate = ActiveSpeakerEvidenceGate(expectedWindow: .responsive)
+            let values = (0..<ActiveSpeakerWindow.responsive.rawValue).map {
+                $0 < positiveCount ? Float(0.99) : Float(0.01)
+            }
+            let sample = ActiveSpeakerPrediction(
+                windowStartedAt: 100, avSpeaking: values, visualSpeaking: values,
+                analyzedAt: 100.43, sourceEpoch: 1, window: .responsive
+            )
+            gate.consume(sample, now: sample.analyzedAt)
+            XCTAssertEqual(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: 100) != nil,
+                           positiveCount == 3)
+        }
+    }
+
+    /// A tensor length must match its declared contract rather than another supported model.
+    func testResponsiveWindowRejectsReferenceSizedArrays() {
+        var gate = ActiveSpeakerEvidenceGate(expectedWindow: .responsive)
+        let sample = ActiveSpeakerPrediction(
+            windowStartedAt: 100, avSpeaking: Array(repeating: 0.99, count: 25),
+            visualSpeaking: Array(repeating: 0.99, count: 25), analyzedAt: 101.05,
+            sourceEpoch: 1, window: .responsive
+        )
+        gate.consume(sample, now: sample.analyzedAt)
+        XCTAssertFalse(gate.isAuthorized(now: sample.analyzedAt))
+    }
+
+    /// A different temporal contract cannot continue a reference interval or its cached onset.
+    func testOneSourceCannotSwitchTemporalContracts() {
+        var gate = ActiveSpeakerEvidenceGate(expectedWindow: .reference)
+        let first = prediction(positives: [0, 1, 2])
+        gate.consume(first, now: first.analyzedAt)
+        XCTAssertTrue(gate.isAuthorized(now: first.analyzedAt))
+        let sample = ActiveSpeakerPrediction(
+            windowStartedAt: 100.8, avSpeaking: Array(repeating: 0.99, count: 10),
+            visualSpeaking: Array(repeating: 0.99, count: 10), analyzedAt: 101.23,
+            sourceEpoch: 1, window: .responsive
+        )
+        gate.consume(sample, now: sample.analyzedAt)
+        XCTAssertNil(gate.speechEvidenceStart(now: sample.analyzedAt))
+    }
+
     /// Keeps a missing local model distinct from a ready camera in both languages.
     func testUnavailableSpeakerModelHasActionableBilingualFeedback() {
         let state = LookToSpeakState.speakerUnavailable
@@ -23,6 +78,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         XCTAssertFalse(gate.isAuthorized(now: sample.analyzedAt))
         XCTAssertNil(gate.latestSpeechAt)
         XCTAssertNil(gate.speechEvidenceStart(now: sample.analyzedAt))
+        XCTAssertNil(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: sample.windowStartedAt))
     }
 
     /// Visible silent mouth activity cannot substitute for audiovisual speaking evidence.
@@ -99,6 +155,122 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         XCTAssertEqual(gate.latestSpeechAt ?? -1, next.windowStartedAt + 0.96, accuracy: 0.000001)
     }
 
+    /// A new attention interval can use recent speaking frames without resetting ongoing speech.
+    func testContinuousSpeechCanStartInsideANewAttentionInterval() {
+        var gate = ActiveSpeakerEvidenceGate()
+        let first = prediction(positives: Array(0..<ActiveSpeakerPrediction.maximumFrameCount))
+        gate.consume(first, now: first.analyzedAt)
+        let originalOnset = gate.speechEvidenceStart(now: first.analyzedAt)
+        let originalEpoch = gate.authorizationEpoch
+        var latest = first
+        for index in 1...12 {
+            latest = prediction(start: first.windowStartedAt + Double(index) * 0.2,
+                                positives: Array(0..<ActiveSpeakerPrediction.maximumFrameCount))
+            gate.consume(latest, now: latest.analyzedAt)
+        }
+        let attentionStartedAt = latest.windowStartedAt + 5 * ActiveSpeakerPrediction.frameInterval
+
+        XCTAssertEqual(gate.speechEvidenceStart(now: latest.analyzedAt), originalOnset)
+        XCTAssertLessThan(originalOnset ?? .infinity, latest.windowStartedAt - 1.8)
+        XCTAssertEqual(gate.speechEvidenceStart(now: latest.analyzedAt, notBefore: attentionStartedAt) ?? -1,
+                       attentionStartedAt, accuracy: 0.000001)
+        XCTAssertEqual(gate.authorizationEpoch, originalEpoch)
+    }
+
+    /// Stable screen attention can admit ongoing speech that originally began before that interval.
+    func testNewMeasuredAttentionCanUseOngoingSpeechWithoutRestartingEitherGate() {
+        var configuration = LookToSpeakSettings.Configuration()
+        configuration.calibrationDuration = 0.25
+        configuration.calibrationMinimumSamples = 3
+        configuration.attentionHold = 0.25
+        var attention = LookToSpeakGate(configuration: configuration)
+        attention.start(now: 100)
+        for index in 0...11 {
+            let time = 100 + Double(index) * 0.125
+            attention.consume(LookToSpeakObservation(
+                timestamp: time, faceCount: 1, confidence: 0.99, faceHeight: 0.4,
+                yaw: index == 7 ? 0.9 : 0, pitch: 0
+            ), now: time)
+        }
+        var speech = ActiveSpeakerEvidenceGate()
+        var latest = prediction()
+        for index in 0...2 {
+            latest = prediction(start: 100 + Double(index) * 0.2,
+                                positives: Array(0..<ActiveSpeakerPrediction.maximumFrameCount))
+            speech.consume(latest, now: latest.analyzedAt)
+        }
+        guard let intervalStart = attention.attentionIntervalStart(now: latest.analyzedAt) else {
+            return XCTFail("The returned frontal pose should have completed its stable hold.")
+        }
+
+        XCTAssertEqual(intervalStart, 101, accuracy: 0.000001)
+        XCTAssertLessThan(speech.speechEvidenceStart(now: latest.analyzedAt) ?? .infinity, intervalStart)
+        XCTAssertEqual(speech.speechEvidenceStart(now: latest.analyzedAt, notBefore: intervalStart) ?? -1,
+                       intervalStart, accuracy: 0.000001)
+    }
+
+    /// The boundary is inclusive and three current-window positives remain necessary.
+    func testAttentionBoundaryRequiresThreeQualifyingFramesWithoutChangingAuthorization() {
+        var gate = ActiveSpeakerEvidenceGate()
+        let sample = prediction()
+        gate.consume(sample, now: sample.analyzedAt)
+        let epoch = gate.authorizationEpoch
+        let firstPositive = sample.windowStartedAt + 22 * ActiveSpeakerPrediction.frameInterval
+        let onlyTwoRemain = sample.windowStartedAt + 23 * ActiveSpeakerPrediction.frameInterval
+
+        XCTAssertEqual(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: firstPositive) ?? -1,
+                       firstPositive, accuracy: 0.000001)
+        XCTAssertNil(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: onlyTwoRemain))
+        XCTAssertTrue(gate.isAuthorized(now: sample.analyzedAt))
+        XCTAssertEqual(gate.authorizationEpoch, epoch)
+        XCTAssertEqual(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: firstPositive) ?? -1,
+                       firstPositive, accuracy: 0.000001)
+    }
+
+    /// Overlapping windows cannot combine two eligible frames into a false quorum.
+    func testAttentionQueryDoesNotAccumulatePositivesAcrossWindows() {
+        var gate = ActiveSpeakerEvidenceGate()
+        let first = prediction(positives: [20, 23, 24])
+        let boundary = first.windowStartedAt + 23 * ActiveSpeakerPrediction.frameInterval
+        gate.consume(first, now: first.analyzedAt)
+        XCTAssertNil(gate.speechEvidenceStart(now: first.analyzedAt, notBefore: boundary))
+        let next = prediction(start: first.windowStartedAt + ActiveSpeakerPrediction.frameInterval,
+                              positives: [19, 22, 23])
+        gate.consume(next, now: next.analyzedAt)
+
+        XCTAssertTrue(gate.isAuthorized(now: next.analyzedAt))
+        XCTAssertNil(gate.speechEvidenceStart(now: next.analyzedAt, notBefore: boundary))
+    }
+
+    /// Invalid query times cannot weaken the gate or destroy an otherwise valid interval.
+    func testAttentionQueryRejectsInvalidTimesWithoutMutatingEvidence() {
+        var gate = ActiveSpeakerEvidenceGate()
+        let sample = prediction()
+        gate.consume(sample, now: sample.analyzedAt)
+        let epoch = gate.authorizationEpoch
+        for boundary in [TimeInterval.nan, .infinity, -1, sample.analyzedAt + 1] {
+            XCTAssertNil(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: boundary))
+        }
+        for now in [TimeInterval.nan, .infinity, sample.windowStartedAt - 1] {
+            XCTAssertNil(gate.speechEvidenceStart(now: now, notBefore: sample.windowStartedAt))
+        }
+
+        XCTAssertNotNil(gate.speechEvidenceStart(now: sample.analyzedAt, notBefore: sample.windowStartedAt))
+        XCTAssertEqual(gate.authorizationEpoch, epoch)
+    }
+
+    /// Querying recent-window positives never renews an expired prediction.
+    func testAttentionQueryCannotUseExpiredEvidence() {
+        var gate = ActiveSpeakerEvidenceGate()
+        let sample = prediction()
+        gate.consume(sample, now: sample.analyzedAt)
+        let staleAt = sample.analyzedAt + ActiveSpeakerEvidenceGate.Configuration().maximumPredictionAge + 0.001
+
+        XCTAssertNil(gate.speechEvidenceStart(now: staleAt, notBefore: sample.windowStartedAt))
+        gate.expire(now: staleAt)
+        XCTAssertNil(gate.speechEvidenceStart(now: staleAt, notBefore: sample.windowStartedAt))
+    }
+
     /// Repeated positive frames in overlapping windows never borrow their later analysis time.
     func testOverlapDoesNotRenewTheLifetimeOfOldPositiveFrames() {
         var gate = ActiveSpeakerEvidenceGate()
@@ -125,6 +297,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         gate.consume(silent, now: silent.analyzedAt)
         XCTAssertFalse(gate.isAuthorized(now: silent.analyzedAt))
         XCTAssertNil(gate.speechEvidenceStart(now: silent.analyzedAt))
+        XCTAssertNil(gate.speechEvidenceStart(now: silent.analyzedAt, notBefore: silent.windowStartedAt))
         XCTAssertGreaterThan(gate.authorizationEpoch, epoch)
     }
 
@@ -233,9 +406,13 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         let replacement = prediction(start: 100.04, epoch: 3)
         gate.consume(replacement, now: replacement.analyzedAt)
         XCTAssertGreaterThan(gate.authorizationEpoch, epoch)
+        XCTAssertEqual(gate.speechEvidenceStart(now: replacement.analyzedAt, notBefore: 0) ?? -1,
+                       replacement.windowStartedAt + 22 * ActiveSpeakerPrediction.frameInterval,
+                       accuracy: 0.000001)
         let delayed = prediction(start: 100.08, epoch: 2)
         gate.consume(delayed, now: delayed.analyzedAt)
         XCTAssertFalse(gate.isAuthorized(now: delayed.analyzedAt))
+        XCTAssertNil(gate.speechEvidenceStart(now: delayed.analyzedAt, notBefore: 0))
         let valid = prediction(start: 100.12, epoch: 3)
         gate.consume(valid, now: valid.analyzedAt)
         XCTAssertTrue(gate.isAuthorized(now: valid.analyzedAt))
@@ -260,6 +437,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         gate.consume(first, now: first.analyzedAt)
         gate.reset(notBefore: 100.99)
         XCTAssertFalse(gate.isAuthorized(now: 101))
+        XCTAssertNil(gate.speechEvidenceStart(now: 101, notBefore: 0))
         let onlyOneNewPositive = prediction(start: 100.04)
         gate.consume(onlyOneNewPositive, now: onlyOneNewPositive.analyzedAt)
         XCTAssertFalse(gate.isAuthorized(now: onlyOneNewPositive.analyzedAt))
@@ -267,6 +445,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         gate.consume(newSpeech, now: newSpeech.analyzedAt)
         XCTAssertTrue(gate.isAuthorized(now: newSpeech.analyzedAt))
         XCTAssertGreaterThanOrEqual(gate.speechEvidenceStart(now: newSpeech.analyzedAt) ?? 0, 100.99)
+        XCTAssertGreaterThanOrEqual(gate.speechEvidenceStart(now: newSpeech.analyzedAt, notBefore: 0) ?? 0, 100.99)
     }
 
     /// Even a reset boundary inside the old window cannot permit reanalysis of that window.
@@ -277,6 +456,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
         gate.reset(notBefore: 100.9)
         gate.consume(first, now: first.analyzedAt + 0.01)
         XCTAssertFalse(gate.isAuthorized(now: first.analyzedAt + 0.01))
+        XCTAssertNil(gate.speechEvidenceStart(now: first.analyzedAt + 0.01, notBefore: 0))
         let next = prediction(start: 100.04)
         gate.consume(next, now: next.analyzedAt)
         XCTAssertTrue(gate.isAuthorized(now: next.analyzedAt))

@@ -185,6 +185,7 @@ final class FocusWakeupController {
     private struct PreRollFrame {
         let data: Data
         let startedAt: TimeInterval
+        let speakerSourceGeneration: Int?
     }
 
     private struct AutomaticAdmission {
@@ -205,6 +206,11 @@ final class FocusWakeupController {
     private enum FocusedElementLookup {
         case found(AXUIElement)
         case unavailable
+    }
+
+    private enum FocusProbeReason: String {
+        case editable, permissionUnavailable, ownApplication, resolverUnavailable
+        case roleUnavailable, knownNonEditable, ownerChanged, unknownGrace
     }
 
     private struct Config {
@@ -295,6 +301,9 @@ final class FocusWakeupController {
     private var automaticStartClaim: FocusAutomaticStartClaim?
     private var timer: Timer?
     private var currentFocus: FocusSignature?
+    private var focusBeganAt: TimeInterval = 0
+    private var lastFocusProbeReason: FocusProbeReason = .resolverUnavailable
+    private var retainingUnavailableFocus = false
     private var isMonitoringAudio: Bool { monitorAudio.state == .running }
     private var isFocusRecording = false
     private var isManualRecordingPaused = false
@@ -480,14 +489,14 @@ final class FocusWakeupController {
         // queued cancellation to the frame/poll paths so final validation only returns.
         guard !isFocusRecording else { return }
         guard state == .attentive else {
-            resetWaitingAudioState()
+            resetWaitingAudioState(keepingPreRoll: true)
             waitingAttentionEpoch = nil
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
         let isAttentive = attentionMonitor.isAttentive(now: now)
         if !isAttentive || waitingAttentionEpoch != attentionMonitor.authorizationEpoch {
-            resetWaitingAudioState()
+            resetWaitingAudioState(keepingPreRoll: true)
             waitingAttentionEpoch = isAttentive ? attentionMonitor.authorizationEpoch : nil
         }
     }
@@ -532,10 +541,13 @@ final class FocusWakeupController {
                 focus: focus, attentionEpoch: nil, speechEvidenceStart: nil, speakerSourceGeneration: nil
             )
         }
-        guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
-        let evidenceStart = attentionMonitor.speechEvidenceStart(now: now)
+        // Unknown focus may keep devices warm within the existing grace period,
+        // but cannot create a queued start that would immediately cancel itself.
+        guard !retainingUnavailableFocus,
+              isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
+        let evidenceStart = attentionMonitor.speechEvidenceStart(now: now, notBefore: focusBeganAt)
         if requiringSpeech {
-            guard attentionMonitor.allowsAutomaticStart(now: now), evidenceStart != nil else { return nil }
+            guard evidenceStart != nil else { return nil }
         }
         return AutomaticAdmission(
             focus: focus, attentionEpoch: attentionMonitor.authorizationEpoch, speechEvidenceStart: evidenceStart,
@@ -563,8 +575,8 @@ final class FocusWakeupController {
     /// Clears speech-onset history while preserving a valid quiet-mode calibration.
     ///
     /// Args:
-    ///   keepingPreRoll: Keeps only the bounded attentive candidate frames until
-    ///     current mouth evidence can select the authorized part of that buffer.
+    ///   keepingPreRoll: Retains bounded original PCM while attention and speaker
+    ///     evidence select its authorized interval. Retaining does not admit it.
     private func resetWaitingAudioState(keepingPreRoll: Bool = false) {
         rmsWindow.removeAll(keepingCapacity: true)
         if !keepingPreRoll { preRollFrames.removeAll(keepingCapacity: true) }
@@ -752,11 +764,24 @@ final class FocusWakeupController {
         }
         guard Date() >= rearmBlockedUntil else { return }
 
-        let decision = focusRetentionPolicy.update(currentFocusProbe(), at: Date())
+        let probe = currentFocusProbe()
+        if case .unknown = probe {
+            if !retainingUnavailableFocus, currentFocus != nil {
+                DebugFileLogger.log("focus wakeup: lookup temporarily unavailable reason=\(lastFocusProbeReason.rawValue)")
+            }
+            retainingUnavailableFocus = true
+        } else {
+            if retainingUnavailableFocus, case .editable = probe {
+                DebugFileLogger.log("focus wakeup: editable lookup recovered within bounded grace")
+            }
+            retainingUnavailableFocus = false
+        }
+        let decision = focusRetentionPolicy.update(probe, at: Date())
         switch decision {
         case .arm(let focus):
             if LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
             currentFocus = focus
+            focusBeganAt = ProcessInfo.processInfo.systemUptime
             DebugFileLogger.log(
                 "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
             )
@@ -775,12 +800,15 @@ final class FocusWakeupController {
 
         case .clear:
             if currentFocus != nil {
-                DebugFileLogger.log("focus wakeup: editable focus lost")
+                let reason = retainingUnavailableFocus ? "unknownGraceExpired" : lastFocusProbeReason.rawValue
+                DebugFileLogger.log("focus wakeup: editable focus lost reason=\(reason)")
             }
+            retainingUnavailableFocus = false
             currentFocus = nil
             stopAudioMonitoring(hideWaiting: true)
 
         case .none:
+            retainingUnavailableFocus = false
             currentFocus = nil
             stopAudioMonitoring(hideWaiting: true)
         }
@@ -958,22 +986,28 @@ final class FocusWakeupController {
                 resetWaitingAudioState()
                 return
             }
+        }
+
+        // Keep original PCM before waiting for visual admission. Only an admitted
+        // interval from this same source and destination can subsequently replay it.
+        preRollFrames.append(PreRollFrame(
+            data: data, startedAt: startedAt,
+            speakerSourceGeneration: requiresAttention ? attentionMonitor.speakerSourceGeneration : nil
+        ))
+        if preRollFrames.count > effectivePreRollFrames {
+            preRollFrames.removeFirst(preRollFrames.count - effectivePreRollFrames)
+        }
+
+        if requiresAttention {
             guard let admission = automaticAdmission(now: now, requiringSpeech: false) else {
-                resetWaitingAudioState()
+                resetWaitingAudioState(keepingPreRoll: true)
                 waitingAttentionEpoch = nil
                 return
             }
             if waitingAttentionEpoch != admission.attentionEpoch {
-                resetWaitingAudioState()
+                resetWaitingAudioState(keepingPreRoll: true)
                 waitingAttentionEpoch = admission.attentionEpoch
             }
-        }
-
-        // Evidence and frames share the monotonic clock. A complete 20 ms frame
-        // must begin inside the current mouth-evidence window before it can replay.
-        preRollFrames.append(PreRollFrame(data: data, startedAt: startedAt))
-        if preRollFrames.count > effectivePreRollFrames {
-            preRollFrames.removeFirst(preRollFrames.count - effectivePreRollFrames)
         }
 
         let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
@@ -985,7 +1019,6 @@ final class FocusWakeupController {
                     resetWaitingAudioState(keepingPreRoll: true)
                     waitingSpeechEvidenceStart = evidenceStart
                 }
-                preRollFrames.removeAll { $0.startedAt < evidenceStart }
                 if beginSpeakerConfirmedRecording(evidenceStart: evidenceStart, now: now) { return }
                 // Recognition may arrive after a short phrase has ended. Keep its
                 // original captured PCM instead of requiring a second live RMS onset.
@@ -1050,6 +1083,27 @@ final class FocusWakeupController {
             ? max(config.preRollFrames, ActiveSpeakerTiming.minimumPreRollFrames) : config.preRollFrames
     }
 
+    /// Selects original PCM only from the admitted source and capture interval.
+    ///
+    /// Args:
+    ///   frames: Bounded monitor frames retained before model confirmation.
+    ///   notBefore: Authorized attention, focus, and speech lead-in boundary.
+    ///   sourceGeneration: Camera/audio source frozen by the speaker decision.
+    ///   notAfter: Optional last speaking-frame boundary used for the energy check.
+    /// Returns:
+    ///   Sample-trimmed PCM, including the frame containing the first eligible sample.
+    private func speakerAuthorizedAudio(
+        _ frames: [PreRollFrame], notBefore: TimeInterval, sourceGeneration: Int,
+        notAfter: TimeInterval? = nil
+    ) -> [Data] {
+        frames.compactMap { frame in
+            guard frame.speakerSourceGeneration == sourceGeneration else { return nil }
+            return ActiveSpeakerAudioPreRoll.audio(
+                frame.data, startedAt: frame.startedAt, notBefore: notBefore, notAfter: notAfter
+            )
+        }
+    }
+
     /// Applies the existing energy threshold to the already confirmed speaking interval.
     ///
     /// Args:
@@ -1060,8 +1114,10 @@ final class FocusWakeupController {
     private func beginSpeakerConfirmedRecording(evidenceStart: TimeInterval, now: TimeInterval) -> Bool {
         guard let lastSpeaking = attentionMonitor.latestSpeakerAt else { return false }
         let end = min(now, lastSpeaking + ActiveSpeakerPrediction.frameInterval)
-        let levels = preRollFrames.filter { $0.startedAt >= evidenceStart && $0.startedAt <= end }
-            .map { AudioCaptureEngine.pcm16FrameStats(from: $0.data).rms }
+        let levels = speakerAuthorizedAudio(
+            preRollFrames, notBefore: evidenceStart,
+            sourceGeneration: attentionMonitor.speakerSourceGeneration, notAfter: end
+        ).map { AudioCaptureEngine.pcm16FrameStats(from: $0).rms }
         guard levels.count >= config.speechFrames else { return false }
         let speechLevels = levels.sorted().suffix(config.speechFrames)
         let measured = speechLevels.reduce(0, +) / Float(speechLevels.count)
@@ -1099,7 +1155,10 @@ final class FocusWakeupController {
                 lastFocusTriggerRMS = nil
                 return
             }
-            initialAudio = initialFrames.filter { $0.startedAt >= evidenceStart }.map(\.data)
+            guard let sourceGeneration = admission.speakerSourceGeneration else { return }
+            initialAudio = speakerAuthorizedAudio(
+                initialFrames, notBefore: evidenceStart, sourceGeneration: sourceGeneration
+            )
         } else {
             initialAudio = initialFrames.map(\.data)
         }
@@ -1399,12 +1458,16 @@ final class FocusWakeupController {
     /// Returns:
     ///   Editable, unknown, or confirmed non-editable state for retention policy.
     private func currentFocusProbe() -> FocusProbe {
-        guard AXIsProcessTrusted() else { return .confirmedNoEditableFocus }
-        guard let snapshot = FocusedInputResolver.resolve() else {
+        guard AXIsProcessTrusted() else {
+            lastFocusProbeReason = .permissionUnavailable
             return .confirmedNoEditableFocus
+        }
+        guard let snapshot = FocusedInputResolver.resolve() else {
+            return unavailableFocusProbe(reason: .resolverUnavailable, resolvedOwnerPID: nil)
         }
         let frontmost = snapshot.application
         guard frontmost.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            lastFocusProbeReason = .ownApplication
             return .confirmedNoEditableFocus
         }
 
@@ -1412,31 +1475,82 @@ final class FocusWakeupController {
         let lookup: FocusedElementLookup = snapshot.element.map(FocusedElementLookup.found) ?? .unavailable
         switch lookup {
         case .found(let element):
-            if let focus = editableSignature(for: element, pid: pid) {
-                return .editable(focus, pid: pid)
-            }
-            return .confirmedNoEditableFocus
+            return resolvedFocusProbe(for: element, pid: pid)
 
         case .unavailable:
             guard snapshot.proof == .frontmostFallback else { return .confirmedNoEditableFocus }
             enableEnhancedAX(for: frontmost)
             usleep(30_000)
-            guard let refreshed = FocusedInputResolver.resolve(),
-                  refreshed.application.processIdentifier == pid else { return .confirmedNoEditableFocus }
-            if let element = refreshed.element,
-               let focus = editableSignature(for: element, pid: pid) {
-                return .editable(focus, pid: pid)
+            guard let refreshed = FocusedInputResolver.resolve() else {
+                return unavailableFocusProbe(reason: .resolverUnavailable, resolvedOwnerPID: pid)
+            }
+            guard refreshed.application.processIdentifier == pid else {
+                lastFocusProbeReason = .ownerChanged
+                return .confirmedNoEditableFocus
+            }
+            if let element = refreshed.element {
+                return resolvedFocusProbe(for: element, pid: pid)
             }
             guard refreshed.proof == .frontmostFallback, refreshed.element == nil else {
                 return .confirmedNoEditableFocus
             }
             if Self.shouldUseEditableWindowFallback(focusedElementWasUnavailable: true),
-               let fallback = findEditableElementInApp(frontmost),
-               let focus = editableSignature(for: fallback, pid: pid) {
-                return .editable(focus, pid: pid)
+               let fallback = findEditableElementInApp(frontmost) {
+                return resolvedFocusProbe(for: fallback, pid: pid)
             }
+            lastFocusProbeReason = .unknownGrace
             return .unknown(pid: pid)
         }
+    }
+
+    /// Classifies a proven element separately from an unavailable role query.
+    ///
+    /// Args:
+    ///   element: Focused control supplied by the existing destination resolver.
+    ///   pid: Proven owner of that control, including inactive floating panels.
+    /// Returns:
+    ///   An editable proof, confirmed non-editable focus, or a bounded unknown.
+    private func resolvedFocusProbe(for element: AXUIElement, pid: pid_t) -> FocusProbe {
+        guard let role = stringAttribute(element, kAXRoleAttribute) else {
+            return unavailableFocusProbe(reason: .roleUnavailable, resolvedOwnerPID: pid)
+        }
+        guard let focus = editableSignature(for: element, pid: pid, knownRole: role) else {
+            lastFocusProbeReason = .knownNonEditable
+            return .confirmedNoEditableFocus
+        }
+        lastFocusProbeReason = .editable
+        return .editable(focus, pid: pid)
+    }
+
+    /// Retains warm capture briefly without promoting an unknown query to input proof.
+    ///
+    /// Args:
+    ///   reason: Fixed diagnostic category without control contents or identifiers.
+    ///   resolvedOwnerPID: Existing snapshot owner, or nil when resolution failed.
+    /// Returns:
+    ///   Unknown only for the same existing foreground owner; otherwise clears focus.
+    private func unavailableFocusProbe(reason: FocusProbeReason, resolvedOwnerPID: pid_t?) -> FocusProbe {
+        lastFocusProbeReason = reason
+        let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard Self.shouldRetainUnavailableFocus(
+            foregroundPID: foregroundPID, retainedPID: currentFocus?.pid, resolvedOwnerPID: resolvedOwnerPID
+        ) else { return .confirmedNoEditableFocus }
+        return .unknown(pid: foregroundPID)
+    }
+
+    /// Checks whether temporary lookup failure can preserve the existing owner.
+    ///
+    /// Args:
+    ///   foregroundPID: Current foreground application, if known.
+    ///   retainedPID: Owner of the previously verified editable target.
+    ///   resolvedOwnerPID: Snapshot owner, or nil when resolution failed.
+    /// Returns:
+    ///   True only when bounded retention cannot introduce a different target owner.
+    nonisolated static func shouldRetainUnavailableFocus(
+        foregroundPID: pid_t?, retainedPID: pid_t?, resolvedOwnerPID: pid_t?
+    ) -> Bool {
+        guard let foregroundPID, foregroundPID > 0, retainedPID == foregroundPID else { return false }
+        return resolvedOwnerPID == nil || resolvedOwnerPID == foregroundPID
     }
 
     /// Returns whether window traversal can be used as a focus fallback.
@@ -1546,11 +1660,12 @@ final class FocusWakeupController {
     /// Args:
     ///   element: Candidate accessibility element.
     ///   pid: Owning process identifier for the frontmost app.
+    ///   knownRole: Role already read by focus classification, when available.
     ///
     /// Returns:
     ///   A focus signature when the candidate is editable.
-    private func editableSignature(for element: AXUIElement, pid: pid_t) -> FocusSignature? {
-        let role = stringAttribute(element, kAXRoleAttribute) ?? ""
+    private func editableSignature(for element: AXUIElement, pid: pid_t, knownRole: String? = nil) -> FocusSignature? {
+        let role = knownRole ?? stringAttribute(element, kAXRoleAttribute) ?? ""
         let subrole = stringAttribute(element, kAXSubroleAttribute) ?? ""
         guard isEditableRole(role: role, subrole: subrole) || isEditableAttributeSettable(element) else { return nil }
         let identity = stringAttribute(element, "AXIdentifier")
