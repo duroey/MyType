@@ -215,9 +215,6 @@ final class FloatingBarController {
         state.onShowPanel = { [weak self] in self?.show() }
         state.onHidePanel = { [weak self] in self?.hide() }
         menuBarMonitor.onChange = { [weak self] _ in self?.refreshLookToSpeakFeedback() }
-        lookToSpeakIndicator.onAnchorChange = { anchor in
-            AgentInboxPanelController.shared.updateCompanionAnchor(anchor)
-        }
         companionInboxObserver = AgentInboxStore.shared.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshLookToSpeakFeedback() }
@@ -264,9 +261,9 @@ final class FloatingBarController {
     /// Args:
     ///   menu: Existing status-menu content with its application action dependencies.
     func configureCompanionMenu(_ menu: AnyView) {
-        lookToSpeakIndicator.configureInteraction(menu: menu) { anchor in
+        lookToSpeakIndicator.configureInteraction(menu: menu) {
             guard AgentSessionPrivacy.requestAccess() else { return }
-            AgentInboxPanelController.shared.toggleFromCompanion(anchor: anchor)
+            AgentInboxPanelController.shared.toggle()
         }
     }
 

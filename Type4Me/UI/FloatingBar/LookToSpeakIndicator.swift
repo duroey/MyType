@@ -184,8 +184,7 @@ final class LookToSpeakIndicatorController {
     private var requestedBadge = CameraCompanionBadge.none
     private var surfaceBadge = CameraCompanionBadge.none
     private var surfacePuppySize = NSSize.zero
-    private var onPrimaryAction: ((NSRect) -> Void)?
-    var onAnchorChange: ((NSRect?) -> Void)?
+    private var onPrimaryAction: (() -> Void)?
 
     /// Creates the companion without starting a camera, recording, or idle task.
     init() {
@@ -203,8 +202,8 @@ final class LookToSpeakIndicatorController {
     ///
     /// Args:
     ///   menu: Existing application menu with its live state and action coordinator.
-    ///   onPrimaryAction: Toggle action receiving only the puppy's physical anchor.
-    func configureInteraction(menu: AnyView, onPrimaryAction: @escaping (NSRect) -> Void) {
+    ///   onPrimaryAction: Action opening the same upper-right queue as the status item.
+    func configureInteraction(menu: AnyView, onPrimaryAction: @escaping () -> Void) {
         menuContent = menu
         self.onPrimaryAction = onPrimaryAction
         updateSurface(force: true)
@@ -212,8 +211,8 @@ final class LookToSpeakIndicatorController {
 
     /// Invokes one explicit click without activating the app or starting a recording.
     private func performPrimaryAction() {
-        guard let frame = publishVisibleAnchor() else { return }
-        onPrimaryAction?(frame)
+        guard publishVisibleAnchor() != nil else { return }
+        onPrimaryAction?()
     }
 
     /// Rebuilds the lightweight host only when its count or available space changes.
@@ -301,7 +300,6 @@ final class LookToSpeakIndicatorController {
             invalidatePendingWork()
             dismissPanel(animated: false)
             CameraCompanionControlState.shared.publish(frame: nil)
-            onAnchorChange?(nil)
             return
         }
         let layout = placement.layout
@@ -359,7 +357,7 @@ final class LookToSpeakIndicatorController {
         scheduleIdleIfNeeded()
     }
 
-    /// Uses the actual placed window for normal feedback and the inbox anchor.
+    /// Uses the actual placed window for feedback and the shared control surface.
     ///
     /// WindowServer may round a fractional requested origin, so derive the visible
     /// character bounds only after the window has been placed.
@@ -370,14 +368,12 @@ final class LookToSpeakIndicatorController {
         guard isPresented, panel.isVisible, requestedLayout != nil,
               let screen = panel.screen, screen.frame.contains(panel.frame) else {
             CameraCompanionControlState.shared.publish(frame: nil)
-            onAnchorChange?(nil)
             return nil
         }
         let frame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel.frame, badge: currentBadge)
         indicatorView.frame = NSRect(origin: .zero, size: frame.size)
         CameraCompanionControlState.shared.publish(frame: frame, statusBadge: requestedBadge,
                                                   displayedBadge: currentBadge)
-        onAnchorChange?(frame)
         return frame
     }
 
@@ -387,7 +383,6 @@ final class LookToSpeakIndicatorController {
     ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
         CameraCompanionControlState.shared.publish(frame: nil)
-        onAnchorChange?(nil)
         invalidatePendingWork()
         requestedPresentation = nil
         dismissPanel(animated: animated)

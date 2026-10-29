@@ -127,7 +127,7 @@ enum CameraCompanionSurfaceLayout {
         NSSize(width: puppySize.width + statusWidth(for: badge), height: puppySize.height)
     }
 
-    /// Removes the leading badge slot from the physical character and queue anchor.
+    /// Removes the leading badge slot from the physical character's bounds.
     ///
     /// Args:
     ///   panelFrame: Complete panel bounds in screen coordinates.

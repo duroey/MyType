@@ -363,18 +363,23 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertEqual(layout.contentHeight(itemIDs: ["a"], measurements: chinese), 190 + layout.listBottomInset)
     }
 
-    /// Resizing holds the top-right anchor and stays within even a smaller secondary display.
-    func testPanelFrameKeepsTopEdgeAndClampsToScreen() {
+    /// Content growth and shrinkage keep the display's top-right corner within smaller screens.
+    func testPanelFrameKeepsDisplayTopRightAndClampsToScreen() {
         let layout = AgentInboxPanelLayout()
         let screen = NSRect(x: -1200, y: 100, width: 1200, height: 800)
         let one = layout.frame(contentHeight: 200, visibleFrame: screen)
-        let three = layout.frame(contentHeight: 600, visibleFrame: screen, currentFrame: one)
+        let three = layout.frame(contentHeight: 600, visibleFrame: screen)
+        XCTAssertEqual(one.maxX, screen.maxX - layout.screenInset)
+        XCTAssertEqual(one.maxY, screen.maxY - layout.screenInset)
         XCTAssertEqual(one.maxX, three.maxX)
         XCTAssertEqual(one.maxY, three.maxY)
         XCTAssertEqual(three.height, 600)
-        let capped = layout.frame(contentHeight: 2000, visibleFrame: screen, currentFrame: three)
+        let capped = layout.frame(contentHeight: 2000, visibleFrame: screen)
         XCTAssertEqual(capped.height, screen.height - layout.screenInset * 2)
         XCTAssertTrue(screen.contains(capped))
+        let shrunk = layout.frame(contentHeight: 80, visibleFrame: screen)
+        XCTAssertEqual(shrunk.maxX, one.maxX)
+        XCTAssertEqual(shrunk.maxY, one.maxY)
         let tiny = NSRect(x: 0, y: 0, width: 320, height: 480)
         XCTAssertTrue(tiny.contains(layout.frame(contentHeight: 700, visibleFrame: tiny)))
     }

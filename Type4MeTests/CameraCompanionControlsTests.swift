@@ -57,57 +57,115 @@ final class CameraCompanionControlsTests: XCTestCase {
         XCTAssertEqual(CameraCompanionSurfaceLayout.panelSize(puppySize: puppySize, badge: badge), layout.frame.size)
     }
 
-    /// The anchored queue stays below the companion and within any display's usable area.
-    func testQueueAnchorClampsToDisplayAndKeepsItsTopDuringResize() {
+    /// Every queue size uses the same display corner instead of the character's position.
+    func testQueueUsesTheDisplayTopRightForEveryContentHeight() {
         let layout = AgentInboxPanelLayout()
         let screen = NSRect(x: -1200, y: 100, width: 1200, height: 800)
-        let anchor = NSRect(x: -80, y: 905, width: 36, height: 28)
-        let one = layout.frame(contentHeight: 200, visibleFrame: screen, companionAnchor: anchor)
-        let many = layout.frame(contentHeight: 2000, visibleFrame: screen, currentFrame: one,
-                                companionAnchor: anchor)
-        XCTAssertTrue(screen.contains(one))
-        XCTAssertTrue(screen.contains(many))
-        XCTAssertLessThanOrEqual(one.maxY, anchor.minY - layout.companionGap)
-        XCTAssertEqual(one.maxY, many.maxY)
+        for height in [CGFloat(200), 2000, 80] {
+            let frame = layout.frame(contentHeight: height, visibleFrame: screen)
+            XCTAssertTrue(screen.contains(frame))
+            XCTAssertEqual(frame.maxX, screen.maxX - layout.screenInset)
+            XCTAssertEqual(frame.maxY, screen.maxY - layout.screenInset)
+        }
         let small = NSRect(x: 0, y: 0, width: 320, height: 480)
-        XCTAssertTrue(small.contains(layout.frame(contentHeight: 700, visibleFrame: small,
-                                                companionAnchor: NSRect(x: 12, y: 480, width: 36, height: 28))))
+        XCTAssertTrue(small.contains(layout.frame(contentHeight: 700, visibleFrame: small)))
     }
 
     /// Explicit puppy clicks reveal or hide the same queue without requesting editor focus.
     @MainActor
-    func testCompanionToggleIsPersistentNonactivatingAndDoesNotConsumeMessages() {
+    func testSharedToggleIsPersistentNonactivatingAndDoesNotConsumeMessages() {
+        let store = AgentInboxStore()
+        let item = fixture()
+        store.apply(.init(session: item.session, status: item.status,
+                          pendingRequests: item.pendingRequests, completionID: "unread-turn"))
+        let originalItems = store.items
+        XCTAssertEqual(originalItems.count, 1)
+        XCTAssertEqual(originalItems.first?.isUnread, true)
+        var reasons: [AgentInboxPresentation] = []
+        var closes = 0
+        let controller = AgentInboxPanelController(
+            storeProvider: { store }, present: { reasons.append($0) }, dismiss: { closes += 1 }
+        )
+        controller.toggle()
+        XCTAssertEqual(reasons, [.companionRequested])
+        XCTAssertEqual(controller.presentation, .companionRequested)
+        XCTAssertFalse(AgentInboxPresentation.companionRequested.requestsKeyboardFocus)
+        XCTAssertFalse(AgentInboxPresentation.companionRequested.shouldHideWhenQuiet(items: []))
+        XCTAssertEqual(store.items, originalItems)
+        controller.toggle()
+        XCTAssertNil(controller.presentation)
+        XCTAssertEqual(closes, 1)
+        XCTAssertEqual(store.items, originalItems)
+    }
+
+    /// The toggle closes a queue opened from the status menu instead of opening another panel.
+    @MainActor
+    func testToggleClosesTheSameQueueOpenedFromTheStatusMenu() {
         let store = AgentInboxStore()
         var reasons: [AgentInboxPresentation] = []
         var closes = 0
         let controller = AgentInboxPanelController(
             storeProvider: { store }, present: { reasons.append($0) }, dismiss: { closes += 1 }
         )
-        let anchor = NSRect(x: 719, y: 1076.5, width: 36, height: 28)
-        controller.toggleFromCompanion(anchor: anchor)
-        XCTAssertEqual(reasons, [.companionRequested])
-        XCTAssertEqual(controller.companionAnchor, anchor)
-        XCTAssertFalse(AgentInboxPresentation.companionRequested.requestsKeyboardFocus)
-        XCTAssertFalse(AgentInboxPresentation.companionRequested.shouldHideWhenQuiet(items: []))
-        controller.toggleFromCompanion(anchor: anchor)
+        controller.show()
+        XCTAssertEqual(controller.presentation, .userRequested)
+        controller.toggle()
         XCTAssertNil(controller.presentation)
-        XCTAssertNil(controller.companionAnchor)
+        XCTAssertEqual(reasons, [.userRequested])
         XCTAssertEqual(closes, 1)
-        XCTAssertTrue(store.items.isEmpty)
+        controller.toggle()
+        XCTAssertEqual(controller.presentation, .companionRequested)
+        controller.show()
+        XCTAssertEqual(controller.presentation, .userRequested)
+        XCTAssertEqual(reasons, [.userRequested, .companionRequested, .userRequested])
     }
 
-    /// A temporary menu-layout gap must not dismiss a queue the user explicitly opened.
+    /// Clicking an automatic hint keeps it explicitly open without consuming its messages.
     @MainActor
-    func testLosingCompanionAnchorKeepsExplicitQueuesVisible() {
-        let controller = AgentInboxPanelController(
-            storeProvider: { AgentInboxStore() }, present: { _ in }, dismiss: {}
+    func testTogglePromotesAutomaticHintsToPersistentManualPresentation() {
+        for reason in [AgentInboxPresentation.taskCompleted, .needsResponse] {
+            let store = AgentInboxStore()
+            let item = fixture()
+            store.apply(.init(session: item.session, status: item.status,
+                              pendingRequests: item.pendingRequests, completionID: "unread-turn"))
+            let originalItems = store.items
+            XCTAssertEqual(originalItems.count, 1)
+            XCTAssertEqual(originalItems.first?.isUnread, true)
+            var reasons: [AgentInboxPresentation] = []
+            var closes = 0
+            let controller = AgentInboxPanelController(
+                storeProvider: { store }, present: { reasons.append($0) }, dismiss: { closes += 1 }
+            )
+            if reason == .taskCompleted { controller.showCompletion(item) } else { controller.showRequest(item) }
+            XCTAssertEqual(controller.presentation, reason)
+            controller.toggle()
+            XCTAssertEqual(reasons, [reason, .companionRequested])
+            XCTAssertEqual(controller.presentation, .companionRequested)
+            XCTAssertEqual(controller.presentation?.requestsKeyboardFocus, false)
+            XCTAssertEqual(controller.presentation?.shouldHideWhenQuiet(items: []), false)
+            XCTAssertEqual(closes, 0)
+            controller.showCompletion(item)
+            XCTAssertEqual(controller.presentation, .companionRequested)
+            XCTAssertEqual(store.items, originalItems)
+            controller.close()
+            XCTAssertEqual(store.items, originalItems)
+        }
+    }
+
+    /// Builds an unread completion with an unanswered request for queue-state assertions.
+    ///
+    /// Returns:
+    ///   A provider-qualified item whose pending input must survive showing or hiding the queue.
+    private func fixture() -> AgentInboxItem {
+        let session = AgentSessionDescriptor(
+            sessionID: "12345678-1234-1234-1234-123456789abc", application: .codex,
+            title: "Queue fixture", workspacePath: "/fixture/unused", updatedAt: 100,
+            matchTexts: [], openCapability: .codexDeepLink
         )
-        controller.show()
-        controller.updateCompanionAnchor(nil)
-        XCTAssertEqual(controller.presentation, .userRequested)
-        controller.toggleFromCompanion(anchor: NSRect(x: 100, y: 200, width: 36, height: 28))
-        controller.updateCompanionAnchor(nil)
-        XCTAssertEqual(controller.presentation, .companionRequested)
-        XCTAssertEqual(controller.companionAnchor, NSRect(x: 100, y: 200, width: 36, height: 28))
+        return AgentInboxItem(
+            session: session, status: .completed,
+            pendingRequests: [.init(id: "input", kind: .input, text: "Reply")],
+            preview: "Original update", updatedAt: Date(timeIntervalSince1970: 100), isUnread: true
+        )
     }
 }
