@@ -32,13 +32,19 @@ final class LookToSpeakMonitor {
         let mouthBurstEpoch: Int
         let notBefore: TimeInterval
         let audioStartedAt: TimeInterval
-        let lastMatchedFrameAt: TimeInterval
+        let positiveFrameTimes: [TimeInterval]
     }
     private var speechAdmission: SpeechAdmission?
     private var speechNotBefore: TimeInterval = 0
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
-    /// Last matched video-frame timestamp; the caller adds its frame duration exactly once.
-    var latestSpeakerAt: TimeInterval? { speechAdmission?.lastMatchedFrameAt }
+    /// Positive model-frame timestamps used independently from the longer first-audio lead.
+    var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
+    private enum AdmissionCheck: String, CaseIterable {
+        case attentionUnavailable, mouthNotMeasured, mouthBeforeBoundary
+        case speakerUnconfirmed, mouthModelMismatch, accepted
+    }
+    private var admissionChecks: [AdmissionCheck: Int] = [:]
+    private var lastAdmissionDiagnosticAt: TimeInterval = 0
 
     /// Creates a dormant monitor without requesting camera access or starting capture.
     init() {
@@ -256,16 +262,31 @@ final class LookToSpeakMonitor {
         now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
     ) -> TimeInterval? {
         guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
-              let attentionStart = gate.attentionIntervalStart(now: now),
-              let mouth = gate.mouthEvidence(now: now) else {
+              let attentionStart = gate.attentionIntervalStart(now: now) else {
             speechAdmission = nil
+            recordAdmissionCheck(.attentionUnavailable, now: now)
+            return nil
+        }
+        guard let mouth = gate.mouthEvidence(now: now) else {
+            speechAdmission = nil
+            recordAdmissionCheck(.mouthNotMeasured, now: now)
             return nil
         }
         let boundary = max(max(speechNotBefore, activeSpeaker.evidenceNotBefore), max(attentionStart, notBefore))
+        // Clip raw lip timestamps before applying registration at model-frame matching.
         guard let matching = mouth.matchingInterval(
-            now: now, notBefore: boundary, tolerance: ActiveSpeakerTiming.videoMatchTolerance
-        ), let matched = activeSpeaker.speechEvidenceInterval(now: now, matching: matching) else {
+            now: now, notBefore: boundary, tolerance: 0
+        ) else {
             speechAdmission = nil
+            recordAdmissionCheck(.mouthBeforeBoundary, now: now)
+            return nil
+        }
+        guard let frames = activeSpeaker.speechEvidenceFrameTimes(
+            now: now, notBefore: boundary, matchingMouth: matching
+        ), let first = frames.first else {
+            speechAdmission = nil
+            let modelReady = activeSpeaker.speechEvidenceStart(now: now, notBefore: boundary) != nil
+            recordAdmissionCheck(modelReady ? .mouthModelMismatch : .speakerUnconfirmed, now: now)
             return nil
         }
         let audioStartedAt: TimeInterval
@@ -277,15 +298,33 @@ final class LookToSpeakMonitor {
             audioStartedAt = speechAdmission.audioStartedAt
         } else {
             // Audio lead preserves the first phoneme; it never expands visual/model matching.
-            audioStartedAt = max(boundary, matched.lowerBound - ActiveSpeakerTiming.audioLeadIn)
+            audioStartedAt = max(boundary, min(mouth.startedAt, first) - ActiveSpeakerTiming.audioLeadIn)
         }
-        // Freeze only the audio onset. Refresh the matched end as this same burst continues.
+        // Freeze only the audio onset. Refresh the positive PCM intervals as this burst continues.
         speechAdmission = SpeechAdmission(
             attentionEpoch: gate.authorizationEpoch, sourceGeneration: activeSpeaker.sourceGeneration,
             speakerEpoch: activeSpeaker.authorizationEpoch, mouthBurstEpoch: mouth.burstEpoch,
-            notBefore: boundary, audioStartedAt: audioStartedAt, lastMatchedFrameAt: matched.upperBound
+            notBefore: boundary, audioStartedAt: audioStartedAt, positiveFrameTimes: frames
         )
+        recordAdmissionCheck(.accepted, now: now)
         return audioStartedAt
+    }
+
+    /// Records only aggregate rejection categories, never face values, images or audio.
+    ///
+    /// Args:
+    ///   check: Fixed result of this authorization query, rather than a recording claim.
+    ///   now: Monotonic time used to bound diagnostic writes.
+    private func recordAdmissionCheck(_ check: AdmissionCheck, now: TimeInterval) {
+        admissionChecks[check, default: 0] += 1
+        guard now.isFinite, now - lastAdmissionDiagnosticAt >= ActiveSpeakerTiming.diagnosticInterval else { return }
+        lastAdmissionDiagnosticAt = now
+        let summary = AdmissionCheck.allCases.compactMap { item -> String? in
+            guard let count = admissionChecks[item], count > 0 else { return nil }
+            return "\(item.rawValue):\(count)"
+        }.joined(separator: ",")
+        DebugFileLogger.log("look-to-speak: admission checks=[\(summary)]")
+        admissionChecks.removeAll(keepingCapacity: true)
     }
 
     /// Enqueues camera configuration and Vision on their shared serial worker.
@@ -337,7 +376,7 @@ final class LookToSpeakMonitor {
             let hadReference = gate.hasReference
             let now = ProcessInfo.processInfo.systemUptime
             if let cameraSourceEpoch, cameraSourceEpoch != observation.sourceEpoch {
-                activeSpeaker.invalidateSource()
+                activeSpeaker.invalidateSource(reason: .videoTrack)
                 speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
@@ -354,7 +393,7 @@ final class LookToSpeakMonitor {
             if !isCalibrating { activeSpeaker.consumeVideo(frame) }
         case .speakerUnavailable:
             if !isCalibrating {
-                activeSpeaker.invalidateSource()
+                activeSpeaker.invalidateSource(reason: .cameraUnavailable)
                 gate.clearSpeechEvidence()
                 speechAdmission = nil
             }
@@ -365,7 +404,7 @@ final class LookToSpeakMonitor {
                 finishCalibration()
                 return
             }
-            activeSpeaker.invalidateSource()
+            activeSpeaker.invalidateSource(reason: .cameraUnavailable)
             gate.invalidate(unavailableState)
             publish(unavailableState)
         }
@@ -468,6 +507,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var trackedFaceAt: TimeInterval?
     private var speakerSourceEpoch = 0
     private var reportedAnalysisFailure = false
+    private var captureClockMapper = CaptureClockTimestampMapper()
 
     /// Creates a worker without opening capture resources.
     ///
@@ -548,6 +588,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.output = output
             activeGeneration = generation
             lastAnalysisAt = nil
+            captureClockMapper.reset()
             installObservers(session: session, generation: generation)
             session.startRunning()
             guard isCurrent(generation), session.isRunning else {
@@ -622,10 +663,13 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         let hostClock = CMClockGetHostTimeClock()
         let hostPresentation = CMSyncConvertTime(presentation, from: clock, to: hostClock)
         guard hostPresentation.isNumeric else { return nil }
-        let age = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(hostClock), hostPresentation))
-        guard age.isFinite, age >= 0, age <= configuration.visualMaximumAge else { return nil }
-        let timestamp = now - age
-        return timestamp.isFinite && timestamp >= 0 ? timestamp : nil
+        let hostNow = CMTimeGetSeconds(CMClockGetTime(hostClock))
+        let uptimeAfterHostRead = ProcessInfo.processInfo.systemUptime
+        guard let timestamp = captureClockMapper.map(
+            hostPresentation: CMTimeGetSeconds(hostPresentation), uptime: now,
+            hostNow: hostNow, uptimeAfterHostRead: uptimeAfterHostRead
+        ), now - timestamp <= configuration.visualMaximumAge else { return nil }
+        return timestamp
     }
 
     /// Uses the current face detector before landmark analysis so pitch is available.

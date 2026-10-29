@@ -272,6 +272,31 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         return first...last
     }
 
+    /// Keeps the model quorum while requiring a measured mouth anchor in the same window.
+    ///
+    /// Args:
+    ///   now: Shared monotonic query time.
+    ///   boundary: Hard focus, attention and source-reset lower boundary.
+    ///   mouthInterval: Raw lip interval already clipped to the hard boundary.
+    ///   registrationTolerance: Small allowance for different camera/model sampling grids.
+    /// Returns:
+    ///   Every qualifying model-frame time from one window, or nil without both proofs.
+    ///   One mouth overlap is sufficient; the original three-frame model quorum is unchanged.
+    func speechEvidenceFrameTimes(
+        now: TimeInterval, notBefore boundary: TimeInterval,
+        mouthInterval: ClosedRange<TimeInterval>, registrationTolerance: TimeInterval
+    ) -> [TimeInterval]? {
+        guard speechEvidenceInterval(now: now, notBefore: boundary) != nil,
+              mouthInterval.lowerBound.isFinite, mouthInterval.upperBound.isFinite,
+              mouthInterval.lowerBound >= boundary, mouthInterval.upperBound <= now,
+              registrationTolerance.isFinite, registrationTolerance >= 0 else { return nil }
+        let start = max(boundary, mouthInterval.lowerBound - registrationTolerance)
+        let end = min(now, mouthInterval.upperBound + registrationTolerance)
+        let times = latestJointPositiveTimes.filter { $0 >= max(notBefore, boundary) }
+        guard times.contains(where: { (start...end).contains($0) }) else { return nil }
+        return times
+    }
+
     /// Clears live evidence once, while retaining replay protection and reset boundaries.
     ///
     /// Args:

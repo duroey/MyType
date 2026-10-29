@@ -157,6 +157,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
     private var captureSession: AVCaptureSession?
     private let stateLock = NSLock()
+    private var captureTimestampMapper = CaptureClockTimestampMapper()
     private let bufferLock = NSLock()
     private var buffer = Data()
     private var frameBuffer = Data()
@@ -239,6 +240,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         }
         session.addOutput(output)
         stateLock.withLock {
+            captureTimestampMapper.reset()
             activeOutput = output
             captureSession = session
         }
@@ -266,6 +268,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         let output = stateLock.withLock { () -> AVCaptureAudioDataOutput? in
             let current = activeOutput
             activeOutput = nil
+            captureTimestampMapper.reset()
             return current
         }
         output?.setSampleBufferDelegate(nil, queue: nil)
@@ -525,12 +528,17 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         let hostClock = CMClockGetHostTimeClock()
         let hostPresentation = CMSyncConvertTime(presentation, from: clock, to: hostClock)
         guard hostPresentation.isNumeric else { return nil }
-        let hostNow = CMClockGetTime(hostClock)
         let uptime = ProcessInfo.processInfo.systemUptime
-        let age = CMTimeGetSeconds(CMTimeSubtract(hostNow, hostPresentation))
-        guard age.isFinite, age >= 0 else { return nil }
-        let timestamp = uptime - age
-        return timestamp.isFinite && timestamp >= 0 && timestamp <= uptime ? timestamp : nil
+        let hostNow = CMClockGetTime(hostClock)
+        let uptimeAfterHostRead = ProcessInfo.processInfo.systemUptime
+        guard hostNow.isNumeric else { return nil }
+        return stateLock.withLock {
+            guard activeOutput === output else { return nil }
+            return captureTimestampMapper.map(
+                hostPresentation: CMTimeGetSeconds(hostPresentation), uptime: uptime,
+                hostNow: CMTimeGetSeconds(hostNow), uptimeAfterHostRead: uptimeAfterHostRead
+            )
+        }
     }
 
     /// Returns the full recorded PCM audio since the last start().

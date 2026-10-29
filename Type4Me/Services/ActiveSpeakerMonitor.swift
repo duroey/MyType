@@ -34,6 +34,11 @@ enum ActiveSpeakerTiming {
 /// Owns local, synchronized face/audio inference without creating either capture device.
 @MainActor
 final class ActiveSpeakerMonitor {
+    /// Bounded diagnostic categories never include device IDs, media or facial measurements.
+    enum SourceResetReason: String, CaseIterable {
+        case lifecycle, external, audioFrame, audioTime, audioContinuity
+        case videoFrame, videoTrack, videoContinuity, cameraUnavailable, modelFailure
+    }
     var onAvailabilityChange: ((Bool) -> Void)?
     private(set) var availability: Bool?
     private(set) var sourceGeneration = 0
@@ -52,6 +57,7 @@ final class ActiveSpeakerMonitor {
     private var missingVideoWindows = 0
     private var duplicateVideoWindows = 0
     private var sourceResets = 0
+    private var sourceResetReasons: [SourceResetReason: Int] = [:]
     private var completedPredictions = 0
     private var lastInferenceMilliseconds = 0
     private var lastDiagnosticAt: TimeInterval = 0
@@ -61,7 +67,7 @@ final class ActiveSpeakerMonitor {
         guard !running else { return }
         running = true
         scoringEnabled = true
-        invalidateSource()
+        invalidateSource(reason: .lifecycle)
         worker.load { [weak self] available in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -74,7 +80,7 @@ final class ActiveSpeakerMonitor {
     /// Releases all retained media and rejects in-flight results from the old capture.
     func stop() {
         running = false
-        invalidateSource()
+        invalidateSource(reason: .lifecycle)
     }
 
     /// Keeps bounded context while a claimed recording owns its original destination.
@@ -89,9 +95,13 @@ final class ActiveSpeakerMonitor {
     }
 
     /// Revokes source ownership after a device, track, timestamp or capture discontinuity.
-    func invalidateSource() {
+    ///
+    /// Args:
+    ///   reason: Fixed diagnostic category without source media or identifying details.
+    func invalidateSource(reason: SourceResetReason = .external) {
         sourceGeneration &+= 1
         sourceResets += 1
+        sourceResetReasons[reason, default: 0] += 1
         evidenceNotBefore = ProcessInfo.processInfo.systemUptime
         gate.reset(notBefore: evidenceNotBefore)
         // An old result loses authorization immediately. Keep its worker slot
@@ -101,6 +111,7 @@ final class ActiveSpeakerMonitor {
         video.removeAll(keepingCapacity: true)
         cameraEpoch = nil
         lastPredictionRequest = 0
+        logDiagnosticsIfNeeded(now: ProcessInfo.processInfo.systemUptime)
     }
 
     /// Appends actual mono PCM16 capture using its first-sample uptime.
@@ -111,15 +122,21 @@ final class ActiveSpeakerMonitor {
     func consumeAudio(_ data: Data, startedAt: TimeInterval) {
         guard running else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size),
-              fresh(startedAt, now: now) else { invalidateSource(); return }
+        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size) else {
+            invalidateSource(reason: .audioFrame)
+            return
+        }
+        guard fresh(startedAt, now: now) else {
+            invalidateSource(reason: .audioTime)
+            return
+        }
         let samples = data.withUnsafeBytes { bytes in
             stride(from: 0, to: bytes.count, by: MemoryLayout<Int16>.size).map {
                 Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int16.self))
             }
         }
         if let audioEnd, abs(startedAt - audioEnd) > ActiveSpeakerTiming.audioContinuityTolerance {
-            invalidateSource()
+            invalidateSource(reason: .audioContinuity)
         }
         audio.append(contentsOf: samples)
         self.audioEnd = startedAt + Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
@@ -138,17 +155,17 @@ final class ActiveSpeakerMonitor {
         let now = ProcessInfo.processInfo.systemUptime
         guard frame.grayscale.count == ActiveSpeakerVideoFrame.side * ActiveSpeakerVideoFrame.side,
               fresh(frame.timestamp, now: now), frame.sourceEpoch >= 0 else {
-            invalidateSource()
+            invalidateSource(reason: .videoFrame)
             return
         }
         if cameraEpoch.map({ $0 != frame.sourceEpoch }) ?? false {
-            invalidateSource()
+            invalidateSource(reason: .videoTrack)
         }
         cameraEpoch = frame.sourceEpoch
         if let previous = video.last,
            frame.timestamp <= previous.timestamp
             || frame.timestamp - previous.timestamp > ActiveSpeakerTiming.maximumVideoGap {
-            invalidateSource()
+            invalidateSource(reason: .videoContinuity)
             cameraEpoch = frame.sourceEpoch
         }
         video.append(frame)
@@ -185,18 +202,20 @@ final class ActiveSpeakerMonitor {
         return gate.speechEvidenceStart(now: now, notBefore: notBefore)
     }
 
-    /// Matches the current source's model frames to a bounded measured mouth interval.
+    /// Keeps the original model quorum while anchoring it to actual measured mouth motion.
     ///
     /// Args:
     ///   now: Shared monotonic query time.
-    ///   interval: Mouth interval clipped to the current focus, attention and reset boundary.
+    ///   notBefore: Hard focus, attention and reset boundary.
+    ///   interval: Raw mouth interval clipped to that same boundary.
     /// Returns:
-    ///   The first and last qualifying speaking-frame timestamps from one fresh window.
-    func speechEvidenceInterval(now: TimeInterval,
-                                matching interval: ClosedRange<TimeInterval>) -> ClosedRange<TimeInterval>? {
+    ///   All positive speaking-frame times from one fresh window, or nil without both proofs.
+    func speechEvidenceFrameTimes(now: TimeInterval, notBefore: TimeInterval,
+                                  matchingMouth interval: ClosedRange<TimeInterval>) -> [TimeInterval]? {
         gate.expire(now: now)
         guard scoringEnabled, isSourceCurrent(generation: sourceGeneration, now: now) else { return nil }
-        return gate.speechEvidenceInterval(now: now, notBefore: interval.lowerBound, notAfter: interval.upperBound)
+        return gate.speechEvidenceFrameTimes(now: now, notBefore: notBefore,
+            mouthInterval: interval, registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance)
     }
 
     var latestSpeechAt: TimeInterval? { gate.latestSpeechAt }
@@ -250,7 +269,7 @@ final class ActiveSpeakerMonitor {
                     self.gate.consume(prediction, now: completedAt)
                 case .failure:
                     self.availability = false
-                    self.invalidateSource()
+                    self.invalidateSource(reason: .modelFailure)
                     self.onAvailabilityChange?(false)
                     DebugFileLogger.log("active-speaker: local model prediction unavailable; automatic admission closed")
                 }
@@ -265,12 +284,17 @@ final class ActiveSpeakerMonitor {
     private func logDiagnosticsIfNeeded(now: TimeInterval) {
         guard now - lastDiagnosticAt >= ActiveSpeakerTiming.diagnosticInterval else { return }
         lastDiagnosticAt = now
+        let reasons = SourceResetReason.allCases.compactMap { reason -> String? in
+            guard let count = sourceResetReasons[reason], count > 0 else { return nil }
+            return "\(reason.rawValue):\(count)"
+        }.joined(separator: ",")
         DebugFileLogger.log(
-            "active-speaker: scheduling predictions=\(completedPredictions) missingVideoWindows=\(missingVideoWindows) duplicateVideoWindows=\(duplicateVideoWindows) sourceResets=\(sourceResets) lastInferenceMs=\(lastInferenceMilliseconds)"
+            "active-speaker: scheduling predictions=\(completedPredictions) missingVideoWindows=\(missingVideoWindows) duplicateVideoWindows=\(duplicateVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
         )
         missingVideoWindows = 0
         duplicateVideoWindows = 0
         sourceResets = 0
+        sourceResetReasons.removeAll(keepingCapacity: true)
         completedPredictions = 0
     }
 

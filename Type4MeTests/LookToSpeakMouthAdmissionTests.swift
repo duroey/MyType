@@ -25,19 +25,50 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         XCTAssertNil(admittedInterval(visual, speaker: speaker, now: now))
     }
 
-    /// Both model branches must agree during the measured mouth interval.
-    func testMovingMouthRequiresThreeModelPositivesInsideItsInterval() {
+    /// The same model window needs three positives but a short lip event only needs one anchor.
+    func testMovingMouthKeepsModelQuorumWithoutRepeatingItInsideTheLipInterval() {
         let visual = movingVisual()
         let speaker = speakerGate(start: 100.80, now: 101.23)
         let interval = admittedInterval(visual, speaker: speaker, now: 101.23)
-        XCTAssertEqual(interval?.lowerBound ?? -1, 101.04, accuracy: 0.000001)
-        XCTAssertEqual(interval?.upperBound ?? -1, 101.12, accuracy: 0.000001)
+        XCTAssertEqual(interval?.lowerBound ?? -1, 100.80, accuracy: 0.000001)
+        XCTAssertEqual(interval?.upperBound ?? -1, 101.16, accuracy: 0.000001)
 
         let onlyTwoOverlap = speakerGate(start: 100.80, now: 101.23, positives: [5, 6, 7])
         XCTAssertNotNil(onlyTwoOverlap.speechEvidenceStart(now: 101.23, notBefore: 100))
-        XCTAssertNil(admittedInterval(visual, speaker: onlyTwoOverlap, now: 101.23))
+        XCTAssertNotNil(admittedInterval(visual, speaker: onlyTwoOverlap, now: 101.23))
+        let onlyTwoTotal = speakerGate(start: 100.80, now: 101.23, positives: [6, 7])
+        XCTAssertNil(admittedInterval(visual, speaker: onlyTwoTotal, now: 101.23))
         let silent = speakerGate(start: 100.80, now: 101.23, av: 0.05)
         XCTAssertNil(admittedInterval(visual, speaker: silent, now: 101.23))
+    }
+
+    /// Later positive voiced frames remain available to energy checks after a short mouth anchor.
+    func testShortOpeningKeepsTheLaterVoicedBodyInTheSameWindow() throws {
+        let visual = movingVisual()
+        let speaker = speakerGate(start: 100.96, now: 101.39, positives: [3, 6, 7])
+        let interval = try XCTUnwrap(admittedInterval(visual, speaker: speaker, now: 101.39))
+        XCTAssertEqual(interval.lowerBound, 101.08, accuracy: 0.000001)
+        XCTAssertEqual(interval.upperBound, 101.24, accuracy: 0.000001)
+        XCTAssertGreaterThan(interval.upperBound, try XCTUnwrap(visual.mouthEvidence(now: 101.39)).endedAt)
+    }
+
+    /// Registration may not move an old lip gesture across a new focus/source boundary.
+    func testRawMouthBeforeHardBoundaryCannotBorrowRegistrationTolerance() {
+        let mouth = LookToSpeakMouthEvidence(startedAt: 101, endedAt: 101.08, burstEpoch: 1, sourceEpoch: 1)
+        XCTAssertNil(mouth.matchingInterval(now: 101.4, notBefore: 101.09, tolerance: 0))
+    }
+
+    /// A model frame just before a sampled mouth interval uses the same bounded registration allowance.
+    func testRegistrationToleranceAppliesBeforeTheRawMouthStart() {
+        let speaker = speakerGate(start: 100.64, now: 101.23, positives: [7, 8, 9])
+        XCTAssertNotNil(speaker.speechEvidenceFrameTimes(
+            now: 101.23, notBefore: 100, mouthInterval: 101.01...101.09,
+            registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance
+        ))
+        XCTAssertNil(speaker.speechEvidenceFrameTimes(
+            now: 101.23, notBefore: 100, mouthInterval: 101.03...101.11,
+            registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance
+        ))
     }
 
     /// Nearby unrelated speaking moments cannot be joined across either end of a lip burst.
@@ -134,10 +165,13 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         guard let mouth = visual.mouthEvidence(now: now),
               let boundary = visual.attentionIntervalStart(now: now),
               let matching = mouth.matchingInterval(
-                  now: now, notBefore: boundary, tolerance: ActiveSpeakerTiming.videoMatchTolerance
+                  now: now, notBefore: boundary, tolerance: 0
               ) else { return nil }
-        return speaker.speechEvidenceInterval(now: now, notBefore: matching.lowerBound,
-                                              notAfter: matching.upperBound)
+        guard let times = speaker.speechEvidenceFrameTimes(
+            now: now, notBefore: boundary, mouthInterval: matching,
+            registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance
+        ), let first = times.first, let last = times.last else { return nil }
+        return first...last
     }
 
     /// Produces calibrated, attentive scalar evidence without opening a camera.

@@ -318,6 +318,7 @@ final class FocusWakeupController {
     private var config: Config
     private var focusRetentionPolicy: FocusWakeupRetentionPolicy<FocusSignature>
     private var lastFocusTriggerRMS: Float?
+    private var lastSpeakerEnergyDiagnosticAt: TimeInterval = 0
     private var acousticMode = FocusAcousticMode.noisy
     private var quietGate = QuietWakeupGate()
     private var quietDeviceUID: String?
@@ -1140,25 +1141,54 @@ final class FocusWakeupController {
     /// Returns:
     ///   Whether a shared recording request was issued for this original PCM interval.
     private func beginSpeakerConfirmedRecording(evidenceStart: TimeInterval, now: TimeInterval) -> Bool {
-        guard let lastSpeaking = attentionMonitor.latestSpeakerAt else { return false }
-        let end = min(now, lastSpeaking + ActiveSpeakerPrediction.frameInterval)
-        let levels = speakerAuthorizedAudio(
-            preRollFrames, notBefore: evidenceStart,
-            sourceGeneration: attentionMonitor.speakerSourceGeneration, notAfter: end
-        ).map { AudioCaptureEngine.pcm16FrameStats(from: $0).rms }
-        guard levels.count >= config.speechFrames else { return false }
+        let speakingFrames = attentionMonitor.speakerEvidenceFrameTimes
+        guard !speakingFrames.isEmpty else { return false }
+        var pcm = Data()
+        for frame in preRollFrames where frame.speakerSourceGeneration == attentionMonitor.speakerSourceGeneration {
+            if let samples = ActiveSpeakerAudioPreRoll.speakingAudio(
+                frame.data, startedAt: frame.startedAt, speakingFrameTimes: speakingFrames,
+                notBefore: evidenceStart, now: now
+            ) { pcm.append(samples) }
+        }
+        // Re-form energy frames after joining eligible PCM; tiny original slices are not separate frames.
+        let levels = stride(from: 0, to: pcm.count, by: AudioCaptureEngine.frameByteSize).map { offset in
+            AudioCaptureEngine.pcm16FrameStats(from: pcm.subdata(
+                in: offset..<min(pcm.count, offset + AudioCaptureEngine.frameByteSize)
+            )).rms
+        }
+        guard levels.count >= config.speechFrames else {
+            logSpeakerEnergyWait("insufficientSpeakingAudio", now: now)
+            return false
+        }
         let speechLevels = levels.sorted().suffix(config.speechFrames)
         let measured = speechLevels.reduce(0, +) / Float(speechLevels.count)
         let threshold: Float
         if acousticMode == .quiet {
-            guard let calibrated = quietGate.threshold else { return false }
+            guard let calibrated = quietGate.threshold else {
+                logSpeakerEnergyWait("quietCalibration", now: now)
+                return false
+            }
             threshold = calibrated
         } else { threshold = effectiveStartThreshold() }
-        guard measured >= threshold else { return false }
+        guard measured >= threshold else {
+            logSpeakerEnergyWait("speakingEnergyBelowThreshold", now: now)
+            return false
+        }
         lastFocusTriggerRMS = measured
         DebugFileLogger.log("active-speaker: audiovisual start confirmed; bufferedFrames=\(preRollFrames.count)")
         startFocusRecording(initialFrames: preRollFrames, triggerThreshold: threshold)
         return isFocusRecording
+    }
+
+    /// Reports a bounded energy-stage reason without recording speech or microphone identifiers.
+    ///
+    /// Args:
+    ///   reason: Fixed internal category chosen by the speaking-energy check.
+    ///   now: Monotonic time used to cap diagnostic writes.
+    private func logSpeakerEnergyWait(_ reason: String, now: TimeInterval) {
+        guard now - lastSpeakerEnergyDiagnosticAt >= ActiveSpeakerTiming.diagnosticInterval else { return }
+        lastSpeakerEnergyDiagnosticAt = now
+        DebugFileLogger.log("focus wakeup: speaker energy waiting reason=\(reason)")
     }
 
     /// Freezes this utterance's receiver before entering the shared recording pipeline.
