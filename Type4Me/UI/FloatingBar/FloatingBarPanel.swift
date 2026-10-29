@@ -94,7 +94,7 @@ final class FloatingBarPanel: NSPanel {
         hidesOnDeactivate = false
         ignoresMouseEvents = true
         acceptsMouseMovedEvents = true
-        animationBehavior = .utilityWindow
+        animationBehavior = .none
         updateAppearance()
     }
 
@@ -165,6 +165,8 @@ final class FloatingBarController {
     private let menuBarMonitor = CameraMenuBarMonitor()
     private let state: AppState
     private var currentLayout = FloatingBarPanelLayout.hidden
+    private var currentLayoutPhase: FloatingBarPhase = .hidden
+    private var isPresentationRequested = false
     private var anchorDisplayID: CGDirectDisplayID?
     private var panelGeneration = 0
     private var panelShrinkTask: Task<Void, Never>?
@@ -197,8 +199,8 @@ final class FloatingBarController {
 
         let barView = FloatingBarView<AppState>(
             state: state,
-            onPanelLayoutChange: { [weak self] layout in
-                self?.updatePanelLayout(layout)
+            onPanelLayoutChange: { [weak self] layout, phase in
+                self?.updatePanelLayout(layout, phase: phase)
             }
         )
         let hosting = NSHostingView(rootView: barView)
@@ -343,9 +345,18 @@ final class FloatingBarController {
         )
     }
 
-    func updatePanelLayout(_ layout: FloatingBarPanelLayout) {
+    /// Applies a measured layout only to the phase that produced it.
+    ///
+    /// Args:
+    ///   layout: Complete capsule and overlay bounds measured by the current view.
+    ///   phase: Source phase, or nil for an explicitly injected current-phase layout.
+    func updatePanelLayout(_ layout: FloatingBarPanelLayout, phase: FloatingBarPhase? = nil) {
+        let measuredPhase = phase ?? state.barPhase
+        guard measuredPhase == state.barPhase else { return }
         let previousLayout = currentLayout
+        let previousPhase = currentLayoutPhase
         currentLayout = layout
+        currentLayoutPhase = measuredPhase
         presentLookToSpeakIndicator()
         guard !isSuppressedForManualInput else { return }
 
@@ -369,19 +380,23 @@ final class FloatingBarController {
 
         let shouldShow = layout.hasVisibleContent
             && state.barPhase != .hidden
-            && !panel.isVisible
+            && (isPresentationRequested || !panel.isVisible)
             && panelGeneration > 0
-        resizePanel(from: previousLayout, to: layout, display: panel.isVisible)
+        resizePanel(from: previousLayout, to: layout, display: panel.isVisible,
+                    animatesCapsule: measuredPhase == .recording && previousPhase == .recording
+                        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
 
         if shouldShow {
             show()
         }
     }
 
+    /// Reveals one fully laid-out window without replaying entry for visible updates.
     func show() {
         presentLookToSpeakIndicator()
         guard !isSuppressedForManualInput else { return }
         panelGeneration &+= 1
+        isPresentationRequested = true
         if defersBarToCompanion {
             isDeferringBarToCompanion = true
             hideBarPanelImmediately()
@@ -395,28 +410,37 @@ final class FloatingBarController {
                 .flatMap(FloatingBarPanel.displayID)
         }
 
-        let layout = layoutForShow()
-        guard layout.hasVisibleContent else {
-            panel.ignoresMouseEvents = true
-            panel.orderOut(nil)
-            return
-        }
+        // Wait for the view's matching-phase measurement instead of briefly
+        // exposing the fallback size or the preceding status capsule.
+        guard currentLayoutPhase == state.barPhase, currentLayout.hasVisibleContent else { return }
+        isPresentationRequested = false
 
-        resizePanel(from: currentLayout, to: layout, display: panel.isVisible)
+        let wasVisible = panel.isVisible
+        resizePanel(from: currentLayout, to: currentLayout, display: wasVisible)
         panel.ignoresMouseEvents = state.barPhase == .focusWaiting
-
-        panel.contentView?.layer?.removeAllAnimations()
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.3
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1
+        panel.contentView?.layoutSubtreeIfNeeded()
+        if !wasVisible {
+            panel.contentView?.layer?.removeAllAnimations()
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            panel.displayIfNeeded()
+        }
+        if !wasVisible || panel.alphaValue < 1 {
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                panel.alphaValue = 1
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = TF.recordingPanelAppearDuration
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1
+                }
+            }
         }
     }
 
     /// Hides the floating panel with a short fade-out animation.
     func hide() {
+        isPresentationRequested = false
         presentLookToSpeakIndicator()
         isDeferringBarToCompanion = false
         guard panel.isVisible else { return }
@@ -440,6 +464,7 @@ final class FloatingBarController {
 
     /// Removes the dictation bar while waiting feedback stays inside the menu strip.
     private func hideBarPanelImmediately() {
+        isPresentationRequested = false
         cancelPendingPanelShrink()
         panel.ignoresMouseEvents = true
         panel.contentView?.layer?.removeAllAnimations()
@@ -447,21 +472,11 @@ final class FloatingBarController {
         panel.orderOut(nil)
     }
 
-    private func layoutForShow() -> FloatingBarPanelLayout {
-        if state.barPhase == .focusWaiting && LookToSpeakSettings.isEnabled(userDefaults: .standard) {
-            return .lookToSpeakWaiting(message: state.lookToSpeakWaitingMessage(for: AppLanguage.current))
-        }
-        if currentLayout.hasVisibleContent {
-            return currentLayout
-        }
-
-        return .fallback(for: RecordingIndicatorStyle.current())
-    }
-
     private func resizePanel(
         from previousLayout: FloatingBarPanelLayout,
         to layout: FloatingBarPanelLayout,
-        display: Bool
+        display: Bool,
+        animatesCapsule: Bool = true
     ) {
         cancelPendingPanelShrink()
 
@@ -475,10 +490,10 @@ final class FloatingBarController {
         let capsuleHeightShrinks = previousLayout.capsuleSize.map { previous in
             layout.capsuleSize.map { $0.height < previous.height - 0.5 } ?? false
         } ?? false
-        let delaysWidth = display
+        let delaysWidth = display && animatesCapsule
             && targetSize.width < currentSize.width - 0.5
             && capsuleWidthShrinks
-        let delaysHeight = display
+        let delaysHeight = display && animatesCapsule
             && targetSize.height < currentSize.height - 0.5
             && capsuleHeightShrinks
 

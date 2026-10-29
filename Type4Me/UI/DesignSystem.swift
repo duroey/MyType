@@ -165,6 +165,7 @@ enum TF {
     static let recordingTooltipGap: CGFloat = 5
     static let recordingTooltipMaxWidth: CGFloat = 180
     static let recordingCapsuleSpringResponse = 0.3
+    static let recordingPanelAppearDuration = 0.12
     static let recordingTooltipBadge = Color(
         red: 138 / 255,
         green: 138 / 255,

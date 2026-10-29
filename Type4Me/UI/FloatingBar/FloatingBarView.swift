@@ -196,12 +196,12 @@ struct FloatingBarView<S: FloatingBarState>: View {
 
     let state: S
     let presentationOverride: FloatingBarPresentation?
-    let onPanelLayoutChange: ((FloatingBarPanelLayout) -> Void)?
+    let onPanelLayoutChange: ((FloatingBarPanelLayout, FloatingBarPhase) -> Void)?
 
     init(
         state: S,
         presentationOverride: FloatingBarPresentation? = nil,
-        onPanelLayoutChange: ((FloatingBarPanelLayout) -> Void)? = nil
+        onPanelLayoutChange: ((FloatingBarPanelLayout, FloatingBarPhase) -> Void)? = nil
     ) {
         self.state = state
         self.presentationOverride = presentationOverride
@@ -210,6 +210,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
 
     /// High-water mark: only grows during recording, never shrinks (prevents ASR correction jitter)
     @State private var recordingPeakWidth: CGFloat = TF.barHeight
+    @State private var lastGeometryPhase: FloatingBarPhase = .hidden
     @State private var processingStartDate: Date?
     @State private var doneStartDate: Date?
     @State private var transcriptHoverState = TranscriptHoverState()
@@ -488,7 +489,9 @@ struct FloatingBarView<S: FloatingBarState>: View {
             guard effectiveShowsLiveTranscript else {
                 return baseRecordingWidth
             }
-            return recordingPeakWidth
+            // The phase observer initializes the peak after the first body pass.
+            // Keep that first frame full-sized rather than revealing it from a circle.
+            return max(baseRecordingWidth, recordingPeakWidth)
         case .processing:
             return min(TF.barWidth, max(110, measureText(state.effectiveProcessingLabel) + 66.0))
         case .recovering:
@@ -560,6 +563,7 @@ struct FloatingBarView<S: FloatingBarState>: View {
     }
 
     var body: some View {
+        let measuredPhase = state.barPhase
         VStack(spacing: topOverlayGap) {
             if let overlay = activeTopOverlay {
                 topOverlay(overlay)
@@ -578,13 +582,17 @@ struct FloatingBarView<S: FloatingBarState>: View {
         .environment(\.colorScheme, effectiveTheme == .light ? .light : .dark)
         .onAppear {
             updateRecordingPeakWidthIfNeeded()
-            onPanelLayoutChange?(panelLayout)
+            lastGeometryPhase = state.barPhase
+            onPanelLayoutChange?(panelLayout, state.barPhase)
         }
         .onChange(of: panelLayout) { _, layout in
-            onPanelLayoutChange?(layout)
+            onPanelLayoutChange?(layout, measuredPhase)
         }
         .onChange(of: state.barPhase) { _, newPhase in
+            guard state.barPhase == newPhase else { return }
             handlePhaseChange(newPhase)
+            lastGeometryPhase = newPhase
+            onPanelLayoutChange?(panelLayout, newPhase)
         }
         .onChange(of: state.segments) { _, newSegments in
             if !usesCompactPresentation, state.barPhase == .recording, effectiveShowsLiveTranscript {
@@ -632,6 +640,12 @@ struct FloatingBarView<S: FloatingBarState>: View {
         RoundedRectangle(cornerRadius: barCornerRadius, style: .continuous)
     }
 
+    /// Animates live transcript growth while keeping entry and phase changes complete.
+    private var capsuleGeometryAnimation: Animation? {
+        guard !reduceMotion, state.barPhase == .recording, lastGeometryPhase == .recording else { return nil }
+        return .spring(response: TF.recordingCapsuleSpringResponse, dampingFraction: 1.0)
+    }
+
     @ViewBuilder
     private var capsuleBar: some View {
         if state.barPhase == .focusWaiting && !lookToSpeakEnabled {
@@ -665,15 +679,15 @@ struct FloatingBarView<S: FloatingBarState>: View {
                 // "inward then outward" on every widen while the left (MTKView orb)
                 // edge jumps instantly and appears stable.
                 .animation(
-                    .spring(response: TF.recordingCapsuleSpringResponse, dampingFraction: 1.0),
+                    capsuleGeometryAnimation,
                     value: capsuleWidth
                 )
                 .animation(
-                    .spring(response: TF.recordingCapsuleSpringResponse, dampingFraction: 1.0),
+                    capsuleGeometryAnimation,
                     value: capsuleHeight
                 )
                 .animation(
-                    .spring(response: TF.recordingCapsuleSpringResponse, dampingFraction: 1.0),
+                    capsuleGeometryAnimation,
                     value: barCornerRadius
                 )
         }
