@@ -1,0 +1,182 @@
+import XCTest
+@testable import Type4Me
+
+/// Exercises the independent mouth requirement with adversarial model probabilities.
+final class LookToSpeakMouthAdmissionTests: XCTestCase {
+    /// A false model positive cannot admit a continuously closed, attentive face.
+    func testClosedMouthRejectsEvenWhenBothModelBranchesArePositive() {
+        let visual = readyVisual()
+        let speaker = speakerGate(start: 100.60, now: 101.03)
+        XCTAssertTrue(visual.isAttentive(now: 101.03))
+        XCTAssertNotNil(speaker.speechEvidenceStart(now: 101.03, notBefore: 100))
+        XCTAssertNil(visual.mouthEvidence(now: 101.03))
+        XCTAssertNil(admittedInterval(visual, speaker: speaker, now: 101.03))
+    }
+
+    /// Small landmark fluctuations do not become a speaking burst.
+    func testClosedMouthJitterBelowTheMeasuredMotionFloorRejects() {
+        var visual = readyVisual()
+        for (index, ratio) in [0.040, 0.047, 0.035, 0.049, 0.039].enumerated() {
+            let time = 101.04 + Double(index) / 12
+            visual.consume(observation(at: time, mouth: ratio), now: time)
+        }
+        let now = 101.40
+        let speaker = speakerGate(start: 100.97, now: now)
+        XCTAssertNil(admittedInterval(visual, speaker: speaker, now: now))
+    }
+
+    /// Both model branches must agree during the measured mouth interval.
+    func testMovingMouthRequiresThreeModelPositivesInsideItsInterval() {
+        let visual = movingVisual()
+        let speaker = speakerGate(start: 100.80, now: 101.23)
+        let interval = admittedInterval(visual, speaker: speaker, now: 101.23)
+        XCTAssertEqual(interval?.lowerBound ?? -1, 101.04, accuracy: 0.000001)
+        XCTAssertEqual(interval?.upperBound ?? -1, 101.12, accuracy: 0.000001)
+
+        let onlyTwoOverlap = speakerGate(start: 100.80, now: 101.23, positives: [5, 6, 7])
+        XCTAssertNotNil(onlyTwoOverlap.speechEvidenceStart(now: 101.23, notBefore: 100))
+        XCTAssertNil(admittedInterval(visual, speaker: onlyTwoOverlap, now: 101.23))
+        let silent = speakerGate(start: 100.80, now: 101.23, av: 0.05)
+        XCTAssertNil(admittedInterval(visual, speaker: silent, now: 101.23))
+    }
+
+    /// Nearby unrelated speaking moments cannot be joined across either end of a lip burst.
+    func testModelPositivesBeforeOrAfterMouthMotionReject() {
+        let visual = movingVisual()
+        let earlier = speakerGate(start: 100.80, now: 101.23, positives: [0, 1, 2])
+        XCTAssertNil(admittedInterval(visual, speaker: earlier, now: 101.23))
+        let later = speakerGate(start: 100.96, now: 101.39, positives: [7, 8, 9])
+        XCTAssertNotNil(later.speechEvidenceStart(now: 101.39, notBefore: 100))
+        XCTAssertNil(admittedInterval(visual, speaker: later, now: 101.39))
+    }
+
+    /// Registration tolerance covers camera/model grid phase without widening by the audio lead.
+    func testAllFortyMillisecondGridPhasesRetainAShortMeasuredMouthChange() {
+        var visual = readyVisual()
+        visual.consume(observation(at: 101.04, mouth: 0.04), now: 101.04)
+        let end = 101.04 + 1.0 / 12
+        visual.consume(observation(at: end, mouth: 0.12), now: end)
+        for milliseconds in 0..<40 {
+            let start = 100.84 + Double(milliseconds) / 1_000
+            let now = start + 0.43
+            let speaker = speakerGate(start: start, now: now)
+            XCTAssertNotNil(admittedInterval(visual, speaker: speaker, now: now),
+                            "Grid phase \(milliseconds) ms lost a measured short mouth movement.")
+        }
+    }
+
+    /// A completed short phrase keeps its original lip timestamps while inference finishes.
+    func testDelayedShortPhraseDoesNotRequireMouthToStillBeMoving() {
+        var visual = readyVisual()
+        visual.consume(observation(at: 101.0, mouth: 0.04), now: 101.0)
+        visual.consume(observation(at: 101.08, mouth: 0.12), now: 101.08)
+        visual.consume(observation(at: 101.40, mouth: 0.12), now: 101.40)
+        visual.expire(now: 101.50)
+        XCTAssertNil(visual.speechEvidenceStart(now: 101.50))
+        let original = visual.mouthEvidence(now: 101.50)
+        XCTAssertEqual(original?.endedAt ?? -1, 101.08, accuracy: 0.000001)
+        let speaker = speakerGate(start: 100.96, now: 101.50, positives: [1, 2, 3])
+        XCTAssertNotNil(admittedInterval(visual, speaker: speaker, now: 101.50))
+        visual.consume(observation(at: 102.02, mouth: 0.12), now: 102.02)
+        XCTAssertNil(visual.mouthEvidence(now: 102.02))
+    }
+
+    /// Missing lips, a changed face track and a new utterance discard historical mouth authorization.
+    func testSourceMissingLandmarksAndRearmingRevokeMouthEvidence() {
+        var missing = movingVisual()
+        missing.consume(observation(at: 101.24, mouth: nil), now: 101.24)
+        XCTAssertNil(missing.mouthEvidence(now: 101.24))
+
+        var changed = movingVisual()
+        changed.consume(observation(at: 101.24, mouth: 0.16, source: 2), now: 101.24)
+        XCTAssertNil(changed.mouthEvidence(now: 101.24))
+
+        var rearmed = movingVisual()
+        rearmed.prepareForNextUtterance(now: 101.23)
+        XCTAssertNil(rearmed.mouthEvidence(now: 101.23))
+    }
+
+    /// A later mouth burst has a different cache identity even with continuous screen attention.
+    func testNewMouthBurstAdvancesEpochAndKeepsItsSource() {
+        var visual = movingVisual()
+        let first = visual.mouthEvidence(now: 101.23)
+        visual.consume(observation(at: 101.50, mouth: 0.12), now: 101.50)
+        visual.consume(observation(at: 101.60, mouth: 0.04), now: 101.60)
+        let second = visual.mouthEvidence(now: 101.60)
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(second)
+        XCTAssertNotEqual(first?.burstEpoch, second?.burstEpoch)
+        XCTAssertEqual(second?.sourceEpoch, 1)
+        XCTAssertGreaterThan(second?.startedAt ?? -1, first?.endedAt ?? .infinity)
+    }
+
+    /// Keeping original audio lead remains independent from the narrower lip/model matching range.
+    func testAudioLeadPreservesSamplesBeforeFirstMatchedMouthFrame() throws {
+        let visual = movingVisual()
+        let speaker = speakerGate(start: 100.80, now: 101.23)
+        let matched = try XCTUnwrap(admittedInterval(visual, speaker: speaker, now: 101.23))
+        let boundary = try XCTUnwrap(visual.attentionIntervalStart(now: 101.23))
+        let audioStart = max(boundary, matched.lowerBound - ActiveSpeakerTiming.audioLeadIn)
+        XCTAssertLessThan(audioStart, matched.lowerBound)
+        XCTAssertEqual(matched.lowerBound - audioStart, 0.35, accuracy: 0.000001)
+    }
+
+    /// Uses the same bounded mouth interval and frame quorum as runtime admission.
+    ///
+    /// Args:
+    ///   visual: Scalar face and mouth policy under examination.
+    ///   speaker: Native model-evidence policy with deterministic injected probabilities.
+    ///   now: Shared monotonic query time.
+    /// Returns:
+    ///   The real model's qualifying frame interval, or nil without paired mouth evidence.
+    private func admittedInterval(_ visual: LookToSpeakGate, speaker: ActiveSpeakerEvidenceGate,
+                                  now: TimeInterval) -> ClosedRange<TimeInterval>? {
+        guard let mouth = visual.mouthEvidence(now: now),
+              let boundary = visual.attentionIntervalStart(now: now),
+              let matching = mouth.matchingInterval(
+                  now: now, notBefore: boundary, tolerance: ActiveSpeakerTiming.videoMatchTolerance
+              ) else { return nil }
+        return speaker.speechEvidenceInterval(now: now, notBefore: matching.lowerBound,
+                                              notAfter: matching.upperBound)
+    }
+
+    /// Produces calibrated, attentive scalar evidence without opening a camera.
+    private func readyVisual() -> LookToSpeakGate {
+        var configuration = LookToSpeakSettings.Configuration()
+        configuration.calibrationDuration = 0.25
+        configuration.calibrationMinimumSamples = 3
+        var visual = LookToSpeakGate(configuration: configuration)
+        visual.start(now: 100)
+        for index in 0...12 {
+            let time = 100 + Double(index) / 12
+            visual.consume(observation(at: time, mouth: 0.04), now: time)
+        }
+        return visual
+    }
+
+    /// Adds one genuine measured mouth change to a ready policy.
+    private func movingVisual() -> LookToSpeakGate {
+        var visual = readyVisual()
+        visual.consume(observation(at: 101.04, mouth: 0.04), now: 101.04)
+        visual.consume(observation(at: 101.12, mouth: 0.12), now: 101.12)
+        return visual
+    }
+
+    /// Supplies a complete scalar observation with a stable camera-track token.
+    private func observation(at time: TimeInterval, mouth: Double?, source: Int = 1) -> LookToSpeakObservation {
+        LookToSpeakObservation(timestamp: time, faceCount: 1, confidence: 0.99,
+                               faceHeight: 0.4, yaw: 0, pitch: 0, mouth: mouth, sourceEpoch: source)
+    }
+
+    /// Creates a native responsive-window gate without invoking the inference worker.
+    private func speakerGate(start: TimeInterval, now: TimeInterval,
+                             positives: Set<Int> = Set(0..<10), av: Float = 0.99) -> ActiveSpeakerEvidenceGate {
+        var gate = ActiveSpeakerEvidenceGate(expectedWindow: .responsive)
+        gate.consume(ActiveSpeakerPrediction(
+            windowStartedAt: start, avSpeaking: (0..<10).map { positives.contains($0) ? av : 0.01 },
+            visualSpeaking: (0..<10).map { positives.contains($0) ? 0.99 : 0.01 },
+            analyzedAt: now, sourceEpoch: 1, window: .responsive
+        ), now: now)
+        return gate
+    }
+}

@@ -185,6 +185,20 @@ final class ActiveSpeakerMonitor {
         return gate.speechEvidenceStart(now: now, notBefore: notBefore)
     }
 
+    /// Matches the current source's model frames to a bounded measured mouth interval.
+    ///
+    /// Args:
+    ///   now: Shared monotonic query time.
+    ///   interval: Mouth interval clipped to the current focus, attention and reset boundary.
+    /// Returns:
+    ///   The first and last qualifying speaking-frame timestamps from one fresh window.
+    func speechEvidenceInterval(now: TimeInterval,
+                                matching interval: ClosedRange<TimeInterval>) -> ClosedRange<TimeInterval>? {
+        gate.expire(now: now)
+        guard scoringEnabled, isSourceCurrent(generation: sourceGeneration, now: now) else { return nil }
+        return gate.speechEvidenceInterval(now: now, notBefore: interval.lowerBound, notAfter: interval.upperBound)
+    }
+
     var latestSpeechAt: TimeInterval? { gate.latestSpeechAt }
 
     /// Builds one fixed model window from real timestamps and at most one queued inference.

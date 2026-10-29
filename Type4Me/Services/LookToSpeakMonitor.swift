@@ -23,18 +23,22 @@ final class LookToSpeakMonitor {
     private var calibrationDeadlineTask: Task<Void, Never>?
     private var calibrationCameraStarted = false
     private var cameraDeviceID: String?
+    private var cameraSourceEpoch: Int?
     private let activeSpeaker = ActiveSpeakerMonitor()
     private struct SpeechAdmission {
         let attentionEpoch: Int
         let sourceGeneration: Int
         let speakerEpoch: Int
+        let mouthBurstEpoch: Int
         let notBefore: TimeInterval
         let audioStartedAt: TimeInterval
+        let lastMatchedFrameAt: TimeInterval
     }
     private var speechAdmission: SpeechAdmission?
     private var speechNotBefore: TimeInterval = 0
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
-    var latestSpeakerAt: TimeInterval? { activeSpeaker.latestSpeechAt }
+    /// Last matched video-frame timestamp; the caller adds its frame duration exactly once.
+    var latestSpeakerAt: TimeInterval? { speechAdmission?.lastMatchedFrameAt }
 
     /// Creates a dormant monitor without requesting camera access or starting capture.
     init() {
@@ -136,6 +140,7 @@ final class LookToSpeakMonitor {
         camera?.stop()
         activeSpeaker.stop()
         speechAdmission = nil
+        cameraSourceEpoch = nil
         gate.stop(clearReference: clearReference)
         if clearReference { cameraDeviceID = nil }
         publish(.disabled)
@@ -251,21 +256,34 @@ final class LookToSpeakMonitor {
         now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
     ) -> TimeInterval? {
         guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
-              let attentionStart = gate.attentionIntervalStart(now: now) else { return nil }
+              let attentionStart = gate.attentionIntervalStart(now: now),
+              let mouth = gate.mouthEvidence(now: now) else {
+            speechAdmission = nil
+            return nil
+        }
         let boundary = max(max(speechNotBefore, activeSpeaker.evidenceNotBefore), max(attentionStart, notBefore))
-        guard let start = activeSpeaker.speechEvidenceStart(now: now, notBefore: boundary) else { return nil }
+        guard let matching = mouth.matchingInterval(
+            now: now, notBefore: boundary, tolerance: ActiveSpeakerTiming.videoMatchTolerance
+        ), let matched = activeSpeaker.speechEvidenceInterval(now: now, matching: matching) else {
+            speechAdmission = nil
+            return nil
+        }
+        let audioStartedAt: TimeInterval
         if let speechAdmission, speechAdmission.attentionEpoch == gate.authorizationEpoch,
            speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
            speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch,
+           speechAdmission.mouthBurstEpoch == mouth.burstEpoch,
            speechAdmission.notBefore == boundary {
-            return speechAdmission.audioStartedAt
+            audioStartedAt = speechAdmission.audioStartedAt
+        } else {
+            // Audio lead preserves the first phoneme; it never expands visual/model matching.
+            audioStartedAt = max(boundary, matched.lowerBound - ActiveSpeakerTiming.audioLeadIn)
         }
-        // Stable attention proves the entire measured interval, including its
-        // initial dwell. Keep the first accepted onset as overlapping windows slide.
-        let audioStartedAt = max(boundary, start - ActiveSpeakerTiming.audioLeadIn)
+        // Freeze only the audio onset. Refresh the matched end as this same burst continues.
         speechAdmission = SpeechAdmission(
             attentionEpoch: gate.authorizationEpoch, sourceGeneration: activeSpeaker.sourceGeneration,
-            speakerEpoch: activeSpeaker.authorizationEpoch, notBefore: boundary, audioStartedAt: audioStartedAt
+            speakerEpoch: activeSpeaker.authorizationEpoch, mouthBurstEpoch: mouth.burstEpoch,
+            notBefore: boundary, audioStartedAt: audioStartedAt, lastMatchedFrameAt: matched.upperBound
         )
         return audioStartedAt
     }
@@ -318,6 +336,11 @@ final class LookToSpeakMonitor {
             if let startedAt = calibration.startedAt, observation.timestamp < startedAt { return }
             let hadReference = gate.hasReference
             let now = ProcessInfo.processInfo.systemUptime
+            if let cameraSourceEpoch, cameraSourceEpoch != observation.sourceEpoch {
+                activeSpeaker.invalidateSource()
+                speechAdmission = nil
+            }
+            cameraSourceEpoch = observation.sourceEpoch
             gate.consume(observation, now: now)
             if isCalibrating {
                 advanceCalibration(now: now)
@@ -330,7 +353,11 @@ final class LookToSpeakMonitor {
         case .speakerFrame(let frame):
             if !isCalibrating { activeSpeaker.consumeVideo(frame) }
         case .speakerUnavailable:
-            if !isCalibrating { activeSpeaker.invalidateSource() }
+            if !isCalibrating {
+                activeSpeaker.invalidateSource()
+                gate.clearSpeechEvidence()
+                speechAdmission = nil
+            }
         case .unavailable(let unavailableState):
             if isCalibrating,
                unavailableState == .cameraUnavailable || unavailableState == .permissionDenied {
@@ -619,7 +646,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         let faces = rectangles.results ?? []
         guard faces.count == 1, let face = faces.first else {
             clearSpeakerTrack()
-            return LookToSpeakObservation(timestamp: timestamp, faceCount: faces.count)
+            return LookToSpeakObservation(timestamp: timestamp, faceCount: faces.count,
+                                           sourceEpoch: speakerSourceEpoch)
         }
         if Double(face.confidence) >= configuration.confidenceFloor,
            Double(face.boundingBox.height) >= configuration.minimumFaceHeight {
@@ -655,7 +683,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             confidence: Double(face.confidence), faceHeight: Double(face.boundingBox.height),
             faceCenterX: Double(face.boundingBox.midX), faceCenterY: Double(face.boundingBox.midY),
             yaw: face.yaw?.doubleValue, pitch: face.pitch?.doubleValue,
-            eyeX: eyeX, eyeY: eyeY, mouth: mouth
+            eyeX: eyeX, eyeY: eyeY, mouth: mouth, sourceEpoch: speakerSourceEpoch
         )
     }
 

@@ -245,12 +245,31 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     ///   The earliest qualifying frame when this one validated window still has enough joint positives.
     ///   A failed query neither changes authorization nor combines frames from overlapping windows.
     func speechEvidenceStart(now: TimeInterval, notBefore boundary: TimeInterval) -> TimeInterval? {
+        speechEvidenceInterval(now: now, notBefore: boundary)?.lowerBound
+    }
+
+    /// Requires one window's speaking quorum to fit inside both visual time boundaries.
+    ///
+    /// Args:
+    ///   now: Shared monotonic query time used to reject stale model results.
+    ///   boundary: Inclusive focus, attention, reset and lip-matching lower boundary.
+    ///   end: Inclusive last allowed frame time, or nil for a model-only query.
+    /// Returns:
+    ///   The first and last qualifying frame timestamps, or nil without the original quorum.
+    func speechEvidenceInterval(now: TimeInterval, notBefore boundary: TimeInterval,
+                                notAfter end: TimeInterval? = nil) -> ClosedRange<TimeInterval>? {
         guard boundary.isFinite, boundary >= 0, boundary <= now,
               isAuthorized(now: now) else { return nil }
+        if let end {
+            guard end.isFinite, end >= boundary, end <= now else { return nil }
+        }
         let lowerBound = max(notBefore, boundary)
-        let qualifyingTimes = latestJointPositiveTimes.filter { $0 >= lowerBound }
-        guard qualifyingTimes.count >= configuration.minimumPositiveFrames else { return nil }
-        return qualifyingTimes.first
+        let qualifyingTimes = latestJointPositiveTimes.filter { timestamp in
+            timestamp >= lowerBound && (end.map { timestamp <= $0 } ?? true)
+        }
+        guard qualifyingTimes.count >= configuration.minimumPositiveFrames,
+              let first = qualifyingTimes.first, let last = qualifyingTimes.last else { return nil }
+        return first...last
     }
 
     /// Clears live evidence once, while retaining replay protection and reset boundaries.

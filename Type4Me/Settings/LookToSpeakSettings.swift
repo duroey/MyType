@@ -39,6 +39,9 @@ enum LookToSpeakSettings {
         var mouthFrameChangeFloor = 0.006
         var mouthMotionMaximumAge: TimeInterval = 0.35
         var mouthOnsetMaximumLead: TimeInterval = 0.14
+        // Preserve original lip times while a short audiovisual window finishes inference.
+        // This is retention only; matching still requires model positives inside that interval.
+        var mouthEvidenceMaximumAge: TimeInterval = 0.90
 
         /// Bounds the amount of transient landmark data retained in memory.
         static let maximumBufferedSamples = 256
@@ -51,7 +54,7 @@ enum LookToSpeakSettings {
                 yawTolerance, pitchTolerance, eyeTolerance, calibrationDuration,
                 calibrationTimeout, calibrationFrontalYaw, calibrationFrontalPitch,
                 calibrationPoseSpread, mouthWindow, mouthMotionMinimum,
-                mouthFrameChangeFloor, mouthMotionMaximumAge, mouthOnsetMaximumLead,
+                mouthFrameChangeFloor, mouthMotionMaximumAge, mouthOnsetMaximumLead, mouthEvidenceMaximumAge,
             ]
             return positive.allSatisfy { $0.isFinite && $0 > 0 }
                 && (10...12).contains(cameraFramesPerSecond)
@@ -59,6 +62,7 @@ enum LookToSpeakSettings {
                 && calibrationMinimumSamples <= Self.maximumBufferedSamples
                 && calibrationDuration < calibrationTimeout
                 && mouthFrameChangeFloor <= mouthMotionMinimum
+                && mouthEvidenceMaximumAge >= mouthMotionMaximumAge
                 && minimumFaceHeight.isFinite && (0...1).contains(minimumFaceHeight)
                 && confidenceFloor.isFinite && (0...1).contains(confidenceFloor)
                 && calibrationTimeout * cameraFramesPerSecond < Double(Self.maximumBufferedSamples)
@@ -94,6 +98,7 @@ enum LookToSpeakSettings {
                 ("MouthFrameChangeFloor", \.mouthFrameChangeFloor, 0.001...0.05),
                 ("MouthMotionMaximumAge", \.mouthMotionMaximumAge, 0.15...0.6),
                 ("MouthOnsetMaximumLead", \.mouthOnsetMaximumLead, 0.05...0.25),
+                ("MouthEvidenceMaximumAge", \.mouthEvidenceMaximumAge, 0.35...1.2),
             ]
             for (suffix, keyPath, bounds) in overrides {
                 let key = "tf_lookToSpeak\(suffix)"

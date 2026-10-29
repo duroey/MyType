@@ -13,6 +13,34 @@ struct LookToSpeakObservation: Equatable, Sendable {
     var eyeX: Double?
     var eyeY: Double?
     var mouth: Double?
+    var sourceEpoch = 0
+}
+
+/// Original lip-motion timestamps from one bounded burst and camera track.
+struct LookToSpeakMouthEvidence: Equatable, Sendable {
+    let startedAt: TimeInterval
+    let endedAt: TimeInterval
+    let burstEpoch: Int
+    let sourceEpoch: Int
+
+    /// Aligns camera samples to model frames without using the longer audio lead-in.
+    ///
+    /// Args:
+    ///   now: Shared monotonic query time; future intervals never authorize recording.
+    ///   boundary: Earliest allowed focus, attention and source-reset timestamp.
+    ///   tolerance: Small camera/model sampling registration allowance.
+    /// Returns:
+    ///   The bounded matching interval, or nil for invalid or disjoint evidence.
+    func matchingInterval(now: TimeInterval, notBefore boundary: TimeInterval,
+                          tolerance: TimeInterval) -> ClosedRange<TimeInterval>? {
+        guard now.isFinite, boundary.isFinite, boundary >= 0, boundary <= now,
+              startedAt.isFinite, startedAt >= 0, endedAt.isFinite,
+              endedAt >= startedAt, endedAt <= now,
+              tolerance.isFinite, tolerance >= 0, burstEpoch >= 0, sourceEpoch >= 0 else { return nil }
+        let start = max(boundary, startedAt - tolerance)
+        let end = min(now, endedAt + tolerance)
+        return start <= end ? start...end : nil
+    }
 }
 
 /// Pure visual admission policy independent of the microphone and ASR lifecycle.
@@ -39,6 +67,9 @@ struct LookToSpeakGate: Sendable {
     private var mouthReadings: [MouthReading] = []
     private var lastMouthMotionAt: TimeInterval?
     private var mouthBurstStartedAt: TimeInterval?
+    private var latestMouthEvidence: LookToSpeakMouthEvidence?
+    private var mouthBurstEpoch = 0
+    private var sourceEpoch: Int?
     private var active = false
     private var attentionAuthorized = false
     private(set) var state: LookToSpeakState = .disabled
@@ -128,6 +159,7 @@ struct LookToSpeakGate: Sendable {
     ///   now: Current monotonic process uptime, never a wall-clock date.
     mutating func consume(_ observation: LookToSpeakObservation, now: TimeInterval) {
         guard active, configuration.isValid,
+              observation.sourceEpoch >= 0,
               isFresh(observation.timestamp, maximumAge: configuration.visualMaximumAge, now: now) else {
             invalidate()
             return
@@ -136,6 +168,11 @@ struct LookToSpeakGate: Sendable {
         if let lastObservationAt, observation.timestamp - lastObservationAt > configuration.visualMaximumAge {
             clearTransient(incrementEpoch: attentionAuthorized)
         }
+        if let sourceEpoch, sourceEpoch != observation.sourceEpoch {
+            revokeAttention()
+            calibrationReadings.removeAll(keepingCapacity: true)
+        }
+        sourceEpoch = observation.sourceEpoch
         lastObservationAt = observation.timestamp
         guard observation.faceCount == 1 else {
             revokeAttention()
@@ -185,6 +222,10 @@ struct LookToSpeakGate: Sendable {
            !isFresh(lastMouthMotionAt, maximumAge: configuration.mouthMotionMaximumAge, now: now) {
             mouthBurstStartedAt = nil
             self.lastMouthMotionAt = nil
+        }
+        if let latestMouthEvidence,
+           !isFresh(latestMouthEvidence.endedAt, maximumAge: configuration.mouthEvidenceMaximumAge, now: now) {
+            self.latestMouthEvidence = nil
         }
     }
 
@@ -236,6 +277,29 @@ struct LookToSpeakGate: Sendable {
         }
         return max(mouthBurstStartedAt, attentionSince ?? mouthBurstStartedAt)
     }
+
+    /// Retains captured lip motion for a delayed model result without extending its timestamps.
+    ///
+    /// Args:
+    ///   now: Monotonic query time used to bound the original evidence lifetime.
+    /// Returns:
+    ///   The most recent same-track burst while attention remains current, or nil.
+    func mouthEvidence(now: TimeInterval) -> LookToSpeakMouthEvidence? {
+        guard isAttentive(now: now), let latestMouthEvidence,
+              latestMouthEvidence.sourceEpoch == sourceEpoch,
+              isFresh(latestMouthEvidence.endedAt,
+                      maximumAge: configuration.mouthEvidenceMaximumAge, now: now),
+              let attentionSince else { return nil }
+        let start = max(latestMouthEvidence.startedAt, attentionSince)
+        guard start <= latestMouthEvidence.endedAt else { return nil }
+        return LookToSpeakMouthEvidence(
+            startedAt: start, endedAt: latestMouthEvidence.endedAt,
+            burstEpoch: latestMouthEvidence.burstEpoch, sourceEpoch: latestMouthEvidence.sourceEpoch
+        )
+    }
+
+    /// Revokes lip evidence when the camera cannot provide a current speaker crop.
+    mutating func clearSpeechEvidence() { clearMouth() }
 
     /// Checks a unique sufficiently large face with a measured finite head pose.
     private func usablePose(_ observation: LookToSpeakObservation) -> Bool {
@@ -315,9 +379,16 @@ struct LookToSpeakGate: Sendable {
                   abs(mouth - $0.openness) >= configuration.mouthMotionMinimum
               }) else { return }
         if mouthBurstStartedAt == nil {
+            mouthBurstEpoch &+= 1
             mouthBurstStartedAt = max(changedFrom.timestamp, timestamp - configuration.mouthOnsetMaximumLead)
         }
         lastMouthMotionAt = timestamp
+        if let mouthBurstStartedAt, let sourceEpoch {
+            latestMouthEvidence = LookToSpeakMouthEvidence(
+                startedAt: mouthBurstStartedAt, endedAt: timestamp,
+                burstEpoch: mouthBurstEpoch, sourceEpoch: sourceEpoch
+            )
+        }
     }
 
     /// Revokes an attention interval once, independently of lip-motion expiry.
@@ -335,6 +406,7 @@ struct LookToSpeakGate: Sendable {
         attentionSince = nil
         lastObservationAt = nil
         sessionStartedAt = nil
+        sourceEpoch = nil
         calibrationReadings.removeAll(keepingCapacity: true)
         clearMouth()
     }
@@ -344,6 +416,7 @@ struct LookToSpeakGate: Sendable {
         mouthReadings.removeAll(keepingCapacity: true)
         lastMouthMotionAt = nil
         mouthBurstStartedAt = nil
+        latestMouthEvidence = nil
     }
 
     /// Validates freshness on one monotonic clock without accepting future frames.
