@@ -394,10 +394,14 @@ final class FocusWakeupController {
         attentionMonitor.onStateChange = { [weak self] state in
             self?.attentionStateDidChange(state)
         }
+        attentionMonitor.onCalibrationChange = { [weak self] state in
+            self?.appState?.lookToSpeakCalibration = state
+        }
     }
 
     /// Applies the optional attention preference without interrupting claimed audio.
     func lookToSpeakSettingDidChange() {
+        cancelAttentionCalibration()
         cancelPendingAutomaticStart(reason: "attention setting changed")
         let needsDormantOptOut = !isAttentionMonitoringRequested && !LookToSpeakSettings.isEnabled()
         stopAttentionMonitoring()
@@ -406,12 +410,25 @@ final class FocusWakeupController {
         startAttentionMonitoringIfNeeded()
     }
 
-    /// Resets the next waiting period's attention reference without reopening active capture.
+    /// Starts camera-only calibration even when Settings owns the keyboard focus.
     func recalibrateAttention() {
-        cancelPendingAutomaticStart(reason: "attention recalibration requested")
+        guard !attentionMonitor.isCalibrating else { return }
+        // Claimed/manual recording retains its audio and destination unchanged.
+        guard !isFocusRecording, !isManualRecordingPaused else {
+            appState?.lookToSpeakCalibration = .failed(.recordingInProgress)
+            return
+        }
+        stopAudioMonitoring(hideWaiting: true)
+        currentFocus = nil
+        focusRetentionPolicy.reset()
+        retainingUnavailableFocus = false
         resetWaitingAudioState()
         attentionMonitor.recalibrate()
-        startAttentionMonitoringIfNeeded()
+    }
+
+    /// Cancels the explicit camera lease without affecting an existing recording.
+    func cancelAttentionCalibration() {
+        attentionMonitor.cancelCalibration()
     }
 
     /// Preserves legacy admission and rechecks focused attention for a queued start.
@@ -450,7 +467,8 @@ final class FocusWakeupController {
 
     /// Opens the camera once for an eligible waiting or queued automatic start.
     private func startAttentionMonitoringIfNeeded() {
-        guard LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
+        guard !attentionMonitor.isCalibrating,
+              LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
               automaticStartClaim?.isClaimed != true,
               currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape,
@@ -471,8 +489,8 @@ final class FocusWakeupController {
         isAttentionMonitoringRequested = false
         waitingAttentionEpoch = nil
         waitingSpeechEvidenceStart = nil
-        if wasRequested { attentionMonitor.stop() }
-        appState?.lookToSpeakState = .disabled
+        if wasRequested, !attentionMonitor.isCalibrating { attentionMonitor.stop() }
+        if !attentionMonitor.isCalibrating { appState?.lookToSpeakState = .disabled }
     }
 
     /// Publishes camera state and invalidates audio from interrupted attention windows.
@@ -480,6 +498,10 @@ final class FocusWakeupController {
     /// Args:
     ///   state: Latest semantic state from the local attention monitor.
     private func attentionStateDidChange(_ state: LookToSpeakState) {
+        if attentionMonitor.isCalibrating {
+            appState?.lookToSpeakState = state
+            return
+        }
         guard isAttentionMonitoringRequested else {
             appState?.lookToSpeakState = .disabled
             return
@@ -535,6 +557,7 @@ final class FocusWakeupController {
     /// Returns:
     ///   A frozen text-focus candidate, or nil without the required fresh evidence.
     private func automaticAdmission(now: TimeInterval, requiringSpeech: Bool) -> AutomaticAdmission? {
+        guard !attentionMonitor.isCalibrating else { return nil }
         guard let focus = currentFocus else { return nil }
         guard LookToSpeakSettings.isEnabled() else {
             return AutomaticAdmission(
@@ -647,6 +670,7 @@ final class FocusWakeupController {
 
     /// Stops focus watching and releases the local monitor microphone stream.
     func stop() {
+        cancelAttentionCalibration()
         let shouldCancelRecording = isFocusRecording
         timer?.invalidate()
         timer = nil
@@ -667,6 +691,7 @@ final class FocusWakeupController {
     /// The end RMS gate remains part of the next recording pipeline. The start gate
     /// is resumed when the user next starts the pipeline with a hotkey.
     func pauseStartGateForEscape() {
+        cancelAttentionCalibration()
         isStartGatePausedByEscape = true
         stopAudioMonitoring(hideWaiting: true)
         currentFocus = nil
@@ -676,6 +701,7 @@ final class FocusWakeupController {
 
     /// Pauses focus wakeup while a manual hotkey recording owns the microphone.
     func pauseForManualRecording() {
+        cancelAttentionCalibration()
         isManualRecordingPaused = true
         stopAudioMonitoring()
     }
@@ -749,6 +775,7 @@ final class FocusWakeupController {
     /// Starts or stops the local RMS monitor according to the current focus state.
     private func checkFocusedElement() {
         guard config.enabled else { return }
+        guard !attentionMonitor.isCalibrating else { return }
         guard !isManualRecordingPaused else { return }
         guard !isStartGatePausedByEscape else {
             stopAudioMonitoring(hideWaiting: true)
@@ -816,6 +843,7 @@ final class FocusWakeupController {
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
     private func startAudioMonitoring() {
+        guard !attentionMonitor.isCalibrating else { return }
         startAttentionMonitoringIfNeeded()
         guard currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape else { return }

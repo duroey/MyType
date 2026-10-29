@@ -30,7 +30,7 @@ enum LookToSpeakSettings {
         var confidenceFloor = 0.70
         var calibrationDuration: TimeInterval = 0.80
         var calibrationMinimumSamples = 8
-        var calibrationTimeout: TimeInterval = 12.0
+        var calibrationTimeout: TimeInterval = Self.maximumManualCalibrationDuration
         var calibrationFrontalYaw = 0.52
         var calibrationFrontalPitch = 0.52
         var calibrationPoseSpread = 0.12
@@ -42,6 +42,7 @@ enum LookToSpeakSettings {
 
         /// Bounds the amount of transient landmark data retained in memory.
         static let maximumBufferedSamples = 256
+        static let maximumManualCalibrationDuration: TimeInterval = 12
 
         /// Validates direct configuration values before they can admit recording.
         var isValid: Bool {
@@ -196,4 +197,5 @@ enum LookToSpeakState: Equatable, Sendable {
 extension Notification.Name {
     static let lookToSpeakSettingDidChange = Notification.Name("MyTypeLookToSpeakSettingDidChange")
     static let lookToSpeakRecalibrationRequested = Notification.Name("MyTypeLookToSpeakRecalibrationRequested")
+    static let lookToSpeakCalibrationCancellationRequested = Notification.Name("MyTypeLookToSpeakCalibrationCancellationRequested")
 }

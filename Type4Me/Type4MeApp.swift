@@ -726,6 +726,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
+            forName: .lookToSpeakCalibrationCancellationRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.cancelAttentionCalibration()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .rememberedMicrophoneProfileDidChange,
             object: nil,
             queue: .main

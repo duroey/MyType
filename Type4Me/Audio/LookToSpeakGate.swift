@@ -46,6 +46,16 @@ struct LookToSpeakGate: Sendable {
 
     var hasReference: Bool { reference != nil }
 
+    /// Reports progress from actual stable samples and their capture-time span.
+    var calibrationProgress: Double {
+        if hasReference { return 1 }
+        guard let first = calibrationReadings.first, let last = calibrationReadings.last,
+              configuration.isValid else { return 0 }
+        let samples = Double(calibrationReadings.count) / Double(configuration.calibrationMinimumSamples)
+        let duration = max(0, last.timestamp - first.timestamp) / configuration.calibrationDuration
+        return min(1, samples, duration)
+    }
+
     /// Creates an audio-independent policy with explicit timing and pose settings.
     ///
     /// Args:

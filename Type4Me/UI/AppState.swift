@@ -1473,6 +1473,7 @@ final class AudioLevelMeter: @unchecked Sendable {
 final class AppState {
     var quietCalibrationSecondsRemaining = 0
     var lookToSpeakState: LookToSpeakState = .disabled
+    var lookToSpeakCalibration: LookToSpeakCalibrationState = .notCalibrated
     var isLookToSpeakStartPending = false
     private static let stalePartialTranscriptThresholdMs = 500
 

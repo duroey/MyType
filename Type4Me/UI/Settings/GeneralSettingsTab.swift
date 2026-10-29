@@ -839,26 +839,21 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(TF.settingsAccentBlue)
-                } else if appState.lookToSpeakState != .disabled {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(appState.lookToSpeakState.title(english: language == "en"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(TF.settingsTextSecondary)
-                        Text(appState.lookToSpeakState.help(english: language == "en"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(TF.settingsTextTertiary)
-                            .fixedSize(horizontal: false, vertical: true)
+                }
+
+                LookToSpeakCalibrationControl(
+                    state: appState.lookToSpeakCalibration, runtimeState: appState.lookToSpeakState,
+                    english: language == "en",
+                    calibrationEnabled: cameraAuthorizationStatus == .authorized && !isRequestingCameraPermission,
+                    autoDictationEnabled: focusWakeupEnabled,
+                    onCalibrate: {
+                        NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
+                    },
+                    onCancel: {
+                        NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
                     }
-                }
-
-                Button(L("重新校准朝向", "Recalibrate Direction")) {
-                    NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TF.settingsAccentBlue)
-                .disabled(cameraAuthorizationStatus != .authorized || isRequestingCameraPermission)
-
+                )
+                .tint(TF.settingsAccentBlue)
             }
         }
         .padding(.vertical, 6)

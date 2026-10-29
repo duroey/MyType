@@ -3,6 +3,40 @@ import XCTest
 
 /// Deterministic visual-policy coverage; these tests never open camera or audio input.
 final class LookToSpeakGateTests: XCTestCase {
+    /// Visible progress requires both distinct samples and their real stable duration.
+    func testCalibrationProgressUsesMeasuredSamplesAndElapsedCaptureTime() {
+        var gate = LookToSpeakGate(configuration: testConfiguration())
+        gate.start(now: 10)
+        XCTAssertEqual(gate.calibrationProgress, 0)
+        gate.consume(observation(at: 10), now: 10)
+        XCTAssertEqual(gate.calibrationProgress, 0)
+        gate.consume(observation(at: 10.125), now: 10.125)
+        XCTAssertEqual(gate.calibrationProgress, 0.5, accuracy: 0.000001)
+        for _ in 0..<8 { gate.consume(observation(at: 10.125), now: 10.125) }
+        XCTAssertEqual(gate.calibrationProgress, 0.5, accuracy: 0.000001)
+        XCTAssertFalse(gate.hasReference)
+        gate.consume(observation(at: 10.25), now: 10.25)
+        XCTAssertEqual(gate.calibrationProgress, 1)
+        XCTAssertTrue(gate.hasReference)
+        gate.stop()
+        XCTAssertEqual(gate.calibrationProgress, 1)
+        XCTAssertFalse(gate.isAttentive(now: 10.25))
+    }
+
+    /// Missing or side-facing images never fill the calibration progress indicator.
+    func testMissingAndSideFacingFramesCannotCompleteProgress() {
+        var gate = LookToSpeakGate(configuration: testConfiguration())
+        gate.start(now: 10)
+        gate.expire(now: 10.1)
+        XCTAssertEqual(gate.calibrationProgress, 0)
+        for index in 0..<8 {
+            let now = 10.125 + Double(index) * 0.125
+            gate.consume(observation(at: now, yaw: 0.9), now: now)
+            XCTAssertEqual(gate.calibrationProgress, 0)
+        }
+        XCTAssertFalse(gate.hasReference)
+    }
+
     /// A qualified interval starts at the first continuously matching pose, before its hold completes.
     func testAttentionIntervalIncludesTheStableHoldBeforeReadiness() {
         var gate = LookToSpeakGate(configuration: testConfiguration())

@@ -7,8 +7,10 @@ import Vision
 @MainActor
 final class LookToSpeakMonitor {
     var onStateChange: ((LookToSpeakState) -> Void)?
+    var onCalibrationChange: ((LookToSpeakCalibrationState) -> Void)?
     private(set) var state: LookToSpeakState = .disabled
     var authorizationEpoch: Int { gate.authorizationEpoch }
+    var isCalibrating: Bool { calibration.isRunning }
 
     private var configuration: LookToSpeakSettings.Configuration
     private var gate: LookToSpeakGate
@@ -16,6 +18,10 @@ final class LookToSpeakMonitor {
     private var timer: Timer?
     private var generation = 0
     private var requested = false
+    private var calibration = LookToSpeakCalibrationSession()
+    private var publishedCalibration: LookToSpeakCalibrationState = .notCalibrated
+    private var calibrationDeadlineTask: Task<Void, Never>?
+    private var calibrationCameraStarted = false
     private var cameraDeviceID: String?
     private let activeSpeaker = ActiveSpeakerMonitor()
     private struct SpeechAdmission {
@@ -36,13 +42,14 @@ final class LookToSpeakMonitor {
         self.configuration = configuration
         gate = LookToSpeakGate(configuration: configuration)
         activeSpeaker.onAvailabilityChange = { [weak self] available in
-            guard let self, self.requested else { return }
+            guard let self, self.requested, !self.isCalibrating else { return }
             self.publish(available ? self.gate.state : .speakerUnavailable)
         }
     }
 
     deinit {
         timer?.invalidate()
+        calibrationDeadlineTask?.cancel()
         camera?.stop()
     }
 
@@ -54,6 +61,7 @@ final class LookToSpeakMonitor {
             cameraDeviceID = nil
             return
         }
+        guard !isCalibrating else { return }
         guard !requested else { return }
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
@@ -96,7 +104,7 @@ final class LookToSpeakMonitor {
 
     /// Requires fresh speech for the next segment while preserving live visual attention.
     func prepareForNextUtterance() {
-        guard requested else { return }
+        guard requested, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = ProcessInfo.processInfo.systemUptime
         speechAdmission = nil
@@ -106,16 +114,30 @@ final class LookToSpeakMonitor {
 
     /// Stops the camera and all live evidence while retaining the same-device pose.
     func stop() {
+        let wasCalibrating = isCalibrating
+        calibration.cancel()
+        let optedOut = !LookToSpeakSettings.isEnabled()
+        stopCapture(clearReference: optedOut || wasCalibrating)
+        if optedOut { calibration.reset() }
+        publishCalibration()
+    }
+
+    /// Revokes live capture before publishing a terminal calibration result.
+    ///
+    /// Args:
+    ///   clearReference: Whether partial or invalid calibration must also be discarded.
+    private func stopCapture(clearReference: Bool) {
         requested = false
         generation &+= 1
+        calibrationDeadlineTask?.cancel()
+        calibrationDeadlineTask = nil
         timer?.invalidate()
         timer = nil
         camera?.stop()
         activeSpeaker.stop()
         speechAdmission = nil
-        let optedOut = !LookToSpeakSettings.isEnabled()
-        gate.stop(clearReference: optedOut)
-        if optedOut { cameraDeviceID = nil }
+        gate.stop(clearReference: clearReference)
+        if clearReference { cameraDeviceID = nil }
         publish(.disabled)
     }
 
@@ -125,7 +147,7 @@ final class LookToSpeakMonitor {
     ///   data: PCM16 from the already owned focus monitor.
     ///   startedAt: Actual first-sample uptime, never actor delivery time.
     func consumeSpeakerAudio(_ data: Data, startedAt: TimeInterval) {
-        guard requested else { return }
+        guard requested, !isCalibrating else { return }
         activeSpeaker.consumeAudio(data, startedAt: startedAt)
     }
 
@@ -143,23 +165,55 @@ final class LookToSpeakMonitor {
         requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
     }
 
-    /// Requests a fresh neutral direction without any audio or environmental gate.
+    /// Starts an explicit camera-only calibration independently of text-input focus.
     func recalibrate() {
-        gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
-        let needsCameraRecovery = state == .cameraUnavailable || state == .analysisUnavailable
-            || state == .permissionDenied
-        if requested, LookToSpeakSettings.isEnabled(),
-           AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-           needsCameraRecovery {
-            generation &+= 1
-            gate.start(now: ProcessInfo.processInfo.systemUptime)
-            startCamera(generation: generation)
+        guard !isCalibrating else { return }
+        stopCapture(clearReference: true)
+        guard LookToSpeakSettings.isEnabled() else {
+            calibration.reset()
+            publishCalibration()
             return
         }
-        if requested, state != .requestingPermission,
-           state != .permissionDenied, state != .cameraUnavailable {
-            publish(gate.state)
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            calibration.fail(.permissionRequired)
+            publishCalibration()
+            return
         }
+        let updated = LookToSpeakSettings.Configuration.load()
+        if configuration != updated {
+            configuration = updated
+            gate = LookToSpeakGate(configuration: updated, authorizationEpoch: gate.authorizationEpoch)
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let timeout = min(configuration.calibrationTimeout,
+                          LookToSpeakSettings.Configuration.maximumManualCalibrationDuration)
+        calibration.begin(now: now, timeout: timeout)
+        guard isCalibrating else { publishCalibration(); return }
+        requested = true
+        speechNotBefore = now
+        speechAdmission = nil
+        calibrationCameraStarted = false
+        gate.recalibrate(now: now)
+        gate.start(now: now)
+        generation &+= 1
+        let requestGeneration = generation
+        startCamera(generation: requestGeneration)
+        calibrationDeadlineTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(timeout)) }
+            catch { return }
+            guard let self, !Task.isCancelled, self.generation == requestGeneration,
+                  self.isCalibrating else { return }
+            self.advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
+        }
+        publishCalibration()
+        DebugFileLogger.log("look calibration: started cameraOnly=true")
+    }
+
+    /// Cancels only an explicit calibration, leaving ordinary attention ownership intact.
+    func cancelCalibration() {
+        guard isCalibrating else { return }
+        calibration.cancel()
+        finishCalibration()
     }
 
     /// Checks fresh continuous attention without requiring ongoing mouth movement.
@@ -169,7 +223,7 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   Whether the current attention interval still authorizes a pending start.
     func isAttentive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard requested else { return false }
+        guard requested, !isCalibrating else { return false }
         refresh(now: now)
         return LookToSpeakSettings.isEnabled()
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
@@ -248,17 +302,42 @@ final class LookToSpeakMonitor {
         case .started(let deviceID):
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
+                if !isCalibrating {
+                    calibration.reset()
+                    publishCalibration()
+                }
             }
             cameraDeviceID = deviceID
+            if isCalibrating {
+                calibrationCameraStarted = true
+                advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
+                guard requested else { return }
+            }
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
         case .observation(let observation):
-            gate.consume(observation, now: ProcessInfo.processInfo.systemUptime)
+            if let startedAt = calibration.startedAt, observation.timestamp < startedAt { return }
+            let hadReference = gate.hasReference
+            let now = ProcessInfo.processInfo.systemUptime
+            gate.consume(observation, now: now)
+            if isCalibrating {
+                advanceCalibration(now: now)
+                guard requested else { return }
+            } else if !hadReference, gate.hasReference {
+                calibration.recordAutomaticCalibration()
+                publishCalibration()
+            }
             publish(gate.state)
         case .speakerFrame(let frame):
-            activeSpeaker.consumeVideo(frame)
+            if !isCalibrating { activeSpeaker.consumeVideo(frame) }
         case .speakerUnavailable:
-            activeSpeaker.invalidateSource()
+            if !isCalibrating { activeSpeaker.invalidateSource() }
         case .unavailable(let unavailableState):
+            if isCalibrating,
+               unavailableState == .cameraUnavailable || unavailableState == .permissionDenied {
+                calibration.fail(unavailableState == .permissionDenied ? .permissionRequired : .cameraUnavailable)
+                finishCalibration()
+                return
+            }
             activeSpeaker.invalidateSource()
             gate.invalidate(unavailableState)
             publish(unavailableState)
@@ -270,6 +349,16 @@ final class LookToSpeakMonitor {
         guard requested else { return }
         guard LookToSpeakSettings.isEnabled() else {
             stop()
+            return
+        }
+        if isCalibrating {
+            if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+                calibration.fail(.permissionRequired)
+                finishCalibration()
+            } else {
+                gate.expire(now: now)
+                advanceCalibration(now: now)
+            }
             return
         }
         guard state != .requestingPermission, state != .permissionDenied,
@@ -286,11 +375,43 @@ final class LookToSpeakMonitor {
 
     /// Publishes semantic state so every visible surface can localize it on demand.
     private func publish(_ newState: LookToSpeakState) {
-        let visibleState: LookToSpeakState = newState == .attentive && activeSpeaker.availability == false
+        let visibleState: LookToSpeakState = !isCalibrating && newState == .attentive && activeSpeaker.availability == false
             ? .speakerUnavailable : newState
         guard state != visibleState else { return }
         state = visibleState
         onStateChange?(visibleState)
+    }
+
+    /// Advances real sample progress and the independent bounded request deadline.
+    ///
+    /// Args:
+    ///   now: Current monotonic time, also used when the camera produces no frames.
+    private func advanceCalibration(now: TimeInterval) {
+        guard isCalibrating else { return }
+        let guidance: LookToSpeakCalibrationGuidance
+        if !calibrationCameraStarted { guidance = .startingCamera }
+        else if gate.state == .waitingForFace { guidance = .oneFace }
+        else if gate.state == .analysisUnavailable { guidance = .betterLighting }
+        else { guidance = .holdStill }
+        calibration.update(progress: gate.calibrationProgress, guidance: guidance,
+                           hasReference: gate.hasReference, now: now)
+        if isCalibrating { publishCalibration() }
+        else { finishCalibration() }
+    }
+
+    /// Releases all live authorization before delivering success, failure or cancellation.
+    private func finishCalibration() {
+        let result = calibration.state
+        stopCapture(clearReference: result != .calibrated)
+        publishCalibration()
+        DebugFileLogger.log("look calibration: finished success=\(result == .calibrated) cameraStopRequested=true")
+    }
+
+    /// Publishes semantic results once, retaining them across ordinary standby transitions.
+    private func publishCalibration() {
+        guard publishedCalibration != calibration.state else { return }
+        publishedCalibration = calibration.state
+        onCalibrationChange?(calibration.state)
     }
 }
 
