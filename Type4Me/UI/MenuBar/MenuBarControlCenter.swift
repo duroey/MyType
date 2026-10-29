@@ -427,6 +427,7 @@ final class MenuBarActionCoordinator {
 }
 
 struct MenuBarControlCenterView: View {
+    var registerWindowActions = true
     @Environment(AppState.self) private var appState
     @Environment(AppUpdater.self) private var appUpdater
     @Environment(MenuBarActionCoordinator.self) private var actions
@@ -470,7 +471,7 @@ struct MenuBarControlCenterView: View {
         }
         .keyboardShortcut("q", modifiers: .command)
 
-        let _ = registerGlobalOpenActions()
+        let _ = registerWindowActions ? registerGlobalOpenActions() : ()
     }
 
     @ViewBuilder

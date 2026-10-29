@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Shape carries state so listening does not depend on a tiny red/yellow distinction.
 enum LookToSpeakIndicatorCue: Equatable {
@@ -83,9 +84,9 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         processing: Bool = false,
         gazeStatus: GazeAgentStatus = .off
     ) -> Self {
-        if !lookEnabled { return .minimal }
         if recording { return .listening }
         if processing { return .thinking }
+        if !lookEnabled { return .minimal }
         if paused { return .paused }
         if preparing { return .preparing }
         if gazeStatus != .off {
@@ -152,7 +153,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
 
 @MainActor
 private final class LookToSpeakIndicatorPanel: NSPanel {
-    /// Creates a passive surface above menu chrome and below open system menus.
+    /// Creates a nonactivating companion above menu chrome and below system menus.
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
@@ -160,7 +161,7 @@ private final class LookToSpeakIndicatorPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        ignoresMouseEvents = true
+        ignoresMouseEvents = false
         hidesOnDeactivate = false
         isMovableByWindowBackground = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .stationary, .ignoresCycle]
@@ -186,16 +187,68 @@ final class LookToSpeakIndicatorController {
     private var idleTask: Task<Void, Never>?
     private var visibilityTask: Task<Void, Never>?
     private var motionObserver: NSObjectProtocol?
+    private var surface: NSHostingView<CameraCompanionSurface>?
+    private var menuContent: AnyView?
+    private var currentBadge = CameraCompanionBadge.none
+    private var surfaceBadge = CameraCompanionBadge.none
+    private var surfacePuppySize = NSSize.zero
+    private var onPrimaryAction: ((NSRect) -> Void)?
+    var onAnchorChange: ((NSRect?) -> Void)?
 
     /// Creates the companion without starting a camera, recording, or idle task.
     init() {
         panel.contentView = indicatorView
+        indicatorView.onPrimaryAction = { [weak self] in self?.performPrimaryAction() }
         reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         motionObserver = workspaceNotifications.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.motionPreferenceDidChange() }
         }
+    }
+
+    /// Enables the shared queue action and the same menu offered by the status item.
+    ///
+    /// Args:
+    ///   menu: Existing application menu with its live state and action coordinator.
+    ///   onPrimaryAction: Toggle action receiving only the puppy's physical anchor.
+    func configureInteraction(menu: AnyView, onPrimaryAction: @escaping (NSRect) -> Void) {
+        menuContent = menu
+        self.onPrimaryAction = onPrimaryAction
+        updateSurface(force: true)
+    }
+
+    /// Invokes one explicit click without activating the app or starting a recording.
+    private func performPrimaryAction() {
+        guard isPresented, panel.isVisible, let layout = requestedLayout else { return }
+        onPrimaryAction?(CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge))
+    }
+
+    /// Rebuilds the lightweight host only when its count or available space changes.
+    ///
+    /// Args:
+    ///   force: Whether a newly supplied menu must replace the initial native host.
+    private func updateSurface(force: Bool = false) {
+        let puppySize = requestedLayout.map {
+            CameraCompanionSurfaceLayout.puppyFrame(panelFrame: $0.frame, badge: currentBadge).size
+        } ?? (compact ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize)
+        guard let menuContent,
+              force || surface == nil || surfaceBadge != currentBadge || surfacePuppySize != puppySize else { return }
+        let root = CameraCompanionSurface(
+            puppy: indicatorView, badge: currentBadge, puppySize: puppySize, menu: menuContent,
+            onBadgePress: { [weak self] in self?.performPrimaryAction() }
+        )
+        if let surface {
+            surface.rootView = root
+        } else {
+            let host = NSHostingView(rootView: root)
+            host.sizingOptions = []
+            host.autoresizingMask = [.width, .height]
+            panel.contentView = host
+            surface = host
+        }
+        surfaceBadge = currentBadge
+        surfacePuppySize = puppySize
     }
 
     deinit {
@@ -226,12 +279,14 @@ final class LookToSpeakIndicatorController {
         gazeStatus: GazeAgentStatus = .off,
         language: AppLanguage,
         screen: NSScreen?,
-        occupiedMenuFrames: [NSRect]? = nil
+        occupiedMenuFrames: [NSRect]? = nil,
+        badge: CameraCompanionBadge = .none
     ) {
         let presentation = LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
             recording: recording, processing: processing, gazeStatus: gazeStatus
         )
+        currentBadge = badge
         let changed = requestedPresentation != presentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let motionChanged = reduceMotion != newReduceMotion
@@ -242,9 +297,10 @@ final class LookToSpeakIndicatorController {
         }
         guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first,
               let layout = CameraCompanionGeometry.layout(
-                preferredSize: presentation == .minimal
-                    ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize,
-                compactSize: CameraCompanionPuppyStyle.compactSize,
+                preferredSize: CameraCompanionSurfaceLayout.panelSize(
+                    puppySize: CameraCompanionPuppyStyle.preferredSize, badge: badge),
+                compactSize: CameraCompanionSurfaceLayout.panelSize(
+                    puppySize: CameraCompanionPuppyStyle.compactSize, badge: badge),
                 screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
                 safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: NSStatusBar.system.thickness,
                 auxiliaryLeftArea: screen.auxiliaryTopLeftArea, auxiliaryRightArea: screen.auxiliaryTopRightArea,
@@ -253,6 +309,8 @@ final class LookToSpeakIndicatorController {
             invalidatePendingWork()
             dismissPanel(animated: false)
             GazeAgentCompanionLocation.update(frame: nil, screen: nil)
+            CameraCompanionControlState.shared.publish(frame: nil)
+            onAnchorChange?(nil)
             return
         }
 
@@ -262,9 +320,11 @@ final class LookToSpeakIndicatorController {
         if layoutChanged || motionChanged { invalidatePendingWork() }
         requestedLayout = layout
         compact = layout.compact
+        updateSurface()
         panel.title = language == .zh ? "镜头边的小伙伴" : "Camera companion"
         if layoutChanged { panel.setFrame(layout.frame, display: false) }
-        indicatorView.frame = NSRect(origin: .zero, size: layout.frame.size)
+        let puppyFrame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: badge)
+        indicatorView.frame = NSRect(origin: .zero, size: puppyFrame.size)
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
@@ -280,16 +340,24 @@ final class LookToSpeakIndicatorController {
             indicatorView.setVisible(true, animated: !reduceMotion && presentation != .minimal && !compact)
         }
         isPresented = true
-        GazeAgentCompanionLocation.update(frame: layout.frame, screen: screen)
+        GazeAgentCompanionLocation.update(frame: puppyFrame, screen: screen)
+        CameraCompanionControlState.shared.publish(frame: puppyFrame)
+        onAnchorChange?(puppyFrame)
         if gazeStatus != .off && !recording && !processing {
             indicatorView.setAccessibilityLabel(gazeStatus.title(english: language == .en))
         }
+        let status = badge.accessibilityLabel(language: language)
+        let action = language == .zh ? "点击查看消息队列，右键打开 MyType 菜单"
+            : "Click to view the Agent inbox. Right-click for the MyType menu."
+        indicatorView.setAccessibilityHelp([status, action].filter { !$0.isEmpty }.joined(separator: ". "))
+        indicatorView.toolTip = [presentation.accessibilityLabel(language: language), status, action]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
         if changed || layoutChanged || newlyPresented {
             let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
             let menuBottom = screen.frame.maxY - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
             DebugFileLogger.log(
                 "camera companion: pose=\(presentation) compact=\(compact) frame=\(layout.frame) "
-                    + "cameraLeft=\(cameraLeft) menuBottom=\(menuBottom)"
+                    + "cameraLeft=\(cameraLeft) menuBottom=\(menuBottom) puppyFrame=\(puppyFrame)"
             )
         }
         scheduleIdleIfNeeded()
@@ -302,7 +370,10 @@ final class LookToSpeakIndicatorController {
     func publishVisibleCalibrationAnchor() -> Bool {
         guard isPresented, panel.isVisible, requestedLayout != nil,
               let screen = panel.screen, screen.frame.contains(panel.frame) else { return false }
-        GazeAgentCompanionLocation.update(frame: panel.frame, screen: screen)
+        let frame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel.frame, badge: currentBadge)
+        GazeAgentCompanionLocation.update(frame: frame, screen: screen)
+        CameraCompanionControlState.shared.publish(frame: frame)
+        onAnchorChange?(frame)
         return true
     }
 
@@ -312,6 +383,8 @@ final class LookToSpeakIndicatorController {
     ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
         GazeAgentCompanionLocation.update(frame: nil, screen: nil)
+        CameraCompanionControlState.shared.publish(frame: nil)
+        onAnchorChange?(nil)
         invalidatePendingWork()
         requestedPresentation = nil
         dismissPanel(animated: animated)

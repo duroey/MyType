@@ -4,10 +4,12 @@ import SwiftUI
 
 enum AgentInboxPresentation: Equatable {
     case userRequested
+    case companionRequested
     case taskCompleted
     case needsResponse
 
     var requestsKeyboardFocus: Bool { self == .userRequested }
+    var isUserInitiated: Bool { self == .userRequested || self == .companionRequested }
 
     /// Hides an automatic notification only after every reason to keep reading is cleared.
     ///
@@ -23,7 +25,7 @@ enum AgentInboxPresentation: Equatable {
         items: [AgentInboxItem], configurationError: Bool = false,
         isOpening: Bool = false, hasOpenFailure: Bool = false
     ) -> Bool {
-        self != .userRequested && !configurationError && !isOpening && !hasOpenFailure
+        !isUserInitiated && !configurationError && !isOpening && !hasOpenFailure
             && !items.contains(where: \.needsAttention)
     }
 }
@@ -38,6 +40,7 @@ struct AgentInboxPanelLayout {
     var screenInset: CGFloat = 0
     var rowSpacing: CGFloat = TF.spacingSM
     var listBottomInset: CGFloat = TF.spacingMD
+    var companionGap: CGFloat = 8
 
     /// Fits the current content while capping the viewport at the first three rows.
     ///
@@ -81,10 +84,19 @@ struct AgentInboxPanelLayout {
     /// Returns:
     ///   A display-bounded frame anchored to the current or default upper-right corner.
     func frame(
-        contentHeight: CGFloat, visibleFrame: NSRect, currentFrame: NSRect? = nil
+        contentHeight: CGFloat, visibleFrame: NSRect, currentFrame: NSRect? = nil,
+        companionAnchor: NSRect? = nil
     ) -> NSRect {
         let inset = screenInset
         let width = min(max(0, preferredWidth), max(0, visibleFrame.width - inset * 2))
+        if let companionAnchor {
+            let top = min(visibleFrame.maxY - inset,
+                          max(visibleFrame.minY + inset, companionAnchor.minY - companionGap))
+            let height = min(max(0, contentHeight), max(0, top - visibleFrame.minY - inset))
+            let left = min(max(companionAnchor.midX - width / 2, visibleFrame.minX + inset),
+                           visibleFrame.maxX - inset - width)
+            return NSRect(x: left, y: top - height, width: width, height: height)
+        }
         let height = min(max(0, contentHeight), max(0, visibleFrame.height - inset * 2))
         let right = min(max(currentFrame?.maxX ?? visibleFrame.maxX - screenInset,
                             visibleFrame.minX + inset + width), visibleFrame.maxX - inset)
@@ -119,6 +131,7 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
     private var storeObserver: AnyCancellable?
     private var navigationObserver: AnyCancellable?
     private(set) var presentation: AgentInboxPresentation?
+    private(set) var companionAnchor: NSRect?
 
     /// Creates a persistent queue without a window, timers, or global interaction observers.
     ///
@@ -142,7 +155,33 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
 
     /// Opens the persistent queue from its menu entry, allowing keyboard interaction.
     func show() {
+        companionAnchor = nil
         present(.userRequested)
+    }
+
+    /// Toggles this same queue beneath the puppy without moving keyboard focus.
+    ///
+    /// Args:
+    ///   anchor: Actual on-screen puppy bounds, excluding its adjacent count.
+    func toggleFromCompanion(anchor: NSRect) {
+        if presentation == .companionRequested {
+            close()
+            return
+        }
+        companionAnchor = anchor
+        present(.companionRequested)
+    }
+
+    /// Follows a moved puppy without treating a transient layout lookup as dismissal.
+    ///
+    /// Args:
+    ///   anchor: Updated puppy bounds, or nil while menu geometry is temporarily unknown.
+    func updateCompanionAnchor(_ anchor: NSRect?) {
+        guard presentation == .companionRequested else { return }
+        guard let anchor else { return }
+        guard companionAnchor != anchor else { return }
+        companionAnchor = anchor
+        resizeToContent()
     }
 
     /// Shows a fresh completion without taking focus from the user's current work.
@@ -166,6 +205,7 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
     /// Hides the queue without modifying stored native state or pending requests.
     func close() {
         presentation = nil
+        companionAnchor = nil
         model?.resetPresentation()
         if let dismissOverride { dismissOverride() } else { panel?.orderOut(nil) }
     }
@@ -185,9 +225,9 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
     /// Presents attention updates automatically, or keeps a manually opened queue visible.
     ///
     /// Args:
-    ///   reason: Only a manual reveal may request keyboard focus.
+    ///   reason: Only the original status-menu reveal requests keyboard focus.
     private func present(_ reason: AgentInboxPresentation) {
-        if presentation != .userRequested { presentation = reason }
+        if reason.isUserInitiated || presentation?.isUserInitiated != true { presentation = reason }
         observeStoreIfNeeded()
         if let presentOverride {
             presentOverride(reason)
@@ -280,10 +320,15 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
 
     /// Fits the measured message viewport without revealing a hidden panel.
     private func resizeToContent() {
-        guard let panel, let contentHeight,
-              let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        guard let panel, let contentHeight else { return }
+        let anchoredScreen = companionAnchor.flatMap { anchor in
+            NSScreen.screens.first { $0.frame.contains(NSPoint(x: anchor.midX, y: anchor.midY)) }
+        }
+        guard let screen = anchoredScreen ?? (panel.isVisible ? panel.screen : nil)
+                ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let frame = layout.frame(contentHeight: contentHeight, visibleFrame: screen.visibleFrame,
-                                 currentFrame: panel.isVisible ? panel.frame : nil)
+                                 currentFrame: panel.isVisible ? panel.frame : nil,
+                                 companionAnchor: companionAnchor)
         guard panel.frame != frame else { return }
         panel.setFrame(frame, display: panel.isVisible)
     }

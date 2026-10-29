@@ -319,6 +319,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentSessionPrivacyController.shared.applyCurrentChoice()
         migrateRememberedMicrophoneProfileIfNeeded()
         floatingBarController = FloatingBarController(state: appState)
+        floatingBarController?.configureCompanionMenu(AnyView(
+            MenuBarContent(registerWindowActions: false)
+                .environment(appState)
+                .environment(appUpdater)
+                .environment(menuBarControlCenterModel)
+                .environment(menuBarActionCoordinator)
+        ))
         appState.onRecordingControlAction = { [weak self] action in
             self?.recordingControlCoordinator.perform(action)
         }
@@ -3214,6 +3221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // MARK: - Menu Bar Content
 
 struct MenuBarContent: View {
+    var registerWindowActions = true
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
 
     var body: some View {
@@ -3225,6 +3233,6 @@ struct MenuBarContent: View {
             AgentHandoffWindowController.shared.show()
         }
         Divider()
-        MenuBarControlCenterView()
+        MenuBarControlCenterView(registerWindowActions: registerWindowActions)
     }
 }

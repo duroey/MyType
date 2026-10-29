@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Observation
 import SwiftUI
 
@@ -172,6 +173,7 @@ final class FloatingBarController {
     private var feedbackPreferenceObserver: NSObjectProtocol?
     private var feedbackScreenObserver: NSObjectProtocol?
     private var feedbackAccessibilityObserver: NSObjectProtocol?
+    private var companionInboxObserver: AnyCancellable?
     private let workspaceNotifications = NSWorkspace.shared.notificationCenter
 
     func setManualInputEditing(_ editing: Bool) {
@@ -211,6 +213,12 @@ final class FloatingBarController {
         state.onShowPanel = { [weak self] in self?.show() }
         state.onHidePanel = { [weak self] in self?.hide() }
         menuBarMonitor.onChange = { [weak self] _ in self?.refreshLookToSpeakFeedback() }
+        lookToSpeakIndicator.onAnchorChange = { anchor in
+            AgentInboxPanelController.shared.updateCompanionAnchor(anchor)
+        }
+        companionInboxObserver = AgentInboxStore.shared.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshLookToSpeakFeedback() }
         observeLookToSpeakFeedback()
         feedbackPreferenceObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
@@ -249,6 +257,17 @@ final class FloatingBarController {
         }
     }
 
+    /// Connects the same application controls to the nonactivating companion.
+    ///
+    /// Args:
+    ///   menu: Existing status-menu content with its application action dependencies.
+    func configureCompanionMenu(_ menu: AnyView) {
+        lookToSpeakIndicator.configureInteraction(menu: menu) { anchor in
+            guard AgentSessionPrivacy.requestAccess() else { return }
+            AgentInboxPanelController.shared.toggleFromCompanion(anchor: anchor)
+        }
+    }
+
     /// Reads the dictation setting without changing an intentional microphone pause.
     private var isFocusWakeupEnabled: Bool {
         let defaults = UserDefaults.standard
@@ -268,6 +287,7 @@ final class FloatingBarController {
             _ = state.lookToSpeakState
             _ = state.gazeAgentStatus
             _ = state.isLookToSpeakStartPending
+            _ = state.quietCalibrationSecondsRemaining
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observeLookToSpeakFeedback()
@@ -321,7 +341,11 @@ final class FloatingBarController {
             gazeStatus: state.gazeAgentStatus,
             language: AppLanguage.current,
             screen: cameraScreen,
-            occupiedMenuFrames: menuBarMonitor.occupiedFrames
+            occupiedMenuFrames: menuBarMonitor.occupiedFrames,
+            badge: CameraCompanionBadge.resolve(
+                calibrationSeconds: state.quietCalibrationSecondsRemaining,
+                sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count
+            )
         )
     }
 

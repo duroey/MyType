@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// Rendering tokens for the single original black-and-tan camera companion.
+/// Rendering tokens for the black puppy with a white chest and paws.
 enum CameraCompanionPuppyStyle {
     static let preferredSize = NSSize(width: 36, height: 28)
     static let compactSize = NSSize(width: 14, height: 18)
@@ -20,15 +20,17 @@ enum CameraCompanionPuppyStyle {
     static let bodyLineWidth: CGFloat = 0.8
     static let headLineWidth: CGFloat = 0.85
     static let tailLineWidth: CGFloat = 3
+    static let tailOutlineWidth = tailLineWidth + bodyLineWidth
     static let browLineWidth: CGFloat = 1.3
     static let mouthLineWidth: CGFloat = 0.75
-    static let furColor = NSColor(srgbRed: 0.176, green: 0.176, blue: 0.196, alpha: 1)
-    static let darkFurColor = NSColor(srgbRed: 0.137, green: 0.137, blue: 0.161, alpha: 1)
-    static let tanColor = NSColor(srgbRed: 0.706, green: 0.580, blue: 0.439, alpha: 1)
-    static let innerEarColor = NSColor(srgbRed: 0.502, green: 0.396, blue: 0.302, alpha: 1)
-    static let eyeColor = NSColor(srgbRed: 0.953, green: 0.929, blue: 0.882, alpha: 1)
-    static let lightOutline = NSColor(srgbRed: 0.420, green: 0.408, blue: 0.435, alpha: 1)
-    static let darkOutline = NSColor(srgbRed: 0.570, green: 0.553, blue: 0.580, alpha: 1)
+    static let furColor = NSColor(srgbRed: 0.075, green: 0.082, blue: 0.094, alpha: 1)
+    static let darkFurColor = NSColor(srgbRed: 0.043, green: 0.047, blue: 0.055, alpha: 1)
+    static let whiteFurColor = NSColor(srgbRed: 0.941, green: 0.949, blue: 0.957, alpha: 1)
+    static let muzzleColor = NSColor(srgbRed: 0.110, green: 0.122, blue: 0.137, alpha: 1)
+    static let innerEarColor = NSColor(srgbRed: 0.153, green: 0.165, blue: 0.184, alpha: 1)
+    static let eyeColor = NSColor(srgbRed: 0.969, green: 0.976, blue: 0.984, alpha: 1)
+    static let lightOutline = NSColor(srgbRed: 0.235, green: 0.255, blue: 0.282, alpha: 1)
+    static let darkOutline = NSColor(srgbRed: 0.459, green: 0.478, blue: 0.506, alpha: 1)
     static let eyeSize = NSSize(width: 3.2, height: 4)
     static let eyeWidthScales: [CGFloat] = [1, 0.7]
     static let eyeCenters = [NSPoint(x: 19.2, y: 17.4), NSPoint(x: 24.7, y: 17)]
@@ -102,6 +104,19 @@ private enum CameraCompanionPuppyPaths {
         p.addLine(to: .init(x: 21.5, y: 21))
         p.addQuadCurve(to: .init(x: 10, y: 22), control: .init(x: 17, y: 19))
         p.addLine(to: .init(x: 9, y: 18))
+        p.closeSubpath()
+    }
+    static let chest = make { p in
+        p.move(to: .init(x: 18.1, y: 16.2))
+        p.addQuadCurve(to: .init(x: 22.3, y: 17.4), control: .init(x: 20.5, y: 15.7))
+        p.addQuadCurve(to: .init(x: 23, y: 21.3), control: .init(x: 23, y: 19.1))
+        p.addLine(to: .init(x: 21.8, y: 22.5))
+        p.addLine(to: .init(x: 21.2, y: 23.8))
+        p.addLine(to: .init(x: 19.9, y: 22.6))
+        p.addLine(to: .init(x: 18.5, y: 22.8))
+        p.addLine(to: .init(x: 18.9, y: 21.2))
+        p.addLine(to: .init(x: 17.5, y: 20.4))
+        p.addQuadCurve(to: .init(x: 18.1, y: 16.2), control: .init(x: 18.9, y: 18.3))
         p.closeSubpath()
     }
     static let leftEar = make { p in
@@ -212,9 +227,12 @@ private enum CameraCompanionPuppyPaths {
     }
 }
 
-/// Passive native vector feedback; this view never opens audio or camera devices.
+/// Native vector feedback that forwards activation to the shared session's owner.
 @MainActor
 final class CameraCompanionPuppyView: NSView {
+    /// Requests the owner's primary action without opening any capture device here.
+    var onPrimaryAction: (() -> Void)?
+
     private let puppyLayer = CALayer()
     private let tailLayer = CALayer()
     private let headLayer = CALayer()
@@ -222,6 +240,8 @@ final class CameraCompanionPuppyView: NSView {
     private let rightEarLayer = CALayer()
     private let body = CAShapeLayer()
     private let saddle = CAShapeLayer()
+    private let chest = CAShapeLayer()
+    private let tailOutline = CAShapeLayer()
     private let tail = CAShapeLayer()
     private let tailTip = CAShapeLayer()
     private let leftEar = CAShapeLayer()
@@ -260,8 +280,8 @@ final class CameraCompanionPuppyView: NSView {
         layer?.masksToBounds = true
         layer?.addSublayer(puppyLayer)
         puppyLayer.addSublayer(tailLayer)
-        tailLayer.addSublayer(tail); tailLayer.addSublayer(tailTip)
-        puppyLayer.addSublayer(body); puppyLayer.addSublayer(saddle)
+        tailLayer.addSublayer(tailOutline); tailLayer.addSublayer(tail); tailLayer.addSublayer(tailTip)
+        puppyLayer.addSublayer(body); puppyLayer.addSublayer(saddle); puppyLayer.addSublayer(chest)
         puppyLayer.addSublayer(headLayer)
         headLayer.addSublayer(leftEarLayer); headLayer.addSublayer(rightEarLayer)
         leftEarLayer.addSublayer(leftEar); leftEarLayer.addSublayer(leftInnerEar)
@@ -277,11 +297,39 @@ final class CameraCompanionPuppyView: NSView {
         for bar in signalBars { signalLayer.addSublayer(bar) }
         signalLayer.addSublayer(attention)
         configurePaths()
-        setAccessibilityRole(.image)
+        setAccessibilityRole(.button)
     }
 
     /// Rejects archive-based construction because all paths are configured in code.
     required init?(coder: NSCoder) { return nil }
+
+    /// Handles the first click while the user's editor remains the active application.
+    ///
+    /// Args:
+    ///   event: Optional first mouse event supplied by AppKit.
+    /// Returns:
+    ///   True so the nonactivating companion responds without a focus-changing click.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    /// Forwards a single left-button release inside the puppy to its owner.
+    ///
+    /// Args:
+    ///   event: Mouse release expressed in the containing window's coordinates.
+    override func mouseUp(with event: NSEvent) {
+        guard event.type == .leftMouseUp, event.clickCount == 1,
+              bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        onPrimaryAction?()
+    }
+
+    /// Performs the same primary action when activated through accessibility.
+    ///
+    /// Returns:
+    ///   Whether an owner supplied and received the primary action.
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPrimaryAction else { return false }
+        onPrimaryAction()
+        return true
+    }
 
     /// Applies a semantic expression without restarting an unchanged listening loop.
     ///
@@ -460,6 +508,7 @@ final class CameraCompanionPuppyView: NSView {
         let assignments: [(CAShapeLayer, CGPath)] = [
             (tail, CameraCompanionPuppyPaths.tail), (tailTip, CameraCompanionPuppyPaths.tailTip),
             (body, CameraCompanionPuppyPaths.body), (saddle, CameraCompanionPuppyPaths.saddle),
+            (chest, CameraCompanionPuppyPaths.chest),
             (leftEar, CameraCompanionPuppyPaths.leftEar), (rightEar, CameraCompanionPuppyPaths.rightEar),
             (leftInnerEar, CameraCompanionPuppyPaths.leftInnerEar), (rightInnerEar, CameraCompanionPuppyPaths.rightInnerEar),
             (head, CameraCompanionPuppyPaths.head), (tuft, CameraCompanionPuppyPaths.tuft),
@@ -472,14 +521,20 @@ final class CameraCompanionPuppyView: NSView {
             shape.lineJoin = .round
             shape.lineCap = .round
         }
+        let tailContour = CGMutablePath()
+        tailContour.addPath(CameraCompanionPuppyPaths.tail)
+        tailContour.addPath(CameraCompanionPuppyPaths.tailTip)
+        tailOutline.path = tailContour
+        tailOutline.lineCap = .round
+        tailOutline.lineJoin = .round
         attention.lineCap = .round
     }
 
-    /// Fits the original drawing with motion clearance or a simplified sleeping head.
+    /// Fits the complete puppy, reserving a simplified head only for compact bounds.
     private func layoutPuppy() {
         renderedSize = bounds.size
         let canvas = CameraCompanionPuppyStyle.preferredSize
-        let simplified = compact || presentation == .minimal
+        let simplified = compact
         let listening = presentation == .listening
         let showsSignal = listening || presentation.visualCue == .attention
         let anchor: NSPoint
@@ -509,7 +564,7 @@ final class CameraCompanionPuppyView: NSView {
         puppyLayer.position = position
         puppyLayer.setAffineTransform(CGAffineTransform(scaleX: drawingUnit, y: drawingUnit))
         puppyLayer.isHidden = presentation == .hidden
-        for shape in [body, saddle, tail, tailTip, leftEar, rightEar, leftInnerEar, rightInnerEar,
+        for shape in [body, saddle, chest, tailOutline, tail, tailTip, leftEar, rightEar, leftInnerEar, rightInnerEar,
                       head, tuft, brows, closedEyes, muzzle, nose, mouth, paws] {
             shape.frame = NSRect(origin: .zero, size: canvas)
         }
@@ -517,7 +572,8 @@ final class CameraCompanionPuppyView: NSView {
         setPivot(headLayer, point: CameraCompanionPuppyStyle.headPivot)
         setPivot(leftEarLayer, point: CameraCompanionPuppyStyle.leftEarPivot)
         setPivot(rightEarLayer, point: CameraCompanionPuppyStyle.rightEarPivot)
-        body.isHidden = simplified; saddle.isHidden = simplified; paws.isHidden = simplified; tailLayer.isHidden = simplified
+        for shape in [body, saddle, chest, paws] { shape.isHidden = simplified }
+        tailLayer.isHidden = simplified
         tuft.isHidden = simplified
         brows.isHidden = simplified
         layoutExpression(simplified: simplified)
@@ -563,8 +619,8 @@ final class CameraCompanionPuppyView: NSView {
     /// Args:
     ///   simplified: Whether only the quiet head is permitted in the menu strip.
     private func layoutExpression(simplified: Bool) {
-        let resting = presentation == .standby || presentation == .paused
-        let sleeping = simplified && presentation != .listening
+        let resting = presentation == .minimal || presentation == .standby || presentation == .paused
+        let sleeping = presentation == .minimal || (simplified && presentation != .listening)
         eyeOpening = resting ? CameraCompanionPuppyStyle.relaxedEyeOpening : 1
         for index in eyeLayers.indices {
             let size = CameraCompanionPuppyStyle.eyeSize
@@ -610,7 +666,7 @@ final class CameraCompanionPuppyView: NSView {
         group.position = point
     }
 
-    /// Applies the SVG palette, keeping dark fur dominant and tan accents restrained.
+    /// Keeps the puppy black, with white fur confined to its chest and paws.
     private func refreshColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             CATransaction.begin()
@@ -621,7 +677,8 @@ final class CameraCompanionPuppyView: NSView {
             for mark in allDrawingLayers { mark.contentsScale = scale }
             for shape in [body, head, tail] { shape.fillColor = CameraCompanionPuppyStyle.furColor.cgColor }
             for shape in [saddle, leftEar, rightEar, tuft, nose] { shape.fillColor = CameraCompanionPuppyStyle.darkFurColor.cgColor }
-            for shape in [muzzle, paws] { shape.fillColor = CameraCompanionPuppyStyle.tanColor.cgColor }
+            for shape in [chest, paws] { shape.fillColor = CameraCompanionPuppyStyle.whiteFurColor.cgColor }
+            muzzle.fillColor = CameraCompanionPuppyStyle.muzzleColor.cgColor
             for shape in [leftInnerEar, rightInnerEar] { shape.fillColor = CameraCompanionPuppyStyle.innerEarColor.cgColor }
             for shape in [body, leftEar, rightEar, paws] {
                 shape.strokeColor = outline.cgColor
@@ -631,9 +688,11 @@ final class CameraCompanionPuppyView: NSView {
             head.lineWidth = CameraCompanionPuppyStyle.headLineWidth
             tail.fillColor = nil; tail.strokeColor = CameraCompanionPuppyStyle.furColor.cgColor
             tailTip.fillColor = nil; tailTip.strokeColor = CameraCompanionPuppyStyle.darkFurColor.cgColor
+            tailOutline.fillColor = nil; tailOutline.strokeColor = outline.cgColor
+            tailOutline.lineWidth = CameraCompanionPuppyStyle.tailOutlineWidth
             tail.lineWidth = CameraCompanionPuppyStyle.tailLineWidth
             tailTip.lineWidth = CameraCompanionPuppyStyle.tailLineWidth
-            brows.fillColor = nil; brows.strokeColor = CameraCompanionPuppyStyle.tanColor.cgColor
+            brows.fillColor = nil; brows.strokeColor = CameraCompanionPuppyStyle.innerEarColor.cgColor
             brows.lineWidth = CameraCompanionPuppyStyle.browLineWidth
             closedEyes.fillColor = nil; closedEyes.strokeColor = CameraCompanionPuppyStyle.eyeColor.cgColor
             closedEyes.lineWidth = CameraCompanionPuppyStyle.mouthLineWidth
@@ -655,7 +714,7 @@ final class CameraCompanionPuppyView: NSView {
 
     /// Lists vector layers for consistent high-DPI rendering without raster assets.
     private var allDrawingLayers: [CALayer] {
-        [puppyLayer, tailLayer, headLayer, leftEarLayer, rightEarLayer, body, saddle, tail, tailTip,
+        [puppyLayer, tailLayer, headLayer, leftEarLayer, rightEarLayer, body, saddle, chest, tailOutline, tail, tailTip,
          leftEar, rightEar, leftInnerEar, rightInnerEar, head, tuft, brows, closedEyes, muzzle, nose, mouth,
          paws, signalLayer, attention] + eyeLayers + eyeWhites + pupils + signalBars
     }

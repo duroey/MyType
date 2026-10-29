@@ -5,32 +5,51 @@ struct MenuBarStatusLabel: View {
     let appState: AppState
     @ObservedObject var inbox: AgentInboxStore
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let summary = AgentInboxSummary(items: inbox.items)
         let currentLanguage = AppLanguage(rawValue: language) ?? .en
-        if appState.quietCalibrationSecondsRemaining > 0 {
-            Label {
-                Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
-                       "Quiet \(appState.quietCalibrationSecondsRemaining)s"))
-            } icon: {
+        Group {
+            if CameraCompanionControlState.shared.isVisible {
+                Image(systemName: "mic")
+                    .accessibilityLabel(L("MyType 菜单", "MyType menu"))
+                    .help(L("也可以点击小狗查看消息，右键小狗打开此菜单",
+                            "Click the puppy for messages, or right-click it for this menu."))
+            } else if appState.quietCalibrationSecondsRemaining > 0 {
+                Label {
+                    Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
+                           "Quiet \(appState.quietCalibrationSecondsRemaining)s"))
+                } icon: {
+                    statusIcon
+                }
+                .labelStyle(.titleAndIcon)
+            } else if summary.count > 0 {
+                Label {
+                    Text(summary.countText).monospacedDigit()
+                } icon: {
+                    statusIcon
+                }
+                .labelStyle(.titleAndIcon)
+                .font(.system(.callout, weight: .medium))
+                .accessibilityLabel(summary.accessibilityLabel(language: currentLanguage))
+                .help(summary.accessibilityLabel(language: currentLanguage))
+            } else {
                 statusIcon
+                    .accessibilityLabel("MyType")
             }
-            .labelStyle(.titleAndIcon)
-        } else if summary.count > 0 {
-            Label {
-                Text(summary.countText).monospacedDigit()
-            } icon: {
-                statusIcon
-            }
-            .labelStyle(.titleAndIcon)
-            .font(.system(.callout, weight: .medium))
-            .accessibilityLabel(summary.accessibilityLabel(language: currentLanguage))
-            .help(summary.accessibilityLabel(language: currentLanguage))
-        } else {
-            statusIcon
-                .accessibilityLabel("MyType")
         }
+        .onAppear(perform: registerWindowActions)
+    }
+
+    /// Registers scene-backed destinations before the companion opens its native menu.
+    ///
+    /// The separate NSHostingView has no SwiftUI scene environment, so it must not
+    /// replace these actions with the default, scene-less openWindow action.
+    private func registerWindowActions() {
+        AppDelegate.openSettingsAction = { [openWindow] in openWindow(id: "settings") }
+        AppDelegate.openPermissionGuideAction = { [openWindow] in openWindow(id: "permission-guide") }
+        AppDelegate.openSetupAction = { [openWindow] in openWindow(id: "setup") }
     }
 
     /// Selects the icon from queue membership, independently of recording state or badge count.

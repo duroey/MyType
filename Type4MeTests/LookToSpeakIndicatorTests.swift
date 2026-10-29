@@ -16,13 +16,13 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: .attentive, preparing: false), .ready)
     }
 
-    /// Keeps a quiet resting puppy whenever Look is off, even during audio work.
-    func testLookOffOverridesEveryExpressionAndNeverPermitsIdleMotion() {
+    /// Keeps a quiet full-size resting pose while Look is off and no audio work is active.
+    func testLookOffRestsWithoutHidingActualRecordingOrProcessing() {
         for state in states {
             for preparing in [false, true] {
                 let presentation = LookToSpeakIndicatorPresentation.resolve(
                     state: state, preparing: preparing, paused: true, lookEnabled: false,
-                    recording: true, processing: true
+                    recording: false, processing: false
                 )
                 XCTAssertEqual(presentation, .minimal)
                 XCTAssertFalse(presentation.permitsIdleMotion(compact: false, reduceMotion: false))
@@ -30,6 +30,10 @@ final class LookToSpeakIndicatorTests: XCTestCase {
                 XCTAssertFalse(presentation.permitsIdleMotion(compact: false, reduceMotion: true))
             }
         }
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(
+            state: .disabled, preparing: false, lookEnabled: false, recording: true), .listening)
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(
+            state: .disabled, preparing: false, lookEnabled: false, processing: true), .thinking)
     }
 
     /// Gives actual recording and processing precedence over camera readiness.
