@@ -230,6 +230,51 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.setState(.idle)
     }
 
+    /// Keeps a shortcut-started second segment alive through silence until explicitly stopped.
+    ///
+    /// Raises:
+    ///   Error: The buffered capture did not receive an identity.
+    func testHotkeyBufferWaitsForExplicitStopWhileOlderPolishingContinues() async throws {
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting { _ in }
+        let released = OSAllocatedUnfairLock(initialState: [Int]())
+        await session.setOnCaptureReleased { id in released.withLock { $0.append(id) } }
+        let policy = RecordingStopPolicy.freeze(
+            autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true),
+            acousticMode: .quiet, calibratedQuietThreshold: 50, isAutomaticTrigger: false
+        )
+        let started = await session.startBufferedRecording(
+            mode: .direct, externalAudioInput: true, stopPolicy: policy
+        )
+        XCTAssertTrue(started)
+        let initial = await session.bufferedSnapshotForTesting()
+        let id = try XCTUnwrap(initial.activeID)
+        // PCM16 amplitude 1,000 establishes speech independently of the disabled end gate.
+        let speech = Data(Array(repeating: [UInt8(232), UInt8(3)], count: AudioCaptureEngine.samplesPerFrame).joined())
+        for _ in 0..<10 {
+            await session.acceptExternalAudioFrame(speech, expectedGeneration: id)
+        }
+        for _ in 0..<250 {
+            await session.acceptExternalAudioFrame(
+                Data(repeating: 0, count: AudioCaptureEngine.frameByteSize), expectedGeneration: id
+            )
+        }
+        let waiting = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(waiting.activeID, id)
+        XCTAssertTrue(waiting.pendingIDs.isEmpty)
+        XCTAssertTrue(released.withLock { $0.isEmpty })
+        let worker = await session.state
+        XCTAssertEqual(worker, .postProcessing)
+
+        await session.stopRecording(expectedGeneration: id)
+        let stopped = await session.bufferedSnapshotForTesting()
+        XCTAssertNil(stopped.activeID)
+        XCTAssertEqual(stopped.pendingIDs, [id])
+        XCTAssertEqual(released.withLock { $0 }, [id])
+        await session.cancelRecording()
+        await session.setState(.idle)
+    }
+
     /// Retains low-volume manual speech recognized by the quiet gate, even without live ASR.
     ///
     /// Raises:

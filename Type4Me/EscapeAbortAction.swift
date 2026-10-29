@@ -26,11 +26,18 @@ enum RMSGatePolicy {
     /// Returns whether a pipeline start should use RMS-based auto stop.
     ///
     /// Args:
+    ///   source: Recording trigger; shortcuts always require explicit stopping.
     ///   focusWakeupEnabled: Whether the automatic wakeup workflow is enabled.
+    ///   autoStopOnSilenceOverride: Optional policy supplied by a non-shortcut trigger.
     ///
     /// Returns:
-    ///   True when the end RMS gate should stop and submit the pipeline.
-    static func usesEndGateForPipelineStart(focusWakeupEnabled: Bool) -> Bool {
-        focusWakeupEnabled
+    ///   True only when this trigger permits the end RMS gate to submit the pipeline.
+    static func usesEndGateForPipelineStart(
+        source: RecordingStartSource,
+        focusWakeupEnabled: Bool,
+        autoStopOnSilenceOverride: Bool? = nil
+    ) -> Bool {
+        guard source != .hotkey, source != .reviseHotkey else { return false }
+        return autoStopOnSilenceOverride ?? focusWakeupEnabled
     }
 }

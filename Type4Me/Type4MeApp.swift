@@ -1590,18 +1590,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let startToken = beginRecordingStartAttempt()
         let recordingRequestedAt = ContinuousClock.now
-        let requestedAutoStop = autoStopOnSilenceOverride
-            ?? RMSGatePolicy.usesEndGateForPipelineStart(
-                focusWakeupEnabled: Self.isFocusWakeupEnabledSetting()
-            )
+        let requestedAutoStop = RMSGatePolicy.usesEndGateForPipelineStart(
+            source: source,
+            focusWakeupEnabled: Self.isFocusWakeupEnabledSetting(),
+            autoStopOnSilenceOverride: autoStopOnSilenceOverride
+        )
         let acousticMode = source == .focusWakeup
             ? (quietWakeup ? FocusAcousticMode.quiet : .noisy)
             : FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey))
         let stopPolicy = RecordingStopPolicy.freeze(
             autoStopEnabled: requestedAutoStop,
             acousticMode: acousticMode,
-            calibratedQuietThreshold: source == .focusWakeup
-                ? autoStopThresholdOverride : focusWakeupController?.calibratedQuietThresholdForRecording(),
+            calibratedQuietThreshold: requestedAutoStop
+                ? (source == .focusWakeup
+                    ? autoStopThresholdOverride : focusWakeupController?.calibratedQuietThresholdForRecording())
+                : nil,
             isAutomaticTrigger: source == .focusWakeup
         )
         let autoStopOnSilence = stopPolicy.enabled
