@@ -4,6 +4,28 @@ import XCTest
 
 /// Pure rectangle fixtures do not read a real menu, camera or microphone.
 final class CameraMenuBarMonitorTests: XCTestCase {
+    /// A ready local menu snapshot replaces the old owner without hiding the gaze target.
+    func testImmediateSnapshotDoesNotPublishATransientMissingAnchor() {
+        for requested in [false, true] {
+            XCTAssertFalse(CameraMenuBarMonitor.shouldInvalidateSnapshot(
+                requested: requested, currentOwner: 1, incomingOwner: 2, hasImmediateGeometry: true))
+        }
+    }
+
+    /// Unknown foreign menu geometry still revokes placement when ownership changes.
+    func testUnknownChangedOwnerStillInvalidatesOldMetadata() {
+        XCTAssertTrue(CameraMenuBarMonitor.shouldInvalidateSnapshot(
+            requested: false, currentOwner: 1, incomingOwner: 2, hasImmediateGeometry: false))
+        XCTAssertTrue(CameraMenuBarMonitor.shouldInvalidateSnapshot(
+            requested: true, currentOwner: 1, incomingOwner: 1, hasImmediateGeometry: false))
+    }
+
+    /// A quiet recheck of the same owner may retain its last reliable snapshot.
+    func testSameOwnerQuietRefreshRetainsReliableMetadata() {
+        XCTAssertFalse(CameraMenuBarMonitor.shouldInvalidateSnapshot(
+            requested: false, currentOwner: 1, incomingOwner: 1, hasImmediateGeometry: false))
+    }
+
     /// An explicitly empty menu differs from items whose positions are unavailable.
     func testInvisibleItemsDoNotBecomeAnEmptyMenu() {
         XCTAssertEqual(CameraMenuBarMonitor.reliableMenuFrames([]), [])

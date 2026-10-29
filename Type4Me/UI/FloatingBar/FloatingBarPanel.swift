@@ -288,6 +288,7 @@ final class FloatingBarController {
             _ = state.gazeAgentStatus
             _ = state.isLookToSpeakStartPending
             _ = state.quietCalibrationSecondsRemaining
+            _ = state.currentMode
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.observeLookToSpeakFeedback()
@@ -333,7 +334,7 @@ final class FloatingBarController {
         } ?? NSScreen.main ?? NSScreen.screens.first
         lookToSpeakIndicator.update(
             state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
-            preparing: state.needsLookToSpeakPreparationGuidance,
+            preparing: state.barPhase == .preparing || state.needsLookToSpeakPreparationGuidance,
             paused: !isFocusWakeupEnabled,
             lookEnabled: LookToSpeakSettings.isEnabled(),
             recording: recording,
@@ -344,7 +345,15 @@ final class FloatingBarController {
             occupiedMenuFrames: menuBarMonitor.occupiedFrames,
             badge: CameraCompanionBadge.resolve(
                 calibrationSeconds: state.quietCalibrationSecondsRemaining,
-                sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count
+                sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count,
+                agentEngaged: PersonalAgentEngagement.resolve(
+                    gazeStatus: state.gazeAgentStatus, phase: state.barPhase, modeID: state.currentMode.id,
+                    lookEnabled: LookToSpeakSettings.isEnabled(), gazeEnabled: GazeAgentSettings.isEnabled()
+                )
+            ),
+            interactionFeedback: PersonalAgentFeedback.resolve(
+                gazeStatus: state.gazeAgentStatus, phase: state.barPhase,
+                modeName: state.currentMode.localizedDisplayName, language: AppLanguage.current
             )
         )
     }

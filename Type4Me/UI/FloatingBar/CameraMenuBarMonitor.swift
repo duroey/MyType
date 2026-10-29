@@ -66,17 +66,33 @@ final class CameraMenuBarMonitor {
               let primaryTop = NSScreen.screens.first?.frame.maxY else { return }
         generation &+= 1
         pending = (generation, pid, primaryTop)
-        if invalidate || snapshotOwnerPID != pid {
+        let immediateFrames = pid == ProcessInfo.processInfo.processIdentifier ? Self.readOwnMenuFrames() : nil
+        if Self.shouldInvalidateSnapshot(requested: invalidate, currentOwner: snapshotOwnerPID,
+                                         incomingOwner: pid, hasImmediateGeometry: immediateFrames != nil) {
             occupiedFrames = nil
             snapshotOwnerPID = nil
             onChange?(nil)
         }
-        if pid == ProcessInfo.processInfo.processIdentifier, let frames = Self.readOwnMenuFrames() {
+        if let frames = immediateFrames {
             pending = nil
             publish(frames, ownerPID: pid)
             return
         }
         launchPending()
+    }
+
+    /// Avoids a fake hidden interval when the calibration guide activates this app.
+    ///
+    /// Args:
+    ///   requested: Whether the caller requested fresh geometry.
+    ///   currentOwner: Menu owner of the currently published snapshot.
+    ///   incomingOwner: Actual menu owner for the new refresh.
+    ///   hasImmediateGeometry: Whether a complete native snapshot can be published synchronously.
+    /// Returns:
+    ///   True only when old metadata must be cleared before an asynchronous probe.
+    nonisolated static func shouldInvalidateSnapshot(requested: Bool, currentOwner: pid_t?,
+                                                     incomingOwner: pid_t, hasImmediateGeometry: Bool) -> Bool {
+        !hasImmediateGeometry && (requested || currentOwner != incomingOwner)
     }
 
     /// Waits for current menu ownership instead of reusing a transiently missing anchor.

@@ -1625,9 +1625,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             focusWakeupController?.pauseForManualRecording()
         }
         if source == .focusWakeup {
-            // Auto Focus has its own mode preference and must not overwrite the
-            // user's manually selected recording mode.
-            appState.currentMode = effectiveMode
+            appState.beginAutomaticRecordingMode(effectiveMode)
         } else {
             appState.selectModeForRecording(effectiveMode)
         }
@@ -3225,6 +3223,7 @@ struct MenuBarContent: View {
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
 
     var body: some View {
+        PersonalAgentMenu()
         AgentInboxMenuEntry(inbox: .shared) {
             guard AgentSessionPrivacy.requestAccess() else { return }
             AgentInboxPanelController.shared.show()

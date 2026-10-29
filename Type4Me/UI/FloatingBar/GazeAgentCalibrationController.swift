@@ -66,7 +66,7 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
                            width: size.width, height: size.height)
         let panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable],
                             backing: .buffered, defer: false)
-        panel.title = AppLanguage.current == .en ? "Look at Puppy calibration" : "看小狗接话校准"
+        panel.title = AppLanguage.current == .en ? "Personal Agent gaze calibration" : "Personal Agent 注视校准"
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -78,7 +78,7 @@ final class GazeAgentCalibrationController: NSObject, NSWindowDelegate {
             onStart: { [weak self] in self?.beginRound() },
             onClose: { [weak self] in self?.dismiss() },
             onLanguageChange: { [weak self] english in
-                self?.panel?.title = english ? "Look at Puppy calibration" : "看小狗接话校准"
+                self?.panel?.title = english ? "Personal Agent gaze calibration" : "Personal Agent 注视校准"
             }
         ))
         self.panel = panel
@@ -294,14 +294,14 @@ private struct GazeAgentCalibrationGuide: View {
     private var english: Bool { language == "en" }
     private var title: String {
         if let result = presentation.result {
-            return result ? L("这一轮能分清了", "This round is distinguishable")
+            return result ? L("这一轮校准通过", "This calibration round passed")
                 : GazeAgentStatus.failed(presentation.error ?? .invalidConfiguration).title(english: english)
         }
-        guard presentation.started else { return L("让小狗认出你的目光", "Let the puppy learn your look") }
+        guard presentation.started else { return L("校准注视位置", "Calibrate gaze positions") }
         switch presentation.target {
-        case .agent: return L("看摄像头旁的小狗", "Look at the puppy beside the camera")
-        case .nearby: return L("看小狗左边的标记", "Look at the marker left of the puppy")
-        case .dictation: return L("看屏幕中间的标记", "Look at the marker in the screen")
+        case .agent: return L("看摄像头旁的 Personal Agent", "Look at Personal Agent beside the camera")
+        case .nearby: return L("看 Personal Agent 左边的标记", "Look at the marker left of Personal Agent")
+        case .dictation: return L("看屏幕中间的标记", "Look at the screen-center marker")
         }
     }
     var body: some View {
@@ -309,20 +309,20 @@ private struct GazeAgentCalibrationGuide: View {
             Text(title).font(.system(size: 18, weight: .semibold))
             if let result = presentation.result {
                 Text(result
-                    ? L("看小狗开口，交给 Agent；看其他位置，按原规则听写。开始说话后可以看文档。", "Look at the puppy and speak for Agent requests. Elsewhere, use ordinary dictation. You may look away after recording starts.")
+                    ? L("看向 Personal Agent 开口使用 Agent 模式；看其他位置，按原规则听写。开始说话后可以移开视线，去向保持不变。", "Look at Personal Agent and speak for Agent mode; elsewhere, use ordinary dictation. You can look away after speaking starts; the destination stays the same.")
                     : GazeAgentStatus.failed(presentation.error ?? .invalidConfiguration).help(english: english))
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if presentation.started {
-                Text(presentation.phase < 3 ? L("第一轮：学习位置", "Round 1: learn the positions")
-                    : L("第二轮：换个顺序核对", "Round 2: validate in a different order"))
+                Text(presentation.phase < 3 ? L("第一轮：学习三个位置", "Round 1: learn three positions")
+                    : L("第二轮：换序独立验证", "Round 2: validate separately in a new order"))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 ProgressView(value: presentation.progress)
                 Text(L("保持坐姿，只转眼睛，不必说话。", "Keep your head steady; move your eyes without speaking."))
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             } else {
-                Text(L("约半分钟。跟着标记看三个位置，不必说话。校准期间自动接话暂停。", "About half a minute. Follow three marked positions without speaking. Automatic recording pauses during calibration."))
+                Text(L("看三个位置：摄像头旁的 Personal Agent、它左边的标记、屏幕中间的标记；再换序独立验证。不必说话，期间自动接话暂停。", "Three positions: Personal Agent beside the camera, its left marker, screen center. A separate check follows. Do not speak; automatic recording pauses."))
                     .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-                Text(L("仅在本机分析，不保存画面；校准在退出应用后清除。", "Processed on this Mac. Images are not saved; calibration clears when the app quits."))
+                Text(L("本机分析，不保存画面；校准仅在本次运行有效。", "Local analysis; images are not saved. Calibration lasts for this app session."))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)

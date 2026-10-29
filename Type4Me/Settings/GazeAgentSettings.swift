@@ -42,14 +42,14 @@ enum GazeAgentCalibrationLaunchIssue: String, CaseIterable, Equatable, Sendable 
             return english ? "Turn on Look to Speak, then retry calibration."
                 : "请先开启注视启动，再重试校准。"
         case .gazeAgentDisabled:
-            return english ? "Turn on Look at Puppy, then retry calibration."
-                : "请先开启看小狗接话，再重试校准。"
+            return english ? "Turn on Look at Personal Agent, then retry calibration."
+                : "请先开启看向 Personal Agent，再重试校准。"
         case .recordingBusy:
             return english ? "Finish the current recording, then retry calibration."
                 : "请先结束当前录音，再重试校准。"
         case .companionUnavailable:
-            return english ? "Keep the puppy visible beside the camera, then retry calibration."
-                : "请让小狗显示在摄像头旁，再重试校准。"
+            return english ? "Keep Personal Agent visible beside the camera, then retry calibration."
+                : "请让 Personal Agent 显示在摄像头旁，再重试校准。"
         case .windowUnavailable:
             return english ? "The calibration window could not be shown. Try opening it again."
                 : "校准窗口未能显示，请再点一次校准。"
@@ -81,13 +81,13 @@ enum GazeAgentStatus: Equatable {
     ///   A status that distinguishes Agent readiness from recording.
     func title(english: Bool) -> String {
         switch self {
-        case .off: return english ? "Look at Puppy is off" : "看小狗接话已关闭"
-        case .needsCalibration: return english ? "Calibrate where the puppy is" : "请先校准小狗位置"
-        case .calibrating: return english ? "Learning where you look" : "正在校准目光"
-        case .ready: return english ? "Calibration ready" : "校准已就绪"
-        case .agent: return english ? "Puppy is ready for an Agent request" : "小狗接上眼神了，可以向 Agent 说话"
+        case .off: return english ? "Look at Personal Agent is off" : "看向 Personal Agent 已关闭"
+        case .needsCalibration: return english ? "Calibrate your gaze toward Personal Agent" : "请先校准看向 Personal Agent 的位置"
+        case .calibrating: return english ? "Calibrating gaze positions" : "正在校准注视位置"
+        case .ready: return english ? "Gaze calibration ready" : "注视校准已就绪"
+        case .agent: return english ? "Agent mode is active. You can speak." : "已进入 Agent 模式，可以开口"
         case .dictation: return english ? "Ordinary dictation" : "普通听写"
-        case .uncertain: return english ? "Waiting for a clear look" : "暂未接上眼神"
+        case .uncertain: return english ? "Gaze position is unclear" : "注视位置暂不明确"
         case .launchBlocked: return english ? "Calibration could not start" : "暂时无法打开校准"
         case .failed(let error):
             switch error {
@@ -96,13 +96,13 @@ enum GazeAgentStatus: Equatable {
             case .unstablePose:
                 return english ? "Your sitting position changed during calibration" : "校准时坐姿变化较大"
             case .targetsOverlap, .validationFailed:
-                return english ? "Could not distinguish the puppy from other positions" : "暂时分不清小狗和其他位置"
+                return english ? "Could not distinguish Personal Agent from other positions" : "暂时分不清 Personal Agent 和其他位置"
             case .invalidConfiguration:
                 return english ? "Calibration unavailable" : "暂时无法校准"
             case .interrupted:
                 return english ? "Calibration was interrupted" : "校准已中断"
             }
-        case .unavailable: return english ? "Camera or puppy position unavailable" : "摄像头或小狗位置暂不可用"
+        case .unavailable: return english ? "Camera or Personal Agent position unavailable" : "摄像头或 Personal Agent 位置暂不可用"
         }
     }
 
@@ -115,8 +115,8 @@ enum GazeAgentStatus: Equatable {
     func help(english: Bool) -> String {
         switch self {
         case .off:
-            return english ? "Enable and calibrate to address the Agent by looking at the puppy."
-                : "开启并校准后，看小狗开口就交给 Agent。"
+            return english ? "Enable and calibrate, then look at Personal Agent and speak to use Agent mode."
+                : "开启并校准后，看向 Personal Agent 开口，使用 Agent 模式。"
         case .needsCalibration:
             return english ? "Calibrate three marked positions without speaking. Until then, use your recording shortcut or turn off this experiment for ordinary automatic dictation. Calibration lasts for this app session."
                 : "跟着标记看三个位置，不必说话。校准前可用录音快捷键，或关闭此实验恢复普通自动听写；校准仅在本次运行保留。"
@@ -124,18 +124,18 @@ enum GazeAgentStatus: Equatable {
             return english ? "Automatic recording is paused. Keep your head steady and follow the marker."
                 : "自动接话已暂停。保持坐姿，跟着标记转动眼睛。"
         case .ready, .agent, .dictation:
-            return english ? "Look at the puppy for Agent requests; look elsewhere for ordinary dictation into a focused text field. Each utterance keeps its initial destination."
-                : "看小狗向 Agent 说话；看其他位置按原规则听写到当前文本框。一句话开始后可以看文档说完。"
+            return english ? "Look at Personal Agent and speak to use Agent mode; elsewhere, dictate into the focused text field. You can look away after speaking starts; each utterance keeps its initial destination."
+                : "看向 Personal Agent 开口使用 Agent 模式；看其他位置按原规则听写到当前文本框。开始说话后可以移开视线，去向保持不变。"
         case .uncertain:
-            return english ? "No new recording starts while the destination is unclear. Look at the puppy again, or recalibrate if you moved."
-                : "分不清去向时不会开始新录音。再看一下小狗；换了坐姿可以重新校准。"
+            return english ? "No new recording starts while the destination is unclear. Look at Personal Agent again, or recalibrate if you moved."
+                : "分不清去向时不会开始新录音。再看一下 Personal Agent；换了坐姿可以重新校准。"
         case .launchBlocked(let issue):
             return issue.help(english: english)
         case .failed(let error):
             switch error {
             case .interrupted:
-                return english ? "Keep the puppy visible and try calibration again."
-                    : "请保持小狗可见，然后重新开始校准。"
+                return english ? "Keep Personal Agent visible and try calibration again."
+                    : "请保持 Personal Agent 可见，然后重新开始校准。"
             case .insufficientTrainingSamples, .insufficientValidationSamples, .invalidSamples:
                 return english ? "Not enough clear eye samples were captured. Improve face lighting and keep both eyes visible, then retry. Use your recording shortcut, or turn off this experiment to restore ordinary automatic dictation."
                     : "这轮没有采集到足够清晰的眼部信号。请改善面部光线，让双眼清晰可见后重试；也可用录音快捷键，或关闭此实验恢复普通自动听写。"
@@ -144,11 +144,11 @@ enum GazeAgentStatus: Equatable {
                     : "请保持头部稳定，跟着标记转动眼睛后重试；也可用录音快捷键，或关闭此实验恢复普通自动听写。"
             default:
                 return english ? "The separate validation round did not support reliable routing. Use your recording shortcut, or turn off this experiment to restore ordinary automatic dictation."
-                    : "单独核对的结果还不足以可靠判断是否在看小狗；可用录音快捷键，或关闭此实验恢复普通自动听写。"
+                    : "独立验证的结果还不足以可靠区分是否看向 Personal Agent；可用录音快捷键，或关闭此实验恢复普通自动听写。"
             }
         case .unavailable:
-            return english ? "Keep the puppy visible beside the camera and check camera access."
-                : "请让小狗显示在摄像头旁，并检查摄像头权限。"
+            return english ? "Keep Personal Agent visible beside the camera and check camera access."
+                : "请让 Personal Agent 显示在摄像头旁，并检查摄像头权限。"
         }
     }
 }

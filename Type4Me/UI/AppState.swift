@@ -1484,10 +1484,19 @@ final class AppState {
         didSet {
             if barPhase != .preparing { isLookToSpeakStartPending = false }
             if barPhase != .done && barPhase != .error { agentRoutingResult = nil }
+            switch barPhase {
+            case .hidden, .focusWaiting, .done, .error:
+                restoreModeAfterAutomaticRecording()
+            case .preparing, .recording, .processing, .recovering:
+                break
+            }
         }
     }
     var segments: [TranscriptionSegment] = []
     var currentMode: ProcessingMode
+    /// The current automatic utterance's mode, without changing manual preferences.
+    private(set) var automaticRecordingMode: ProcessingMode?
+    @ObservationIgnored private var modeBeforeAutomaticRecording: ProcessingMode?
     var recordingProvider: ASRProvider? = nil
     var recordingModelName: String? = nil
     @ObservationIgnored private let modeSelectionDefaults: UserDefaults
@@ -1595,9 +1604,30 @@ final class AppState {
         onShowPanel?()
     }
 
+    /// Selects and remembers a mode chosen explicitly by the user.
+    ///
+    /// Args:
+    ///   mode: Manual selection that supersedes any temporary automatic mode.
     func selectModeForRecording(_ mode: ProcessingMode) {
+        modeBeforeAutomaticRecording = nil
+        automaticRecordingMode = nil
         currentMode = availableModes.first(where: { $0.id == mode.id }) ?? mode
         ModeSelectionPreference.persist(currentMode, userDefaults: modeSelectionDefaults)
+    }
+
+    /// Displays an automatic utterance's mode until its presentation finishes.
+    ///
+    /// Args:
+    ///   mode: Frozen destination for the new automatic utterance.
+    func beginAutomaticRecordingMode(_ mode: ProcessingMode) {
+        // A new buffered utterance can replace one still processing. Keep the
+        // original manual selection rather than saving the previous override.
+        if automaticRecordingMode == nil {
+            modeBeforeAutomaticRecording = currentMode
+        }
+        let resolved = availableModes.first(where: { $0.id == mode.id }) ?? mode
+        automaticRecordingMode = resolved
+        currentMode = resolved
     }
 
     func showFocusWaiting() {
@@ -2011,6 +2041,16 @@ final class AppState {
     // MARK: Private
 
     private var hideGeneration = 0
+
+    /// Restores the manual selection after the current automatic presentation ends.
+    private func restoreModeAfterAutomaticRecording() {
+        guard let previousMode = modeBeforeAutomaticRecording else { return }
+        modeBeforeAutomaticRecording = nil
+        automaticRecordingMode = nil
+        currentMode = availableModes.first(where: { $0.id == previousMode.id })
+            ?? ModeSelectionPreference.resolveInitialMode(from: availableModes, userDefaults: modeSelectionDefaults,
+                                                          isFreshInstall: false)
+    }
 
     /// Presents the current notice and retires any older deferred notice.
     ///

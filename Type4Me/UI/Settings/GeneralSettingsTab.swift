@@ -871,10 +871,10 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     private var gazeAgentControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             settingsToggleRow(
-                L("看小狗接话（实验）", "Look at Puppy (Experimental)"),
+                L("看向 Personal Agent（实验）", "Look at Personal Agent (Experimental)"),
                 subtitle: L(
-                    "看小狗开口进入 Agent；看其他位置按原规则听写。需要单独校准目光。",
-                    "Look at the puppy and speak for Agent requests; elsewhere, use ordinary dictation. Separate gaze calibration is required."
+                    "看向摄像头旁的 Personal Agent 开口使用 Agent 模式；看其他位置按原规则听写。需要先校准注视位置。",
+                    "Look at Personal Agent beside the camera and speak to use Agent mode; elsewhere, use ordinary dictation. Calibrate your gaze positions first."
                 ),
                 isOn: Binding(get: { gazeAgentEnabled }, set: { enabled in
                     gazeAgentEnabled = enabled
@@ -889,7 +889,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 Text(appState.gazeAgentStatus.help(english: language == "en"))
                     .font(.system(size: 10)).foregroundStyle(TF.settingsTextTertiary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button(L("校准小狗位置", "Calibrate Puppy Position")) {
+                Button(L("校准注视位置", "Calibrate Gaze Positions")) {
                     requestGazeCalibration()
                 }
                 .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))

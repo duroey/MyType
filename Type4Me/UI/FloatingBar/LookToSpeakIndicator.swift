@@ -51,6 +51,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case waiting
     case preparing
     case ready
+    case agentReady
     case listening
     case thinking
     case notice(LookToSpeakIndicatorNotice)
@@ -91,7 +92,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         if preparing { return .preparing }
         if gazeStatus != .off {
             switch gazeStatus {
-            case .agent: return .ready
+            case .agent: return .agentReady
             case .calibrating, .failed: return .notice(.calibration)
             case .unavailable: return .notice(.analysisUnavailable)
             default: return .waiting
@@ -142,6 +143,8 @@ enum LookToSpeakIndicatorPresentation: Equatable {
             return language == .zh ? "正在准备，请继续面向屏幕" : "Preparing, keep facing the screen"
         case .ready:
             return language == .zh ? "看向屏幕开口已就绪，开口后开始录音" : "Look to Speak is ready. Start speaking to begin recording."
+        case .agentReady:
+            return language == .zh ? "已进入 Agent 模式，可以开口" : "Agent mode is ready. You can speak now."
         case .listening:
             return language == .zh ? "正在听，录音进行中" : "Listening. Recording is in progress."
         case .thinking:
@@ -190,6 +193,7 @@ final class LookToSpeakIndicatorController {
     private var surface: NSHostingView<CameraCompanionSurface>?
     private var menuContent: AnyView?
     private var currentBadge = CameraCompanionBadge.none
+    private var requestedBadge = CameraCompanionBadge.none
     private var surfaceBadge = CameraCompanionBadge.none
     private var surfacePuppySize = NSSize.zero
     private var onPrimaryAction: ((NSRect) -> Void)?
@@ -269,6 +273,8 @@ final class LookToSpeakIndicatorController {
     ///   language: Current product language supplied by the owner.
     ///   screen: Target display, with a main-display fallback when nil.
     ///   occupiedMenuFrames: Known menu item bounds, or nil while layout is unknown.
+    ///   badge: Desired mode or count, shown by the original status item if space is limited.
+    ///   interactionFeedback: Shared wording for the live recipient or locked utterance.
     func update(
         state: LookToSpeakState,
         preparing: Bool,
@@ -280,13 +286,14 @@ final class LookToSpeakIndicatorController {
         language: AppLanguage,
         screen: NSScreen?,
         occupiedMenuFrames: [NSRect]? = nil,
-        badge: CameraCompanionBadge = .none
+        badge: CameraCompanionBadge = .none,
+        interactionFeedback: PersonalAgentFeedback? = nil
     ) {
         let presentation = LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
             recording: recording, processing: processing, gazeStatus: gazeStatus
         )
-        currentBadge = badge
+        requestedBadge = badge
         let changed = requestedPresentation != presentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let motionChanged = reduceMotion != newReduceMotion
@@ -296,16 +303,14 @@ final class LookToSpeakIndicatorController {
             requestedPresentation = presentation
         }
         guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let layout = CameraCompanionGeometry.layout(
-                preferredSize: CameraCompanionSurfaceLayout.panelSize(
-                    puppySize: CameraCompanionPuppyStyle.preferredSize, badge: badge),
-                compactSize: CameraCompanionSurfaceLayout.panelSize(
-                    puppySize: CameraCompanionPuppyStyle.compactSize, badge: badge),
+              let placement = CameraCompanionSurfaceLayout.placement(badge: badge, resolve: { preferred, compact in
+                CameraCompanionGeometry.layout(
+                preferredSize: preferred, compactSize: compact,
                 screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
                 safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: NSStatusBar.system.thickness,
                 auxiliaryLeftArea: screen.auxiliaryTopLeftArea, auxiliaryRightArea: screen.auxiliaryTopRightArea,
                 occupiedMenuFrames: occupiedMenuFrames, backingScale: screen.backingScaleFactor
-              ) else {
+              ) }) else {
             invalidatePendingWork()
             dismissPanel(animated: false)
             GazeAgentCompanionLocation.update(frame: nil, screen: nil)
@@ -313,6 +318,8 @@ final class LookToSpeakIndicatorController {
             onAnchorChange?(nil)
             return
         }
+        let layout = placement.layout
+        currentBadge = placement.badge
 
         // WindowServer may round half-point origins; compare requested geometry
         // so repeated state updates do not restart an unchanged listening cue.
@@ -321,14 +328,14 @@ final class LookToSpeakIndicatorController {
         requestedLayout = layout
         compact = layout.compact
         updateSurface()
-        panel.title = language == .zh ? "镜头边的小伙伴" : "Camera companion"
+        panel.title = "Personal Agent"
         if layoutChanged { panel.setFrame(layout.frame, display: false) }
-        let puppyFrame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: badge)
+        let puppyFrame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge)
         indicatorView.frame = NSRect(origin: .zero, size: puppyFrame.size)
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
-            acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
+            acknowledge: changed && (presentation == .ready || presentation == .agentReady) && !compact && !reduceMotion,
             stopMotion: changed || layoutChanged || motionChanged
         )
         visibilityTask?.cancel()
@@ -341,16 +348,21 @@ final class LookToSpeakIndicatorController {
         }
         isPresented = true
         GazeAgentCompanionLocation.update(frame: puppyFrame, screen: screen)
-        CameraCompanionControlState.shared.publish(frame: puppyFrame)
+        CameraCompanionControlState.shared.publish(frame: puppyFrame, statusBadge: requestedBadge,
+                                                  displayedBadge: currentBadge)
         onAnchorChange?(puppyFrame)
-        if gazeStatus != .off && !recording && !processing {
-            indicatorView.setAccessibilityLabel(gazeStatus.title(english: language == .en))
-        }
+        let semanticTitle = interactionFeedback?.title
+            ?? (gazeStatus != .off && !recording && !processing
+                ? gazeStatus.title(english: language == .en) : presentation.accessibilityLabel(language: language))
+        indicatorView.setAccessibilityLabel("Personal Agent. \(semanticTitle)")
         let status = badge.accessibilityLabel(language: language)
-        let action = language == .zh ? "点击查看消息队列，右键打开 MyType 菜单"
-            : "Click to view the Agent inbox. Right-click for the MyType menu."
-        indicatorView.setAccessibilityHelp([status, action].filter { !$0.isEmpty }.joined(separator: ". "))
-        indicatorView.toolTip = [presentation.accessibilityLabel(language: language), status, action]
+        let phaseDescription = recording || processing || preparing
+            ? presentation.accessibilityLabel(language: language) : ""
+        let action = language == .zh ? "点击查看消息队列，右键设置注视接话"
+            : "Click for messages. Right-click to set up gaze interaction."
+        indicatorView.setAccessibilityHelp([phaseDescription, status, action].filter { !$0.isEmpty }.joined(separator: ". "))
+        indicatorView.toolTip = ["Personal Agent", semanticTitle, phaseDescription, status,
+                                interactionFeedback?.help ?? gazeStatus.help(english: language == .en), action]
             .filter { !$0.isEmpty }.joined(separator: "\n")
         if changed || layoutChanged || newlyPresented {
             let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
@@ -372,7 +384,8 @@ final class LookToSpeakIndicatorController {
               let screen = panel.screen, screen.frame.contains(panel.frame) else { return false }
         let frame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel.frame, badge: currentBadge)
         GazeAgentCompanionLocation.update(frame: frame, screen: screen)
-        CameraCompanionControlState.shared.publish(frame: frame)
+        CameraCompanionControlState.shared.publish(frame: frame, statusBadge: requestedBadge,
+                                                  displayedBadge: currentBadge)
         onAnchorChange?(frame)
         return true
     }
