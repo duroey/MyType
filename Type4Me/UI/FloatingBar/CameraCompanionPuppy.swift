@@ -36,7 +36,16 @@ enum CameraCompanionPuppyStyle {
     static let eyeCenters = [NSPoint(x: 19.2, y: 17.4), NSPoint(x: 24.7, y: 17)]
     static let pupilRect = NSRect(x: 1.4, y: 0.8, width: 1.1, height: 2.2)
     static let relaxedEyeOpening: CGFloat = 0.56
-    static let restingHeadOffset: CGFloat = -1
+    static let waitingEyeOpening: CGFloat = 0.28
+    static let attentiveEyeOpening: CGFloat = 1.10
+    static let restingHeadOffset: CGFloat = -2.2
+    static let waitingHeadOffset = NSPoint(x: -0.2, y: -2.6)
+    static let compactWaitingHeadOffset = NSPoint(x: -0.2, y: -2.0)
+    static let waitingHeadTilt: CGFloat = -0.10
+    static let attentiveHeadOffset = NSPoint(x: 0.25, y: 0.35)
+    static let attentivePupilOffset = NSPoint(x: -0.25, y: 0.05)
+    static let relaxedLeftEarTilt: CGFloat = 0.48
+    static let relaxedRightEarTilt: CGFloat = -0.48
     static let listeningHeadOffset = NSPoint(x: 1.1, y: 0.55)
     static let listeningEarTilt: CGFloat = -0.035
     static let thinkingHeadTilt: CGFloat = 0.08
@@ -59,7 +68,7 @@ enum CameraCompanionPuppyStyle {
         [1, 0.5, 0.8, 0.6, 1], [1, 0.75, 0.45, 0.85, 1], [1, 0.55, 0.95, 0.5, 1],
     ]
     static let listeningTimes: [NSNumber] = [0, 0.25, 0.5, 0.75, 1]
-    static let tailWag: CGFloat = 0.14
+    static let tailWag: CGFloat = 0.22
     static let tailWagValues: [CGFloat] = [0, 1, 0, -1, 0]
     static let blinkDuration: TimeInterval = 0.34
     static let blinkValues: [CGFloat] = [1, 1, 0.10, 0.10, 1, 1]
@@ -67,7 +76,7 @@ enum CameraCompanionPuppyStyle {
     static let glanceCadence: UInt = 3
     static let glanceBeat: UInt = 1
     static let glanceDuration: TimeInterval = 0.78
-    static let glanceDistance: CGFloat = 0.65
+    static let glanceDistance: CGFloat = 0.50
     static let glanceValues: [CGFloat] = [0, 1, 1, 0]
     static let glanceTimes: [NSNumber] = [0, 0.30, 0.70, 1]
     static let idleEarTilt: CGFloat = 0.035
@@ -75,7 +84,7 @@ enum CameraCompanionPuppyStyle {
     static let nodDistance: CGFloat = 0.9
     static let nodValues: [CGFloat] = [0, 1, 0, -0.25, 0]
     static let nodTimes: [NSNumber] = [0, 0.28, 0.55, 0.76, 1]
-    static let poseTransitionDuration: TimeInterval = 0.32
+    static let poseTransitionDuration: TimeInterval = 0.22
 }
 
 /// Original short-coated puppy, sitting in three-quarter view within a 36-by-28 canvas.
@@ -415,7 +424,7 @@ final class CameraCompanionPuppyView: NSView {
         if visible { updateStateMotion(reduceMotion: reduceMotion) }
     }
 
-    /// Adds one sparse blink and, occasionally, a finite glance toward the camera.
+    /// Blinks sparsely; only actual processing receives an unrelated idle glance.
     ///
     /// Args:
     ///   beat: Idle sequence number owned by the controller's cancelable task.
@@ -428,7 +437,9 @@ final class CameraCompanionPuppyView: NSView {
             blink.duration = CameraCompanionPuppyStyle.blinkDuration
             eye.add(blink, forKey: "idleBlink")
         }
-        guard presentation == .waiting || presentation == .ready,
+        // Waiting and ready keep their attention poses. An idle gesture must not
+        // imitate the moment when the camera actually acquires attention.
+        guard presentation == .thinking,
               beat % CameraCompanionPuppyStyle.glanceCadence == CameraCompanionPuppyStyle.glanceBeat else { return }
         for pupil in pupils {
             let glance = CAKeyframeAnimation(keyPath: "transform.translation.x")
@@ -614,14 +625,18 @@ final class CameraCompanionPuppyView: NSView {
         CATransaction.commit()
     }
 
-    /// Preserves the dog's muzzle and nose through rest, capture, and thinking poses.
+    /// Keeps attention visible after its acknowledgment, including at compact sizes.
     ///
     /// Args:
     ///   simplified: Whether only the quiet head is permitted in the menu strip.
     private func layoutExpression(simplified: Bool) {
-        let resting = presentation == .minimal || presentation == .standby || presentation == .paused
-        let sleeping = presentation == .minimal || (simplified && presentation != .listening)
-        eyeOpening = resting ? CameraCompanionPuppyStyle.relaxedEyeOpening : 1
+        let attentive = presentation == .ready || presentation == .preparing || presentation == .listening
+        let waiting = presentation == .waiting
+        let relaxed = !attentive && presentation != .thinking
+        let sleeping = presentation == .minimal || presentation == .hidden
+        eyeOpening = attentive ? CameraCompanionPuppyStyle.attentiveEyeOpening
+            : waiting ? CameraCompanionPuppyStyle.waitingEyeOpening
+            : relaxed ? CameraCompanionPuppyStyle.relaxedEyeOpening : 1
         for index in eyeLayers.indices {
             let size = CameraCompanionPuppyStyle.eyeSize
             eyeLayers[index].transform = CATransform3DIdentity
@@ -636,21 +651,35 @@ final class CameraCompanionPuppyView: NSView {
             pupils[index].transform = CATransform3DIdentity
             pupils[index].frame = eyeLayers[index].bounds
             pupils[index].path = CGPath(ellipseIn: CameraCompanionPuppyStyle.pupilRect, transform: nil)
-            let gaze = presentation == .thinking ? CameraCompanionPuppyStyle.thinkingPupilOffset : .zero
+            let gaze = presentation == .thinking ? CameraCompanionPuppyStyle.thinkingPupilOffset
+                : attentive ? CameraCompanionPuppyStyle.attentivePupilOffset : .zero
             pupils[index].setAffineTransform(CGAffineTransform(translationX: gaze.x, y: gaze.y))
         }
         closedEyes.isHidden = !sleeping
         var pose = CGAffineTransform.identity
-        if resting { pose = pose.translatedBy(x: 0, y: CameraCompanionPuppyStyle.restingHeadOffset) }
+        if waiting {
+            let offset = simplified ? CameraCompanionPuppyStyle.compactWaitingHeadOffset
+                : CameraCompanionPuppyStyle.waitingHeadOffset
+            pose = pose.translatedBy(x: offset.x, y: offset.y)
+                .rotated(by: CameraCompanionPuppyStyle.waitingHeadTilt)
+        } else if relaxed {
+            pose = pose.translatedBy(x: 0, y: CameraCompanionPuppyStyle.restingHeadOffset)
+        } else if attentive && presentation != .listening {
+            let offset = CameraCompanionPuppyStyle.attentiveHeadOffset
+            pose = pose.translatedBy(x: offset.x, y: offset.y)
+        }
         if presentation == .listening {
             let offset = CameraCompanionPuppyStyle.listeningHeadOffset
             pose = pose.translatedBy(x: offset.x, y: offset.y)
         }
         if presentation == .thinking { pose = pose.rotated(by: CameraCompanionPuppyStyle.thinkingHeadTilt) }
         headLayer.setAffineTransform(pose)
-        let earTilt = presentation == .listening ? CameraCompanionPuppyStyle.listeningEarTilt : 0
-        leftEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: earTilt))
-        rightEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: earTilt))
+        let leftTilt = relaxed ? CameraCompanionPuppyStyle.relaxedLeftEarTilt
+            : presentation == .listening ? CameraCompanionPuppyStyle.listeningEarTilt : 0
+        let rightTilt = relaxed ? CameraCompanionPuppyStyle.relaxedRightEarTilt
+            : presentation == .listening ? CameraCompanionPuppyStyle.listeningEarTilt : 0
+        leftEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: leftTilt))
+        rightEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: rightTilt))
     }
 
     /// Places an articulated group around a stable design-space pivot.
