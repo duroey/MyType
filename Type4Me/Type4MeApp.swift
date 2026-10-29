@@ -188,7 +188,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Computed dynamically per recording based on audio device topology.
     private var floatingBarController: FloatingBarController?
     private var focusWakeupController: FocusWakeupController?
-    private var gazeCalibrationLaunchTask: Task<Void, Never>?
     private var manualInputController: ManualInputController?
     private var manualInputStartTask: Task<Void, Never>?
     private var manualInputGeneration = 0
@@ -723,43 +722,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.focusWakeupController?.recalibrateAttention()
-            }
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .gazeAgentSettingDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.focusWakeupController?.gazeAgentSettingDidChange() }
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .gazeAgentCalibrationRequested, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                DebugFileLogger.log("gaze-agent: calibration request dispatched to application")
-                guard let self, let controller = self.focusWakeupController else {
-                    self?.appState.gazeAgentStatus = .launchBlocked(.controllerUnavailable)
-                    DebugFileLogger.log("gaze-agent: calibration launch blocked reason=controllerUnavailable")
-                    return
-                }
-                guard self.gazeCalibrationLaunchTask == nil else { return }
-                if controller.isGazeCalibrationActive {
-                    controller.beginGazeCalibration()
-                    return
-                }
-                self.gazeCalibrationLaunchTask = Task { @MainActor [weak self, weak controller] in
-                    guard let self, let controller else { return }
-                    defer { self.gazeCalibrationLaunchTask = nil }
-                    guard await self.floatingBarController?.prepareGazeCalibrationAnchor() == true,
-                          !Task.isCancelled else {
-                        if !Task.isCancelled {
-                            self.appState.gazeAgentStatus = .launchBlocked(.companionUnavailable)
-                            DebugFileLogger.log("gaze-agent: calibration launch blocked reason=companionUnavailableAfterRefresh")
-                        }
-                        return
-                    }
-                    controller.beginGazeCalibration()
-                }
             }
         }
 
@@ -3013,7 +2975,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        gazeCalibrationLaunchTask?.cancel()
         doubaoPreparationTask?.cancel()
         doubaoPreparationTask = nil
         DoubaoOfflineASRClient.shutdownForApplicationExit()
@@ -3223,7 +3184,6 @@ struct MenuBarContent: View {
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
 
     var body: some View {
-        PersonalAgentMenu()
         AgentInboxMenuEntry(inbox: .shared) {
             guard AgentSessionPrivacy.requestAccess() else { return }
             AgentInboxPanelController.shared.show()

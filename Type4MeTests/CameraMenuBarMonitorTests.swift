@@ -4,7 +4,7 @@ import XCTest
 
 /// Pure rectangle fixtures do not read a real menu, camera or microphone.
 final class CameraMenuBarMonitorTests: XCTestCase {
-    /// A ready local menu snapshot replaces the old owner without hiding the gaze target.
+    /// A ready local menu snapshot replaces the old owner without hiding the companion.
     func testImmediateSnapshotDoesNotPublishATransientMissingAnchor() {
         for requested in [false, true] {
             XCTAssertFalse(CameraMenuBarMonitor.shouldInvalidateSnapshot(

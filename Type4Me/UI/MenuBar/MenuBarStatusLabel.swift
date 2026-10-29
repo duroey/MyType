@@ -10,17 +10,21 @@ struct MenuBarStatusLabel: View {
     var body: some View {
         let summary = AgentInboxSummary(items: inbox.items)
         let currentLanguage = AppLanguage(rawValue: language) ?? .en
+        let fallbackBadge = CameraCompanionBadge.resolve(
+            calibrationSeconds: appState.quietCalibrationSecondsRemaining,
+            sessionCount: summary.count,
+            agentEngaged: PersonalAgentEngagement.resolve(phase: appState.barPhase, modeID: appState.currentMode.id)
+        )
         Group {
             if CameraCompanionControlState.shared.isVisible && CameraCompanionControlState.shared.displaysStatus {
                 Image(systemName: "mic")
                     .accessibilityLabel(L("MyType 菜单", "MyType menu"))
                     .help(L("也可以点击 Personal Agent 查看消息，右键打开菜单",
                             "Click Personal Agent for messages, or right-click it for this menu."))
-            } else if CameraCompanionControlState.shared.isVisible,
-                      case .agent = CameraCompanionControlState.shared.statusBadge {
-                Label(CameraCompanionControlState.shared.statusBadge.text(language: currentLanguage),
+            } else if case .agent = fallbackBadge {
+                Label(fallbackBadge.text(language: currentLanguage),
                       systemImage: "bubble.left.and.bubble.right")
-                    .help(CameraCompanionControlState.shared.statusBadge.accessibilityLabel(language: currentLanguage))
+                    .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
             } else if appState.quietCalibrationSecondsRemaining > 0 {
                 Label {
                     Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",

@@ -278,34 +278,6 @@ final class MenuBarActionCoordinator {
         appDelegate.requestMenuBarRecordingControl(.cancel)
     }
 
-    /// Starts explicit gaze setup while preserving existing audio and camera choices.
-    ///
-    /// Missing prerequisites open their existing settings rather than enabling them
-    /// as an undocumented side effect of choosing the Personal Agent menu.
-    func preparePersonalAgentGaze() {
-        let defaults = UserDefaults.standard
-        let automatic = defaults.object(forKey: "tf_focusWakeupEnabled") == nil
-            || defaults.bool(forKey: "tf_focusWakeupEnabled")
-        if let issue = PersonalAgentSetupPolicy.issue(
-            phase: appDelegate.appState.barPhase, automaticDictationEnabled: automatic,
-            lookEnabled: LookToSpeakSettings.isEnabled(), cameraState: appDelegate.appState.lookToSpeakState
-        ) {
-            appDelegate.appState.gazeAgentStatus = .launchBlocked(issue)
-            if issue != .recordingBusy { openType4Me() }
-            return
-        }
-        defaults.set(true, forKey: GazeAgentSettings.enabledKey)
-        NotificationCenter.default.post(name: .gazeAgentSettingDidChange, object: nil)
-        NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
-    }
-
-    /// Disables only gaze routing after an explicit menu action.
-    func disablePersonalAgentGaze() {
-        guard appDelegate.menuBarRuntimeSettingsAreEditable else { return }
-        UserDefaults.standard.set(false, forKey: GazeAgentSettings.enabledKey)
-        NotificationCenter.default.post(name: .gazeAgentSettingDidChange, object: nil)
-    }
-
     func setMicrophone(_ choice: MicrophoneChoice) {
         guard appDelegate.menuBarRuntimeSettingsAreEditable else { return }
         switch choice {

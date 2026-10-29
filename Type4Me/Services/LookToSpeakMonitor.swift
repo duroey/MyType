@@ -7,13 +7,8 @@ import Vision
 @MainActor
 final class LookToSpeakMonitor {
     var onStateChange: ((LookToSpeakState) -> Void)?
-    var onGazeStateChange: ((GazeAgentStatus) -> Void)?
     private(set) var state: LookToSpeakState = .disabled
-    private(set) var gazeStatus: GazeAgentStatus = .off
     var authorizationEpoch: Int { gate.authorizationEpoch }
-    var gazeAuthorizationEpoch: Int { gazeGate.authorizationEpoch }
-    var hasGazeCalibration: Bool { gazeGate.hasModel }
-    var isGazeCalibrationActive: Bool { gazeCalibration.isActive }
 
     private var configuration: LookToSpeakSettings.Configuration
     private var gate: LookToSpeakGate
@@ -22,15 +17,10 @@ final class LookToSpeakMonitor {
     private var generation = 0
     private var requested = false
     private var cameraDeviceID: String?
-    private var gazeGate = GazeAgentGate()
-    private let gazeCalibration = GazeAgentCalibrationController()
-    private var gazeLayoutGeneration: Int?
-    private var gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
     private let activeSpeaker = ActiveSpeakerMonitor()
     private struct AttentionReading {
         let timestamp: TimeInterval
         let attentive: Bool
-        let gazeRecipient: GazeAgentRecipient
     }
     private var attentionHistory: [AttentionReading] = []
     private var speechNotBefore: TimeInterval = 0
@@ -42,9 +32,6 @@ final class LookToSpeakMonitor {
         let configuration = LookToSpeakSettings.Configuration.load()
         self.configuration = configuration
         gate = LookToSpeakGate(configuration: configuration)
-        gazeCalibration.onCompletion = { [weak self] result in
-            self?.completeGazeCalibration(result)
-        }
         activeSpeaker.onAvailabilityChange = { [weak self] available in
             guard let self, self.requested else { return }
             self.publish(available ? self.gate.state : .speakerUnavailable)
@@ -69,8 +56,6 @@ final class LookToSpeakMonitor {
         speechNotBefore = ProcessInfo.processInfo.systemUptime
         attentionHistory.removeAll(keepingCapacity: true)
         activeSpeaker.start()
-        gazeGate.resetLive()
-        gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
         generation &+= 1
         let currentGeneration = generation
         let newConfiguration = LookToSpeakSettings.Configuration.load()
@@ -108,9 +93,8 @@ final class LookToSpeakMonitor {
 
     /// Requires fresh speech for the next segment while preserving live visual attention.
     func prepareForNextUtterance() {
-        guard requested, !gazeCalibration.isActive else { return }
+        guard requested else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
-        gazeGate.resetLive()
         speechNotBefore = ProcessInfo.processInfo.systemUptime
         activeSpeaker.prepareForNextUtterance()
         publish(gate.state)
@@ -125,140 +109,10 @@ final class LookToSpeakMonitor {
         camera?.stop()
         activeSpeaker.stop()
         attentionHistory.removeAll(keepingCapacity: true)
-        if gazeCalibration.isActive {
-            if gazeExperimentEnabled {
-                gazeCalibration.interrupt(reason: "camera monitor stopped")
-            } else {
-                gazeCalibration.dismiss()
-            }
-        }
-        gazeGate.resetLive()
         let optedOut = !LookToSpeakSettings.isEnabled()
         gate.stop(clearReference: optedOut)
         if optedOut { cameraDeviceID = nil }
-        if optedOut || !GazeAgentSettings.isEnabled() { gazeGate.clearModel() }
-        publishGaze(gazeExperimentEnabled ? (gazeGate.hasModel ? .ready : .needsCalibration) : .off)
         publish(.disabled)
-    }
-
-    /// Presents explicit calibration without requiring editable text focus.
-    ///
-    /// Returns:
-    ///   True when a new or existing guide was brought into view.
-    @discardableResult
-    func beginGazeCalibration() -> Bool {
-        if gazeCalibration.isActive {
-            guard gazeCalibration.bringToFront() else {
-                reportGazeCalibrationLaunchIssue(.windowUnavailable)
-                return false
-            }
-            publishGaze(.calibrating)
-            return true
-        }
-        guard gazeExperimentEnabled,
-              let frame = GazeAgentCompanionLocation.frame,
-              let screen = GazeAgentCompanionLocation.screen else {
-            reportGazeCalibrationLaunchIssue(
-                gazeExperimentEnabled ? .companionUnavailable : .gazeAgentDisabled
-            )
-            return false
-        }
-        gazeGate.clearModel()
-        gazeLayoutGeneration = GazeAgentCompanionLocation.generation
-        gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
-        DebugFileLogger.log(
-            "gaze-agent: calibration anchor bound frame=\(frame) "
-                + "layoutVersion=\(gazeLayoutGeneration ?? -1) visibilityVersion=\(gazeVisibilityGeneration)"
-        )
-        guard gazeCalibration.show(companionFrame: frame, screen: screen) else {
-            reportGazeCalibrationLaunchIssue(.windowUnavailable)
-            return false
-        }
-        publishGaze(.calibrating)
-        return true
-    }
-
-    /// Keeps an explicit launch failure visible instead of silently returning.
-    ///
-    /// Args:
-    ///   issue: Semantic reason rendered by the existing bilingual settings surface.
-    func reportGazeCalibrationLaunchIssue(_ issue: GazeAgentCalibrationLaunchIssue) {
-        DebugFileLogger.log("gaze-agent: calibration launch blocked reason=\(issue.rawValue)")
-        publishGaze(.launchBlocked(issue))
-    }
-
-    /// Discards recipient calibration when its opt-in, camera, or anchor changes.
-    ///
-    /// Args:
-    ///   reason: Bounded lifecycle cause without camera measurements or user content.
-    func invalidateGazeCalibration(reason: String = "gaze settings changed") {
-        if gazeCalibration.isActive {
-            if gazeExperimentEnabled {
-                gazeCalibration.interrupt(reason: reason)
-            } else {
-                gazeCalibration.dismiss()
-            }
-        }
-        gazeGate.clearModel()
-        gazeLayoutGeneration = nil
-        publishGaze(gazeExperimentEnabled ? .needsCalibration : .off)
-    }
-
-    /// Returns a fresh recipient without degrading missing eye evidence to dictation.
-    ///
-    /// Args:
-    ///   now: Monotonic uptime used for every visual and audio frame.
-    /// Returns:
-    ///   A stable recipient, or uncertain until distinct valid frames agree.
-    func gazeRecipient(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> GazeAgentRecipient {
-        guard requested, gazeExperimentEnabled, !isGazeCalibrationActive else { return .uncertain }
-        refresh(now: now)
-        guard gazeAnchorIsCurrent else { return .uncertain }
-        return gazeGate.recipient
-    }
-
-    /// Checks continuity for the recipient frozen before an automatic start claim.
-    ///
-    /// Args:
-    ///   recipient: Destination selected at the beginning of the utterance.
-    ///   now: Monotonic uptime for stale-evidence rejection.
-    /// Returns:
-    ///   Whether live calibrated eye evidence still authorizes that destination.
-    func isGazeAttentive(recipient: GazeAgentRecipient, now: TimeInterval) -> Bool {
-        guard requested, gazeExperimentEnabled, !isGazeCalibrationActive,
-              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return false }
-        refresh(now: now)
-        guard gazeAnchorIsCurrent else { return false }
-        return gazeGate.isAttentive(recipient: recipient, now: now)
-    }
-
-    /// Requires a local audiovisual speaking decision for the calibrated destination.
-    ///
-    /// Args:
-    ///   now: Monotonic uptime shared with the waiting audio buffer.
-    /// Returns:
-    ///   Whether an automatic utterance can begin in the current recipient interval.
-    func allowsGazeAutomaticStart(now: TimeInterval) -> Bool {
-        guard requested, gazeExperimentEnabled, !isGazeCalibrationActive,
-              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return false }
-        refresh(now: now)
-        guard gazeAnchorIsCurrent else { return false }
-        return gazeSpeechEvidenceStart(now: now) != nil
-    }
-
-    /// Supplies the model-confirmed speaking onset for the measured gaze destination.
-    ///
-    /// Args:
-    ///   now: Monotonic uptime on the capture clock.
-    /// Returns:
-    ///   A confirmed audiovisual onset, or nil without a matching recipient history.
-    func gazeSpeechEvidenceStart(now: TimeInterval) -> TimeInterval? {
-        guard requested, gazeExperimentEnabled, !isGazeCalibrationActive,
-              isGazeAttentive(recipient: gazeGate.recipient, now: now),
-              let start = activeSpeaker.speechEvidenceStart(now: now),
-              let historical = attention(at: start),
-              historical.gazeRecipient == gazeGate.recipient else { return nil }
-        return max(speechNotBefore, start - ActiveSpeakerTiming.audioLeadIn)
     }
 
     /// Feeds the existing microphone stream to the local audiovisual matcher.
@@ -267,7 +121,7 @@ final class LookToSpeakMonitor {
     ///   data: PCM16 from the already owned focus monitor.
     ///   startedAt: Actual first-sample uptime, never actor delivery time.
     func consumeSpeakerAudio(_ data: Data, startedAt: TimeInterval) {
-        guard requested, !gazeCalibration.isActive else { return }
+        guard requested else { return }
         activeSpeaker.consumeAudio(data, startedAt: startedAt)
     }
 
@@ -285,84 +139,16 @@ final class LookToSpeakMonitor {
         requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
     }
 
-    /// Finds attention at the actual speaking onset so model delay cannot reroute a phrase.
+    /// Requires screen attention at the actual speaking onset despite model delay.
     ///
     /// Args:
     ///   timestamp: Model-confirmed onset time inside its synchronized capture window.
     /// Returns:
-    ///   A nearby earlier attention reading, or nil without measured recipient evidence.
+    ///   A nearby earlier screen-attention reading, or nil without fresh evidence.
     private func attention(at timestamp: TimeInterval) -> AttentionReading? {
         let reading = attentionHistory.last { $0.timestamp <= timestamp + ActiveSpeakerTiming.attentionLookupLead }
         guard let reading, abs(reading.timestamp - timestamp) <= ActiveSpeakerTiming.attentionMaximumOffset else { return nil }
         return reading
-    }
-
-    private var gazeExperimentEnabled: Bool { GazeAgentSettings.isEnabled() && LookToSpeakSettings.isEnabled() }
-    private var gazeAnchorIsCurrent: Bool {
-        GazeAgentCompanionLocation.frame != nil && gazeLayoutGeneration == GazeAgentCompanionLocation.generation
-    }
-
-    /// Installs only the model accepted by a separately captured validation round.
-    ///
-    /// Args:
-    ///   result: Validated in-memory model, explicit failure, or user cancellation.
-    private func completeGazeCalibration(_ result: Result<GazeAgentModel, GazeAgentCalibrationError>?) {
-        guard gazeExperimentEnabled else {
-            gazeGate.clearModel()
-            publishGaze(.off)
-            return
-        }
-        guard gazeLayoutGeneration == GazeAgentCompanionLocation.generation,
-              gazeVisibilityGeneration == GazeAgentCompanionLocation.visibilityGeneration,
-              GazeAgentCompanionLocation.frame != nil,
-              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-            gazeGate.clearModel()
-            publishGaze(.needsCalibration)
-            return
-        }
-        switch result {
-        case .success(let model):
-            gazeGate.install(model)
-            DebugFileLogger.log("gaze-agent: calibration validated; model retained in memory only")
-            publishGaze(.ready)
-        case .failure(let error):
-            gazeGate.clearModel()
-            DebugFileLogger.log("gaze-agent: calibration rejected reason=\(error)")
-            publishGaze(.failed(error))
-        case nil:
-            gazeGate.clearModel()
-            DebugFileLogger.log("gaze-agent: calibration cancelled")
-            publishGaze(.needsCalibration)
-        }
-    }
-
-    /// Publishes semantic state without exposing gaze measurements in logs or UI.
-    ///
-    /// Args:
-    ///   status: Current recipient or calibration availability.
-    private func publishGaze(_ status: GazeAgentStatus) {
-        guard gazeStatus != status else { return }
-        gazeStatus = status
-        onGazeStateChange?(status)
-    }
-
-    /// Maps fresh eye classification to visible readiness after every frame or expiry.
-    private func updateGazeStatus() {
-        guard gazeExperimentEnabled else { publishGaze(.off); return }
-        if gazeCalibration.isActive { publishGaze(.calibrating); return }
-        if activeSpeaker.availability == false { publishGaze(.unavailable); return }
-        guard gazeGate.hasModel else {
-            if case .failed = gazeStatus { return }
-            if case .launchBlocked = gazeStatus { return }
-            publishGaze(.needsCalibration)
-            return
-        }
-        guard gazeAnchorIsCurrent else { publishGaze(.unavailable); return }
-        switch gazeGate.recipient {
-        case .agent: publishGaze(.agent)
-        case .dictation: publishGaze(.dictation)
-        case .uncertain: publishGaze(.uncertain)
-        }
     }
 
     /// Requests a fresh neutral direction without any audio or environmental gate.
@@ -415,7 +201,7 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
     func speechEvidenceStart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
-        guard isAttentive(now: now), !gazeCalibration.isActive,
+        guard isAttentive(now: now),
               let start = activeSpeaker.speechEvidenceStart(now: now),
               attention(at: start)?.attentive == true else { return nil }
         return max(speechNotBefore, start - ActiveSpeakerTiming.audioLeadIn)
@@ -453,26 +239,14 @@ final class LookToSpeakMonitor {
         case .started(let deviceID):
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
-                invalidateGazeCalibration(reason: "camera source changed")
             }
             cameraDeviceID = deviceID
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
         case .observation(let observation):
             gate.consume(observation, now: ProcessInfo.processInfo.systemUptime)
-            if gazeExperimentEnabled {
-                if gazeCalibration.isActive {
-                    gazeCalibration.receive(observation)
-                } else if gazeAnchorIsCurrent {
-                    gazeGate.consume(observation, now: ProcessInfo.processInfo.systemUptime)
-                } else {
-                    gazeGate.resetLive()
-                }
-                updateGazeStatus()
-            }
             attentionHistory.append(AttentionReading(
                 timestamp: observation.timestamp,
-                attentive: gate.isAttentive(now: observation.timestamp),
-                gazeRecipient: gazeGate.recipient
+                attentive: gate.isAttentive(now: observation.timestamp)
             ))
             attentionHistory.removeAll { observation.timestamp - $0.timestamp > ActiveSpeakerTiming.contextDuration }
             if attentionHistory.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
@@ -486,8 +260,6 @@ final class LookToSpeakMonitor {
         case .unavailable(let unavailableState):
             activeSpeaker.invalidateSource()
             gate.invalidate(unavailableState)
-            gazeGate.resetLive()
-            if gazeExperimentEnabled { publishGaze(.unavailable) }
             publish(unavailableState)
         }
     }
@@ -495,20 +267,6 @@ final class LookToSpeakMonitor {
     /// Revokes stale frames promptly, including when no further callbacks arrive.
     private func refresh(now: TimeInterval) {
         guard requested else { return }
-        if gazeVisibilityGeneration != GazeAgentCompanionLocation.visibilityGeneration {
-            gazeVisibilityGeneration = GazeAgentCompanionLocation.visibilityGeneration
-            gazeGate.resetLive()
-            if gazeCalibration.isActive { invalidateGazeCalibration(reason: "companion visibility changed") }
-        }
-        if GazeAgentCompanionLocation.frame == nil { gazeGate.resetLive() }
-        if gazeCalibration.isActive, GazeAgentCompanionLocation.frame == nil {
-            invalidateGazeCalibration(reason: "companion target unavailable")
-        }
-        if gazeExperimentEnabled,
-           (gazeGate.hasModel || gazeCalibration.isActive),
-           gazeLayoutGeneration != GazeAgentCompanionLocation.generation {
-            invalidateGazeCalibration(reason: "companion geometry changed")
-        }
         guard LookToSpeakSettings.isEnabled() else {
             stop()
             return
@@ -517,15 +275,11 @@ final class LookToSpeakMonitor {
               state != .cameraUnavailable else { return }
         if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
             gate.invalidate(.permissionDenied)
-            gazeGate.resetLive()
-            if gazeExperimentEnabled { publishGaze(.unavailable) }
             camera?.stop()
             publish(.permissionDenied)
             return
         }
         gate.expire(now: now)
-        gazeGate.expire(now: now)
-        updateGazeStatus()
         publish(gate.state)
     }
 

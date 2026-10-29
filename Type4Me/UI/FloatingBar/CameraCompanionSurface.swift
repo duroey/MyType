@@ -14,7 +14,7 @@ enum CameraCompanionBadge: Equatable {
     /// Args:
     ///   calibrationSeconds: Remaining seconds of the user's quiet calibration.
     ///   sessionCount: Number of working or actionable Agent conversations.
-    ///   agentEngaged: Whether calibrated attention or the captured sentence selects Agent.
+    ///   agentEngaged: Whether the current captured sentence uses an Agent mode.
     /// Returns:
     ///   A countdown first, then Agent mode, otherwise a positive session count or no badge.
     static func resolve(calibrationSeconds: Int, sessionCount: Int, agentEngaged: Bool = false) -> Self {
@@ -95,7 +95,7 @@ final class CameraCompanionControlState {
     }
 }
 
-/// Keeps the gaze target stationary when an adjacent count appears or disappears.
+/// Keeps the character stationary when an adjacent count appears or disappears.
 enum CameraCompanionSurfaceLayout {
     static let maximumDisplayedCount = 99
     static let badgeSlotWidth: CGFloat = 24
@@ -127,7 +127,7 @@ enum CameraCompanionSurfaceLayout {
         NSSize(width: puppySize.width + statusWidth(for: badge), height: puppySize.height)
     }
 
-    /// Removes the leading badge slot from the physical gaze and queue anchor.
+    /// Removes the leading badge slot from the physical character and queue anchor.
     ///
     /// Args:
     ///   panelFrame: Complete panel bounds in screen coordinates.
@@ -140,7 +140,7 @@ enum CameraCompanionSurfaceLayout {
                       width: max(0, panelFrame.width - leading), height: panelFrame.height)
     }
 
-    /// Adds status only when it can fit without moving or shrinking the gaze target.
+    /// Adds status only when it can fit without moving or shrinking the character.
     ///
     /// Args:
     ///   badge: Desired mode or count, allowed to fall back to the original status item.
@@ -164,7 +164,7 @@ enum CameraCompanionSurfaceLayout {
     }
 }
 
-/// Separates live conversational focus from a sentence whose route is already locked.
+/// Reports Agent engagement only while an active sentence owns its captured mode.
 enum PersonalAgentEngagement {
     /// Identifies phases whose displayed destination belongs to a specific utterance.
     ///
@@ -178,55 +178,45 @@ enum PersonalAgentEngagement {
         default: return false
         }
     }
-    /// Gives an active recording's captured mode precedence over later eye movements.
+
+    /// Uses the current recording's captured mode without inferring idle engagement.
     ///
     /// Args:
-    ///   gazeStatus: Current independently calibrated visual recipient.
     ///   phase: Current recording or result-processing phase.
     ///   modeID: Mode captured by the current recording, or the user's idle selection.
-    ///   lookEnabled: Whether camera attention is enabled.
-    ///   gazeEnabled: Whether the user opted into recipient routing.
     /// Returns:
-    ///   True for a locked Agent sentence or current, calibrated Agent-directed attention.
-    static func resolve(gazeStatus: GazeAgentStatus, phase: FloatingBarPhase, modeID: UUID,
-                        lookEnabled: Bool, gazeEnabled: Bool) -> Bool {
-        if isUtteranceActive(phase) {
-            return modeID == ProcessingMode.agentRouterModeId || modeID == ProcessingMode.agentModeId
-        }
-        return lookEnabled && gazeEnabled && gazeStatus == .agent
+    ///   True only when an active sentence uses one of the Agent modes.
+    static func resolve(phase: FloatingBarPhase, modeID: UUID) -> Bool {
+        isUtteranceActive(phase)
+            && (modeID == ProcessingMode.agentRouterModeId || modeID == ProcessingMode.agentModeId)
     }
 }
 
-/// Shares the same locked-destination wording across the menu and native companion.
+/// Describes the captured destination during preparation, recording and processing.
 struct PersonalAgentFeedback: Equatable {
     let title: String
     let help: String
 
-    /// Renders the current sentence's destination before considering new gaze evidence.
+    /// Renders the captured destination only while an utterance is active.
     ///
     /// Args:
-    ///   gazeStatus: Current calibrated recipient or setup guidance.
     ///   phase: Current utterance lifecycle phase.
     ///   modeName: Display-time localized name, preserving a user's custom name verbatim.
     ///   language: Current interface language.
     /// Returns:
-    ///   Consistent live or locked-sentence feedback for both persistent surfaces.
-    static func resolve(gazeStatus: GazeAgentStatus, phase: FloatingBarPhase,
-                        modeName: String, language: AppLanguage) -> Self {
-        if PersonalAgentEngagement.isUtteranceActive(phase) {
-            let title = language == .zh ? "本句去向：\(modeName)" : "This utterance: \(modeName)"
-            let help: String
-            if phase == .preparing {
-                help = language == .zh ? "本句将使用此去向，录音开始后可移开视线。"
-                    : "This destination is selected. You can look away once recording starts."
-            } else {
-                help = language == .zh ? "本句去向已锁定，移开视线不会改变这句话的去向。"
-                    : "This utterance keeps its destination when you look away."
-            }
-            return Self(title: title, help: help)
+    ///   Locked-sentence feedback, or nil so ordinary camera feedback remains visible.
+    static func resolve(phase: FloatingBarPhase, modeName: String, language: AppLanguage) -> Self? {
+        guard PersonalAgentEngagement.isUtteranceActive(phase) else { return nil }
+        let title = language == .zh ? "本句去向：\(modeName)" : "This utterance: \(modeName)"
+        let help: String
+        if phase == .preparing {
+            help = language == .zh ? "本句将使用此去向，录音开始后可移开视线。"
+                : "This destination is selected. You can look away once recording starts."
+        } else {
+            help = language == .zh ? "本句去向已锁定，移开视线不会改变这句话的去向。"
+                : "This utterance keeps its destination when you look away."
         }
-        return Self(title: gazeStatus.title(english: language == .en),
-                    help: gazeStatus.help(english: language == .en))
+        return Self(title: title, help: help)
     }
 }
 

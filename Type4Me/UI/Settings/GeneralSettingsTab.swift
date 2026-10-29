@@ -42,7 +42,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage("tf_focusWakeupEnabled") private var focusWakeupEnabled = true
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
-    @AppStorage(GazeAgentSettings.enabledKey) private var gazeAgentEnabled = GazeAgentSettings.enabledDefault
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
@@ -860,51 +859,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 .foregroundStyle(TF.settingsAccentBlue)
                 .disabled(cameraAuthorizationStatus != .authorized || isRequestingCameraPermission)
 
-                SettingsDivider()
-                gazeAgentControls
             }
         }
         .padding(.vertical, 6)
-    }
-
-    /// Exposes the explicit opt-in and calibration action beside existing Look settings.
-    private var gazeAgentControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsToggleRow(
-                L("看向 Personal Agent（实验）", "Look at Personal Agent (Experimental)"),
-                subtitle: L(
-                    "看向摄像头旁的 Personal Agent 开口使用 Agent 模式；看其他位置按原规则听写。需要先校准注视位置。",
-                    "Look at Personal Agent beside the camera and speak to use Agent mode; elsewhere, use ordinary dictation. Calibrate your gaze positions first."
-                ),
-                isOn: Binding(get: { gazeAgentEnabled }, set: { enabled in
-                    gazeAgentEnabled = enabled
-                    NotificationCenter.default.post(name: .gazeAgentSettingDidChange, object: nil)
-                    if enabled { requestGazeCalibration() }
-                }),
-                isEnabled: gazeAgentEnabled || (focusWakeupEnabled && cameraAuthorizationStatus == .authorized)
-            )
-            if gazeAgentEnabled {
-                Text(appState.gazeAgentStatus.title(english: language == "en"))
-                    .font(.system(size: 11, weight: .medium)).foregroundStyle(TF.settingsTextSecondary)
-                Text(appState.gazeAgentStatus.help(english: language == "en"))
-                    .font(.system(size: 10)).foregroundStyle(TF.settingsTextTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(L("校准注视位置", "Calibrate Gaze Positions")) {
-                    requestGazeCalibration()
-                }
-                .buttonStyle(.plain).font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TF.settingsAccentBlue)
-                .disabled(!focusWakeupEnabled || cameraAuthorizationStatus != .authorized
-                          || appState.barPhase == .recording
-                          || appState.barPhase == .processing || appState.barPhase == .preparing)
-            }
-        }
-    }
-
-    /// Sends an explicit calibration request without changing recognition settings.
-    private func requestGazeCalibration() {
-        DebugFileLogger.log("gaze-agent: calibration requested from settings")
-        NotificationCenter.default.post(name: .gazeAgentCalibrationRequested, object: nil)
     }
 
     /// Updates attention gating and requests camera access only after the user enables it.

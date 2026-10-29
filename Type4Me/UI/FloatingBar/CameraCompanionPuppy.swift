@@ -39,8 +39,6 @@ enum CameraCompanionPuppyStyle {
     static let restingHeadOffset: CGFloat = -1
     static let listeningHeadOffset = NSPoint(x: 1.1, y: 0.55)
     static let listeningEarTilt: CGFloat = -0.035
-    static let agentHeadOffset = NSPoint(x: 0, y: 0.55)
-    static let agentEarTilt: CGFloat = -0.07
     static let thinkingHeadTilt: CGFloat = 0.08
     static let thinkingPupilOffset = NSPoint(x: 0.15, y: 0.55)
     static let signalSize = NSSize(width: 7, height: 4)
@@ -374,8 +372,7 @@ final class CameraCompanionPuppyView: NSView {
            presentation != .minimal, presentation != .hidden {
             animatePoseTransition(from: previousHeadPose)
         }
-        if acknowledge, presentation == .ready || presentation == .agentReady,
-           !compact, !reduceMotion { acknowledgeReady() }
+        if acknowledge, presentation == .ready, !compact, !reduceMotion { acknowledgeReady() }
         updateStateMotion(reduceMotion: reduceMotion)
     }
 
@@ -431,7 +428,7 @@ final class CameraCompanionPuppyView: NSView {
             blink.duration = CameraCompanionPuppyStyle.blinkDuration
             eye.add(blink, forKey: "idleBlink")
         }
-        guard presentation == .waiting || presentation == .ready || presentation == .agentReady,
+        guard presentation == .waiting || presentation == .ready,
               beat % CameraCompanionPuppyStyle.glanceCadence == CameraCompanionPuppyStyle.glanceBeat else { return }
         for pupil in pupils {
             let glance = CAKeyframeAnimation(keyPath: "transform.translation.x")
@@ -649,14 +646,9 @@ final class CameraCompanionPuppyView: NSView {
             let offset = CameraCompanionPuppyStyle.listeningHeadOffset
             pose = pose.translatedBy(x: offset.x, y: offset.y)
         }
-        if presentation == .agentReady {
-            let offset = CameraCompanionPuppyStyle.agentHeadOffset
-            pose = pose.translatedBy(x: offset.x, y: offset.y)
-        }
         if presentation == .thinking { pose = pose.rotated(by: CameraCompanionPuppyStyle.thinkingHeadTilt) }
         headLayer.setAffineTransform(pose)
-        let earTilt = presentation == .listening ? CameraCompanionPuppyStyle.listeningEarTilt
-            : (presentation == .agentReady ? CameraCompanionPuppyStyle.agentEarTilt : 0)
+        let earTilt = presentation == .listening ? CameraCompanionPuppyStyle.listeningEarTilt : 0
         leftEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: earTilt))
         rightEarLayer.setAffineTransform(CGAffineTransform(rotationAngle: earTilt))
     }

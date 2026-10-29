@@ -10,8 +10,6 @@ final class CameraMenuBarMonitor {
         static let maximumItems = 24
         static let refreshInterval: TimeInterval = 4
         static let refreshTolerance: TimeInterval = 1
-        static let calibrationWait: Duration = .milliseconds(1_200)
-        static let calibrationPoll: Duration = .milliseconds(50)
     }
 
     var onChange: (([NSRect]?) -> Void)?
@@ -81,7 +79,7 @@ final class CameraMenuBarMonitor {
         launchPending()
     }
 
-    /// Avoids a fake hidden interval when the calibration guide activates this app.
+    /// Avoids a fake hidden interval when this app already has reliable menu geometry.
     ///
     /// Args:
     ///   requested: Whether the caller requested fresh geometry.
@@ -93,28 +91,6 @@ final class CameraMenuBarMonitor {
     nonisolated static func shouldInvalidateSnapshot(requested: Bool, currentOwner: pid_t?,
                                                      incomingOwner: pid_t, hasImmediateGeometry: Bool) -> Bool {
         !hasImmediateGeometry && (requested || currentOwner != incomingOwner)
-    }
-
-    /// Waits for current menu ownership instead of reusing a transiently missing anchor.
-    ///
-    /// Returns:
-    ///   True when reliable menu geometry belongs to the actual current menu owner.
-    func refreshForCalibration() async -> Bool {
-        let ownerPID = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier ?? -1
-        DebugFileLogger.log("gaze-agent: calibration menu geometry refresh requested ownerPID=\(ownerPID)")
-        refresh()
-        let deadline = ContinuousClock.now + Configuration.calibrationWait
-        while !Task.isCancelled, ContinuousClock.now < deadline {
-            if occupiedFrames != nil,
-               snapshotOwnerPID == NSWorkspace.shared.menuBarOwningApplication?.processIdentifier {
-                DebugFileLogger.log("gaze-agent: calibration menu geometry ready items=\(occupiedFrames?.count ?? 0)")
-                return true
-            }
-            do { try await Task.sleep(for: Configuration.calibrationPoll) }
-            catch { return false }
-        }
-        DebugFileLogger.log("gaze-agent: menu geometry did not become ready before calibration deadline")
-        return false
     }
 
     /// Publishes only menu rectangles and their owning process, never menu text.

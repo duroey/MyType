@@ -51,7 +51,6 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case waiting
     case preparing
     case ready
-    case agentReady
     case listening
     case thinking
     case notice(LookToSpeakIndicatorNotice)
@@ -82,22 +81,13 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         paused: Bool = false,
         lookEnabled: Bool = true,
         recording: Bool = false,
-        processing: Bool = false,
-        gazeStatus: GazeAgentStatus = .off
+        processing: Bool = false
     ) -> Self {
         if recording { return .listening }
         if processing { return .thinking }
         if !lookEnabled { return .minimal }
         if paused { return .paused }
         if preparing { return .preparing }
-        if gazeStatus != .off {
-            switch gazeStatus {
-            case .agent: return .agentReady
-            case .calibrating, .failed: return .notice(.calibration)
-            case .unavailable: return .notice(.analysisUnavailable)
-            default: return .waiting
-            }
-        }
         switch state {
         case .disabled: return .standby
         case .waitingForFace, .waitingForAttention: return .waiting
@@ -143,8 +133,6 @@ enum LookToSpeakIndicatorPresentation: Equatable {
             return language == .zh ? "正在准备，请继续面向屏幕" : "Preparing, keep facing the screen"
         case .ready:
             return language == .zh ? "看向屏幕开口已就绪，开口后开始录音" : "Look to Speak is ready. Start speaking to begin recording."
-        case .agentReady:
-            return language == .zh ? "已进入 Agent 模式，可以开口" : "Agent mode is ready. You can speak now."
         case .listening:
             return language == .zh ? "正在听，录音进行中" : "Listening. Recording is in progress."
         case .thinking:
@@ -224,8 +212,8 @@ final class LookToSpeakIndicatorController {
 
     /// Invokes one explicit click without activating the app or starting a recording.
     private func performPrimaryAction() {
-        guard isPresented, panel.isVisible, let layout = requestedLayout else { return }
-        onPrimaryAction?(CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge))
+        guard let frame = publishVisibleAnchor() else { return }
+        onPrimaryAction?(frame)
     }
 
     /// Rebuilds the lightweight host only when its count or available space changes.
@@ -274,7 +262,7 @@ final class LookToSpeakIndicatorController {
     ///   screen: Target display, with a main-display fallback when nil.
     ///   occupiedMenuFrames: Known menu item bounds, or nil while layout is unknown.
     ///   badge: Desired mode or count, shown by the original status item if space is limited.
-    ///   interactionFeedback: Shared wording for the live recipient or locked utterance.
+    ///   interactionFeedback: Captured destination wording while an utterance is active.
     func update(
         state: LookToSpeakState,
         preparing: Bool,
@@ -282,7 +270,6 @@ final class LookToSpeakIndicatorController {
         lookEnabled: Bool = true,
         recording: Bool = false,
         processing: Bool = false,
-        gazeStatus: GazeAgentStatus = .off,
         language: AppLanguage,
         screen: NSScreen?,
         occupiedMenuFrames: [NSRect]? = nil,
@@ -291,7 +278,7 @@ final class LookToSpeakIndicatorController {
     ) {
         let presentation = LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
-            recording: recording, processing: processing, gazeStatus: gazeStatus
+            recording: recording, processing: processing
         )
         requestedBadge = badge
         let changed = requestedPresentation != presentation
@@ -313,7 +300,6 @@ final class LookToSpeakIndicatorController {
               ) }) else {
             invalidatePendingWork()
             dismissPanel(animated: false)
-            GazeAgentCompanionLocation.update(frame: nil, screen: nil)
             CameraCompanionControlState.shared.publish(frame: nil)
             onAnchorChange?(nil)
             return
@@ -335,7 +321,7 @@ final class LookToSpeakIndicatorController {
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
-            acknowledge: changed && (presentation == .ready || presentation == .agentReady) && !compact && !reduceMotion,
+            acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
             stopMotion: changed || layoutChanged || motionChanged
         )
         visibilityTask?.cancel()
@@ -347,59 +333,48 @@ final class LookToSpeakIndicatorController {
             indicatorView.setVisible(true, animated: !reduceMotion && presentation != .minimal && !compact)
         }
         isPresented = true
-        let previousAnchorVersion = GazeAgentCompanionLocation.generation
         guard let puppyFrame = publishVisibleAnchor() else { return }
         let semanticTitle = interactionFeedback?.title
-            ?? (gazeStatus != .off && !recording && !processing
-                ? gazeStatus.title(english: language == .en) : presentation.accessibilityLabel(language: language))
+            ?? presentation.accessibilityLabel(language: language)
         indicatorView.setAccessibilityLabel("Personal Agent. \(semanticTitle)")
         let status = badge.accessibilityLabel(language: language)
         let phaseDescription = recording || processing || preparing
             ? presentation.accessibilityLabel(language: language) : ""
-        let action = language == .zh ? "点击查看消息队列，右键设置注视接话"
-            : "Click for messages. Right-click to set up gaze interaction."
-        indicatorView.setAccessibilityHelp([phaseDescription, status, action].filter { !$0.isEmpty }.joined(separator: ". "))
+        let action = language == .zh ? "点击查看消息队列，右键打开菜单"
+            : "Click for messages. Right-click to open the menu."
+        indicatorView.setAccessibilityHelp([phaseDescription, status, interactionFeedback?.help ?? "", action]
+            .filter { !$0.isEmpty }.joined(separator: ". "))
         indicatorView.toolTip = ["Personal Agent", semanticTitle, phaseDescription, status,
-                                interactionFeedback?.help ?? gazeStatus.help(english: language == .en), action]
+                                interactionFeedback?.help ?? "", action]
             .filter { !$0.isEmpty }.joined(separator: "\n")
-        if changed || layoutChanged || newlyPresented || previousAnchorVersion != GazeAgentCompanionLocation.generation {
+        if changed || layoutChanged || newlyPresented {
             let cameraLeft = screen.auxiliaryTopLeftArea?.maxX ?? screen.frame.midX
             let menuBottom = screen.frame.maxY - max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
             DebugFileLogger.log(
                 "camera companion: pose=\(presentation) compact=\(compact) frame=\(layout.frame) "
                     + "cameraLeft=\(cameraLeft) menuBottom=\(menuBottom) puppyFrame=\(puppyFrame)"
-                    + " actualFrame=\(panel.frame) anchorVersion=\(GazeAgentCompanionLocation.generation)"
+                    + " actualFrame=\(panel.frame)"
             )
         }
         scheduleIdleIfNeeded()
     }
 
-    /// Publishes the actual visible window after its safe menu layout is ready.
+    /// Uses the actual placed window for normal feedback and the inbox anchor.
     ///
-    /// Returns:
-    ///   True when calibration can bind to a real, visible companion window.
-    func publishVisibleCalibrationAnchor() -> Bool {
-        publishVisibleAnchor() != nil
-    }
-
-    /// Uses the same placed window for normal feedback, calibration and the inbox.
-    ///
-    /// WindowServer may round a fractional requested origin. Publishing that request
-    /// again after calibration has bound to the actual window would invent movement.
+    /// WindowServer may round a fractional requested origin, so derive the visible
+    /// character bounds only after the window has been placed.
     ///
     /// Returns:
     ///   The physical character bounds, or nil while no reliable visible anchor exists.
     private func publishVisibleAnchor() -> NSRect? {
         guard isPresented, panel.isVisible, requestedLayout != nil,
               let screen = panel.screen, screen.frame.contains(panel.frame) else {
-            GazeAgentCompanionLocation.update(frame: nil, screen: nil)
             CameraCompanionControlState.shared.publish(frame: nil)
             onAnchorChange?(nil)
             return nil
         }
         let frame = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel.frame, badge: currentBadge)
         indicatorView.frame = NSRect(origin: .zero, size: frame.size)
-        GazeAgentCompanionLocation.update(frame: frame, screen: screen)
         CameraCompanionControlState.shared.publish(frame: frame, statusBadge: requestedBadge,
                                                   displayedBadge: currentBadge)
         onAnchorChange?(frame)
@@ -411,7 +386,6 @@ final class LookToSpeakIndicatorController {
     /// Args:
     ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
-        GazeAgentCompanionLocation.update(frame: nil, screen: nil)
         CameraCompanionControlState.shared.publish(frame: nil)
         onAnchorChange?(nil)
         invalidatePendingWork()
