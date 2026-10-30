@@ -53,7 +53,7 @@ final class CameraCompanionControlsTests: XCTestCase {
             occupiedMenuFrames: [], backingScale: 2
         ))
         let puppySize = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: badge).size
-        XCTAssertEqual(puppySize.height, 20)
+        XCTAssertEqual(puppySize.height, 23)
         XCTAssertEqual(CameraCompanionSurfaceLayout.panelSize(puppySize: puppySize, badge: badge), layout.frame.size)
     }
 

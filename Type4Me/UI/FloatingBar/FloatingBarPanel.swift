@@ -168,6 +168,7 @@ final class FloatingBarController {
     private var currentLayoutPhase: FloatingBarPhase = .hidden
     private var isPresentationRequested = false
     private var anchorDisplayID: CGDirectDisplayID?
+    private var companionDisplayID: CGDirectDisplayID?
     private var panelGeneration = 0
     private var panelShrinkTask: Task<Void, Never>?
     private var isSuppressedForManualInput = false
@@ -316,9 +317,7 @@ final class FloatingBarController {
     /// Updates a passive camera-side companion independently of dictation-bar visibility.
     private func presentLookToSpeakIndicator() {
         let recording = !isSuppressedForManualInput && state.barPhase == .recording
-        let cameraScreen = NSScreen.screens.first {
-            $0.auxiliaryTopLeftArea != nil && $0.auxiliaryTopRightArea != nil
-        } ?? NSScreen.main ?? NSScreen.screens.first
+        let cameraScreen = cameraCompanionScreen()
         lookToSpeakIndicator.update(
             state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
             preparing: state.barPhase == .preparing || state.needsLookToSpeakPreparationGuidance,
@@ -341,6 +340,35 @@ final class FloatingBarController {
                 modeName: state.currentMode.localizedDisplayName, language: AppLanguage.current
             )
         )
+    }
+
+    /// Keeps the companion on the built-in camera's display across focus changes.
+    ///
+    /// Returns:
+    ///   The preferred connected display, or the normal AppKit fallback when identifiers are unavailable.
+    private func cameraCompanionScreen() -> NSScreen? {
+        let screens = NSScreen.screens
+        let candidates = screens.compactMap { screen -> CameraCompanionScreenSelection.Candidate? in
+            guard let displayID = FloatingBarPanel.displayID(for: screen) else { return nil }
+            let hasNotch: Bool
+            if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+                hasNotch = left.maxX < right.minX && left.height > 0 && right.height > 0
+            } else {
+                hasNotch = false
+            }
+            return CameraCompanionScreenSelection.Candidate(
+                displayID: displayID, isBuiltIn: CGDisplayIsBuiltin(displayID) != 0, hasNotch: hasNotch
+            )
+        }
+        companionDisplayID = CameraCompanionScreenSelection.displayID(
+            candidates: candidates, previousDisplayID: companionDisplayID,
+            mainDisplayID: NSScreen.main.flatMap(FloatingBarPanel.displayID)
+        )
+        if let companionDisplayID,
+           let screen = screens.first(where: { FloatingBarPanel.displayID(for: $0) == companionDisplayID }) {
+            return screen
+        }
+        return NSScreen.main ?? screens.first
     }
 
     /// Applies a measured layout only to the phase that produced it.

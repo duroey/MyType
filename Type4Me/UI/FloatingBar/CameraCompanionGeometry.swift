@@ -10,12 +10,13 @@ enum CameraCompanionGeometry {
     private enum Configuration {
         static let cameraGap: CGFloat = 8
         static let edgeInset: CGFloat = 4
-        static let verticalInset: CGFloat = 2
+        static let notchedVerticalInset: CGFloat = 2
+        static let standardVerticalInset: CGFloat = 0.5
         static let menuClearance: CGFloat = 3
         static let visibleMenuFraction: CGFloat = 0.5
     }
 
-    /// Selects a full character, a small dot, or no safe placement.
+    /// Selects a full character, a compact head, or no safe placement.
     ///
     /// Args:
     ///   preferredSize: Character canvas requested by the renderer.
@@ -62,6 +63,7 @@ enum CameraCompanionGeometry {
         let height = min(screenFrame.height, max(safeAreaTop, menuBarHeight))
         let strip = NSRect(x: screenFrame.minX, y: screenFrame.maxY - height,
                            width: screenFrame.width, height: height)
+        let verticalInset = hasNotch ? Configuration.notchedVerticalInset : Configuration.standardVerticalInset
         let menuFrames = occupiedMenuFrames?.filter { $0.intersects(strip) && $0.width > 0 && $0.height > 0 }
         let known = occupiedMenuFrames != nil
             && (occupiedMenuFrames?.isEmpty == true || menuFrames?.isEmpty == false)
@@ -70,7 +72,7 @@ enum CameraCompanionGeometry {
         func candidate(_ size: NSSize, compact: Bool) -> CameraCompanionLayout? {
             guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
             let width = ceil(size.width * backingScale) / backingScale
-            let canvasHeight = floor(min(size.height, height - Configuration.verticalInset * 2) * backingScale) / backingScale
+            let canvasHeight = floor(min(size.height, height - verticalInset * 2) * backingScale) / backingScale
             guard canvasHeight > 0 else { return nil }
             let right = floor((notchLeft - Configuration.cameraGap) * backingScale) / backingScale
             let y = ((strip.midY - canvasHeight / 2) * backingScale).rounded() / backingScale
