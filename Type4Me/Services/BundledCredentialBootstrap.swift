@@ -49,6 +49,7 @@ enum BundledCredentialBootstrapError: Error, Equatable, LocalizedError {
 
 enum BundledCredentialBootstrap {
     static let importMarkerKey = "tf_bundledCredentialPayloadID"
+    static let localImportMarkerKey = "tf_bundledCredentialLocalFilePayloadID_v1"
     private static let asrSelectionKey = "tf_selectedASRProvider"
     private static let llmSelectionKey = "tf_selectedLLMProvider"
     private static let resourceName = "MyTypeCredentials"
@@ -140,58 +141,32 @@ enum BundledCredentialBootstrap {
                 throw BundledCredentialBootstrapError.invalidTypeSafeCredential
             }
         }
-        if defaults.string(forKey: importMarkerKey) == payload.payloadID {
+        if defaults.string(forKey: localImportMarkerKey) == payload.payloadID {
             return .alreadyImported
         }
-
-        let hasExistingASRSelection = defaults.object(forKey: asrSelectionKey) != nil
-        var shouldImportASR = false
-        if !hasExistingASRSelection,
-           !KeychainService.asrCredentialPresence(for: payload.asrProvider).hasStoredConfiguration {
-            // A bundled first-use import may inspect an unconfigured provider. A rejected
-            // read must propagate, never turn into permission to overwrite an existing key.
-            shouldImportASR = try KeychainService.loadASRCredentialsCheckingKeychain(
-                for: payload.asrProvider
-            ) == nil
-        }
-
-        let hasExistingLLMSelection = defaults.object(forKey: llmSelectionKey) != nil
-        var shouldImportLLM = false
-        if !hasExistingLLMSelection,
-           !KeychainService.llmCredentialPresence(for: payload.llmProvider).hasStoredConfiguration {
-            shouldImportLLM = try KeychainService.loadLLMCredentialsCheckingKeychain(
-                for: payload.llmProvider
-            ) == nil
-        }
-
-        // JEV uses its own current-service scalar account. A denied read must never
-        // replace an existing key or silently mark a partial import as complete.
-        let shouldImportTypeSafe = try typeSafeKey != nil
-            && KeychainService.loadCurrentScalarCheckingKeychain(key: typeSafeAccount) == nil
-
-        if shouldImportASR {
-            try KeychainService.saveASRCredentials(
-                for: payload.asrProvider,
-                values: payload.asrCredentials
-            )
-            KeychainService.selectedASRProvider = payload.asrProvider
-        }
-        if shouldImportLLM {
-            try KeychainService.saveLLMCredentials(
-                for: payload.llmProvider,
-                values: payload.llmCredentials
-            )
-            KeychainService.selectedLLMProvider = payload.llmProvider
-        }
-        if shouldImportTypeSafe, let typeSafeKey {
-            try KeychainService.save(key: typeSafeAccount, value: typeSafeKey)
-        }
-
+        // An old marker records a Keychain import, not possession by the replacement file store.
+        // Existing installations receive missing secrets only; first-install defaults remain separate.
+        let isFirstImport = defaults.object(forKey: importMarkerKey) == nil
+        let imported = try KeychainService.importBundledLocalCredentials(
+            asrProvider: payload.asrProvider, asrValues: payload.asrCredentials,
+            llmProvider: payload.llmProvider, llmValues: payload.llmCredentials,
+            scalarValues: typeSafeKey.map { [typeSafeAccount: $0] } ?? [:],
+            initializeASR: isFirstImport && defaults.object(forKey: asrSelectionKey) == nil,
+            initializeLLM: isFirstImport && defaults.object(forKey: llmSelectionKey) == nil)
+        if imported.initializeASRSelection { defaults.set(payload.asrProvider.rawValue, forKey: asrSelectionKey) }
+        if imported.initializeLLMSelection { defaults.set(payload.llmProvider.rawValue, forKey: llmSelectionKey) }
         defaults.set(payload.payloadID, forKey: importMarkerKey)
+        defaults.set(payload.payloadID, forKey: localImportMarkerKey)
+        if imported.initializeASRSelection {
+            NotificationCenter.default.post(name: .asrProviderDidChange, object: payload.asrProvider)
+        }
+        if imported.initializeASRSelection || imported.initializeLLMSelection {
+            NotificationCenter.default.post(name: .credentialsDidChange, object: nil)
+        }
         return .completed(
-            asrImported: shouldImportASR,
-            llmImported: shouldImportLLM,
-            typesafeImported: shouldImportTypeSafe
+            asrImported: imported.asrImported,
+            llmImported: imported.llmImported,
+            typesafeImported: imported.scalarAccountsImported.contains(typeSafeAccount)
         )
     }
 }

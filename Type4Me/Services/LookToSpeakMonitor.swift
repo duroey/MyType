@@ -32,6 +32,7 @@ final class LookToSpeakMonitor {
         let mouthBurstEpoch: Int
         let notBefore: TimeInterval
         let audioStartedAt: TimeInterval
+        let speakingStartedAt: TimeInterval
         let positiveFrameTimes: [TimeInterval]
     }
     private var speechAdmission: SpeechAdmission?
@@ -39,6 +40,14 @@ final class LookToSpeakMonitor {
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
     /// Positive model-frame timestamps used independently from the longer first-audio lead.
     var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
+    /// Raw speech onset for ambient exclusion, never the earlier first-phoneme audio lead.
+    var confirmedSpeechStartedAt: TimeInterval? {
+        guard requested, let speechAdmission,
+              speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
+              speechAdmission.attentionEpoch == gate.authorizationEpoch,
+              speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch else { return nil }
+        return speechAdmission.speakingStartedAt
+    }
     private enum AdmissionCheck: String, CaseIterable {
         case attentionUnavailable, mouthNotMeasured, mouthBeforeBoundary
         case speakerUnconfirmed, mouthModelMismatch, accepted
@@ -290,24 +299,44 @@ final class LookToSpeakMonitor {
             return nil
         }
         let audioStartedAt: TimeInterval
+        let speakingStartedAt: TimeInterval
         if let speechAdmission, speechAdmission.attentionEpoch == gate.authorizationEpoch,
            speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
            speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch,
            speechAdmission.mouthBurstEpoch == mouth.burstEpoch,
            speechAdmission.notBefore == boundary {
             audioStartedAt = speechAdmission.audioStartedAt
+            speakingStartedAt = speechAdmission.speakingStartedAt
         } else {
             // Audio lead preserves the first phoneme; it never expands visual/model matching.
             audioStartedAt = max(boundary, min(mouth.startedAt, first) - ActiveSpeakerTiming.audioLeadIn)
+            speakingStartedAt = Self.confirmedSpeechOnset(
+                mouthStartedAt: mouth.startedAt, firstPositiveAt: first, notBefore: boundary
+            )
         }
-        // Freeze only the audio onset. Refresh the positive PCM intervals as this burst continues.
+        // Freeze both onset boundaries while refreshing this burst's positive PCM intervals.
         speechAdmission = SpeechAdmission(
             attentionEpoch: gate.authorizationEpoch, sourceGeneration: activeSpeaker.sourceGeneration,
             speakerEpoch: activeSpeaker.authorizationEpoch, mouthBurstEpoch: mouth.burstEpoch,
-            notBefore: boundary, audioStartedAt: audioStartedAt, positiveFrameTimes: frames
+            notBefore: boundary, audioStartedAt: audioStartedAt,
+            speakingStartedAt: speakingStartedAt, positiveFrameTimes: frames
         )
         recordAdmissionCheck(.accepted, now: now)
         return audioStartedAt
+    }
+
+    /// Separates confirmed speaking time from the earlier recording pre-roll boundary.
+    ///
+    /// Args:
+    ///   mouthStartedAt: Already validated onset of the matched lip burst.
+    ///   firstPositiveAt: Already validated first positive model-frame time.
+    ///   notBefore: Hard boundary of the current attention, source and focus generation.
+    /// Returns:
+    ///   The raw confirmed onset, without adding any audio lead-in.
+    nonisolated static func confirmedSpeechOnset(
+        mouthStartedAt: TimeInterval, firstPositiveAt: TimeInterval, notBefore: TimeInterval
+    ) -> TimeInterval {
+        max(notBefore, min(mouthStartedAt, firstPositiveAt))
     }
 
     /// Records only aggregate rejection categories, never face values, images or audio.

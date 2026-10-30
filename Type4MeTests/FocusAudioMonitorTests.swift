@@ -211,6 +211,54 @@ final class FocusAudioMonitorTests: XCTestCase {
         XCTAssertEqual(FocusAudioMonitor.Configuration.load(defaults: defaults).operationTimeout, 30)
     }
 
+    /// A retry requested during failed-driver cleanup survives release and starts only once.
+    func testExplicitRecoveryWaitsForFailedDriverCleanup() async {
+        let firstStart = expectation(description: "first fake driver started")
+        let failed = expectation(description: "first start timed out")
+        let secondReady = expectation(description: "explicit retry became ready")
+        let release = DispatchSemaphore(value: 0)
+        let starts = OSAllocatedUnfairLock(initialState: 0)
+        let monitor = FocusAudioMonitor(
+            configuration: .init(operationTimeout: 0.15),
+            startCapture: { _, _ in
+                let attempt = starts.withLock { count in count += 1; return count }
+                if attempt == 1 {
+                    firstStart.fulfill()
+                    _ = release.wait(timeout: .now() + 2)
+                }
+            },
+            stopCapture: {}
+        )
+        monitor.start(deviceUID: "old", onReady: { XCTFail("Timed-out startup must stay rejected") }, onFailure: {
+            XCTAssertEqual($0 as? FocusAudioMonitor.Failure, .startTimedOut)
+            failed.fulfill()
+        })
+        await fulfillment(of: [firstStart, failed], timeout: 1)
+
+        var recovery = FocusMonitoringRecoveryPolicy()
+        recovery.request()
+        XCTAssertTrue(recovery.beginIfPossible(recordingOwnsAudio: false))
+        monitor.stop()
+        XCTAssertFalse(recovery.completeIfReleased { monitor.resetFailure() })
+        XCTAssertTrue(recovery.isPending)
+        release.signal()
+        let released = await monitor.waitUntilStopped()
+        XCTAssertTrue(released)
+        XCTAssertTrue(recovery.completeIfReleased { monitor.resetFailure() })
+        XCTAssertTrue(monitor.start(deviceUID: "new", onReady: { secondReady.fulfill() }, onFailure: {
+            XCTFail("Unexpected retry failure: \($0)")
+        }))
+        await fulfillment(of: [secondReady], timeout: 1)
+        XCTAssertEqual(starts.withLock { $0 }, 2)
+        XCTAssertFalse(recovery.completeIfReleased {
+            XCTFail("An ordinary poll cannot initiate another driver retry")
+            return true
+        })
+        monitor.stop()
+        let secondReleased = await monitor.waitUntilStopped()
+        XCTAssertTrue(secondReleased)
+    }
+
     /// Builds a monitor with fake capture operations and a bounded test deadline.
     ///
     /// Args:

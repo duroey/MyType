@@ -3,58 +3,30 @@ import Security
 @testable import Type4Me
 
 final class BundledCredentialBootstrapTests: XCTestCase {
-    private let defaultsKeys = [
-        "tf_selectedASRProvider",
-        "tf_selectedLLMProvider",
-        BundledCredentialBootstrap.importMarkerKey,
-    ]
-    private var originalDefaults: [String: Any] = [:]
+    private var defaults: UserDefaults!
     private var storageDirectory: URL!
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-
-        for key in defaultsKeys {
-            if let value = UserDefaults.standard.object(forKey: key) {
-                originalDefaults[key] = value
-            }
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-
-        storageDirectory = FileManager.default.temporaryDirectory
+        storageDirectory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("mytype-bootstrap-tests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: storageDirectory,
-            withIntermediateDirectories: true
-        )
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
         KeychainService.useIsolatedStorageForTesting(
-            directory: storageDirectory,
-            namespace: "com.mytype.bootstrap-tests.\(UUID().uuidString)"
-        )
+            directory: storageDirectory, namespace: "com.mytype.bootstrap-tests.\(UUID().uuidString)",
+            isolateDefaults: true)
+        defaults = KeychainService.credentialDefaultsForTesting
     }
 
     override func tearDownWithError() throws {
         KeychainService.resetStorageAfterTesting()
-        if let storageDirectory {
-            try? FileManager.default.removeItem(at: storageDirectory)
-        }
-
-        for key in defaultsKeys {
-            if let value = originalDefaults[key] {
-                UserDefaults.standard.set(value, forKey: key)
-            } else {
-                UserDefaults.standard.removeObject(forKey: key)
-            }
-        }
-        originalDefaults.removeAll()
-
+        try FileManager.default.removeItem(at: storageDirectory)
         try super.tearDownWithError()
     }
 
     func testImportsCredentialsIntoEmptyStorage() throws {
         let payload = makePayload(id: "payload-a")
 
-        let outcome = try BundledCredentialBootstrap.importPayload(payload)
+        let outcome = try importPayload(payload)
 
         XCTAssertEqual(outcome, .completed(asrImported: true, llmImported: true))
         XCTAssertEqual(KeychainService.selectedASRProvider, .volcano)
@@ -68,7 +40,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
             "test-llm-key"
         )
         XCTAssertEqual(
-            UserDefaults.standard.string(forKey: BundledCredentialBootstrap.importMarkerKey),
+            defaults.string(forKey: BundledCredentialBootstrap.importMarkerKey),
             "payload-a"
         )
     }
@@ -86,7 +58,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         KeychainService.selectedASRProvider = .volcano
         KeychainService.selectedLLMProvider = .doubao
 
-        let outcome = try BundledCredentialBootstrap.importPayload(makePayload(id: "payload-b"))
+        let outcome = try importPayload(makePayload(id: "payload-b"))
 
         XCTAssertEqual(outcome, .completed(asrImported: false, llmImported: false))
         XCTAssertEqual(
@@ -99,34 +71,33 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         )
     }
 
-    /// Existing selections bypass even unavailable cloud credentials during startup import.
-    func testOfflineAndLLMSelectionsDoNotAccessSecureStorage() throws {
+    /// Existing selections stay unchanged while missing bundled keys move into the local file store.
+    func testOfflineAndLLMSelectionsArePreservedDuringLocalMigration() throws {
         KeychainService.selectedASRProvider = .doubaoOffline
         KeychainService.selectedLLMProvider = .ollama
-        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
-        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        let outcome = try BundledCredentialBootstrap.importPayload(makePayload(id: "selected-offline"))
+        let outcome = try importPayload(makePayload(id: "selected-offline"))
 
-        XCTAssertEqual(outcome, .completed(asrImported: false, llmImported: false))
+        XCTAssertEqual(outcome, .completed(asrImported: true, llmImported: true))
         XCTAssertEqual(KeychainService.selectedASRProvider, .doubaoOffline)
         XCTAssertEqual(KeychainService.selectedLLMProvider, .ollama)
-        assertNoSecureStorageAccess()
+        XCTAssertTrue(KeychainService.usesLocalCredentialStorage)
+        XCTAssertEqual(Set(KeychainService.secureWriteAccountsForTesting), ["tf_asr_volcano", "tf_llm_doubao"])
+        XCTAssertTrue(KeychainService.secureDeleteAccountsForTesting.isEmpty)
     }
 
-    /// Non-secret presence metadata protects saved configuration even when no provider was selected.
-    func testExistingMetadataSkipsSecureReadsWithoutSelections() throws {
+    /// Existing file keys protect saved configuration even when no provider was selected.
+    func testExistingFileKeysArePreservedWithoutSelections() throws {
         try KeychainService.saveASRCredentials(for: .volcano, values: ["apiKey": "existing-asr-key"])
         try KeychainService.saveLLMCredentials(for: .doubao, values: ["apiKey": "existing-llm-key"])
-        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
-        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        let outcome = try BundledCredentialBootstrap.importPayload(makePayload(id: "existing-metadata"))
+        let outcome = try importPayload(makePayload(id: "existing-metadata"))
 
         XCTAssertEqual(outcome, .completed(asrImported: false, llmImported: false))
-        assertNoSecureStorageAccess()
+        XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
+        XCTAssertTrue(KeychainService.secureDeleteAccountsForTesting.isEmpty)
     }
 
     /// A denied old credential read leaves its value untouched and does not mark the payload imported.
@@ -137,14 +108,14 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(makePayload(id: "denied-import"))) { error in
+        XCTAssertThrowsError(try importPayload(makePayload(id: "denied-import"))) { error in
             XCTAssertEqual(error as? KeychainReadError, .locked(errSecInteractionNotAllowed))
         }
 
         XCTAssertEqual(KeychainService.secureReadAccountsForTesting, ["tf_asr_volcano"])
         XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
         XCTAssertTrue(KeychainService.secureDeleteAccountsForTesting.isEmpty)
-        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+        XCTAssertNil(defaults.object(forKey: BundledCredentialBootstrap.importMarkerKey))
         KeychainService.secureReadErrorsForTesting = [:]
         XCTAssertEqual(
             try KeychainService.loadASRCredentialsCheckingKeychain(for: .volcano)?["apiKey"],
@@ -154,9 +125,9 @@ final class BundledCredentialBootstrapTests: XCTestCase {
 
     func testSkipsPreviouslyImportedPayload() throws {
         let payload = makePayload(id: "payload-c")
-        _ = try BundledCredentialBootstrap.importPayload(payload)
+        _ = try importPayload(payload)
 
-        let outcome = try BundledCredentialBootstrap.importPayload(payload)
+        let outcome = try importPayload(payload)
 
         XCTAssertEqual(outcome, .alreadyImported)
     }
@@ -165,7 +136,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
     func testImportsTypeSafeCredentialIntoEmptyStorage() throws {
         let payload = try payloadWithTypeSafeKey("test-typesafe-key")
 
-        let outcome = try BundledCredentialBootstrap.importPayload(payload)
+        let outcome = try importPayload(payload)
 
         XCTAssertEqual(outcome, .completed(asrImported: true, llmImported: true, typesafeImported: true))
         XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "test-typesafe-key")
@@ -175,7 +146,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
     func testPreservesExistingTypeSafeCredential() throws {
         try KeychainService.save(key: "tf_typesafeAPIKey", value: "existing-typesafe-key")
 
-        _ = try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
+        _ = try importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
 
         XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "existing-typesafe-key")
     }
@@ -185,14 +156,14 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         KeychainService.secureReadErrorsForTesting["tf_typesafeAPIKey"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(
+        XCTAssertThrowsError(try importPayload(
             payloadWithTypeSafeKey("test-typesafe-key")
         )) { error in
             XCTAssertEqual(error as? KeychainReadError, .locked(errSecInteractionNotAllowed))
         }
 
         XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
-        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+        XCTAssertNil(defaults.object(forKey: BundledCredentialBootstrap.importMarkerKey))
     }
 
     /// Rejects malformed header credentials before writing any provider configuration.
@@ -200,10 +171,10 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         for key in ["", "   ", "key\r\nheader", "非ASCII密钥", String(repeating: "k", count: 4097)] {
             resetSecureStorageAccessCounters()
 
-            XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey(key)))
+            XCTAssertThrowsError(try importPayload(payloadWithTypeSafeKey(key)))
 
             XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
-            XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+            XCTAssertNil(defaults.object(forKey: BundledCredentialBootstrap.importMarkerKey))
         }
     }
 
@@ -211,14 +182,12 @@ final class BundledCredentialBootstrapTests: XCTestCase {
     func testExistingProviderSelectionsStillImportMissingTypeSafeCredential() throws {
         KeychainService.selectedASRProvider = .doubaoOffline
         KeychainService.selectedLLMProvider = .ollama
-        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
-        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        _ = try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
+        _ = try importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
 
-        XCTAssertEqual(KeychainService.secureReadAccountsForTesting, ["tf_typesafeAPIKey"])
-        XCTAssertEqual(KeychainService.secureWriteAccountsForTesting, ["tf_typesafeAPIKey"])
+        XCTAssertTrue(KeychainService.secureReadAccountsForTesting.contains("tf_typesafeAPIKey"))
+        XCTAssertEqual(Set(KeychainService.secureWriteAccountsForTesting), ["tf_asr_volcano", "tf_llm_doubao", "tf_typesafeAPIKey"])
         XCTAssertEqual(KeychainService.selectedASRProvider, .doubaoOffline)
         XCTAssertEqual(KeychainService.selectedLLMProvider, .ollama)
     }
@@ -228,28 +197,28 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         let payload = try payloadWithTypeSafeKey("test-typesafe-key")
         KeychainService.failNextSecureSaveAccountForTesting = "tf_typesafeAPIKey"
 
-        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(payload))
-        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+        XCTAssertThrowsError(try importPayload(payload))
+        XCTAssertNil(defaults.object(forKey: BundledCredentialBootstrap.importMarkerKey))
 
-        _ = try BundledCredentialBootstrap.importPayload(payload)
+        _ = try importPayload(payload)
         XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "test-typesafe-key")
     }
 
     /// Repeated launches do not re-read or recreate a previously imported JEV key.
     func testRepeatedPayloadDoesNotReadTypeSafeCredential() throws {
         let payload = try payloadWithTypeSafeKey("test-typesafe-key")
-        _ = try BundledCredentialBootstrap.importPayload(payload)
+        _ = try importPayload(payload)
         KeychainService.secureReadErrorsForTesting["tf_typesafeAPIKey"] = .locked(errSecInteractionNotAllowed)
         resetSecureStorageAccessCounters()
 
-        XCTAssertEqual(try BundledCredentialBootstrap.importPayload(payload), .alreadyImported)
+        XCTAssertEqual(try importPayload(payload), .alreadyImported)
         assertNoSecureStorageAccess()
     }
 
     func testRejectsUnsupportedSchemaBeforeWritingCredentials() throws {
         let payload = makePayload(id: "payload-d", schemaVersion: 99)
 
-        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(payload)) { error in
+        XCTAssertThrowsError(try importPayload(payload)) { error in
             XCTAssertEqual(
                 error as? BundledCredentialBootstrapError,
                 .unsupportedSchema(99)
@@ -269,7 +238,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         let payload = try JSONDecoder().decode(
             BundledCredentialPayload.self, from: Data(contentsOf: URL(fileURLWithPath: path))
         )
-        _ = try BundledCredentialBootstrap.importPayload(payload)
+        _ = try importPayload(payload)
 
         XCTAssertEqual(KeychainService.selectedASRProvider, payload.asrProvider)
         XCTAssertEqual(KeychainService.selectedLLMProvider, payload.llmProvider)
@@ -278,7 +247,7 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         if payload.typesafeAPIKey != nil {
             XCTAssertNotNil(KeychainService.load(key: "tf_typesafeAPIKey"))
         }
-        XCTAssertNotNil(UserDefaults.standard.string(forKey: BundledCredentialBootstrap.importMarkerKey))
+        XCTAssertNotNil(defaults.string(forKey: BundledCredentialBootstrap.importMarkerKey))
     }
 
     /// Decodes an optional JEV credential using the public, backward-compatible payload format.
@@ -327,6 +296,16 @@ final class BundledCredentialBootstrapTests: XCTestCase {
                 "baseURL": LLMProvider.doubao.defaultBaseURL,
             ]
         )
+    }
+
+    /// Imports only synthetic payloads into this test's private preferences domain.
+    ///
+    /// Args:
+    ///   payload: Fixture carrying test-only values.
+    /// Returns:
+    ///   The isolated import outcome.
+    private func importPayload(_ payload: BundledCredentialPayload) throws -> BundledCredentialImportOutcome {
+        try BundledCredentialBootstrap.importPayload(payload, defaults: defaults)
     }
 
     /// Reset isolated secure-storage instrumentation after fixture setup.

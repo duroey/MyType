@@ -359,6 +359,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.cancelFocusWakeupRecording()
         }
         self.focusWakeupController = focusWakeupController
+        Self.inputMonitoringStatusProvider = { [weak self] in
+            self?.focusWakeupController?.diagnosticStatus ?? .disabled
+        }
+        Self.keyboardEventMonitorStateProvider = { [weak self] in
+            self?.hotkeyManager.eventTapLifecycleStateDescription ?? "stopped"
+        }
+        Self.retryInputMonitoringAction = { [weak self] in
+            guard let self else { return }
+            switch self.appState.barPhase {
+            case .recording, .preparing, .processing, .recovering: return
+            default: break
+            }
+            self.permissionGuideModel.refresh()
+            if !self.permissionGuideModel.requiredPermissionsGranted || self.permissionGuideModel.needsRestart {
+                self.presentPermissionGuide()
+            }
+            self.focusWakeupController?.retryMonitoring()
+        }
 
         SoundFeedback.warmUp()
         AudioInputDeviceMonitor.shared.start()
@@ -1008,13 +1026,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         defaults.set(profile.deviceUID, forKey: "tf_lastUserSelectedMicrophoneUID")
     }
 
-    /// Reconciles the remembered profile with currently available microphones.
-    ///
-    /// Args:
-    ///   restartFocusWakeup: Whether to restart Auto Focus after reconciliation.
     private var microphoneSelectionGeneration = 0
     private var autoFocusConnectionOwner: String?
 
+    /// Reconciles microphone preferences without cancelling a sentence already in progress.
+    ///
+    /// Args:
+    ///   restartFocusWakeup: Whether to recheck Auto Focus after updating the device cache.
     private func reconcileRememberedMicrophoneProfile(restartFocusWakeup: Bool) {
         // Manual selection invalidates delayed reconnect work but never changes Auto Focus.
         microphoneSelectionGeneration &+= 1
@@ -1042,7 +1060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 + "focusEnabled=\(effectiveFocusWakeupEnabled)"
         )
         if restartFocusWakeup {
-            focusWakeupController?.stop()
+            updateEffectiveInputDevice(notify: false)
             syncFocusWakeupState()
         }
     }
@@ -1085,7 +1103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       AudioInputDevicePreferenceStore.resolvedDevice(devices: devices)?.uid == device.uniqueID else { return }
                 self.autoFocusConnectionOwner = device.uniqueID
                 UserDefaults.standard.set(true, forKey: "tf_focusWakeupEnabled")
-                self.focusWakeupController?.stop()
+                self.updateEffectiveInputDevice(notify: false)
                 self.syncFocusWakeupState()
             }
         }
@@ -2854,6 +2872,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// before the first MenuBarExtra render), calls are retried on the next
     /// runloop.
     static var openPermissionGuideAction: (() -> Void)?
+    /// Read-only live state used by settings without probing the settings window as an input target.
+    static var inputMonitoringStatusProvider: (() -> FocusWakeupDiagnosticStatus)?
+    static var keyboardEventMonitorStateProvider: (() -> String)?
+    /// An explicit user retry; recording and processing keep their existing ownership.
+    static var retryInputMonitoringAction: (() -> Void)?
 
     /// Static convenience to open the setup wizard.
     static func presentSetupWizard() {

@@ -19,6 +19,12 @@ enum FocusedInputResolver {
         var foregroundPID: pid_t?
     }
 
+    struct RevalidationEvidence {
+        let proof: Proof
+        let ownerMatches: Bool
+        let elementsMatch: Bool
+    }
+
     /// Metadata required before an inactive application's control can own input.
     struct PanelEvidence {
         var ownerMatches = false
@@ -102,20 +108,60 @@ enum FocusedInputResolver {
             return revalidatePanel(snapshot, reader: reader)
         }
         let system = AXUIElementCreateSystemWide()
-        if let current = reader.element("AXFocusedUIElement", from: system) {
+        return revalidateDestination(
+            originalProof: snapshot.proof, originalHasElement: snapshot.element != nil,
+            readSystemEvidence: {
+                guard let current = reader.element("AXFocusedUIElement", from: system) else { return nil }
+                return RevalidationEvidence(
+                    proof: .system,
+                    ownerMatches: application(owning: current)?.processIdentifier == snapshot.application.processIdentifier,
+                    elementsMatch: snapshot.element.map { CFEqual($0, current) } ?? false
+                )
+            },
+            resolveFallbackEvidence: {
+                guard !reader.expired else { return nil }
+                var fallbackConfiguration = configuration
+                fallbackConfiguration.maximumFocusResolutionSeconds = reader.deadline - ProcessInfo.processInfo.systemUptime
+                guard let current = resolve(configuration: fallbackConfiguration) else { return nil }
+                return RevalidationEvidence(
+                    proof: current.proof,
+                    ownerMatches: current.application.processIdentifier == snapshot.application.processIdentifier,
+                    elementsMatch: snapshot.element.flatMap { original in
+                        current.element.map { CFEqual(original, $0) }
+                    } ?? false
+                )
+            }
+        )
+    }
+
+    /// Uses fallback proof only when system-wide focus is unavailable, never when it changed.
+    ///
+    /// Args:
+    ///   originalProof: Original keyboard destination's evidence.
+    ///   originalHasElement: Whether the destination included an exact control.
+    ///   readSystemEvidence: Current system-wide owner and control comparison.
+    ///   resolveFallbackEvidence: Fresh bounded resolution, returning nil for ambiguous panels.
+    ///
+    /// Returns:
+    ///   Whether fresh evidence still proves the original destination.
+    static func revalidateDestination(
+        originalProof: Proof, originalHasElement: Bool,
+        readSystemEvidence: () -> RevalidationEvidence?,
+        resolveFallbackEvidence: () -> RevalidationEvidence?
+    ) -> Bool {
+        if let evidence = readSystemEvidence() {
             return retainsDestination(
-                originalProof: snapshot.proof, currentProof: .system,
-                ownerMatches: application(owning: current)?.processIdentifier == snapshot.application.processIdentifier,
-                originalHasElement: snapshot.element != nil,
-                elementsMatch: snapshot.element.map { CFEqual($0, current) } ?? false
+                originalProof: originalProof, currentProof: evidence.proof,
+                ownerMatches: evidence.ownerMatches, originalHasElement: originalHasElement,
+                elementsMatch: evidence.elementsMatch
             )
         }
-        guard snapshot.proof == .frontmostFallback,
-              let current = resolve(configuration: configuration),
-              current.proof == .frontmostFallback,
-              current.application.processIdentifier == snapshot.application.processIdentifier else { return false }
-        guard let original = snapshot.element else { return true }
-        return current.element.map { CFEqual($0, original) } ?? false
+        guard originalProof != .floatingPanel, let evidence = resolveFallbackEvidence() else { return false }
+        return retainsDestination(
+            originalProof: originalProof, currentProof: evidence.proof,
+            ownerMatches: evidence.ownerMatches, originalHasElement: originalHasElement,
+            elementsMatch: evidence.elementsMatch
+        )
     }
 
     /// Revalidates an input snapshot with the bundled focus limits.

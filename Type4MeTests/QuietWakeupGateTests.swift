@@ -56,4 +56,72 @@ final class QuietWakeupGateTests: XCTestCase {
         for _ in 0..<5 { XCTAssertFalse(gate.consume(110)) }
         XCTAssertTrue(gate.consume(110))
     }
+
+    /// Late audiovisual confirmation revokes speech samples even after they froze a bad threshold.
+    func testLateSpeechEvidenceCorrectsCompletedAutomaticCalibration() {
+        var gate = QuietWakeupGate()
+        for index in 0..<150 {
+            _ = gate.consume(index < 140 ? 20 : 800, startedAt: Double(index) * 0.02)
+        }
+        XCTAssertEqual(gate.threshold, 2_000)
+        XCTAssertTrue(gate.excludeSpeech(startedAt: 2.8, endedAt: 3.2))
+        XCTAssertNil(gate.threshold)
+        XCTAssertGreaterThanOrEqual(gate.calibrationRemaining, 10)
+        let remaining = gate.calibrationRemaining
+        for index in 0..<remaining {
+            XCTAssertFalse(gate.consume(20, startedAt: 4 + Double(index) * 0.02))
+        }
+        XCTAssertEqual(gate.threshold, 50)
+        XCTAssertFalse(gate.excludeSpeech(startedAt: 2.8, endedAt: 3.2))
+        XCTAssertEqual(gate.threshold, 50)
+        for _ in 0..<5 { XCTAssertFalse(gate.consume(110)) }
+        XCTAssertTrue(gate.consume(110))
+    }
+
+    /// Confirmed speech removed during collection cannot become the persistent ambient baseline.
+    func testSpeechExclusionDuringCalibrationPreservesOnlyAmbientFrames() {
+        var gate = QuietWakeupGate()
+        for index in 0..<100 { _ = gate.consume(800, startedAt: Double(index) * 0.02) }
+        XCTAssertTrue(gate.excludeSpeech(startedAt: 0, endedAt: 2))
+        XCTAssertEqual(gate.calibrationRemaining, 150)
+        for index in 0..<150 { _ = gate.consume(20, startedAt: 3 + Double(index) * 0.02) }
+        XCTAssertEqual(gate.threshold, 50)
+    }
+
+    /// An existing explicit same-device threshold is not reinterpreted as automatic calibration.
+    func testSpeechCannotInvalidateExplicitCalibration() {
+        var gate = QuietWakeupGate(calibratedThreshold: 250)
+        for index in 0..<8 { _ = gate.consume(800, startedAt: Double(index) * 0.02) }
+        XCTAssertFalse(gate.excludeSpeech(startedAt: 0, endedAt: 1))
+        XCTAssertEqual(gate.threshold, 250)
+        XCTAssertEqual(gate.calibrationRemaining, 0)
+        gate.rearm()
+        XCTAssertEqual(gate.threshold, 250)
+    }
+
+    /// Old or invalid evidence cannot discard a non-overlapping valid ambient measurement.
+    func testUnrelatedAndInvalidSpeechIntervalsPreserveAutomaticCalibration() {
+        var gate = QuietWakeupGate()
+        for index in 0..<150 { _ = gate.consume(20, startedAt: 5 + Double(index) * 0.02) }
+        XCTAssertFalse(gate.excludeSpeech(startedAt: 1, endedAt: 2))
+        XCTAssertFalse(gate.excludeSpeech(startedAt: .nan, endedAt: 8))
+        XCTAssertFalse(gate.excludeSpeech(startedAt: 8, endedAt: 7))
+        XCTAssertEqual(gate.threshold, 50)
+    }
+
+    /// Speech after calibration must not revoke clean ambient merely because audio pre-roll overlaps it.
+    func testRecordingLeadInDoesNotEraseEarlierAmbientBaseline() {
+        var gate = QuietWakeupGate()
+        for index in 0..<150 { _ = gate.consume(20, startedAt: Double(index) * 0.02) }
+        let onset = LookToSpeakMonitor.confirmedSpeechOnset(
+            mouthStartedAt: 3.2, firstPositiveAt: 3.24, notBefore: 0
+        )
+        XCTAssertEqual(onset, 3.2)
+        XCTAssertLessThan(onset - ActiveSpeakerTiming.audioLeadIn, 3)
+        XCTAssertFalse(gate.excludeSpeech(startedAt: onset, endedAt: 3.6))
+        XCTAssertEqual(gate.threshold, 50)
+        XCTAssertEqual(gate.calibrationRemaining, 0)
+        XCTAssertFalse(gate.excludeSpeech(startedAt: onset, endedAt: 3.8))
+        XCTAssertEqual(gate.threshold, 50)
+    }
 }

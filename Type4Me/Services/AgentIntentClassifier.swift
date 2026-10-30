@@ -1,6 +1,4 @@
 import Foundation
-import LocalAuthentication
-import Security
 
 /// Operations available after the user explicitly presses the Agent shortcut.
 enum AgentIntent: String, Codable, CaseIterable, Sendable {
@@ -56,7 +54,7 @@ enum AgentIntentClassifierError: Error, LocalizedError, Equatable, Sendable {
         case .credentialAccessRequired:
             return chinese ? "MyType 尚未获准读取 TypeSafe 密钥，请手动选择操作。" : "MyType is not authorized to read the TypeSafe API key. Choose an action."
         case .credentialUnavailable:
-            return chinese ? "暂时无法从钥匙串读取 TypeSafe 密钥，请手动选择操作。" : "The TypeSafe API key cannot be read from Keychain. Choose an action."
+            return chinese ? "暂时无法读取本机保存的 TypeSafe 密钥，请手动选择操作。" : "The locally saved TypeSafe API key cannot be read. Choose an action."
         case .unauthorized:
             return chinese ? "TypeSafe 密钥不可用，请手动选择操作。" : "The TypeSafe API key was rejected. Choose an action."
         case .timedOut:
@@ -157,7 +155,7 @@ actor AgentIntentClassifier {
     private nonisolated let configuration: Configuration?
     private var session: URLSession?
 
-    /// Creates an actor without keychain access, resource reads or network activity.
+    /// Creates an actor without credential access, resource reads or network activity.
     ///
     /// Args:
     ///   configuration: Optional configuration for a deterministic fixture.
@@ -187,7 +185,7 @@ actor AgentIntentClassifier {
         }
     }
 
-    /// Bounds caller waiting independently of actor execution and synchronous Security IPC.
+    /// Bounds caller waiting independently of actor execution and synchronous credential reads.
     ///
     /// Args:
     ///   deadline: Monotonic deadline covering the complete classification operation.
@@ -366,7 +364,7 @@ actor AgentIntentClassifier {
     ///
     /// Args:
     ///   text: User's ASR transcript.
-    ///   apiKey: Credential obtained from the application's keychain.
+    ///   apiKey: Credential obtained from the application's private local storage.
     ///   configuration: Validated prompt, destination and limits.
     ///
     /// Returns:
@@ -473,41 +471,23 @@ actor AgentIntentClassifier {
         return value
     }
 
-    /// Reads only the dedicated TypeSafe item and refuses interactive keychain authorization.
+    /// Reads only the dedicated TypeSafe item from the application's local credential store.
     ///
     /// Returns:
-    ///   The configured API key when the installed application already has read access.
+    ///   The configured API key without requesting a system password.
     ///
     /// Raises:
     ///   AgentIntentClassifierError: The item is missing, requires authorization or is unreadable.
     private func loadCredentialWithoutInteraction() throws -> String {
-        // Actor isolation keeps Security IPC off MainActor; interaction is explicitly disabled.
-        // No legacy lookup, automatic migration or credential write occurs in this boundary.
-        let authentication = LAContext()
-        authentication.interactionNotAllowed = true
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "com.mytype.scalar",
-            kSecAttrAccount as String: "tf_typesafeAPIKey",
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseAuthenticationContext as String: authentication,
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data,
-                  let key = String(data: data, encoding: .utf8),
+        do {
+            guard let key = try KeychainService.loadCurrentScalarCheckingKeychain(key: "tf_typesafeAPIKey"),
                   !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw AgentIntentClassifierError.credentialUnavailable
+                throw AgentIntentClassifierError.missingCredential
             }
             return key
-        case errSecItemNotFound:
-            throw AgentIntentClassifierError.missingCredential
-        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
-            throw AgentIntentClassifierError.credentialAccessRequired
-        default:
+        } catch let error as AgentIntentClassifierError {
+            throw error
+        } catch {
             throw AgentIntentClassifierError.credentialUnavailable
         }
     }

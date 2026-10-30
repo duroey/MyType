@@ -41,6 +41,34 @@ final class FocusWakeupControllerTests: XCTestCase {
         XCTAssertTrue(cancelled.withLock { $0 })
     }
 
+    /// Changing devices during a sentence defers recovery and preserves its finishing delivery.
+    @MainActor
+    func testDeviceChangeDefersUntilSentenceReleasesCapture() async {
+        let appState = AppState()
+        let controller = FocusWakeupController(appState: appState, session: RecognitionSession())
+        let entered = expectation(description: "delivery owns original sentence")
+        let resume = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let task = Task {
+            await withCheckedContinuation { continuation in
+                resume.withLock { $0 = continuation }
+                entered.fulfill()
+            }
+            cancelled.withLock { $0 = Task.isCancelled }
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        controller.attachExternalAudioDeliveryForTesting(task)
+        controller.inputDeviceDidChange()
+        controller.inputDeviceDidChange()
+        XCTAssertTrue(controller.hasPendingMonitoringRecoveryForTesting)
+        XCTAssertFalse(cancelled.withLock { $0 })
+        controller.sessionDidFinish()
+        XCTAssertFalse(controller.hasPendingMonitoringRecoveryForTesting)
+        resume.withLock { $0?.resume(); $0 = nil }
+        await task.value
+        XCTAssertFalse(cancelled.withLock { $0 })
+    }
+
     func testExternalAudioHandoffCapacityCoversSharedStartWait() {
         let configuredSafetyFrames = 25
         let capacity = FocusExternalAudioHandoffCapacityPolicy.frameCapacity(

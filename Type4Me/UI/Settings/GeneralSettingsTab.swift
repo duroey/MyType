@@ -52,6 +52,12 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     @State private var hasMic = false
     @State private var hasAccessibility = false
+    @State private var inputPermissions = PermissionManager.StatusSnapshot(
+        microphoneGranted: false, accessibilityGranted: false, speechGranted: false, canPostEvents: false
+    )
+    @State private var inputDiagnostics = InputDeliveryDiagnostics.shared.snapshot()
+    @State private var automaticMonitoringStatus = FocusWakeupDiagnosticStatus.disabled
+    @State private var keyboardEventMonitorState = "stopped"
     @State private var cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var isRequestingCameraPermission = false
     @State private var availableMicrophones: [AudioInputDevice] = []
@@ -285,6 +291,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                     hasAccessibility = AXIsProcessTrustedWithOptions(options)
                 }
+
+                SettingsDivider()
+                inputReadinessSection
             }
 
             Spacer().frame(height: 16)
@@ -352,6 +361,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             checkPermissions()
             refreshLauncherApplications()
             refreshLookToSpeakCameraAuthorization()
+        }
+        .onReceive(Timer.publish(every: InputReadinessReport.refreshInterval, on: .main, in: .common).autoconnect()) { _ in
+            refreshInputReadiness()
         }
         .onReceive(NotificationCenter.default.publisher(for: .agentActivityRoutingFinished)) { notification in
             if let result = notification.object as? AgentRouterResult {
@@ -1601,9 +1613,99 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     // MARK: - Permissions
 
+    private var inputReadinessEnvironment: InputReadinessReport.Environment {
+        InputReadinessReport.Environment(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
+            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown",
+            operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString,
+            installationLocation: InputReadinessReport.installationLocation(
+                applicationURL: Bundle.main.bundleURL, homeURL: FileManager.default.homeDirectoryForCurrentUser
+            ),
+            permissions: inputPermissions, eventMonitorState: keyboardEventMonitorState,
+            automaticFocusEnabled: focusWakeupEnabled, lookEnabled: lookToSpeakEnabled,
+            lookState: appState.lookToSpeakState, cameraAuthorized: cameraAuthorizationStatus == .authorized,
+            monitoringStatus: automaticMonitoringStatus,
+            calibrationSeconds: appState.quietCalibrationSecondsRemaining,
+            usesLocalCredentials: KeychainService.usesLocalCredentialStorage
+        )
+    }
+
+    private var canRetryInputMonitoring: Bool {
+        switch appState.barPhase {
+        case .preparing, .recording, .processing, .recovering: return false
+        default: return true
+        }
+    }
+
+    private var inputReadinessSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("输入与自动聚焦状态", "Typing and automatic dictation"))
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(TF.settingsText)
+            Text(InputReadinessReport.summary(
+                environment: inputReadinessEnvironment,
+                language: AppLanguage(rawValue: language) ?? .en
+            ))
+            .font(.system(size: 11))
+            .foregroundStyle(TF.settingsTextSecondary)
+            if let delivery = inputDiagnostics.lastDelivery {
+                Text(L("最近一次输入：", "Last input: ") + InputReadinessReport.deliveryMessage(
+                    delivery.reason, language: AppLanguage(rawValue: language) ?? .en
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(TF.settingsTextSecondary)
+            }
+            HStack(spacing: 12) {
+                Button(L("重新检查", "Check again")) {
+                    AppDelegate.retryInputMonitoringAction?()
+                    refreshInputReadiness()
+                }
+                .disabled(!canRetryInputMonitoring)
+                Button(L("权限引导", "Permissions")) {
+                    AppDelegate.presentPermissionGuide()
+                }
+                Button(L("复制输入诊断", "Copy input diagnostics")) {
+                    refreshInputReadiness()
+                    let report = InputReadinessReport.text(
+                        environment: inputReadinessEnvironment, diagnostics: inputDiagnostics
+                    )
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report, forType: .string)
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(TF.settingsAccentBlue)
+            Text(L(
+                "诊断只包含版本、权限和输入状态，不包含说话内容、输入框文字或密钥。",
+                "Diagnostics contain only versions, permissions and input status, without speech, editor text or credentials."
+            ))
+            .font(.system(size: 10))
+            .foregroundStyle(TF.settingsTextTertiary)
+            Text(L(
+                "API 密钥保存在仅当前账户可读的本地文件中，不再通过系统钥匙串读取。",
+                "API keys are stored in a local file readable only by this account, without accessing the system keychain."
+            ))
+            .font(.system(size: 10))
+            .foregroundStyle(TF.settingsTextTertiary)
+        }
+        .padding(.vertical, 12)
+    }
+
+    /// Refreshes process grants and existing safe snapshots without querying the settings input field.
+    private func refreshInputReadiness() {
+        inputPermissions = PermissionManager.statusSnapshot()
+        hasMic = inputPermissions.microphoneGranted
+        hasAccessibility = inputPermissions.accessibilityGranted
+        automaticMonitoringStatus = AppDelegate.inputMonitoringStatusProvider?() ?? .disabled
+        keyboardEventMonitorState = AppDelegate.keyboardEventMonitorStateProvider?() ?? "stopped"
+        inputDiagnostics = InputDeliveryDiagnostics.shared.snapshot()
+        cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    }
+
+    /// Refreshes all input prerequisites, including keyboard-event posting readiness.
     private func checkPermissions() {
-        hasMic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        hasAccessibility = AXIsProcessTrusted()
+        refreshInputReadiness()
     }
 
     // MARK: - Login Item

@@ -28,11 +28,19 @@ enum QuietWakeupConfiguration {
 }
 
 struct QuietWakeupGate: Sendable {
-    private var calibration: [Float] = []
+    private struct CalibrationSample: Sendable {
+        let rms: Float
+        let startedAt: TimeInterval?
+    }
+
+    private var calibration: [CalibrationSample] = []
     private var window: [Float] = []
     private var consecutive = 0
+    private var thresholdWasAutomaticallyCalibrated = false
     private(set) var threshold: Float?
-    var calibrationRemaining: Int { max(0, QuietWakeupConfiguration.calibrationFrames - calibration.count) }
+    var calibrationRemaining: Int {
+        threshold == nil ? max(0, QuietWakeupConfiguration.calibrationFrames - calibration.count) : 0
+    }
 
     /// Creates a gate with an optional threshold supplied by the shared calibration button.
     ///
@@ -60,14 +68,17 @@ struct QuietWakeupGate: Sendable {
     ///
     /// Args:
     ///   rms: Finite, nonnegative PCM16-scale RMS for a 20 ms frame.
+    ///   startedAt: Optional capture uptime, retained only for correcting late speech evidence.
     /// Returns:
     ///   True after enough consecutive raw and smoothed frames cross the fixed threshold.
-    mutating func consume(_ rms: Float) -> Bool {
+    mutating func consume(_ rms: Float, startedAt: TimeInterval? = nil) -> Bool {
         guard rms.isFinite, rms >= 0 else { return false }
         guard let threshold else {
-            calibration.append(rms)
+            let timestamp = startedAt.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+            calibration.append(CalibrationSample(rms: rms, startedAt: timestamp))
             if calibration.count == QuietWakeupConfiguration.calibrationFrames {
-                self.threshold = Self.calibratedThreshold(samples: calibration)
+                self.threshold = Self.calibratedThreshold(samples: calibration.map(\.rms))
+                thresholdWasAutomaticallyCalibrated = self.threshold != nil
             }
             return false
         }
@@ -76,6 +87,31 @@ struct QuietWakeupGate: Sendable {
         let average = window.reduce(0, +) / Float(window.count)
         consecutive = rms >= threshold && average >= threshold ? consecutive + 1 : 0
         return consecutive >= QuietWakeupConfiguration.onsetFrames
+    }
+
+    /// Removes confirmed speech from ambient samples, including a just-finished calibration.
+    ///
+    /// Args:
+    ///   startedAt: First sample of the confirmed speech interval, on the capture clock.
+    ///   endedAt: Last confirmed interval boundary; an in-progress utterance may use current uptime.
+    /// Returns:
+    ///   Whether ambient samples were removed. An explicit calibration threshold is preserved.
+    @discardableResult
+    mutating func excludeSpeech(startedAt: TimeInterval, endedAt: TimeInterval) -> Bool {
+        guard startedAt.isFinite, endedAt.isFinite, startedAt >= 0, endedAt >= startedAt else { return false }
+        let previousCount = calibration.count
+        let frameSeconds = Double(AudioCaptureEngine.frameDurationMs) / 1_000
+        calibration.removeAll { sample in
+            guard let timestamp = sample.startedAt else { return false }
+            return timestamp <= endedAt && timestamp + frameSeconds > startedAt
+        }
+        guard calibration.count != previousCount else { return false }
+        if thresholdWasAutomaticallyCalibrated {
+            threshold = nil
+            thresholdWasAutomaticallyCalibrated = false
+        }
+        rearm()
+        return true
     }
 
     /// Clears onset history between utterances without repeating calibration.

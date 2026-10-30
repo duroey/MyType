@@ -165,13 +165,24 @@ final class TextInjectionEngine: @unchecked Sendable {
     ///
     /// Args:
     ///   text: Complete result that could not be automatically entered.
+    ///   reason: Optional fixed cause from a caller that rejected automatic input.
     /// Returns:
     ///   A verified copy or an error leaving history as recovery. Call from the recognition worker.
-    func copyForManualPaste(_ text: String) -> InjectionOutcome {
-        Self.deliveryOutcome(
-            TextDeliveryCoordinator().copyForManualPaste(text),
-            hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission
-        )
+    func copyForManualPaste(
+        _ text: String, reason: InputDeliveryDiagnostics.DeliveryReason? = nil
+    ) -> InjectionOutcome {
+        if let reason { InputDeliveryDiagnostics.shared.recordDelivery(reason: reason) }
+        let result = TextDeliveryCoordinator().copyForManualPaste(text)
+        let hasAccessibility = PermissionManager.hasAccessibilityPermission
+        if result == .clipboardOnly {
+            InputDeliveryDiagnostics.shared.recordDelivery(
+                reason: hasAccessibility ? .notDispatched : .missingAX,
+                preservingSpecificFailure: hasAccessibility
+            )
+        } else {
+            InputDeliveryDiagnostics.shared.recordDelivery(reason: .clipboardWriteFailed)
+        }
+        return Self.deliveryOutcome(result, hasAccessibilityPermission: hasAccessibility)
     }
 
     /// Delivers to the original input, with optional authorized correction-learning snapshots.
@@ -187,7 +198,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         // Keep it on the clipboard so the user chooses where to paste it.
         guard contextBinding?.isCurrent() != false else {
             return TrackedInjectionResult(
-                outcome: copyForManualPaste(text), observationContext: nil
+                outcome: copyForManualPaste(text, reason: .contextChanged), observationContext: nil
             )
         }
         let focus = contextBinding?.focus ?? FocusedInputResolver.resolve()
@@ -197,7 +208,7 @@ final class TextInjectionEngine: @unchecked Sendable {
             bundleIdentifier: frontmost?.bundleIdentifier, displayName: frontmost?.localizedName
         )) {
             return TrackedInjectionResult(
-                outcome: copyForManualPaste(text), observationContext: nil
+                outcome: copyForManualPaste(text, reason: .targetChanged), observationContext: nil
             )
         }
         let deliveryTarget = Self.resolveDeliveryTarget(frontmost: frontmost)
@@ -212,11 +223,12 @@ final class TextInjectionEngine: @unchecked Sendable {
                     copyToClipboard(text, transient: false)
                 }
                 DebugFileLogger.log("injection: inserted into Type4Me's own focused text view")
+                InputDeliveryDiagnostics.shared.recordDelivery(reason: .success)
                 return TrackedInjectionResult(outcome: .inserted, observationContext: nil)
             }
             DebugFileLogger.log("injection: no valid input target; preparing manual-paste fallback")
             return TrackedInjectionResult(
-                outcome: copyForManualPaste(text),
+                outcome: copyForManualPaste(text, reason: .noFocus),
                 observationContext: nil
             )
         }
@@ -226,7 +238,7 @@ final class TextInjectionEngine: @unchecked Sendable {
         catch {
             DebugFileLogger.log("injection: invalid delivery configuration; automatic delivery skipped")
             return TrackedInjectionResult(
-                outcome: copyForManualPaste(text), observationContext: nil
+                outcome: copyForManualPaste(text, reason: .configurationInvalid), observationContext: nil
             )
         }
         var before: FocusedElementSnapshot?
@@ -248,6 +260,11 @@ final class TextInjectionEngine: @unchecked Sendable {
         let outcome = Self.deliveryOutcome(
             result, hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission
         )
+        if let target {
+            target.recordDeliveryDiagnostics(for: result)
+        } else {
+            InputDeliveryDiagnostics.shared.recordDelivery(reason: .notDispatched)
+        }
         DebugFileLogger.log("injection: delivery result=\(result) contextChanged=\(target?.contextBecameInvalid == true)")
 
         guard let metadata = trackingMetadata else {

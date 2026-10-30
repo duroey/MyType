@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import os
 
 /// Delivers to the original focused control without retaining its contents beyond a delivery.
 final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliveryTarget {
@@ -26,6 +27,13 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         case otherApplication
     }
 
+    private struct DiagnosticState: Sendable {
+        var reason: InputDeliveryDiagnostics.DeliveryReason?
+        var role: InputDeliveryDiagnostics.ControlRole = .unknown
+        var isEditable: Bool?
+        var isSecure: Bool?
+    }
+
     private let application: NSRunningApplication
     private let text: String
     private let configuration: TextDeliveryConfiguration
@@ -37,6 +45,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     private var focusSnapshot: FocusedInputResolver.Snapshot?
     private let contextBinding: InputContextBinding?
     private var hasDispatched = false
+    private let diagnosticState = OSAllocatedUnfairLock(initialState: DiagnosticState())
     private(set) var contextBecameInvalid = false
 
     /// Captures only the exact focused, non-secure text control and its insertion range.
@@ -60,16 +69,29 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         self.contextBinding = contextBinding
         defer { logTargetDiagnostics() }
         focusSnapshot = contextBinding?.focus ?? focus ?? FocusedInputResolver.resolve(configuration: configuration)
+        guard AXIsProcessTrusted() else {
+            blocked = true
+            noteFailure(.missingAX)
+            return
+        }
+        guard focusSnapshot != nil else {
+            blocked = true
+            noteFailure(.noFocus)
+            return
+        }
         guard focusSnapshot?.application.processIdentifier == application.processIdentifier,
               ownsKeyboardFocus() else {
             blocked = true
+            noteFailure(.targetChanged)
             return
         }
         switch currentFocus() {
         case .otherApplication:
             blocked = true
+            noteFailure(.targetChanged)
         case .unavailable:
             blocked = true
+            noteFailure(.noFocus)
         case .element(let element):
             focusedElement = element
             let access = controlAccess(of: element)
@@ -98,17 +120,32 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     /// Distinguishes absent focus metadata from evidence that the user selected another destination.
     private func focusEvidence() -> FocusEvidence {
         guard !blocked else { return .blocked }
-        guard ownsKeyboardFocus() else { return .changed }
+        guard ownsKeyboardFocus() else {
+            noteFailure(.targetChanged)
+            return .changed
+        }
         switch currentFocus() {
         case .otherApplication:
+            noteFailure(.targetChanged)
             return .changed
         case .unavailable:
+            noteFailure(AXIsProcessTrusted() ? .noFocus : .missingAX)
             return ownsKeyboardFocus() ? .unknown : .changed
         case .element(let current):
             guard controlAccess(of: current) != .blocked else { return .blocked }
-            guard ownsKeyboardFocus() else { return .changed }
-            guard let focusedElement else { return .unknown }
-            return CFEqual(focusedElement, current) ? .matched : .changed
+            guard ownsKeyboardFocus() else {
+                noteFailure(.targetChanged)
+                return .changed
+            }
+            guard let focusedElement else {
+                noteFailure(.noFocus)
+                return .unknown
+            }
+            guard CFEqual(focusedElement, current) else {
+                noteFailure(.targetChanged)
+                return .changed
+            }
+            return .matched
         }
     }
 
@@ -164,7 +201,10 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     /// Args:
     ///   shouldDispatch: Final clipboard ownership check immediately before the action.
     func pasteUsingMenu(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
-        guard isCurrent(), AXIsProcessTrusted() else { return .unavailable }
+        guard isCurrent(), AXIsProcessTrusted() else {
+            if !AXIsProcessTrusted() { noteFailure(.missingAX) }
+            return .unavailable
+        }
         let appElement = AXUIElementCreateApplication(application.processIdentifier)
         setTimeout(on: appElement)
         let deadline = ProcessInfo.processInfo.systemUptime + configuration.maximumMenuSearchSeconds
@@ -172,10 +212,14 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
               let paste = findPaste(in: menuBar, deadline: deadline),
               isCurrent(), ProcessInfo.processInfo.systemUptime < deadline,
               contextPermitsFirstDispatch(), shouldDispatch()
-        else { return .unavailable }
+        else {
+            noteFailure(.notDispatched)
+            return .unavailable
+        }
         let result = AXUIElementPerformAction(paste, kAXPressAction as CFString)
         // A timeout or other ambiguous result may already have inserted text. Do not retry.
         let attempt: TextDeliveryAttempt = result == .actionUnsupported ? .unavailable : .dispatched
+        if result != .success && result != .actionUnsupported { noteFailure(.uncertainDispatch) }
         hasDispatched = attempt.mayHaveDispatched
         return attempt
     }
@@ -229,9 +273,19 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     /// Returns:
     ///   Whether all events were sent, delivery stopped partway, or nothing was sent.
     func insertUsingUnicode(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
-        guard !text.isEmpty, Self.permitsUnicodeEvents(text), text.utf16.count <= configuration.maximumValueUTF16Length,
-              CGPreflightPostEventAccess(), isCurrent(), contextPermitsFirstDispatch(),
-              shouldDispatch() else { return .unavailable }
+        guard !text.isEmpty, Self.permitsUnicodeEvents(text), text.utf16.count <= configuration.maximumValueUTF16Length else {
+            noteFailure(.unsupported)
+            return .unavailable
+        }
+        guard CGPreflightPostEventAccess() else {
+            noteFailure(.postEventNotReady)
+            return .unavailable
+        }
+        guard isCurrent(), contextPermitsFirstDispatch() else { return .unavailable }
+        guard shouldDispatch() else {
+            noteFailure(.contextChanged)
+            return .unavailable
+        }
         var sentChunks = 0
         let chunks = Self.unicodeChunks(text, maximumUTF16Length: configuration.unicodeChunkUTF16Length)
         var stopReason = "complete"
@@ -245,6 +299,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false)
             else {
                 stopReason = "deadlineOrEventUnavailable"
+                noteFailure(sentChunks > 0 ? .partiallyDispatched : .notDispatched)
                 return sentChunks > 0 ? .partiallyDispatched : .unavailable
             }
             for event in [down, up] {
@@ -256,6 +311,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
             }
             guard ownsKeyboardFocus(), sentChunks > 0 || shouldDispatch() else {
                 stopReason = "focusOrPreflightChanged"
+                noteFailure(sentChunks > 0 ? .partiallyDispatched : .targetChanged)
                 return sentChunks > 0 ? .partiallyDispatched : .unavailable
             }
             // Pin queued events to the original process so a later application switch cannot receive them.
@@ -318,19 +374,46 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     /// Args:
     ///   shouldDispatch: Final clipboard ownership check before posting either key event.
     func pasteUsingShortcut(shouldDispatch: () -> Bool) -> Bool {
-        guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
-              isCurrent()
-        else { return false }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
-        TextInjectionEngine.markAsSyntheticInput(keyDown)
-        TextInjectionEngine.markAsSyntheticInput(keyUp)
-        guard ownsKeyboardFocus(), contextPermitsFirstDispatch(), shouldDispatch() else { return false }
-        hasDispatched = true
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
-        return true
+        Self.dispatchShortcutIfReady(
+            canPostEvents: {
+                let ready = CGPreflightPostEventAccess()
+                if !ready { noteFailure(.postEventNotReady) }
+                return ready
+            },
+            dispatch: {
+                guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+                      let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
+                      isCurrent() else {
+                    noteFailure(.notDispatched)
+                    return false
+                }
+                keyDown.flags = .maskCommand
+                keyUp.flags = .maskCommand
+                TextInjectionEngine.markAsSyntheticInput(keyDown)
+                TextInjectionEngine.markAsSyntheticInput(keyUp)
+                guard ownsKeyboardFocus(), contextPermitsFirstDispatch(), shouldDispatch() else {
+                    noteFailure(.targetChanged)
+                    return false
+                }
+                hasDispatched = true
+                keyDown.post(tap: .cghidEventTap)
+                keyUp.post(tap: .cghidEventTap)
+                return true
+            }
+        )
+    }
+
+    /// Checks read-only kernel readiness before preparing or posting shortcut events.
+    ///
+    /// Args:
+    ///   canPostEvents: Read-only readiness probe, replaceable by an isolated test.
+    ///   dispatch: Existing focused-target event route, called at most once.
+    ///
+    /// Returns:
+    ///   Whether the route dispatched a complete shortcut after a successful preflight.
+    static func dispatchShortcutIfReady(canPostEvents: () -> Bool, dispatch: () -> Bool) -> Bool {
+        guard canPostEvents() else { return false }
+        return dispatch()
     }
 
     /// Checks the generation-time revision only before any action may have written text.
@@ -344,6 +427,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
             // the same stale result through another injection mechanism.
             contextBecameInvalid = true
             blocked = true
+            noteFailure(.contextChanged)
             return false
         }
         return true
@@ -383,14 +467,81 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         let role = attribute(kAXRoleAttribute as CFString, from: element) as? String
         var subroleValue: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleValue)
-        return Self.controlAccess(
-            role: role, subrole: subroleValue as? String,
-            isEnabled: attribute(kAXEnabledAttribute as CFString, from: element) as? Bool,
-            isEditable: attribute("AXEditable" as CFString, from: element) as? Bool,
+        let subrole = subroleValue as? String
+        let isEnabled = attribute(kAXEnabledAttribute as CFString, from: element) as? Bool
+        let isEditable = attribute("AXEditable" as CFString, from: element) as? Bool
+        let access = Self.controlAccess(
+            role: role, subrole: subrole, isEnabled: isEnabled, isEditable: isEditable,
             metadataReadable: role != nil && (
                 (result == .success && subroleValue is String) || result == .attributeUnsupported || result == .noValue
             )
         )
+        let isSecure = [role, subrole].compactMap { $0 }.contains {
+            $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
+        }
+        diagnosticState.withLock {
+            $0.role = .init(whitelisting: role)
+            $0.isEditable = isEditable ?? (access == .verifiableText ? true : nil)
+            $0.isSecure = result == .success || result == .attributeUnsupported || result == .noValue ? isSecure : nil
+        }
+        if access == .blocked { noteFailure(isSecure ? .secureInput : .unsupported) }
+        return access
+    }
+
+    /// Retains the specific failure without retaining any editor text.
+    ///
+    /// Args:
+    ///   reason: Fixed category observed before or during dispatch.
+    private func noteFailure(_ reason: InputDeliveryDiagnostics.DeliveryReason) {
+        diagnosticState.withLock { state in
+            if reason == .partiallyDispatched || reason == .uncertainDispatch {
+                state.reason = reason
+            } else if state.reason == nil {
+                state.reason = reason
+            }
+        }
+    }
+
+    /// Publishes only cached, allowlisted metadata after the delivery decision.
+    ///
+    /// Args:
+    ///   result: Coordinator result, including a manual-paste recovery if needed.
+    func recordDeliveryDiagnostics(for result: TextDeliveryResult) {
+        let metadata = diagnosticState.withLock { $0 }
+        if let focusSnapshot {
+            InputDeliveryDiagnostics.shared.recordExternalFocus(
+                bundleIdentifier: application.bundleIdentifier, proof: .init(focusSnapshot.proof),
+                role: metadata.role, isEditable: metadata.isEditable, isSecure: metadata.isSecure
+            )
+        }
+        InputDeliveryDiagnostics.shared.recordDelivery(reason: Self.diagnosticReason(for: result, failureReason: metadata.reason))
+    }
+
+    /// Keeps partial and uncertain sends visible after their result was copied for recovery.
+    ///
+    /// Args:
+    ///   result: Final coordinator result.
+    ///   failureReason: Specific category retained by the attempted route.
+    ///
+    /// Returns:
+    ///   A fixed, content-free explanation for the diagnostic UI.
+    static func diagnosticReason(
+        for result: TextDeliveryResult, failureReason: InputDeliveryDiagnostics.DeliveryReason?
+    ) -> InputDeliveryDiagnostics.DeliveryReason {
+        switch result {
+        case .inserted, .inputDispatched:
+            return failureReason == .uncertainDispatch ? .uncertainDispatch : .success
+        case .pasteAttempted:
+            return failureReason == .uncertainDispatch ? .uncertainDispatch : .success
+        case .inputPartiallyDispatched: return .partiallyDispatched
+        case .inputAttempted: return .uncertainDispatch
+        case .clipboardChanged: return .clipboardChanged
+        case .clipboardWriteFailed: return .clipboardWriteFailed
+        case .inputTargetChanged: return failureReason ?? .targetChanged
+        case .inputChanged: return failureReason ?? .contextChanged
+        case .inputUnchanged, .inputRejected, .notDelivered, .clipboardOnly:
+            return failureReason ?? .notDispatched
+        }
     }
 
     /// Requires an input role or explicit editing evidence without reading the control's text.

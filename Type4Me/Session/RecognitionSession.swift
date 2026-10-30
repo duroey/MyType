@@ -3710,8 +3710,16 @@ actor RecognitionSession {
                     // A failed input keeps the complete result ready for the user's manual paste.
                     let reason = plan == .failSafeClipboard ? "target terminated" : "target or context changed"
                     DebugFileLogger.log("stop: \(reason); input skipped, preparing manual-paste fallback")
+                    let deliveryReason: InputDeliveryDiagnostics.DeliveryReason
+                    if plan == .failSafeClipboard, targetApp == nil {
+                        deliveryReason = .noFocus
+                    } else if !allowInjection || !capturedTargetStillFocused {
+                        deliveryReason = .targetChanged
+                    } else {
+                        deliveryReason = .contextChanged
+                    }
                     injectionResult = TrackedInjectionResult(
-                        outcome: engine.copyForManualPaste(finalText),
+                        outcome: engine.copyForManualPaste(finalText, reason: deliveryReason),
                         observationContext: nil
                     )
                 }

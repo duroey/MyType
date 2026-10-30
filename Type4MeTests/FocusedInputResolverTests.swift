@@ -91,4 +91,65 @@ final class FocusedInputResolverTests: XCTestCase {
             ownerMatches: false, originalHasElement: false, elementsMatch: false
         ))
     }
+
+    /// A temporary system-wide read failure can retain an exactly re-proven normal input.
+    func testSystemReadFailureRevalidatesTheSameOwnerAndControl() {
+        var fallbackCalls = 0
+        XCTAssertTrue(FocusedInputResolver.revalidateDestination(
+            originalProof: .system, originalHasElement: true,
+            readSystemEvidence: { nil },
+            resolveFallbackEvidence: {
+                fallbackCalls += 1
+                return .init(proof: .frontmostFallback, ownerMatches: true, elementsMatch: true)
+            }
+        ))
+        XCTAssertEqual(fallbackCalls, 1)
+    }
+
+    /// Known focus changes cannot be replaced with a cached fallback even in the same app.
+    func testKnownSystemFocusChangeNeverConsultsFallback() {
+        XCTAssertFalse(FocusedInputResolver.revalidateDestination(
+            originalProof: .system, originalHasElement: true,
+            readSystemEvidence: {
+                .init(proof: .system, ownerMatches: true, elementsMatch: false)
+            },
+            resolveFallbackEvidence: {
+                XCTFail("A known different control must stop this delivery")
+                return .init(proof: .frontmostFallback, ownerMatches: true, elementsMatch: true)
+            }
+        ))
+    }
+
+    /// Re-resolution requires both the original process and the exact original control.
+    func testFallbackRejectsAChangedOwnerOrControl() {
+        for (ownerMatches, elementsMatch) in [(false, true), (true, false), (false, false)] {
+            XCTAssertFalse(FocusedInputResolver.revalidateDestination(
+                originalProof: .system, originalHasElement: true,
+                readSystemEvidence: { nil },
+                resolveFallbackEvidence: {
+                    .init(proof: .frontmostFallback, ownerMatches: ownerMatches, elementsMatch: elementsMatch)
+                }
+            ))
+        }
+    }
+
+    /// An ambiguous panel resolution cannot authorize normal-app input.
+    func testAmbiguousFallbackResolutionDoesNotRetainFocus() {
+        XCTAssertFalse(FocusedInputResolver.revalidateDestination(
+            originalProof: .system, originalHasElement: true,
+            readSystemEvidence: { nil }, resolveFallbackEvidence: { nil }
+        ))
+    }
+
+    /// An inactive panel must retain its own independent proof rather than an app-level fallback.
+    func testLostPanelSystemReadNeverUsesNormalAppFallback() {
+        XCTAssertFalse(FocusedInputResolver.revalidateDestination(
+            originalProof: .floatingPanel, originalHasElement: true,
+            readSystemEvidence: { nil },
+            resolveFallbackEvidence: {
+                XCTFail("Inactive panel proof cannot be reconstructed from an ordinary app")
+                return .init(proof: .frontmostFallback, ownerMatches: true, elementsMatch: true)
+            }
+        ))
+    }
 }

@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 struct GitHubDeviceAuthorization: Equatable, Sendable {
     let deviceCode: String
@@ -260,51 +259,29 @@ private struct StoredGitHubCredential: Codable {
 }
 
 private enum GitHubTokenStore {
-    static let service = "com.type4me.app.github"
-    static let account = "issue-reporter"
+    static let account = "tf_githubIssueReporterCredential"
 
+    /// Loads the application's private-file credential without inspecting the system keychain.
     static func load() -> StoredGitHubCredential? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
+        guard let encoded = try? KeychainService.loadCurrentScalarCheckingKeychain(key: account),
+              let data = Data(base64Encoded: encoded) else { return nil }
         return try? JSONDecoder().decode(StoredGitHubCredential.self, from: data)
     }
 
+    /// Replaces the stored login atomically, retaining the old value if writing fails.
+    ///
+    /// Args:
+    ///   credential: GitHub's existing login and refresh metadata.
+    /// Throws:
+    ///   An encoding or local credential-storage error.
     static func save(_ credential: StoredGitHubCredential) throws {
-        delete()
-        let data: Data
-        do {
-            data = try JSONEncoder().encode(credential)
-        } catch {
-            throw GitHubReporterError.keychainFailure(errSecParam)
-        }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: data,
-        ]
-        let status = SecItemAdd(query as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw GitHubReporterError.keychainFailure(status)
-        }
+        let data = try JSONEncoder().encode(credential)
+        try KeychainService.save(key: account, value: data.base64EncodedString())
     }
 
+    /// Removes only MyType's saved login, leaving the operating system keychain untouched.
     static func delete() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
+        _ = KeychainService.delete(key: account)
     }
 }
 
@@ -386,7 +363,7 @@ enum GitHubReporterError: LocalizedError {
     case authorizationRevoked
     case insufficientScope
     case invalidResponse
-    case keychainFailure(OSStatus)
+    case keychainFailure(Int32)
     case github(String)
 
     var errorDescription: String? {
@@ -402,7 +379,7 @@ enum GitHubReporterError: LocalizedError {
             )
         case .invalidResponse: return L("GitHub 返回了无法识别的数据", "GitHub returned an invalid response")
         case .keychainFailure(let status):
-            return L("无法把 GitHub token 保存到钥匙串（\(status)）", "Could not save the GitHub token in Keychain (\(status))")
+            return L("无法保存 GitHub 登录信息（\(status)）", "Could not save the GitHub login (\(status))")
         case .github(let message): return "GitHub: \(message)"
         }
     }
