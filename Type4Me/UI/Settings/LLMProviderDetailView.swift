@@ -5,20 +5,27 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
     let isDefault: Bool
     var draftCoordinator: SettingsDraftCoordinator? = nil
     let onSetAsDefault: (LLMProvider) -> Void
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
 
     @State private var llmCredentialValues: [String: String] = [:]
     @State private var savedLLMValues: [String: String] = [:]
+    @State private var savedPresence = CredentialPresenceSnapshot(
+        values: [:], secureFieldNames: [], hasStoredConfiguration: false
+    )
+    @State private var editedSecureFields: Set<String> = []
+    @State private var loadedCredentialProvider: LLMProvider?
     @State private var hasStoredCredentials = false
     @State private var customModeFields: Set<String> = []
     @State private var llmTestStatus: SettingsTestStatus = .idle
     @State private var testTask: Task<Void, Never>?
-    @State private var credentialReadError: String?
+    @State private var credentialReadError: CredentialSettingsReadFailure?
+    @State private var credentialOperationID = UUID()
     @State private var disableThinking = false
     @State private var fetchedModelOptions: [FieldOption] = []
     @State private var isFetchingModels = false
 
     private var isDirty: Bool {
-        llmCredentialValues != savedLLMValues
+        llmCredentialValues != savedLLMValues || !editedSecureFields.isEmpty
     }
 
     private enum LLMCredentialItem: Identifiable {
@@ -54,12 +61,11 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
             let model = (llmCredentialValues["model"] ?? savedLLMValues["model"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             return !model.isEmpty
         }
-        let fields = currentLLMFields
-        let required = fields.filter { !$0.isOptional }
-        let effective = effectiveLLMValues
-        return required.allSatisfy { field in
-            !(effective[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
-        }
+        let snapshot = CredentialSettingsDraft.snapshot(
+            fields: currentLLMFields, saved: savedPresence, values: effectiveLLMValues,
+            editedSecureFields: editedSecureFields
+        )
+        return ModelSettingsHelpers.credentialSummary(for: provider, snapshot: snapshot).canSelect
     }
 
     private var selectedLLMModel: String {
@@ -81,6 +87,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
     // MARK: - Body
 
     var body: some View {
+        let _ = language
         VStack(alignment: .leading, spacing: 14) {
             headerSection
             configurationSection
@@ -92,14 +99,27 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
             registerDraftParticipant()
         }
         .onDisappear {
+            testTask?.cancel()
+            credentialOperationID = UUID()
+            llmTestStatus = .idle
+            isFetchingModels = false
+            loadedCredentialProvider = nil
             draftCoordinator?.unregister(.llmCredentials)
         }
         .onChange(of: provider) { _, newProvider in
             testTask?.cancel()
             llmTestStatus = .idle
             fetchedModelOptions = []
+            isFetchingModels = false
             loadCredentials()
             registerDraftParticipant()
+        }
+        .onChange(of: language) { _, _ in
+            if case .failed = llmTestStatus { llmTestStatus = .idle }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .credentialsDidChange)) { _ in
+            guard !isDirty else { return }
+            loadCredentials()
         }
     }
 
@@ -211,7 +231,7 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
             }
 
             if let credentialReadError {
-                Text(credentialReadError)
+                Text(credentialReadError.message)
                     .font(.system(size: 11))
                     .foregroundStyle(TF.settingsAccentAmber)
                     .padding(.horizontal, 2)
@@ -237,11 +257,11 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 testButton(
                     L("测试连接", "Test"),
                     status: llmTestStatus,
-                    isEnabled: hasLLMCredentials && credentialReadError == nil
+                    isEnabled: hasLLMCredentials
                 ) { testLLMConnection() }
 
                 if isDirty {
-                    primaryButton(L("保存", "Save"), isEnabled: credentialReadError == nil) {
+                    primaryButton(L("保存", "Save")) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             _ = saveCredentials()
                         }
@@ -413,9 +433,21 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 get: { llmCredentialValues[field.key] ?? "" },
                 set: {
                     llmCredentialValues[field.key] = $0
+                    editedSecureFields.insert(field.key)
                 }
             )
-            settingsSecureField(field.label, text: binding, prompt: field.placeholder)
+            settingsSecureField(
+                field.label, text: binding, prompt: field.placeholder,
+                storedValue: savedPresence.hasValue(for: field),
+                hasStoredConfiguration: savedPresence.hasStoredConfiguration,
+                isEdited: editedSecureFields.contains(field.key),
+                onReveal: { await revealCredential(field) },
+                onClear: {
+                    llmCredentialValues[field.key] = ""
+                    editedSecureFields.insert(field.key)
+                }
+            )
+            .id("\(provider.rawValue).\(field.key)")
         } else {
             let binding = Binding<String>(
                 get: {
@@ -484,33 +516,52 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
 
     // MARK: - Credential Loading & Save
 
+    /// Loads public settings and saved presence without retrieving an API key.
     private func loadCredentials() {
         disableThinking = LLMThinkingPreference.isDisabled(for: provider)
         credentialReadError = nil
-        do {
-            if let values = try KeychainService.loadLLMCredentialsCheckingKeychain(for: provider) {
-                llmCredentialValues = values
-                savedLLMValues = values
-                hasStoredCredentials = true
-            } else {
-                var defaults: [String: String] = [:]
-                let fields = LLMProviderRegistry.configType(for: provider)?.credentialFields ?? []
-                for field in fields where !field.defaultValue.isEmpty {
-                    defaults[field.key] = field.defaultValue
-                }
-                llmCredentialValues = defaults
-                savedLLMValues = defaults
-                hasStoredCredentials = false
-            }
-        } catch let error as KeychainReadError {
-            // A locked keychain must never look like "no credentials": saving from
-            // that state would overwrite the real secret.
-            credentialReadError = error.errorDescription
-            llmTestStatus = .failed(L("请先解锁登录钥匙串", "Unlock the login keychain first"))
-        } catch {
-            credentialReadError = L("无法读取 API 凭证", "Unable to read API credentials")
+        let snapshot = KeychainService.llmCredentialPresence(for: provider)
+        var values = snapshot.values
+        for field in currentLLMFields where !field.isSecure && !field.defaultValue.isEmpty {
+            if values[field.key] == nil { values[field.key] = field.defaultValue }
         }
+        savedPresence = snapshot
+        loadedCredentialProvider = provider
+        llmCredentialValues = values
+        savedLLMValues = values
+        editedSecureFields = []
+        hasStoredCredentials = snapshot.hasStoredConfiguration
         syncCustomModeFields()
+    }
+
+    /// Retrieves a saved key only when the user explicitly requests its value.
+    ///
+    /// Args:
+    ///   field: Secure field requested by the user.
+    /// Returns:
+    ///   Whether the current draft can safely reveal the requested value.
+    @MainActor
+    private func revealCredential(_ field: CredentialField) async -> Bool {
+        let currentProvider = provider
+        guard loadedCredentialProvider == currentProvider, !Task.isCancelled else { return false }
+        guard !editedSecureFields.contains(field.key) else { return true }
+        do {
+            let values = try await Task.detached(priority: .userInitiated) {
+                try KeychainService.loadLLMCredentialsForUse(for: currentProvider) ?? [:]
+            }.value
+            guard !Task.isCancelled, loadedCredentialProvider == currentProvider,
+                  !editedSecureFields.contains(field.key) else { return false }
+            let value = values[field.key] ?? ""
+            llmCredentialValues[field.key] = value
+            savedLLMValues[field.key] = value
+            savedPresence = KeychainService.llmCredentialPresence(for: currentProvider)
+            credentialReadError = nil
+            return true
+        } catch {
+            guard !Task.isCancelled, loadedCredentialProvider == currentProvider else { return false }
+            credentialReadError = CredentialSettingsReadFailure(error)
+            return false
+        }
     }
 
     private func syncCustomModeFields() {
@@ -524,14 +575,18 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
         customModeFields = custom
     }
 
+    /// Saves only public values and explicitly edited secrets, preserving untouched keys.
+    ///
+    /// Returns:
+    ///   Whether every requested edit was saved.
     @discardableResult
     private func saveCredentials() -> Bool {
-        guard credentialReadError == nil else { return false }
         let values = effectiveLLMValues
         do {
-            try KeychainService.saveLLMCredentials(for: provider, values: values)
-            savedLLMValues = llmCredentialValues
-            hasStoredCredentials = true
+            try KeychainService.saveLLMCredentialEdits(
+                for: provider, values: values, editedSecureFields: editedSecureFields
+            )
+            loadCredentials()
             llmTestStatus = .saved
             return true
         } catch {
@@ -541,9 +596,9 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
         }
     }
 
+    /// Discards edits by reloading non-secret state without opening the keychain.
     private func revertCredentials() {
-        llmCredentialValues = savedLLMValues
-        syncCustomModeFields()
+        loadCredentials()
         llmTestStatus = .idle
     }
 
@@ -563,11 +618,28 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
     /// service's free authentication check; other providers retain their existing test prompt.
     private func testLLMConnection() {
         testTask?.cancel()
+        let operationID = UUID()
+        credentialOperationID = operationID
+        isFetchingModels = false
         llmTestStatus = .testing
-        let testValues = effectiveLLMValues
+        credentialReadError = nil
+        let draftValues = effectiveLLMValues
+        let fields = currentLLMFields
+        let editedFields = editedSecureFields
         let currentProvider = provider
         testTask = Task {
             do {
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                let stored = try await Task.detached(priority: .userInitiated) {
+                    try KeychainService.loadLLMCredentialsForUse(for: currentProvider) ?? [:]
+                }.value
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                let testValues = CredentialSettingsDraft.resolvedValues(
+                    fields: fields, stored: stored, draft: draftValues,
+                    editedSecureFields: editedFields
+                )
                 guard let configType = LLMProviderRegistry.configType(for: currentProvider),
                       let config = configType.init(credentials: testValues)
                 else {
@@ -584,26 +656,53 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                     inputBoundary: .inline,
                     invocationContext: LLMInvocationContext(featureSource: .other, modeName: L("连接测试", "Connection Test"))
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
                 llmTestStatus = .success
                 NSLog("[LLMProviderDetailView] LLM test OK (%@): %d chars", currentProvider.rawValue, reply.count)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                if let keychainError = error as? KeychainReadError {
+                    credentialReadError = CredentialSettingsReadFailure(keychainError)
+                    llmTestStatus = .idle
+                } else {
+                    llmTestStatus = .failed(error.localizedDescription)
+                }
                 NSLog("[LLMProviderDetailView] LLM test failed (%@): %@", currentProvider.rawValue, String(describing: error))
-                llmTestStatus = .failed(error.localizedDescription)
             }
         }
     }
 
+    /// Retrieves model options using authorized credentials only after an explicit action.
     private func fetchModels() {
         guard !isFetchingModels else { return }
+        testTask?.cancel()
+        let operationID = UUID()
+        credentialOperationID = operationID
+        llmTestStatus = .idle
         isFetchingModels = true
-        let values = effectiveLLMValues
+        let draftValues = effectiveLLMValues
+        let fields = currentLLMFields
+        let editedFields = editedSecureFields
         let currentProvider = provider
 
         testTask = Task {
-            defer { isFetchingModels = false }
+            defer {
+                if credentialOperationID == operationID { isFetchingModels = false }
+            }
             do {
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                let stored = try await Task.detached(priority: .userInitiated) {
+                    try KeychainService.loadLLMCredentialsForUse(for: currentProvider) ?? [:]
+                }.value
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                let values = CredentialSettingsDraft.resolvedValues(
+                    fields: fields, stored: stored, draft: draftValues,
+                    editedSecureFields: editedFields
+                )
                 guard let configType = LLMProviderRegistry.configType(for: currentProvider),
                       let config = configType.init(credentials: values)
                 else { return }
@@ -619,11 +718,16 @@ struct LLMProviderDetailView: View, SettingsCardHelpers {
                 let models = decoded.data
                     .map { FieldOption(value: $0.id, label: $0.id) }
                     .sorted { $0.value < $1.value }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
                 fetchedModelOptions = models
                 NSLog("[LLMProviderDetailView] Fetched %d models for %@", models.count, currentProvider.rawValue)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, credentialOperationID == operationID,
+                      loadedCredentialProvider == currentProvider else { return }
+                if let keychainError = error as? KeychainReadError {
+                    credentialReadError = CredentialSettingsReadFailure(keychainError)
+                }
                 NSLog("[LLMProviderDetailView] Model fetch failed (%@): %@", currentProvider.rawValue, String(describing: error))
             }
         }

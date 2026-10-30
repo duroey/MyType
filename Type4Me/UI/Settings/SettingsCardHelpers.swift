@@ -548,9 +548,31 @@ extension SettingsCardHelpers {
         }
     }
 
-    func settingsSecureField(_ label: String, text: Binding<String>, prompt: String) -> some View {
+    /// Presents secret presence without loading its saved value until explicitly requested.
+    ///
+    /// Args:
+    ///   label: Localized field label.
+    ///   text: Actual draft value, with no masking placeholder stored in the binding.
+    ///   prompt: Placeholder for a field with no saved value.
+    ///   storedValue: Known saved presence, or nil for an uninspected legacy item.
+    ///   hasStoredConfiguration: Whether the provider has a saved configuration.
+    ///   isEdited: Whether this secret was explicitly changed in the current draft.
+    ///   onReveal: Optional explicit authorization action before revealing a saved secret.
+    ///   onClear: Optional action that clears the draft; saving applies the change.
+    /// Returns:
+    ///   A settings row with an explicitly revealed secure input.
+    func settingsSecureField(
+        _ label: String, text: Binding<String>, prompt: String,
+        storedValue: Bool? = nil, hasStoredConfiguration: Bool = false,
+        isEdited: Bool = false, onReveal: (() async -> Bool)? = nil,
+        onClear: (() -> Void)? = nil
+    ) -> some View {
         settingsOptionRow(label, controlWidth: SettingsControlWidth.input) {
-            SettingsSecureInputField(text: text, prompt: prompt)
+            SettingsSecureInputField(
+                text: text, prompt: prompt, storedValue: storedValue,
+                hasStoredConfiguration: hasStoredConfiguration, isEdited: isEdited,
+                onReveal: onReveal, onClear: onClear
+            )
         }
     }
 
@@ -848,33 +870,89 @@ extension SettingsCardHelpers {
 struct SettingsSecureInputField: View {
     @Binding var text: String
     var prompt: String
+    var storedValue: Bool? = nil
+    var hasStoredConfiguration = false
+    var isEdited = false
+    var onReveal: (() async -> Bool)? = nil
+    var onClear: (() -> Void)? = nil
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @State private var isRevealed = false
+    @State private var revealTask: Task<Void, Never>?
+    @State private var isLoading = false
+
+    private var displayPrompt: String {
+        CredentialSettingsDraft.securePlaceholder(
+            original: prompt, storedValue: storedValue,
+            hasStoredConfiguration: hasStoredConfiguration,
+            isEdited: isEdited, hasDraftValue: !text.isEmpty,
+            language: AppLanguage(rawValue: language) ?? .en
+        )
+    }
 
     var body: some View {
         HStack(spacing: 6) {
             if isRevealed {
-                FixedWidthTextField(text: $text, placeholder: prompt)
+                FixedWidthTextField(text: $text, placeholder: displayPrompt)
             } else {
-                FixedWidthSecureField(text: $text, placeholder: prompt)
+                FixedWidthSecureField(text: $text, placeholder: displayPrompt)
             }
 
-            Button {
-                withAnimation(.easeOut(duration: 0.12)) {
-                    isRevealed.toggle()
+            if let onClear, !text.isEmpty || (!isEdited && (storedValue != false && hasStoredConfiguration)) {
+                Button {
+                    revealTask?.cancel()
+                    isLoading = false
+                    isRevealed = false
+                    onClear()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(TF.settingsTextTertiary)
                 }
-            } label: {
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("清除密钥，保存后生效", "Clear key after saving"))
+                .settingsTooltip(L("清除密钥，保存后生效", "Clear key after saving"))
+            }
+
+            Button(action: toggleReveal) {
                 Image(systemName: isRevealed ? "eye.slash.fill" : "eye.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(isRevealed ? TF.settingsAccentBlue : TF.settingsTextTertiary)
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
+            .disabled(isLoading)
+            .accessibilityLabel(isRevealed ? L("隐藏密钥", "Hide key") : L("查看密钥", "Reveal key"))
             .settingsTooltip(isRevealed ? L("隐藏密码", "Hide password") : L("查看明文", "Show password"))
         }
         .padding(.leading, 12)
         .padding(.trailing, 8)
         .frame(height: 36)
         .background(RoundedRectangle(cornerRadius: 8).fill(TF.settingsCardAlt))
+        .onDisappear {
+            revealTask?.cancel()
+            isLoading = false
+            isRevealed = false
+        }
+    }
+
+    /// Reveals only after an explicit request succeeds; hiding never reads credentials.
+    private func toggleReveal() {
+        if isRevealed {
+            isRevealed = false
+            return
+        }
+        guard !isLoading else { return }
+        guard let onReveal else {
+            isRevealed = true
+            return
+        }
+        isLoading = true
+        revealTask = Task { @MainActor in
+            let allowed = await onReveal()
+            guard !Task.isCancelled else { return }
+            isLoading = false
+            isRevealed = allowed
+        }
     }
 }
 

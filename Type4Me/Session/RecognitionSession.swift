@@ -1817,7 +1817,7 @@ actor RecognitionSession {
             }
         } else {
             do {
-                if let savedConfig = try KeychainService.loadASRConfigCheckingKeychain(for: provider) {
+                if let savedConfig = try KeychainService.loadASRConfigForUse(for: provider) {
                     config = savedConfig
                     NSLog("[Session] Loaded %@ credentials from secure store", provider.rawValue)
                 } else if provider == .volcano,
@@ -6190,7 +6190,7 @@ extension RecognitionSession {
         do {
             let provider = try KeychainService.validatedSelectedASRProvider()
             guard ASRProviderRegistry.entry(for: provider)?.isAvailable == true,
-                  let config = try KeychainService.loadASRConfigCheckingKeychain(for: provider) else { return nil }
+                  let config = try KeychainService.loadASRConfigForUse(for: provider) else { return nil }
             return BufferedASRSetup(
                 provider: provider, config: config,
                 options: ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective(),

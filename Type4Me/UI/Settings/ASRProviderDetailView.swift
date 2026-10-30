@@ -9,15 +9,20 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     @State private var asrCredentialValues: [String: String] = [:]
     @State private var savedASRValues: [String: String] = [:]
+    @State private var savedPresence = CredentialPresenceSnapshot(
+        values: [:], secureFieldNames: [], hasStoredConfiguration: false
+    )
+    @State private var editedSecureFields: Set<String> = []
+    @State private var loadedCredentialProvider: ASRProvider?
     @State private var hasStoredCredentials = false
     @State private var customASRModeFields: Set<String> = []
     @State private var asrTestStatus: SettingsTestStatus = .idle
     @State private var testTask: Task<Void, Never>?
-    @State private var credentialReadError: String?
+    @State private var credentialReadError: CredentialSettingsReadFailure?
     @State private var volcResourceHint: String?
 
     private var isDirty: Bool {
-        asrCredentialValues != savedASRValues
+        asrCredentialValues != savedASRValues || !editedSecureFields.isEmpty
     }
 
     // Local model states
@@ -58,7 +63,9 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     private var displayedASRFields: [CredentialField] {
         guard provider == .volcano else { return requiredScopeFields }
-        let authMode = VolcanoASRConfig.inferredAuthMode(in: effectiveASRValues)
+        let authMode = CredentialSettingsDraft.inferredVolcanoAuthMode(
+            values: effectiveASRValues, snapshot: draftPresence
+        )
         return currentASRFields.filter { field in
             switch field.key {
             case "apiKey":
@@ -79,21 +86,32 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         var result = asrCredentialValues
         let fields = currentASRFields
         for field in fields where result[field.key] == nil && !field.defaultValue.isEmpty {
+            if provider == .volcano && field.key == "authMode" { continue }
             result[field.key] = field.defaultValue
         }
+        if provider == .volcano {
+            let snapshot = CredentialSettingsDraft.snapshot(
+                fields: fields, saved: savedPresence, values: result,
+                editedSecureFields: editedSecureFields
+            )
+            result["authMode"] = CredentialSettingsDraft.inferredVolcanoAuthMode(
+                values: result, snapshot: snapshot
+            )
+        }
         return result
+    }
+
+    private var draftPresence: CredentialPresenceSnapshot {
+        CredentialSettingsDraft.snapshot(
+            fields: currentASRFields, saved: savedPresence, values: effectiveASRValues,
+            editedSecureFields: editedSecureFields
+        )
     }
 
     private var hasASRCredentials: Bool {
         if isZeroCredentialProvider { return true }
         if provider == .sherpa { return ModelManager.isQwen3ASRBundled }
-        let effective = effectiveASRValues
-        guard Self.hasValidASRCredentials(provider: provider, values: effective) else { return false }
-        if provider == .volcano { return true }
-        let required = requiredScopeFields.filter { !$0.isOptional }
-        return required.allSatisfy { field in
-            !(effective[field.key]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
-        }
+        return ModelSettingsHelpers.credentialSummary(for: provider, snapshot: draftPresence).canSelect
     }
 
     /// Checks whether the current ASR credential values form a usable provider config.
@@ -308,6 +326,9 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
             registerDraftParticipant()
         }
         .onDisappear {
+            testTask?.cancel()
+            asrTestStatus = .idle
+            loadedCredentialProvider = nil
             draftCoordinator?.unregister(.asrCredentials)
         }
         .onChange(of: provider) { _, newProvider in
@@ -317,6 +338,13 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
             loadCredentials()
             refreshModelStatus()
             registerDraftParticipant()
+        }
+        .onChange(of: language) { _, _ in
+            if case .failed = asrTestStatus { asrTestStatus = .idle }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .credentialsDidChange)) { _ in
+            guard !isDirty else { return }
+            loadCredentials()
         }
     }
 
@@ -478,7 +506,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                     .padding(.horizontal, 2)
             }
             if let credentialReadError {
-                Text(credentialReadError)
+                Text(credentialReadError.message)
                     .font(.system(size: 11))
                     .foregroundStyle(TF.settingsAccentAmber)
                     .padding(.horizontal, 2)
@@ -507,11 +535,10 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                     status: asrTestStatus,
                     isEnabled: (hasASRCredentials || isZeroCredentialProvider)
                         && isASRProviderAvailable
-                        && credentialReadError == nil
                 ) { testASRConnection() }
 
                 if isDirty {
-                    primaryButton(L("保存", "Save"), isEnabled: credentialReadError == nil) {
+                    primaryButton(L("保存", "Save")) {
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                             _ = saveCredentials()
                         }
@@ -637,13 +664,23 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 get: { asrCredentialValues[field.key] ?? "" },
                 set: {
                     asrCredentialValues[field.key] = $0
+                    editedSecureFields.insert(field.key)
                 }
             )
             settingsSecureField(
                 field.label,
                 text: binding,
-                prompt: field.placeholder
+                prompt: field.placeholder,
+                storedValue: savedPresence.hasValue(for: field),
+                hasStoredConfiguration: savedPresence.hasStoredConfiguration,
+                isEdited: editedSecureFields.contains(field.key),
+                onReveal: { await revealCredential(field) },
+                onClear: {
+                    asrCredentialValues[field.key] = ""
+                    editedSecureFields.insert(field.key)
+                }
             )
+            .id("\(provider.rawValue).\(field.key)")
         } else {
             let binding = Binding<String>(
                 get: {
@@ -880,32 +917,57 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     // MARK: - Credential Loading & Save
 
+    /// Loads public configuration and presence metadata without accessing the keychain.
     private func loadCredentials() {
         credentialReadError = nil
-        do {
-            if let values = try KeychainService.loadASRCredentialsCheckingKeychain(for: provider) {
-                asrCredentialValues = values
-                savedASRValues = values
-                hasStoredCredentials = true
-            } else {
-                var defaults: [String: String] = [:]
-                let fields = ASRProviderRegistry.configType(for: provider)?.credentialFields ?? []
-                for field in fields where !field.defaultValue.isEmpty {
-                    defaults[field.key] = field.defaultValue
-                }
-                asrCredentialValues = defaults
-                savedASRValues = defaults
-                hasStoredCredentials = false
-            }
-        } catch let error as KeychainReadError {
-            // A locked keychain must never look like "no credentials": saving from
-            // that state would overwrite the real secret.
-            credentialReadError = error.errorDescription
-            asrTestStatus = .failed(L("请先解锁登录钥匙串", "Unlock the login keychain first"))
-        } catch {
-            credentialReadError = L("无法读取 API 凭证", "Unable to read API credentials")
+        let snapshot = KeychainService.asrCredentialPresence(for: provider)
+        var values = snapshot.values
+        for field in currentASRFields where !field.isSecure && !field.defaultValue.isEmpty {
+            if provider == .volcano && field.key == "authMode" { continue }
+            if values[field.key] == nil { values[field.key] = field.defaultValue }
         }
+        savedPresence = snapshot
+        loadedCredentialProvider = provider
+        asrCredentialValues = values
+        savedASRValues = values
+        editedSecureFields = []
+        hasStoredCredentials = snapshot.hasStoredConfiguration
         syncCustomASRModeFields()
+    }
+
+    /// Retrieves a saved secret only after an explicit request to reveal it.
+    ///
+    /// Args:
+    ///   field: Secure field whose saved value the user requested.
+    ///
+    /// Returns:
+    ///   Whether the field can be revealed without discarding unsaved edits.
+    @MainActor
+    private func revealCredential(_ field: CredentialField) async -> Bool {
+        let currentProvider = provider
+        guard loadedCredentialProvider == currentProvider, !Task.isCancelled else { return false }
+        guard !editedSecureFields.contains(field.key) else { return true }
+        do {
+            let values = try await Task.detached(priority: .userInitiated) {
+                try KeychainService.loadASRCredentialsForUse(for: currentProvider) ?? [:]
+            }.value
+            guard !Task.isCancelled, loadedCredentialProvider == currentProvider,
+                  !editedSecureFields.contains(field.key) else { return false }
+            let value = values[field.key] ?? ""
+            asrCredentialValues[field.key] = value
+            savedASRValues[field.key] = value
+            savedPresence = KeychainService.asrCredentialPresence(for: currentProvider)
+            credentialReadError = nil
+            return true
+        } catch let error as KeychainReadError {
+            guard !Task.isCancelled, loadedCredentialProvider == currentProvider else { return false }
+            credentialReadError = CredentialSettingsReadFailure(error)
+            return false
+        } catch {
+            guard !Task.isCancelled, loadedCredentialProvider == currentProvider else { return false }
+            credentialReadError = CredentialSettingsReadFailure(error)
+            return false
+        }
     }
 
     private func syncCustomASRModeFields() {
@@ -920,14 +982,18 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         customASRModeFields = custom
     }
 
+    /// Saves public settings and explicitly edited secrets while preserving untouched keys.
+    ///
+    /// Returns:
+    ///   Whether all requested credential edits were saved.
     @discardableResult
     private func saveCredentials() -> Bool {
-        guard credentialReadError == nil else { return false }
         let values = effectiveASRValues
         do {
-            try KeychainService.saveASRCredentials(for: provider, values: values)
-            savedASRValues = asrCredentialValues
-            hasStoredCredentials = true
+            try KeychainService.saveASRCredentialEdits(
+                for: provider, values: values, editedSecureFields: editedSecureFields
+            )
+            loadCredentials()
             asrTestStatus = .saved
             return true
         } catch {
@@ -937,9 +1003,9 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         }
     }
 
+    /// Discards draft edits by reloading public settings and secure-field presence metadata.
     private func revertCredentials() {
-        asrCredentialValues = savedASRValues
-        syncCustomASRModeFields()
+        loadCredentials()
         asrTestStatus = .idle
         volcResourceHint = nil
     }
@@ -954,21 +1020,35 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
 
     // MARK: - Test Connection
 
+    /// Resolves the selected provider's secrets for an explicit connection test.
     private func testASRConnection() {
         testTask?.cancel()
         asrTestStatus = .testing
         volcResourceHint = nil
-        let testValues = effectiveASRValues
+        credentialReadError = nil
+        let draftValues = effectiveASRValues
+        let fields = currentASRFields
+        let editedFields = editedSecureFields
         let currentProvider = provider
 
         testTask = Task {
-            if currentProvider == .volcano && (testValues["resourceId"] ?? "") == VolcanoASRConfig.resourceIdAuto {
-                await testVolcanoWithAutoResource(baseValues: testValues)
-                return
-            }
             do {
+                guard !Task.isCancelled, loadedCredentialProvider == currentProvider else { return }
+                let stored = try await Task.detached(priority: .userInitiated) {
+                    try KeychainService.loadASRCredentialsForUse(for: currentProvider) ?? [:]
+                }.value
+                let testValues = CredentialSettingsDraft.resolvedValues(
+                    fields: fields, stored: stored, draft: draftValues,
+                    editedSecureFields: editedFields
+                )
+                guard !Task.isCancelled, loadedCredentialProvider == currentProvider else { return }
+                if currentProvider == .volcano && (testValues["resourceId"] ?? "") == VolcanoASRConfig.resourceIdAuto {
+                    await testVolcanoWithAutoResource(baseValues: testValues)
+                    return
+                }
                 guard let configType = ASRProviderRegistry.configType(for: currentProvider),
                       let config = configType.init(credentials: testValues),
+                      config.isValid,
                       ASRProviderRegistry.entry(for: currentProvider)?.isAvailable == true
                 else {
                     guard !Task.isCancelled else { return }
@@ -984,7 +1064,12 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
                 asrTestStatus = .success
             } catch {
                 guard !Task.isCancelled else { return }
-                asrTestStatus = .failed(Self.describeConnectionError(error))
+                if let error = error as? KeychainReadError {
+                    credentialReadError = CredentialSettingsReadFailure(error)
+                    asrTestStatus = .idle
+                } else {
+                    asrTestStatus = .failed(Self.describeConnectionError(error))
+                }
             }
         }
     }
@@ -1025,7 +1110,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
     private func testVolcResource(baseValues: [String: String], resourceId: String, options: ASRRequestOptions) async -> Bool {
         var values = baseValues
         values["resourceId"] = resourceId
-        guard let config = VolcanoASRConfig(credentials: values) else { return false }
+        guard let config = VolcanoASRConfig(credentials: values), config.isValid else { return false }
         let client = VolcASRClient()
         do {
             try await client.connect(config: config, options: options)
