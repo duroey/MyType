@@ -37,7 +37,8 @@ final class ActiveSpeakerMonitor {
     /// Bounded diagnostic categories never include device IDs, media or facial measurements.
     enum SourceResetReason: String, CaseIterable {
         case lifecycle, external, audioFrame, audioTime, audioContinuity
-        case videoFrame, videoTrack, videoContinuity, cameraUnavailable, modelFailure
+        case videoFrame, videoTrack, videoContinuity, faceFrameUnavailable, visualAnalysis
+        case cameraUnavailable, modelFailure
     }
     var onAvailabilityChange: ((Bool) -> Void)?
     private(set) var availability: Bool?
@@ -61,6 +62,12 @@ final class ActiveSpeakerMonitor {
     private var completedPredictions = 0
     private var lastInferenceMilliseconds = 0
     private var lastDiagnosticAt: TimeInterval = 0
+    private var receivedAudioFrames = 0
+    private var unknownAudioTimes = 0
+    private var staleAudioFrames = 0
+    private var futureAudioFrames = 0
+    private var receivedVideoFrames = 0
+    private var quietAudioWindows = 0
 
     /// Starts a fresh capture generation and loads only the bundled local model.
     func start() {
@@ -121,12 +128,16 @@ final class ActiveSpeakerMonitor {
     ///   startedAt: Capture time of the first sample, preserved through actor delivery.
     func consumeAudio(_ data: Data, startedAt: TimeInterval) {
         guard running else { return }
+        receivedAudioFrames += 1
         let now = ProcessInfo.processInfo.systemUptime
         guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size) else {
             invalidateSource(reason: .audioFrame)
             return
         }
         guard fresh(startedAt, now: now) else {
+            if !startedAt.isFinite || startedAt < 0 { unknownAudioTimes += 1 }
+            else if startedAt > now { futureAudioFrames += 1 }
+            else { staleAudioFrames += 1 }
             invalidateSource(reason: .audioTime)
             return
         }
@@ -152,6 +163,7 @@ final class ActiveSpeakerMonitor {
     ///   frame: Same-track grayscale crop carrying its actual video capture uptime.
     func consumeVideo(_ frame: ActiveSpeakerVideoFrame) {
         guard running else { return }
+        receivedVideoFrames += 1
         let now = ProcessInfo.processInfo.systemUptime
         guard frame.grayscale.count == ActiveSpeakerVideoFrame.side * ActiveSpeakerVideoFrame.side,
               fresh(frame.timestamp, now: now), frame.sourceEpoch >= 0 else {
@@ -230,7 +242,11 @@ final class ActiveSpeakerMonitor {
               audio.count >= ActiveSpeakerTiming.modelWindow.sampleCount, let audioEnd else { return }
         let samples = Array(audio.suffix(ActiveSpeakerTiming.modelWindow.sampleCount))
         let rms = sqrt(samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count))
-        guard rms >= ActiveSpeakerTiming.minimumInferenceRMS else { return }
+        guard rms >= ActiveSpeakerTiming.minimumInferenceRMS else {
+            quietAudioWindows += 1
+            logDiagnosticsIfNeeded(now: now)
+            return
+        }
         let start = audioEnd - Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
         var crops: [[UInt8]] = []
         var previousIndex = -1
@@ -289,8 +305,14 @@ final class ActiveSpeakerMonitor {
             return "\(reason.rawValue):\(count)"
         }.joined(separator: ",")
         DebugFileLogger.log(
-            "active-speaker: scheduling predictions=\(completedPredictions) missingVideoWindows=\(missingVideoWindows) duplicateVideoWindows=\(duplicateVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
+            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) duplicateVideoWindows=\(duplicateVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
         )
+        receivedAudioFrames = 0
+        unknownAudioTimes = 0
+        staleAudioFrames = 0
+        futureAudioFrames = 0
+        receivedVideoFrames = 0
+        quietAudioWindows = 0
         missingVideoWindows = 0
         duplicateVideoWindows = 0
         sourceResets = 0

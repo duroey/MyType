@@ -393,7 +393,7 @@ final class LookToSpeakMonitor {
             if !isCalibrating { activeSpeaker.consumeVideo(frame) }
         case .speakerUnavailable:
             if !isCalibrating {
-                activeSpeaker.invalidateSource(reason: .cameraUnavailable)
+                activeSpeaker.invalidateSource(reason: .faceFrameUnavailable)
                 gate.clearSpeechEvidence()
                 speechAdmission = nil
             }
@@ -404,7 +404,8 @@ final class LookToSpeakMonitor {
                 finishCalibration()
                 return
             }
-            activeSpeaker.invalidateSource(reason: .cameraUnavailable)
+            activeSpeaker.invalidateSource(reason: unavailableState == .analysisUnavailable
+                ? .visualAnalysis : .cameraUnavailable)
             gate.invalidate(unavailableState)
             publish(unavailableState)
         }

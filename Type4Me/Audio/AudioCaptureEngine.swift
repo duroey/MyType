@@ -43,6 +43,9 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     static let frameDurationMs: Int = 20
     static let samplesPerFrame: Int = 320
     static let frameByteSize: Int = 640
+    /// Bounds draining of one finite PCM input, including converter-owned residual output.
+    private static let maximumConverterDrainPasses = 8
+    private static let conversionFailureDiagnosticInterval: TimeInterval = 5
     static let targetFormat: AVAudioFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 16000,
@@ -163,6 +166,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var frameBuffer = Data()
     private var timestampedAudioFrameHandler: ((Data, TimeInterval?) -> Void)?
     private var frameTimestampTimeline = AudioFrameTimestampTimeline()
+    /// Survives converter/timeline replacement until a delivered frame revokes old evidence.
+    private var conversionDiscontinuityPending = false
     private var accumulatedAudio = Data()
     /// Disable before starting when a bounded external queue owns the complete audio.
     var retainsRecordedAudio = true
@@ -173,6 +178,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var activeOutput: AVCaptureAudioDataOutput?
     private var levelCounter = 0
     private var sessionNotificationTokens: [NSObjectProtocol] = []
+    private var lastConversionFailureDiagnosticAt: TimeInterval = 0
 
     // MARK: - Warm-up
 
@@ -213,6 +219,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         buffer = Data()
         frameBuffer = Data()
         frameTimestampTimeline.reset()
+        conversionDiscontinuityPending = false
         accumulatedAudio = Data()
         converter = nil
         bufferLock.unlock()
@@ -301,6 +308,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         onAudioFrame = nil
         timestampedAudioFrameHandler = nil
         frameTimestampTimeline.reset()
+        conversionDiscontinuityPending = false
         onAudioLevel = nil
         bufferLock.unlock()
         levelCounter = 0
@@ -413,101 +421,132 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             return
         }
         bufferLock.unlock()
-        convert(buffer: pcmBuffer, using: conv, sourceTimestamp: sourceTimestamp)
+        if !convertCapturedAudio(pcmBuffer, using: conv, sourceTimestamp: sourceTimestamp) {
+            bufferLock.withLock {
+                if converter === conv { converter = nil }
+            }
+        }
     }
 
     // MARK: - Internal
 
-    /// Converts the existing PCM stream while preserving a separate capture-time map.
+    /// Converts one captured PCM buffer and drains residual output before returning.
     ///
     /// Args:
     ///   pcmBuffer: Unmodified source audio supplied by the existing capture path.
     ///   converter: Existing streaming converter, retaining its normal priming behavior.
     ///   sourceTimestamp: Actual first-sample capture uptime, or nil for unknown timing.
-    private func convert(buffer pcmBuffer: AVAudioPCMBuffer, using converter: AVAudioConverter,
-                         sourceTimestamp: TimeInterval?) {
-        let frameCapacity = AVAudioFrameCount(
-            Double(pcmBuffer.frameLength) * Self.sampleRate / pcmBuffer.format.sampleRate
-        )
-        guard frameCapacity > 0 else { return }
+    /// Returns:
+    ///   True only after the converter consumed this input and exhausted available output.
+    ///   False invalidates timing; the capture owner must replace the failed converter.
+    @discardableResult
+    func convertCapturedAudio(_ pcmBuffer: AVAudioPCMBuffer, using converter: AVAudioConverter,
+                              sourceTimestamp: TimeInterval?) -> Bool {
+        let outputFrames = ceil(Double(pcmBuffer.frameLength) * Self.sampleRate / pcmBuffer.format.sampleRate)
+        guard outputFrames.isFinite, outputFrames > 0, outputFrames <= Double(AVAudioFrameCount.max) else {
+            return failConversion(reason: "invalidCapacity")
+        }
+        let frameCapacity = AVAudioFrameCount(outputFrames)
         guard let convertedBuffer = AVAudioPCMBuffer(
             pcmFormat: Self.targetFormat,
             frameCapacity: frameCapacity
-        ) else { return }
+        ) else { return failConversion(reason: "outputAllocation") }
 
-        var error: NSError?
         nonisolated(unsafe) var hasData = true
         let tracksTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
         let normalPriming = !tracksTimestamps || converter.primeMethod == .normal
         let primeInfo = tracksTimestamps ? converter.primeInfo : AVAudioConverterPrimeInfo(leadingFrames: 0, trailingFrames: 0)
         let historyDuration = (Double(primeInfo.leadingFrames) + Double(primeInfo.trailingFrames))
             / pcmBuffer.format.sampleRate
-        let status = converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
-            if hasData {
-                hasData = false
-                self.bufferLock.withLock {
-                    if self.timestampedAudioFrameHandler != nil {
-                        if normalPriming {
-                            self.frameTimestampTimeline.appendInput(
-                                sampleCount: Int(pcmBuffer.frameLength),
-                                sampleRate: pcmBuffer.format.sampleRate,
-                                capturedAt: sourceTimestamp,
-                                historyDuration: historyDuration
-                            )
-                        } else {
-                            self.frameTimestampTimeline.reset(
-                                bufferedByteCount: self.frameBuffer.count,
-                                suppressUntilConverterReset: true
-                            )
+
+        // A full output buffer can contain only older input. Keep this input alive
+        // across drain passes until the converter actually asks for it once.
+        for _ in 0..<Self.maximumConverterDrainPasses {
+            convertedBuffer.frameLength = 0
+            var error: NSError?
+            let inputPendingBeforePass = hasData
+            let status = converter.convert(to: convertedBuffer, error: &error) { _, outStatus in
+                if hasData {
+                    hasData = false
+                    self.bufferLock.withLock {
+                        if self.timestampedAudioFrameHandler != nil {
+                            if normalPriming {
+                                self.frameTimestampTimeline.appendInput(
+                                    sampleCount: Int(pcmBuffer.frameLength),
+                                    sampleRate: pcmBuffer.format.sampleRate,
+                                    capturedAt: sourceTimestamp,
+                                    historyDuration: historyDuration
+                                )
+                            } else {
+                                self.frameTimestampTimeline.reset(
+                                    bufferedByteCount: self.frameBuffer.count,
+                                    suppressUntilConverterReset: true
+                                )
+                            }
                         }
                     }
+                    outStatus.pointee = .haveData
+                    return pcmBuffer
                 }
-                outStatus.pointee = .haveData
-                return pcmBuffer
+                outStatus.pointee = .noDataNow
+                return nil
             }
-            outStatus.pointee = .noDataNow
-            return nil
-        }
 
-        guard status != .error, error == nil else {
-            bufferLock.withLock {
-                frameTimestampTimeline.reset(
-                    bufferedByteCount: frameBuffer.count,
-                    suppressUntilConverterReset: true
-                )
+            guard status != .error, error == nil else {
+                return failConversion(reason: "converterError")
             }
-            return
-        }
 
-        let byteCount = Int(convertedBuffer.frameLength) * MemoryLayout<Int16>.size
-        guard byteCount > 0 else { return }
+            let byteCount = Int(convertedBuffer.frameLength) * MemoryLayout<Int16>.size
+            if byteCount > 0 {
+                guard let mData = convertedBuffer.audioBufferList.pointee.mBuffers.mData else {
+                    return failConversion(reason: "missingOutput")
+                }
+                let chunk = Data(bytes: mData, count: byteCount)
 
-        let audioBuffer = convertedBuffer.audioBufferList.pointee.mBuffers
-        guard let mData = audioBuffer.mData else {
-            bufferLock.withLock {
-                frameTimestampTimeline.reset(
-                    bufferedByteCount: frameBuffer.count,
-                    suppressUntilConverterReset: true
-                )
+                bufferLock.lock()
+                if timestampedAudioFrameHandler != nil {
+                    frameTimestampTimeline.appendOutput(sampleCount: Int(convertedBuffer.frameLength))
+                }
+                if retainsRecordedAudio { accumulatedAudio.append(chunk) }
+                frameBuffer.append(chunk)
+                buffer.append(chunk)
+                let timestampedFrames = emitFullFrames()
+                emitFullChunks()
+                let timestampedHandler = timestampedAudioFrameHandler
+                bufferLock.unlock()
+                for frame in timestampedFrames {
+                    timestampedHandler?(frame.data, frame.startedAt)
+                }
             }
-            return
+            if status == .inputRanDry, !hasData { return true }
+            guard status == .haveData,
+                  byteCount > 0 || inputPendingBeforePass != hasData else {
+                return failConversion(reason: "noProgress")
+            }
         }
-        let chunk = Data(bytes: mData, count: byteCount)
+        return failConversion(reason: "drainBudgetExceeded")
+    }
 
-        bufferLock.lock()
-        if timestampedAudioFrameHandler != nil {
-            frameTimestampTimeline.appendOutput(sampleCount: Int(convertedBuffer.frameLength))
+    /// Revokes converter timing and emits bounded, non-identifying failure diagnostics.
+    ///
+    /// Args:
+    ///   reason: Fixed internal category describing why the converter must be rebuilt.
+    /// Returns:
+    ///   False so the capture owner replaces this converter before the next input.
+    private func failConversion(reason: String) -> Bool {
+        bufferLock.withLock {
+            conversionDiscontinuityPending = true
+            frameTimestampTimeline.reset(
+                bufferedByteCount: frameBuffer.count,
+                suppressUntilConverterReset: true
+            )
         }
-        if retainsRecordedAudio { accumulatedAudio.append(chunk) }
-        frameBuffer.append(chunk)
-        buffer.append(chunk)
-        let timestampedFrames = emitFullFrames()
-        emitFullChunks()
-        let timestampedHandler = timestampedAudioFrameHandler
-        bufferLock.unlock()
-        for frame in timestampedFrames {
-            timestampedHandler?(frame.data, frame.startedAt)
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastConversionFailureDiagnosticAt >= Self.conversionFailureDiagnosticInterval {
+            lastConversionFailureDiagnosticAt = now
+            DebugFileLogger.log("audio conversion: rebuilding converter reason=\(reason)")
         }
+        return false
     }
 
     /// Maps capture PTS to uptime without turning an output-queue delay into freshness.
@@ -572,7 +611,9 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             frameBuffer.removeFirst(Self.frameByteSize)
             if timestampedAudioFrameHandler != nil {
                 let startedAt = frameTimestampTimeline.takeFrame(byteCount: Self.frameByteSize)
-                timestampedFrames.append((data: frame, startedAt: startedAt))
+                timestampedFrames.append((data: frame,
+                    startedAt: conversionDiscontinuityPending ? nil : startedAt))
+                conversionDiscontinuityPending = false
             }
             onAudioFrame?(frame)
         }
