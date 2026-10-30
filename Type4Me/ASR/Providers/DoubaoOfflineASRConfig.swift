@@ -9,7 +9,7 @@ struct DoubaoOfflineASRConfig: ASRProviderConfig, Sendable {
         connectionTimeout: DoubaoOfflineLimits.initializationTimeout + DoubaoOfflineLimits.beginTimeout,
         finalizationTimeout: DoubaoOfflineLimits.completionTimeout
     )
-    static var displayName: String { L("豆包离线语音", "Doubao Offline Speech") }
+    static var displayName: String { L("离线语音", "Offline Speech") }
     static var defaultRuntimeDirectory: String {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Type4Me/doubao-offline").path
@@ -173,31 +173,31 @@ enum DoubaoOfflineASRError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .invalidConfiguration:
-            return L("豆包离线引擎配置无效。", "The Doubao offline runtime configuration is invalid.")
+            return L("离线语音引擎配置无效。", "The offline speech runtime configuration is invalid.")
         case .unsupportedArchitecture:
-            return L("豆包离线语音需要 Apple Silicon Mac。", "Doubao offline speech requires an Apple Silicon Mac.")
+            return L("离线语音需要 Apple Silicon Mac。", "Offline speech requires an Apple Silicon Mac.")
         case .runtimeMissing(let path):
-            return L("未找到完整的豆包离线引擎，请检查本地引擎目录：", "The Doubao offline runtime is incomplete. Check its directory: ") + path
+            return L("未找到完整的离线语音引擎，请检查本地引擎目录：", "The offline speech runtime is incomplete. Check its directory: ") + path
         case .incompatibleRuntime:
-            return L("豆包离线引擎版本或音频格式不兼容，请重新安装匹配的引擎。", "The Doubao runtime version or audio format is incompatible. Install a matching runtime.")
+            return L("离线语音引擎版本或音频格式不兼容，请重新安装匹配的引擎。", "The offline speech runtime version or audio format is incompatible. Install a matching runtime.")
         case .busy:
-            return L("豆包离线语音正在处理另一段录音。", "Doubao offline speech is processing another recording.")
+            return L("离线语音正在处理另一段录音。", "Offline speech is processing another recording.")
         case .notReady:
-            return L("豆包离线语音尚未就绪或录音已结束。", "Doubao offline speech is not ready or the recording has ended.")
+            return L("离线语音尚未就绪或录音已结束。", "Offline speech is not ready or the recording has ended.")
         case .invalidAudio:
             return L("离线语音需要 16 kHz 单声道 16 位 PCM 音频。", "Offline speech requires 16 kHz mono 16-bit PCM audio.")
         case .queueFull:
             return L("离线识别未能及时处理音频，已停止本次识别，请重试。", "Offline recognition could not keep up with the audio. This session stopped; please try again.")
         case .invalidOutput:
-            return L("豆包离线引擎返回了无法识别的数据。", "The Doubao offline runtime returned an invalid response.")
+            return L("离线语音引擎返回了无法识别的数据。", "The offline speech runtime returned an invalid response.")
         case .outputTooLarge:
-            return L("豆包离线引擎返回的数据超出限制。", "The Doubao offline runtime response exceeded its limit.")
+            return L("离线语音引擎返回的数据超出限制。", "The offline speech runtime response exceeded its limit.")
         case .timedOut:
-            return L("豆包离线引擎响应超时，请重试。", "The Doubao offline runtime timed out. Please try again.")
+            return L("离线语音引擎响应超时，请重试。", "The offline speech runtime timed out. Please try again.")
         case .workerFailed(let message):
-            return L("豆包离线识别失败：", "Doubao offline recognition failed: ") + message
+            return L("离线语音识别失败：", "Offline speech recognition failed: ") + message
         case .workerExited(let status):
-            return L("豆包离线引擎意外退出，代码：", "The Doubao offline runtime exited unexpectedly with status: ") + String(status)
+            return L("离线语音引擎意外退出，代码：", "The offline speech runtime exited unexpectedly with status: ") + String(status)
         }
     }
 }

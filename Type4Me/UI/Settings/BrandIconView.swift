@@ -75,13 +75,13 @@ struct BrandIconView: View {
         self.size = size
     }
 
-    private var iconName: String {
+    private var iconName: String? {
         switch kind {
         case .asr(let provider):
             switch provider {
             case .apple:       return "apple"
             case .sherpa:      return "sherpa"
-            case .doubaoOffline: return "doubao"
+            case .doubaoOffline: return nil
             case .volcano:     return "volcano"
             case .soniox:      return "soniox"
             case .deepgram:    return "deepgram"
@@ -122,6 +122,7 @@ struct BrandIconView: View {
 
     /// Monochromatic dark icons that need color inversion in dark mode (aligned with OpenRouter's dark:invert).
     private var shouldInvertInDarkMode: Bool {
+        guard let iconName else { return false }
         switch iconName {
         case "openai", "deepgram", "elevenlabs", "apple", "grok", "ollama":
             return true
@@ -132,7 +133,7 @@ struct BrandIconView: View {
 
     var body: some View {
         Group {
-            if let nsImage = BrandIconCache.shared.image(named: iconName) {
+            if let iconName, let nsImage = BrandIconCache.shared.image(named: iconName) {
                 let img = Image(nsImage: nsImage)
                     .resizable()
                     .interpolation(.high)

@@ -44,7 +44,15 @@ APP_VERSION="${APP_VERSION:-2.10.0}"
 APP_BUILD="${APP_BUILD:-1}"
 MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-14.0}"
 VARIANT="${VARIANT:-cloud}"    # cloud or local
-ARCH="${ARCH:-universal}"      # arm64 or universal
+if [ "$APP_FLAVOR" = "mytype" ]; then
+    ARCH="${ARCH:-arm64}"
+    if [ "$ARCH" != "arm64" ]; then
+        echo "ERROR: MyType supports Apple Silicon only. Use ARCH=arm64."
+        exit 1
+    fi
+else
+    ARCH="${ARCH:-universal}"
+fi
 BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
 # Agent conversation search is part of every MyType package, including first installation.
 # Reject an omitted helper or a newer deployment target before building or signing.
@@ -215,6 +223,22 @@ if [ ! -f "$BINARY" ]; then
     exit 1
 fi
 
+# Explicit BINARY inputs must obey the same product architecture as SwiftPM builds.
+if [ "$APP_FLAVOR" = "mytype" ]; then
+    if ! archs="$(lipo -archs "$BINARY" 2>/dev/null)" || [ "$archs" != "arm64" ]; then
+        echo "Build failed: MyType requires an arm64-only executable at $BINARY"
+        exit 1
+    fi
+fi
+
+NATIVE_ARCHITECTURE_PLIST=""
+if [ "$APP_FLAVOR" = "mytype" ]; then
+    NATIVE_ARCHITECTURE_PLIST='    <key>LSArchitecturePriority</key>
+    <array><string>arm64</string></array>
+    <key>LSRequiresNativeExecution</key>
+    <true/>'
+fi
+
 echo "Packaging app bundle at $APP_PATH..."
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 cp "$BINARY" "$APP_PATH/Contents/MacOS/$APP_EXECUTABLE"
@@ -282,6 +306,7 @@ cat >"$INFO_PLIST" <<EOF
     <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MIN_SYSTEM_VERSION}</string>
+${NATIVE_ARCHITECTURE_PLIST}
     <key>NSMicrophoneUsageDescription</key>
     <string>${MICROPHONE_USAGE_DESCRIPTION}</string>
     <key>NSCameraUsageDescription</key>

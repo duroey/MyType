@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && /bin/pwd -P)"
 APP_VERSION="${APP_VERSION:-2.10.0}"
 APP_FLAVOR="${APP_FLAVOR:-mytype}"  # mytype, public, or personal
 VARIANT="${VARIANT:-pure}"          # pure, official, local, or cloud(alias pure)
-ARCH="${ARCH:-}"                    # arm64 or universal (default: universal for pure/official, arm64 for local)
+ARCH="${ARCH:-}"                    # MyType is arm64-only; other flavors retain their variant defaults.
 DIST_DIR="${DIST_DIR:-$PROJECT_DIR/dist}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-mytype-notary}"
 NOTARY_KEYCHAIN="${NOTARY_KEYCHAIN:-}"
@@ -48,11 +48,16 @@ case "$VARIANT" in
 esac
 
 if [ -z "$ARCH" ]; then
-    if [ "$VARIANT" = "local" ]; then
+    if [ "$APP_FLAVOR" = "mytype" ] || [ "$VARIANT" = "local" ]; then
         ARCH="arm64"
     else
         ARCH="universal"
     fi
+fi
+
+if [ "$APP_FLAVOR" = "mytype" ] && [ "$ARCH" != "arm64" ]; then
+    echo "ERROR: MyType supports Apple Silicon only. Use ARCH=arm64."
+    exit 1
 fi
 
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"

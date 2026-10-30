@@ -19,14 +19,16 @@ final class DoubaoOfflineASRConfigTests: XCTestCase {
             else { UserDefaults.standard.removeObject(forKey: "tf_language") }
         }
         UserDefaults.standard.set("zh", forKey: "tf_language")
-        XCTAssertEqual(DoubaoOfflineASRConfig.displayName, "豆包离线语音")
+        XCTAssertEqual(DoubaoOfflineASRConfig.displayName, "离线语音")
+        XCTAssertEqual(ASRProvider.doubaoOffline.displayName, "离线语音")
         XCTAssertEqual(DoubaoOfflineASRConfig.credentialFields.first?.label, "本地引擎目录")
-        XCTAssertEqual(DoubaoOfflineASRError.invalidConfiguration.errorDescription, "豆包离线引擎配置无效。")
+        XCTAssertEqual(DoubaoOfflineASRError.invalidConfiguration.errorDescription, "离线语音引擎配置无效。")
         UserDefaults.standard.set("en", forKey: "tf_language")
-        XCTAssertEqual(DoubaoOfflineASRConfig.displayName, "Doubao Offline Speech")
+        XCTAssertEqual(DoubaoOfflineASRConfig.displayName, "Offline Speech")
+        XCTAssertEqual(ASRProvider.doubaoOffline.displayName, "Offline Speech")
         XCTAssertEqual(DoubaoOfflineASRConfig.credentialFields.first?.label, "Local Runtime Directory")
         XCTAssertEqual(DoubaoOfflineASRError.invalidConfiguration.errorDescription,
-                       "The Doubao offline runtime configuration is invalid.")
+                       "The offline speech runtime configuration is invalid.")
     }
 
     /// A syntactically valid path does not pretend that missing resources are installed.
