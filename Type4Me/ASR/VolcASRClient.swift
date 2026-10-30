@@ -548,7 +548,7 @@ actor VolcASRClient: SpeechRecognizer {
                 let response = try VolcProtocol.decodeServerResponse(data)
                 let accumulation = transcriptAccumulator.apply(
                     result: response.result,
-                    isFinal: response.header.flags == .asyncFinal
+                    isFinal: response.header.flags.isFinalResponse
                 )
                 let transcript = accumulation.transcript.isFinal && didRequestEnd
                     ? accumulation.transcript.completingSession() : accumulation.transcript

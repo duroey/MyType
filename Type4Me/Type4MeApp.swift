@@ -274,11 +274,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // migrate only when their provider is explicitly used or edited.
         do {
             let outcome = try BundledCredentialBootstrap.importIfAvailable()
-            if case .completed(let asrImported, let llmImported) = outcome {
+            if case .completed(let asrImported, let llmImported, let typesafeImported) = outcome {
                 NSLog(
-                    "[BundledCredentialBootstrap] Import completed ASR=%@ LLM=%@",
+                    "[BundledCredentialBootstrap] Import completed ASR=%@ LLM=%@ TypeSafe=%@",
                     asrImported.description,
-                    llmImported.description
+                    llmImported.description,
+                    typesafeImported.description
                 )
             }
         } catch {

@@ -161,6 +161,91 @@ final class BundledCredentialBootstrapTests: XCTestCase {
         XCTAssertEqual(outcome, .alreadyImported)
     }
 
+    /// Checks a fresh install receives the dedicated JEV key used by the intent classifier.
+    func testImportsTypeSafeCredentialIntoEmptyStorage() throws {
+        let payload = try payloadWithTypeSafeKey("test-typesafe-key")
+
+        let outcome = try BundledCredentialBootstrap.importPayload(payload)
+
+        XCTAssertEqual(outcome, .completed(asrImported: true, llmImported: true, typesafeImported: true))
+        XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "test-typesafe-key")
+    }
+
+    /// Keeps a user's dedicated JEV credential when installing another beta payload.
+    func testPreservesExistingTypeSafeCredential() throws {
+        try KeychainService.save(key: "tf_typesafeAPIKey", value: "existing-typesafe-key")
+
+        _ = try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
+
+        XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "existing-typesafe-key")
+    }
+
+    /// Treats an unreadable JEV item as an error rather than permission to overwrite it.
+    func testLockedTypeSafeCredentialDoesNotWriteOrMarkImported() throws {
+        KeychainService.secureReadErrorsForTesting["tf_typesafeAPIKey"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(
+            payloadWithTypeSafeKey("test-typesafe-key")
+        )) { error in
+            XCTAssertEqual(error as? KeychainReadError, .locked(errSecInteractionNotAllowed))
+        }
+
+        XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
+        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+    }
+
+    /// Rejects malformed header credentials before writing any provider configuration.
+    func testRejectsInvalidTypeSafeCredentialBeforeWriting() throws {
+        for key in ["", "   ", "key\r\nheader", "非ASCII密钥", String(repeating: "k", count: 4097)] {
+            resetSecureStorageAccessCounters()
+
+            XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey(key)))
+
+            XCTAssertTrue(KeychainService.secureWriteAccountsForTesting.isEmpty)
+            XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+        }
+    }
+
+    /// Imports a missing JEV credential independently without changing existing provider choices.
+    func testExistingProviderSelectionsStillImportMissingTypeSafeCredential() throws {
+        KeychainService.selectedASRProvider = .doubaoOffline
+        KeychainService.selectedLLMProvider = .ollama
+        KeychainService.secureReadErrorsForTesting["tf_asr_volcano"] = .locked(errSecInteractionNotAllowed)
+        KeychainService.secureReadErrorsForTesting["tf_llm_doubao"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        _ = try BundledCredentialBootstrap.importPayload(payloadWithTypeSafeKey("test-typesafe-key"))
+
+        XCTAssertEqual(KeychainService.secureReadAccountsForTesting, ["tf_typesafeAPIKey"])
+        XCTAssertEqual(KeychainService.secureWriteAccountsForTesting, ["tf_typesafeAPIKey"])
+        XCTAssertEqual(KeychainService.selectedASRProvider, .doubaoOffline)
+        XCTAssertEqual(KeychainService.selectedLLMProvider, .ollama)
+    }
+
+    /// Leaves a failed secure write retryable instead of marking a partial import complete.
+    func testTypeSafeWriteFailureRemainsRetryable() throws {
+        let payload = try payloadWithTypeSafeKey("test-typesafe-key")
+        KeychainService.failNextSecureSaveAccountForTesting = "tf_typesafeAPIKey"
+
+        XCTAssertThrowsError(try BundledCredentialBootstrap.importPayload(payload))
+        XCTAssertNil(UserDefaults.standard.object(forKey: BundledCredentialBootstrap.importMarkerKey))
+
+        _ = try BundledCredentialBootstrap.importPayload(payload)
+        XCTAssertEqual(KeychainService.load(key: "tf_typesafeAPIKey"), "test-typesafe-key")
+    }
+
+    /// Repeated launches do not re-read or recreate a previously imported JEV key.
+    func testRepeatedPayloadDoesNotReadTypeSafeCredential() throws {
+        let payload = try payloadWithTypeSafeKey("test-typesafe-key")
+        _ = try BundledCredentialBootstrap.importPayload(payload)
+        KeychainService.secureReadErrorsForTesting["tf_typesafeAPIKey"] = .locked(errSecInteractionNotAllowed)
+        resetSecureStorageAccessCounters()
+
+        XCTAssertEqual(try BundledCredentialBootstrap.importPayload(payload), .alreadyImported)
+        assertNoSecureStorageAccess()
+    }
+
     func testRejectsUnsupportedSchemaBeforeWritingCredentials() throws {
         let payload = makePayload(id: "payload-d", schemaVersion: 99)
 
@@ -181,13 +266,38 @@ final class BundledCredentialBootstrapTests: XCTestCase {
             throw XCTSkip("No external bundled credential payload supplied")
         }
 
-        let outcome = try BundledCredentialBootstrap.importPayload(
-            at: URL(fileURLWithPath: path)
+        let payload = try JSONDecoder().decode(
+            BundledCredentialPayload.self, from: Data(contentsOf: URL(fileURLWithPath: path))
         )
+        _ = try BundledCredentialBootstrap.importPayload(payload)
 
-        XCTAssertEqual(outcome, .completed(asrImported: true, llmImported: true))
-        XCTAssertNotNil(KeychainService.loadASRConfig(for: .volcano))
-        XCTAssertNotNil(KeychainService.loadLLMProviderConfig(for: .doubao))
+        XCTAssertEqual(KeychainService.selectedASRProvider, payload.asrProvider)
+        XCTAssertEqual(KeychainService.selectedLLMProvider, payload.llmProvider)
+        XCTAssertNotNil(KeychainService.loadASRConfig(for: payload.asrProvider))
+        XCTAssertNotNil(KeychainService.loadLLMProviderConfig(for: payload.llmProvider))
+        if payload.typesafeAPIKey != nil {
+            XCTAssertNotNil(KeychainService.load(key: "tf_typesafeAPIKey"))
+        }
+        XCTAssertNotNil(UserDefaults.standard.string(forKey: BundledCredentialBootstrap.importMarkerKey))
+    }
+
+    /// Decodes an optional JEV credential using the public, backward-compatible payload format.
+    ///
+    /// Args:
+    ///   key: Synthetic credential to place in the import payload.
+    ///
+    /// Returns:
+    ///   A decoded first-use payload carrying the dedicated TypeSafe credential.
+    ///
+    /// Throws:
+    ///   Encoding or decoding errors if the fixture cannot be constructed.
+    private func payloadWithTypeSafeKey(_ key: String) throws -> BundledCredentialPayload {
+        let data = try JSONEncoder().encode(makePayload(id: "typesafe-payload"))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object["typesafeAPIKey"] = key
+        return try JSONDecoder().decode(
+            BundledCredentialPayload.self, from: JSONSerialization.data(withJSONObject: object)
+        )
     }
 
     /// Creates a valid payload containing test-only credentials.

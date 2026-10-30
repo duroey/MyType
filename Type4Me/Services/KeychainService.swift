@@ -250,6 +250,26 @@ enum KeychainService {
         }
     }
 
+    /// Reads a scalar secret from the current namespace without showing authorization UI.
+    ///
+    /// Args:
+    ///   key: Dedicated account consumed by a client that does not use legacy fallback.
+    ///
+    /// Returns:
+    ///   The current secret, or nil only when the account genuinely does not exist.
+    ///
+    /// Throws:
+    ///   `KeychainReadError` when a locked, unauthorized or malformed item cannot be read.
+    static func loadCurrentScalarCheckingKeychain(key: String) throws -> String? {
+        guard let data = try loadSecureDataCheckingKeychain(
+            service: keychainScalarService, account: key, allowsInteraction: false
+        ) else { return nil }
+        guard let value = String(data: data, encoding: .utf8) else {
+            throw KeychainReadError.invalidData
+        }
+        return value
+    }
+
     @discardableResult
     static func delete(key: String) -> Bool {
         deleteSecureValue(service: keychainScalarService, account: key)
@@ -1356,6 +1376,7 @@ enum KeychainService {
     /// Args:
     ///   service: Keychain service name.
     ///   account: Keychain account name.
+    ///   allowsInteraction: Whether Security may display an authorization prompt.
     ///
     /// Returns:
     ///   Secret data, or `nil` when the item does not exist.
@@ -1364,7 +1385,8 @@ enum KeychainService {
     ///   `KeychainReadError` when the item cannot be read or decoded.
     private static func loadSecureDataCheckingKeychain(
         service: String,
-        account: String
+        account: String,
+        allowsInteraction: Bool = true
     ) throws -> Data? {
         #if DEBUG
         if isUsingTestStorage { secureReadAccountsForTesting.append(account) }
@@ -1377,6 +1399,9 @@ enum KeychainService {
         var query = keychainQuery(service: service, account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        if !allowsInteraction {
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        }
 
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)

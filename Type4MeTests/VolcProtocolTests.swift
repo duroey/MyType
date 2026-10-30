@@ -83,6 +83,37 @@ final class VolcProtocolTests: XCTestCase {
         XCTAssertEqual(header.flags.hasSequence, false)
     }
 
+    /// Checks all documented final-response forms while ordinary sequence updates remain partial.
+    func testTerminalServerResponseFlags() {
+        for flags in [VolcMessageFlags.negativeSequenceLast, .lastPacketNoSequence, .asyncFinal] {
+            XCTAssertTrue(flags.isFinalResponse)
+        }
+        XCTAssertFalse(VolcMessageFlags.noSequence.isFinalResponse)
+        XCTAssertFalse(VolcMessageFlags.positiveSequence.isFinalResponse)
+    }
+
+    /// Covers terminal flags with both documented negative and observed positive sequence values.
+    func testNegativeSequenceResponseFinishesTheTranscript() throws {
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "result": ["text": "hello test", "utterances": [["text": "hello test", "definite": true]]]
+        ])
+        let header = VolcHeader(
+            messageType: .serverResponse, flags: .negativeSequenceLast,
+            serialization: .json, compression: .none
+        )
+        for sequence: Int32 in [-1, 2] {
+            let message = VolcProtocol.encodeMessage(header: header, payload: payload, sequenceNumber: sequence)
+            let response = try VolcProtocol.decodeServerResponse(message)
+            var accumulator = VolcTranscriptAccumulator()
+            let transcript = accumulator.apply(
+                result: response.result, isFinal: response.header.flags.isFinalResponse
+            ).transcript
+
+            XCTAssertTrue(transcript.isFinal)
+            XCTAssertEqual(transcript.displayText, "hello test")
+        }
+    }
+
     func testHeaderDecoding_tooShort() {
         let raw = Data([0x11, 0x90])
         XCTAssertThrowsError(try VolcHeader.decode(from: raw))

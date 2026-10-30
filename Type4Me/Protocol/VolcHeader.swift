@@ -20,6 +20,14 @@ enum VolcMessageFlags: UInt8, Sendable {
     var hasSequence: Bool {
         self == .positiveSequence || self == .negativeSequenceLast
     }
+
+    /// Indicates an explicit terminal response rather than a transport-level socket close.
+    ///
+    /// Returns:
+    ///   True for terminal packets with or without a sequence and the async endpoint form.
+    var isFinalResponse: Bool {
+        self == .negativeSequenceLast || self == .lastPacketNoSequence || self == .asyncFinal
+    }
 }
 
 enum VolcSerialization: UInt8, Sendable {

@@ -9,12 +9,13 @@ struct BundledCredentialPayload: Codable, Equatable {
     let asrCredentials: [String: String]
     let llmProvider: LLMProvider
     let llmCredentials: [String: String]
+    var typesafeAPIKey: String? = nil
 }
 
 enum BundledCredentialImportOutcome: Equatable {
     case notBundled
     case alreadyImported
-    case completed(asrImported: Bool, llmImported: Bool)
+    case completed(asrImported: Bool, llmImported: Bool, typesafeImported: Bool = false)
 }
 
 enum BundledCredentialBootstrapError: Error, Equatable, LocalizedError {
@@ -24,6 +25,7 @@ enum BundledCredentialBootstrapError: Error, Equatable, LocalizedError {
     case unsupportedSchema(Int)
     case invalidASRConfiguration
     case invalidLLMConfiguration
+    case invalidTypeSafeCredential
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +41,8 @@ enum BundledCredentialBootstrapError: Error, Equatable, LocalizedError {
             return "Bundled ASR configuration is invalid"
         case .invalidLLMConfiguration:
             return "Bundled LLM configuration is invalid"
+        case .invalidTypeSafeCredential:
+            return L("内置 TypeSafe 密钥格式无效。", "The bundled TypeSafe API key is invalid.")
         }
     }
 }
@@ -49,6 +53,8 @@ enum BundledCredentialBootstrap {
     private static let llmSelectionKey = "tf_selectedLLMProvider"
     private static let resourceName = "MyTypeCredentials"
     private static let resourceExtension = "json"
+    private static let typeSafeAccount = "tf_typesafeAPIKey"
+    private static let maximumTypeSafeCredentialBytes = 4_096
 
     /// Imports the optional credential payload sealed into the application bundle.
     ///
@@ -102,7 +108,7 @@ enum BundledCredentialBootstrap {
     ///   defaults: Preference store used for import markers and provider selections.
     ///
     /// Returns:
-    ///   The import outcome, or `alreadyImported` for a repeated payload.
+    ///   The import outcome, including the optional JEV credential, or `alreadyImported`.
     ///
     /// Throws:
     ///   `BundledCredentialBootstrapError` when the payload cannot initialize both providers,
@@ -126,6 +132,13 @@ enum BundledCredentialBootstrap {
               llmConfigType.init(credentials: payload.llmCredentials) != nil
         else {
             throw BundledCredentialBootstrapError.invalidLLMConfiguration
+        }
+        let typeSafeKey = payload.typesafeAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let typeSafeKey {
+            guard !typeSafeKey.isEmpty, typeSafeKey.utf8.count <= maximumTypeSafeCredentialBytes,
+                  typeSafeKey.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7F }) else {
+                throw BundledCredentialBootstrapError.invalidTypeSafeCredential
+            }
         }
         if defaults.string(forKey: importMarkerKey) == payload.payloadID {
             return .alreadyImported
@@ -151,6 +164,11 @@ enum BundledCredentialBootstrap {
             ) == nil
         }
 
+        // JEV uses its own current-service scalar account. A denied read must never
+        // replace an existing key or silently mark a partial import as complete.
+        let shouldImportTypeSafe = try typeSafeKey != nil
+            && KeychainService.loadCurrentScalarCheckingKeychain(key: typeSafeAccount) == nil
+
         if shouldImportASR {
             try KeychainService.saveASRCredentials(
                 for: payload.asrProvider,
@@ -165,8 +183,15 @@ enum BundledCredentialBootstrap {
             )
             KeychainService.selectedLLMProvider = payload.llmProvider
         }
+        if shouldImportTypeSafe, let typeSafeKey {
+            try KeychainService.save(key: typeSafeAccount, value: typeSafeKey)
+        }
 
         defaults.set(payload.payloadID, forKey: importMarkerKey)
-        return .completed(asrImported: shouldImportASR, llmImported: shouldImportLLM)
+        return .completed(
+            asrImported: shouldImportASR,
+            llmImported: shouldImportLLM,
+            typesafeImported: shouldImportTypeSafe
+        )
     }
 }
