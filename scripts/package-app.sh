@@ -46,6 +46,18 @@ MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-14.0}"
 VARIANT="${VARIANT:-cloud}"    # cloud or local
 ARCH="${ARCH:-universal}"      # arm64 or universal
 BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
+# Agent conversation search is part of every MyType package, including first installation.
+# Reject an omitted helper or a newer deployment target before building or signing.
+if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
+    if [ -z "${AGENTSVIEW_BINARY:-}" ] || [ ! -f "${AGENTSVIEW_LICENSE:-}" ] \
+        || [ ! -s "${AGENTSVIEW_LICENSE:-}" ] || [ ! -r "${AGENTSVIEW_LICENSE:-}" ]; then
+        echo "ERROR: A packaged AgentsView helper and its license are required."
+        echo "       Set AGENTSVIEW_BINARY and AGENTSVIEW_LICENSE to the compatible release component."
+        exit 1
+    fi
+    python3 "$PROJECT_DIR/scripts/validate-agent-index-helper.py" \
+        --binary "$AGENTSVIEW_BINARY" --arch "$ARCH" --deployment-target "$MIN_SYSTEM_VERSION"
+fi
 ACTIVE_SPEAKER_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/ActiveSpeaker"
 ACTIVE_SPEAKER_MODEL="$ACTIVE_SPEAKER_SOURCE_DIR/ActiveSpeaker.mlpackage"
 for active_speaker_source in \
@@ -225,12 +237,8 @@ cp "$PROJECT_DIR/Type4Me/Resources/ContextCaptureConfig.json" "$APP_PATH/Content
 cp "$PROJECT_DIR/Type4Me/Resources/ProperNounReferenceConfig.json" "$APP_PATH/Contents/Resources/ProperNounReferenceConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/BoyaButtonConfig.json" "$APP_PATH/Contents/Resources/BoyaButtonConfig.json"
 compile_active_speaker_model
-# Embed the explicitly selected backend; never pick up an unrelated PATH binary.
+# Embed only the release component verified above, never an unrelated PATH binary.
 if [ -n "${AGENTSVIEW_BINARY:-}" ]; then
-    if [ ! -x "$AGENTSVIEW_BINARY" ] || [ ! -f "${AGENTSVIEW_LICENSE:-}" ]; then
-        echo "ERROR: AgentsView requires an executable and its license."
-        exit 1
-    fi
     mkdir -p "$APP_PATH/Contents/Helpers"
     cp "$AGENTSVIEW_BINARY" "$APP_PATH/Contents/Helpers/agentsview"
     cp "$AGENTSVIEW_LICENSE" "$APP_PATH/Contents/Resources/AGENTSVIEW_LICENSE"

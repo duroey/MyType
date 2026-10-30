@@ -407,15 +407,14 @@ final class AgentIndexService {
         let probe = AgentIndexClient(configuration: configuration)
         guard let ping = try? await probe.get(AgentIndexPing.self, path: "/api/ping"),
               !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
-              let identity = AgentIndexProcessIdentity.read(pid: ping.pid),
-              let runtime = try? AgentIndexRuntime.read(pid: ping.pid, directory: paths.dataDirectory,
-                                                       maximumBytes: configuration.maximumRuntimeRecordBytes),
-              Self.matchesRuntime(runtime, ping: ping, identity: identity,
-                                  helper: paths.helper, configuration: configuration) else { return }
+              let identity = await retirementIdentity(for: ping, configuration: configuration) else { return }
         // Consent may change while probing; PID reuse must also fail closed immediately before signalling.
         guard !AgentSessionPrivacy.isAllowed, !Task.isCancelled, !wantsRunning,
               AgentIndexProcessIdentity.read(pid: identity.pid) == identity else { return }
-        _ = kill(identity.pid, SIGTERM)
+        guard Self.signalVerifiedHelper(identity) else { return }
+        do { try await Self.waitForHelperExit(identity, configuration: configuration) }
+        catch is CancellationError { }
+        catch { DebugFileLogger.log("agent index: verified prior helper did not exit before the cleanup deadline") }
     }
 
     /// Explicitly starts a fresh finite retry cycle after the user requests recovery.
@@ -445,7 +444,7 @@ final class AgentIndexService {
                 try requireOwner(owner)
                 configuredForSemantics = AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
                 let policy = try bootstrapSettings.get()
-                try await acquireHelper(configuration: configuration, bootstrapConfiguration: policy)
+                try await acquireHelper(owner: owner, configuration: configuration, bootstrapConfiguration: policy)
                 try requireOwner(owner)
                 try await waitUntilReady(owner: owner, configuration: configuration)
                 try requireOwner(owner)
@@ -525,24 +524,22 @@ final class AgentIndexService {
     /// Restarts a verified prior-run helper with the current local-only policy, or starts a new child.
     ///
     /// Args:
+    ///   owner: Lifecycle generation that must remain current through signature verification.
     ///   configuration: Limits used for loopback and runtime identity verification.
     ///   bootstrapConfiguration: Local-only policy rendered after any prior helper has stopped.
     ///
     /// Raises:
     ///   AgentIndexError: An unknown process occupies the port, or the helper cannot start.
-    private func acquireHelper(configuration: Configuration,
+    private func acquireHelper(owner: Int, configuration: Configuration,
                                bootstrapConfiguration: AgentIndexBootstrap.Configuration) async throws {
         guard let client else { throw CancellationError() }
         do {
             let ping = try await client.get(AgentIndexPing.self, path: "/api/ping")
-            try Task.checkCancellation()
-            guard let identity = AgentIndexProcessIdentity.read(pid: ping.pid),
-                  let runtime = try? AgentIndexRuntime.read(pid: ping.pid, directory: paths.dataDirectory,
-                                                           maximumBytes: configuration.maximumRuntimeRecordBytes),
-                  Self.matchesRuntime(runtime, ping: ping, identity: identity,
-                                      helper: paths.helper, configuration: configuration) else {
+            try requireOwner(owner)
+            guard let identity = await retirementIdentity(for: ping, configuration: configuration) else {
                 throw AgentIndexError.portOccupied
             }
+            try requireOwner(owner)
             ownedIdentity = identity
             child = nil
             // An orphan may have loaded an older configuration; identity alone does not prove privacy policy.
@@ -553,11 +550,11 @@ final class AgentIndexService {
                 throw error == .portOccupied ? error : AgentIndexError.portOccupied
             }
         }
-        try Task.checkCancellation()
+        try requireOwner(owner)
         _ = try AgentIndexBootstrap.prepare(directory: paths.dataDirectory,
                                              home: FileManager.default.homeDirectoryForCurrentUser,
                                              semanticEnabled: configuredForSemantics, configuration: bootstrapConfiguration)
-        try Task.checkCancellation()
+        try requireOwner(owner)
         let process = Process()
         process.executableURL = paths.helper
         process.arguments = ["serve", "--host", "127.0.0.1", "--port", "18742", "--no-browser", "--no-update-check", "--skip-initial-sync"]
@@ -583,6 +580,33 @@ final class AgentIndexService {
             throw AgentIndexError.launchFailed
         }
         ownedIdentity = identity
+    }
+
+    /// Resolves a verified prior-run helper without authorizing its old configuration for use.
+    ///
+    /// Args:
+    ///   ping: Successful response from the fixed local endpoint.
+    ///   configuration: Packaged protocol and runtime-record limits.
+    /// Returns:
+    ///   A still-current process identity eligible only for stopping before a fresh launch.
+    private func retirementIdentity(for ping: AgentIndexPing,
+                                    configuration: Configuration) async -> AgentIndexProcessIdentity? {
+        guard !Task.isCancelled, let identity = AgentIndexProcessIdentity.read(pid: ping.pid),
+              let runtime = try? AgentIndexRuntime.read(pid: ping.pid, directory: paths.dataDirectory,
+                                                       maximumBytes: configuration.maximumRuntimeRecordBytes),
+              Self.matchesRuntimeMetadata(runtime, ping: ping, identity: identity,
+                                          configuration: configuration) else { return nil }
+        if Self.matchesRuntime(runtime, ping: ping, identity: identity,
+                               helper: paths.helper, configuration: configuration) { return identity }
+        let helper = paths.helper
+        let publisherMatches = await Task.detached(priority: .utility) {
+            AgentIndexProcessTrust.matchesInstalledPublisher(pid: identity.pid, installedHelper: helper)
+        }.value
+        guard !Task.isCancelled, AgentIndexProcessIdentity.read(pid: identity.pid) == identity,
+              Self.matchesRuntimeForRetirement(runtime, ping: ping, identity: identity,
+                                               helper: helper, configuration: configuration,
+                                               publisherMatches: publisherMatches) else { return nil }
+        return identity
     }
 
     /// Waits for the exact child to expose the expected API, data version and 30-day scope.
@@ -752,12 +776,28 @@ final class AgentIndexService {
     }
 
     /// Signals only a still-matching managed process, including a verified previous-run orphan.
-    private func terminateOwnedHelper() {
-        if let ownedIdentity, AgentIndexProcessIdentity.read(pid: ownedIdentity.pid) == ownedIdentity {
-            _ = kill(ownedIdentity.pid, SIGTERM)
-        }
+    ///
+    /// Returns:
+    ///   True when the process is gone or accepted SIGTERM; false for changed identity or failure.
+    @discardableResult
+    private func terminateOwnedHelper() -> Bool {
+        let retiring = ownedIdentity
         ownedIdentity = nil
         child = nil
+        guard let retiring else { return true }
+        return Self.signalVerifiedHelper(retiring)
+    }
+
+    /// Rechecks kernel identity immediately before signalling one verified process.
+    ///
+    /// Args:
+    ///   identity: Process identity already authorized for retirement.
+    /// Returns:
+    ///   True when no such process remains or SIGTERM succeeded; false for an unverifiable change.
+    nonisolated private static func signalVerifiedHelper(_ identity: AgentIndexProcessIdentity) -> Bool {
+        guard let current = AgentIndexProcessIdentity.read(pid: identity.pid) else { return true }
+        guard current == identity else { return false }
+        return kill(identity.pid, SIGTERM) == 0 || errno == ESRCH
     }
 
     /// Waits for an identified managed helper to release its databases before reconfiguration.
@@ -770,10 +810,24 @@ final class AgentIndexService {
     ///   CancellationError: The owning lifecycle was cancelled.
     private func stopOwnedHelperAndWait(configuration: Configuration) async throws {
         guard let retiring = ownedIdentity else { return }
-        terminateOwnedHelper()
+        guard terminateOwnedHelper() else { throw AgentIndexError.portOccupied }
+        try await Self.waitForHelperExit(retiring, configuration: configuration)
+    }
+
+    /// Waits for actual process exit even if the executable is moved again after SIGTERM.
+    ///
+    /// Args:
+    ///   retiring: Kernel lifetime of the process whose stop was requested.
+    ///   configuration: Bounded wait and polling settings.
+    /// Raises:
+    ///   AgentIndexError: The process did not exit before the deadline.
+    ///   CancellationError: The owning cleanup or lifecycle was cancelled.
+    nonisolated private static func waitForHelperExit(_ retiring: AgentIndexProcessIdentity,
+                                                     configuration: Configuration) async throws {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(configuration.startupTimeoutSeconds))
-        while AgentIndexProcessIdentity.read(pid: retiring.pid) == retiring {
+        while let current = AgentIndexProcessIdentity.read(pid: retiring.pid),
+              current.hasSameLifetime(as: retiring) {
             try Task.checkCancellation()
             guard clock.now < deadline else { throw AgentIndexError.timedOut }
             try await Task.sleep(for: .seconds(configuration.startupProbeIntervalSeconds))
@@ -895,6 +949,42 @@ final class AgentIndexService {
         _ runtime: AgentIndexRuntime, ping: AgentIndexPing, identity: AgentIndexProcessIdentity,
         helper: URL, configuration: Configuration
     ) -> Bool {
+        matchesRuntimeMetadata(runtime, ping: ping, identity: identity, configuration: configuration)
+            && identity.executable == helper.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Keeps runtime ownership strict while allowing a trusted relocated helper to be retired.
+    ///
+    /// Args:
+    ///   runtime: Private same-profile registration read with ownership and file-type checks.
+    ///   ping: Response identifying the live local listener.
+    ///   identity: Current same-user kernel process identity.
+    ///   helper: Exact current packaged helper path.
+    ///   configuration: Protocol and local endpoint policy.
+    ///   publisherMatches: Dynamic signature result for the current PID and installed publisher.
+    /// Returns:
+    ///   True only for existing strict ownership or separately verified retirement across a move.
+    nonisolated static func matchesRuntimeForRetirement(
+        _ runtime: AgentIndexRuntime, ping: AgentIndexPing, identity: AgentIndexProcessIdentity,
+        helper: URL, configuration: Configuration, publisherMatches: Bool
+    ) -> Bool {
+        matchesRuntimeMetadata(runtime, ping: ping, identity: identity, configuration: configuration)
+            && (identity.executable == helper.resolvingSymlinksInPath().standardizedFileURL.path || publisherMatches)
+    }
+
+    /// Matches only fixed local protocol and process-lifetime fields, without granting executable trust.
+    ///
+    /// Args:
+    ///   runtime: Private registration from the configured data directory.
+    ///   ping: Response from the configured loopback service.
+    ///   identity: Same-user process identity read from the kernel.
+    ///   configuration: Expected protocol and data versions.
+    /// Returns:
+    ///   True when every existing ownership field matches; executable trust remains separate.
+    nonisolated private static func matchesRuntimeMetadata(
+        _ runtime: AgentIndexRuntime, ping: AgentIndexPing, identity: AgentIndexProcessIdentity,
+        configuration: Configuration
+    ) -> Bool {
         runtime.pid == ping.pid && runtime.pid == identity.pid && ping.ok && ping.service == "agentsview"
             && runtime.service == "agentsview" && runtime.network == "tcp"
             && runtime.address == "127.0.0.1:18742"
@@ -902,7 +992,6 @@ final class AgentIndexService {
             && runtime.metadata["api_version"] == String(configuration.expectedAPIVersion)
             && runtime.metadata["data_version"] == String(configuration.expectedDataVersion)
             && runtime.metadata["create_time"] == String(identity.startMilliseconds)
-            && identity.executable == helper.resolvingSymlinksInPath().standardizedFileURL.path
     }
 }
 
@@ -1033,6 +1122,16 @@ struct AgentIndexProcessIdentity: Equatable, Sendable {
     let pid: Int32
     let startMilliseconds: UInt64
     let executable: String
+
+    /// Compares kernel lifetimes without treating an executable rename as process exit.
+    ///
+    /// Args:
+    ///   other: Previously captured identity of a process being awaited.
+    /// Returns:
+    ///   True only for the same PID and kernel creation timestamp.
+    func hasSameLifetime(as other: Self) -> Bool {
+        pid == other.pid && startMilliseconds == other.startMilliseconds
+    }
 
     /// Reads same-user process identity directly from the kernel, avoiding command or environment dumps.
     ///

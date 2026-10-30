@@ -171,6 +171,100 @@ final class AgentIndexServiceTests: XCTestCase {
         XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: live, helper: helper, configuration: .init()))
     }
 
+    /// A relocated helper may be stopped only after independent publisher verification.
+    ///
+    /// Raises:
+    ///   Error: Synthetic runtime responses could not be decoded.
+    func testRelocatedRuntimeIsRetirementOnlyAndRequiresPublisherTrust() throws {
+        let runtime = try decode(AgentIndexRuntime.self, #"{"pid":12345,"network":"tcp","address":"127.0.0.1:18742","service":"agentsview","metadata":{"no_sync":"false","read_only":"false","api_version":"10","data_version":"128","create_time":"1000050"}}"#)
+        let ping = try decode(AgentIndexPing.self, #"{"ok":true,"healthy":true,"service":"agentsview","pid":12345}"#)
+        let helper = URL(fileURLWithPath: "/synthetic-fixture/Current.app/Contents/Helpers/agentsview")
+        let moved = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050,
+            executable: "/synthetic-fixture/Previous.app/Contents/Helpers/agentsview")
+        XCTAssertFalse(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: moved,
+                                                        helper: helper, configuration: .init()))
+        XCTAssertFalse(AgentIndexService.matchesRuntimeForRetirement(runtime, ping: ping, identity: moved,
+            helper: helper, configuration: .init(), publisherMatches: false))
+        XCTAssertTrue(AgentIndexService.matchesRuntimeForRetirement(runtime, ping: ping, identity: moved,
+            helper: helper, configuration: .init(), publisherMatches: true))
+        let installed = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: helper.path)
+        XCTAssertTrue(AgentIndexService.matchesRuntime(runtime, ping: ping, identity: installed,
+                                                       helper: helper, configuration: .init()))
+    }
+
+    /// Publisher trust cannot override a wrong runtime, endpoint, protocol, or kernel lifetime.
+    ///
+    /// Raises:
+    ///   Error: Synthetic runtime responses could not be decoded.
+    func testRetirementTrustDoesNotWeakenRuntimeBoundaries() throws {
+        let record = #"{"pid":12345,"network":"tcp","address":"127.0.0.1:18742","service":"agentsview","metadata":{"no_sync":"false","read_only":"false","api_version":"10","data_version":"128","create_time":"1000050"}}"#
+        let ping = try decode(AgentIndexPing.self, #"{"ok":true,"healthy":true,"service":"agentsview","pid":12345}"#)
+        let helper = URL(fileURLWithPath: "/synthetic-fixture/Current.app/Contents/Helpers/agentsview")
+        let moved = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050,
+            executable: "/synthetic-fixture/Previous.app/Contents/Helpers/agentsview")
+        let changes = [
+            (#""pid":12345"#, #""pid":54321"#),
+            (#""network":"tcp""#, #""network":"udp""#),
+            ("127.0.0.1:18742", "127.0.0.1:18743"),
+            (#""service":"agentsview""#, #""service":"other""#),
+            (#""no_sync":"false""#, #""no_sync":"true""#),
+            (#""read_only":"false""#, #""read_only":"true""#),
+            (#""api_version":"10""#, #""api_version":"9""#),
+            (#""data_version":"128""#, #""data_version":"127""#),
+            (#""create_time":"1000050""#, #""create_time":"1000051""#),
+        ]
+        for (before, after) in changes {
+            let runtime = try decode(AgentIndexRuntime.self, record.replacingOccurrences(of: before, with: after))
+            XCTAssertFalse(AgentIndexService.matchesRuntimeForRetirement(runtime, ping: ping, identity: moved,
+                helper: helper, configuration: .init(), publisherMatches: true))
+        }
+        let runtime = try decode(AgentIndexRuntime.self, record)
+        let reused = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 2_000_050, executable: moved.executable)
+        XCTAssertFalse(AgentIndexService.matchesRuntimeForRetirement(runtime, ping: ping, identity: reused,
+            helper: helper, configuration: .init(), publisherMatches: true))
+        let wrongPing = try decode(AgentIndexPing.self, #"{"ok":false,"healthy":true,"service":"agentsview","pid":12345}"#)
+        XCTAssertFalse(AgentIndexService.matchesRuntimeForRetirement(runtime, ping: wrongPing, identity: moved,
+            helper: helper, configuration: .init(), publisherMatches: true))
+    }
+
+    /// A runtime record in another profile or behind a symlink cannot authorize cleanup.
+    ///
+    /// Raises:
+    ///   Error: Isolated directories or the valid runtime fixture could not be created.
+    func testRetirementRuntimeRecordCannotBorrowAnotherProfile() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("agent-index-runtime-" + UUID().uuidString)
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        try FileManager.default.createDirectory(at: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let fixture = first.appendingPathComponent("daemon.12345.json")
+        try Data(#"{"pid":12345,"network":"tcp","address":"127.0.0.1:18742","service":"agentsview","metadata":{}}"#.utf8).write(to: fixture)
+        XCTAssertNoThrow(try AgentIndexRuntime.read(pid: 12345, directory: first, maximumBytes: 65_536))
+        XCTAssertThrowsError(try AgentIndexRuntime.read(pid: 12345, directory: second, maximumBytes: 65_536))
+        try FileManager.default.createSymbolicLink(at: second.appendingPathComponent("daemon.12345.json"),
+                                                  withDestinationURL: fixture)
+        XCTAssertThrowsError(try AgentIndexRuntime.read(pid: 12345, directory: second, maximumBytes: 65_536))
+    }
+
+    /// Waiting for retirement follows the kernel birth time, including another executable move.
+    func testProcessLifetimeDoesNotEndAtAnExecutableRename() {
+        let before = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: "/before/agentsview")
+        let moved = AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 1_000_050, executable: "/after/agentsview")
+        XCTAssertTrue(moved.hasSameLifetime(as: before))
+        XCTAssertFalse(AgentIndexProcessIdentity(pid: 12345, startMilliseconds: 2_000_050,
+            executable: moved.executable).hasSameLifetime(as: before))
+        XCTAssertFalse(AgentIndexProcessIdentity(pid: 54321, startMilliseconds: 1_000_050,
+            executable: moved.executable).hasSameLifetime(as: before))
+    }
+
+    /// Invalid PIDs and missing packaged code fail closed without accessing a live service.
+    func testPublisherTrustRejectsUnverifiableCode() {
+        let absent = URL(fileURLWithPath: "/synthetic-fixture/missing-agentsview")
+        XCTAssertFalse(AgentIndexProcessTrust.matchesInstalledPublisher(pid: 0, installedHelper: absent))
+        XCTAssertFalse(AgentIndexProcessTrust.matchesInstalledPublisher(pid: -1, installedHelper: absent))
+        XCTAssertFalse(AgentIndexProcessTrust.matchesInstalledPublisher(pid: Int32.max, installedHelper: absent))
+    }
+
     /// Verifies an idle embedding worker alone cannot make an unobserved archive appear complete.
     ///
     /// Raises:
