@@ -292,6 +292,7 @@ final class FocusWakeupController {
     var onRecordingStartRequested: ((ProcessingMode, [Data], Float, Bool) -> Bool)?
     var onRecordingCancellationRequested: (() -> Void)?
     private let monitorAudio = FocusAudioMonitor()
+    private var microphonePermissionGate = FocusMicrophonePermissionGate()
     private let attentionMonitor = LookToSpeakMonitor()
     private var isAttentionMonitoringRequested = false
     private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
@@ -470,6 +471,7 @@ final class FocusWakeupController {
     private func startAttentionMonitoringIfNeeded() {
         guard !attentionMonitor.isCalibrating,
               LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
+              PermissionManager.hasMicrophonePermission,
               automaticStartClaim?.isClaimed != true,
               currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape,
@@ -845,9 +847,17 @@ final class FocusWakeupController {
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
     private func startAudioMonitoring() {
         guard !attentionMonitor.isCalibrating else { return }
-        startAttentionMonitoringIfNeeded()
         guard currentFocus != nil,
-              !isManualRecordingPaused, !isStartGatePausedByEscape else { return }
+              !isManualRecordingPaused, !isStartGatePausedByEscape, !isFocusRecording else { return }
+        let audioMonitor = monitorAudio
+        guard microphonePermissionGate.prepareForCapture(
+            hasPermission: PermissionManager.hasMicrophonePermission,
+            resetFailure: { audioMonitor.resetFailure() }
+        ) else {
+            stopAudioMonitoring(hideWaiting: true)
+            return
+        }
+        startAttentionMonitoringIfNeeded()
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(
@@ -871,11 +881,15 @@ final class FocusWakeupController {
             onFailure: { [weak self] error in
                 DebugFileLogger.log("focus wakeup: local RMS monitor suspended error=\(error)")
                 guard let self else { return }
+                self.microphonePermissionGate.recordCaptureFailure(error)
                 self.stopAttentionMonitoring()
                 self.resetWaitingAudioState()
                 guard !self.isManualRecordingPaused else { return }
                 if self.appState?.barPhase == .hidden || self.appState?.barPhase == .focusWaiting {
-                    self.appState?.showError(AudioCaptureError.converterCreationFailed.localizedDescription)
+                    let message = self.microphonePermissionGate.hasPendingPermissionFailure
+                        ? AudioCaptureError.microphonePermissionDenied.localizedDescription
+                        : AudioCaptureError.converterCreationFailed.localizedDescription
+                    self.appState?.showError(message)
                 }
             }
         )

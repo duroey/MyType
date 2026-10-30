@@ -1773,7 +1773,9 @@ final class AppState {
             let message: String
             switch outcome {
             case .copiedToClipboard:
-                message = L("处理失败，原文已保留至剪贴板", "Processing failed; raw text copied to clipboard")
+                message = L("处理失败，原文已复制，核对后按 ⌘V 输入", "Processing failed; raw text copied. Check text before pasting with ⌘V")
+            case .copiedToClipboardNeedsAccessibility:
+                message = L("原文已复制，核对后按 ⌘V；请开启辅助功能", "Raw text copied. Check text, then ⌘V; enable Accessibility")
             case .notInserted:
                 message = L("处理失败，未找到输入位置", "Processing failed; no editable field found")
             case .discarded, .actionFailed:

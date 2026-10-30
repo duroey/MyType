@@ -349,6 +349,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             refreshMicrophones()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            checkPermissions()
             refreshLauncherApplications()
             refreshLookToSpeakCameraAuthorization()
         }

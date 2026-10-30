@@ -168,7 +168,10 @@ final class TextInjectionEngine: @unchecked Sendable {
     /// Returns:
     ///   A verified copy or an error leaving history as recovery. Call from the recognition worker.
     func copyForManualPaste(_ text: String) -> InjectionOutcome {
-        Self.deliveryOutcome(TextDeliveryCoordinator().copyForManualPaste(text))
+        Self.deliveryOutcome(
+            TextDeliveryCoordinator().copyForManualPaste(text),
+            hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission
+        )
     }
 
     /// Delivers to the original input, with optional authorized correction-learning snapshots.
@@ -242,7 +245,9 @@ final class TextInjectionEngine: @unchecked Sendable {
                 target = preparedTarget
                 return preparedTarget
             }
-        let outcome = Self.deliveryOutcome(result)
+        let outcome = Self.deliveryOutcome(
+            result, hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission
+        )
         DebugFileLogger.log("injection: delivery result=\(result) contextChanged=\(target?.contextBecameInvalid == true)")
 
         guard let metadata = trackingMetadata else {
@@ -435,11 +440,20 @@ final class TextInjectionEngine: @unchecked Sendable {
 
 
     /// Maps delivery evidence while keeping complete dispatch distinct from verified insertion.
-    static func deliveryOutcome(_ result: TextDeliveryResult) -> InjectionOutcome {
+    ///
+    /// Args:
+    ///   result: Observed delivery or verified clipboard fallback result.
+    ///   hasAccessibilityPermission: This process's current ability to inspect another app's input.
+    /// Returns:
+    ///   Truthful completion feedback, including a recovery action for manual paste.
+    static func deliveryOutcome(
+        _ result: TextDeliveryResult, hasAccessibilityPermission: Bool = true
+    ) -> InjectionOutcome {
         switch result {
         case .inserted: return .inserted
         case .pasteAttempted: return .pasteAttemptedClipboardRetained
-        case .clipboardOnly: return .copiedToClipboard
+        case .clipboardOnly:
+            return hasAccessibilityPermission ? .copiedToClipboard : .copiedToClipboardNeedsAccessibility
         case .clipboardChanged:
             return .actionFailed(L("剪贴板已变化，文本可从历史记录恢复", "Clipboard changed; recover the text from history"))
         case .clipboardWriteFailed:

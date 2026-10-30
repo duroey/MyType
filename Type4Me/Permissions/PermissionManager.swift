@@ -9,6 +9,27 @@ private nonisolated(unsafe) let axTrustedCheckOptionPrompt = "AXTrustedCheckOpti
 
 enum PermissionManager {
 
+    /// Read-only permission and keyboard-event readiness for this process.
+    struct StatusSnapshot: Equatable, Sendable {
+        var microphoneGranted: Bool
+        var accessibilityGranted: Bool
+        var speechGranted: Bool
+        var canPostEvents: Bool
+    }
+
+    /// Reads current permission state without prompting or changing authorization.
+    ///
+    /// Returns:
+    ///   Current grants and the kernel's readiness to accept posted keyboard events.
+    static func statusSnapshot() -> StatusSnapshot {
+        StatusSnapshot(
+            microphoneGranted: hasMicrophonePermission,
+            accessibilityGranted: hasAccessibilityPermission,
+            speechGranted: hasSpeechRecognitionPermission,
+            canPostEvents: hasPostEventAccess
+        )
+    }
+
     // MARK: - Microphone
 
     static var hasMicrophonePermission: Bool {
@@ -55,6 +76,11 @@ enum PermissionManager {
         AXIsProcessTrustedWithOptions(
             [axTrustedCheckOptionPrompt: false] as CFDictionary
         )
+    }
+
+    /// Checks event-posting readiness without requesting access.
+    static var hasPostEventAccess: Bool {
+        CGPreflightPostEventAccess()
     }
 
     static func promptAccessibilityPermission() {

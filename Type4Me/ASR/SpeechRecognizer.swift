@@ -104,6 +104,8 @@ enum InjectionOutcome: Sendable, Equatable {
     /// A write may have happened, but even complete dispatch could not be confirmed.
     case inputAttempted
     case copiedToClipboard
+    /// The result was copied, but this process cannot inspect the destination for automatic input.
+    case copiedToClipboardNeedsAccessibility
     case actionFailed(String)
     case notInserted
     case discarded
@@ -118,8 +120,12 @@ enum InjectionOutcome: Sendable, Equatable {
             return L("已完成", "Done")
         case .inputAttempted:
             return L("输入未确认", "Input unconfirmed")
-        case .pasteAttemptedClipboardRetained, .copiedToClipboard:
+        case .pasteAttemptedClipboardRetained:
             return L("已复制到剪贴板", "Copied to clipboard")
+        case .copiedToClipboard:
+            return L("已复制，核对后按 ⌘V 输入", "Copied. Check text before pasting with ⌘V")
+        case .copiedToClipboardNeedsAccessibility:
+            return L("已复制，核对后按 ⌘V；请开启辅助功能", "Copied. Check text, then ⌘V; enable Accessibility")
         case .actionFailed(let message):
             return message
         case .notInserted:
@@ -132,8 +138,9 @@ enum InjectionOutcome: Sendable, Equatable {
     /// Warns about failed or incomplete dispatch, not an editor's lack of an exact receipt.
     var requiresAttention: Bool {
         switch self {
-        case .inputAttempted, .notInserted, .actionFailed: return true
-        case .inserted, .inputDispatched, .pasteAttemptedClipboardRetained, .copiedToClipboard, .discarded: return false
+        case .inputAttempted, .notInserted, .actionFailed,
+             .copiedToClipboard, .copiedToClipboardNeedsAccessibility: return true
+        case .inserted, .inputDispatched, .pasteAttemptedClipboardRetained, .discarded: return false
         }
     }
 }

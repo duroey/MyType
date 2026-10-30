@@ -3,6 +3,36 @@ import XCTest
 
 final class TextInjectionOutcomeTests: XCTestCase {
 
+    /// A verified clipboard fallback must explain the recovery action instead of implying insertion.
+    func testManualPasteFallbackDistinguishesMissingAccessibility() {
+        let permissionDenied = TextInjectionEngine.deliveryOutcome(.clipboardOnly, hasAccessibilityPermission: false)
+        let targetUnavailable = TextInjectionEngine.deliveryOutcome(.clipboardOnly, hasAccessibilityPermission: true)
+        XCTAssertEqual(permissionDenied, .copiedToClipboardNeedsAccessibility)
+        XCTAssertEqual(targetUnavailable, .copiedToClipboard)
+        XCTAssertTrue(permissionDenied.requiresAttention)
+        XCTAssertTrue(targetUnavailable.requiresAttention)
+        XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.clipboardWriteFailed, hasAccessibilityPermission: false),
+                       TextInjectionEngine.deliveryOutcome(.clipboardWriteFailed))
+        XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.inputDispatched, hasAccessibilityPermission: false),
+                       .inputDispatched)
+    }
+
+    /// Persisted semantic fallback outcomes translate when the current product language changes.
+    func testManualPasteFeedbackUpdatesInBothLanguages() {
+        let previous = UserDefaults.standard.object(forKey: "tf_language")
+        defer {
+            if let previous { UserDefaults.standard.set(previous, forKey: "tf_language") }
+            else { UserDefaults.standard.removeObject(forKey: "tf_language") }
+        }
+        let outcome = InjectionOutcome.copiedToClipboardNeedsAccessibility
+        UserDefaults.standard.set("zh", forKey: "tf_language")
+        XCTAssertEqual(outcome.completionMessage, "已复制，核对后按 ⌘V；请开启辅助功能")
+        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "已复制，核对后按 ⌘V 输入")
+        UserDefaults.standard.set("en", forKey: "tf_language")
+        XCTAssertEqual(outcome.completionMessage, "Copied. Check text, then ⌘V; enable Accessibility")
+        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "Copied. Check text before pasting with ⌘V")
+    }
+
     func testShouldRestoreClipboardMatchesPolicy() {
         XCTAssertTrue(TextInjectionEngine.shouldRestoreClipboard(retention: .restoreOriginal))
         XCTAssertFalse(TextInjectionEngine.shouldRestoreClipboard(retention: .retainResult))

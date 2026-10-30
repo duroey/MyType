@@ -29,8 +29,8 @@ final class PermissionGuideModel {
     /// True if the currently selected ASR provider is Apple Speech.
     var isAppleASRSelected: Bool = false
 
-    /// True when Accessibility is granted by TCC, but the kernel-level event tap
-    /// fails and requires an application relaunch to activate global hotkeys.
+    /// True when Accessibility is granted but keyboard event posting or the
+    /// global event tap is not ready until an application relaunch.
     var needsRestart: Bool = false
 
     /// True while the drag overlay is visible.
@@ -43,6 +43,12 @@ final class PermissionGuideModel {
 
     // MARK: - Injected Probes & Callbacks
 
+    /// Read-only dependencies replaceable without touching real permission state.
+    struct PermissionProbes {
+        var readStatus: () -> PermissionManager.StatusSnapshot = { PermissionManager.statusSnapshot() }
+        var isAppleASRSelected: () -> Bool = { KeychainService.selectedASRProvider == .apple }
+    }
+
     /// Real event-tap probe provided by AppDelegate/HotkeyManager.
     var hotkeyProbe: (() -> Bool)?
 
@@ -52,33 +58,38 @@ final class PermissionGuideModel {
     // MARK: - Dependencies
 
     private let dragOverlay = PermissionDragOverlayController()
+    private let permissionProbes: PermissionProbes
     private var appActiveObserver: NSObjectProtocol?
 
     // MARK: - Lifecycle
 
-    init() {
+    /// Creates a permission guide with read-only status probes.
+    ///
+    /// Args:
+    ///   permissionProbes: Current grants and selected-provider metadata.
+    ///   observesAppActivation: Whether returning to the app refreshes its permission status.
+    init(permissionProbes: PermissionProbes = .init(), observesAppActivation: Bool = true) {
+        self.permissionProbes = permissionProbes
         refresh()
-        observeAppActivation()
+        if observesAppActivation { observeAppActivation() }
     }
 
     // MARK: - Public API
 
+    /// Refreshes authorization and input readiness without requesting new permissions.
     func refresh() {
-        micGranted = PermissionManager.hasMicrophonePermission
-        accessibilityGranted = PermissionManager.hasAccessibilityPermission
-        speechGranted = PermissionManager.hasSpeechRecognitionPermission
-        isAppleASRSelected = (KeychainService.selectedASRProvider == .apple)
+        let status = permissionProbes.readStatus()
+        micGranted = status.microphoneGranted
+        accessibilityGranted = status.accessibilityGranted
+        speechGranted = status.speechGranted
+        isAppleASRSelected = permissionProbes.isAppleASRSelected()
 
         if accessibilityGranted {
             if isDragOverlayShown {
                 dismissDragOverlay()
             }
-            if let probe = hotkeyProbe {
-                let tapOk = probe()
-                needsRestart = !tapOk
-            } else {
-                needsRestart = false
-            }
+            let tapReady = hotkeyProbe?() ?? true
+            needsRestart = !tapReady || !status.canPostEvents
         } else {
             needsRestart = false
         }

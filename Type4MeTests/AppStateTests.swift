@@ -641,6 +641,18 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertEqual(appState.barPhase, .done)
         XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.copiedToClipboard.completionMessage)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+        XCTAssertEqual(appState.transcriptionText, "测试文本")
+    }
+
+    /// Missing Accessibility retains the result and shows manual recovery without claiming insertion.
+    func testFinalizeExplainsMissingAccessibilityForCopiedResult() {
+        let appState = AppState()
+        appState.barPhase = .processing
+        appState.finalize(text: "测试文本", outcome: .copiedToClipboardNeedsAccessibility)
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+        XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.copiedToClipboardNeedsAccessibility.completionMessage)
         XCTAssertEqual(appState.transcriptionText, "测试文本")
     }
 
@@ -894,7 +906,10 @@ final class AppStateTests: XCTestCase {
 
         XCTAssertEqual(appState.barPhase, .done)
         XCTAssertEqual(appState.feedbackKind, .warning)
-        XCTAssertEqual(appState.feedbackMessage, L("处理失败，原文已保留至剪贴板", "Processing failed; raw text copied to clipboard"))
+        XCTAssertEqual(appState.feedbackMessage, L(
+            "处理失败，原文已复制，核对后按 ⌘V 输入",
+            "Processing failed; raw text copied. Check text before pasting with ⌘V"
+        ))
     }
 
     func testFinalizeWithLLMFailureAndPasteAttemptedShowsPasteAttemptedWarning() {

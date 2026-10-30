@@ -86,7 +86,7 @@ struct PermissionGuideView: View {
             permissionRow(icon: "accessibility", title: L("辅助功能", "Accessibility"), isRequired: true,
                           description: L("监听全局快捷键，并将文字直接输入到目标 App。", "Listens for hotkeys and types text into your active app."),
                           statusHint: model.accessibilityGranted && model.needsRestart
-                            ? L("权限已开启，请重启 mytype 使快捷键生效。", "Access is enabled. Relaunch mytype to activate shortcuts.") : nil,
+                            ? L("权限已开启，请重启 mytype 使快捷键和自动输入生效。", "Access is enabled. Relaunch mytype to activate shortcuts and automatic typing.") : nil,
                           isGranted: model.accessibilityGranted, action: beginAccessibilityFlow)
             if model.isAppleASRSelected {
                 rowDivider
