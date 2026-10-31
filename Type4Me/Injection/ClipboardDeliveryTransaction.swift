@@ -41,6 +41,11 @@ struct TextDeliveryConfiguration: Codable, Sendable {
     var maximumUnicodeDeliverySeconds = 3.0
     var maximumFocusWindowCandidates = 16
     var maximumFocusResolutionSeconds = 0.2
+    var maximumFocusSearchNodes = 128
+    var maximumFocusSearchDepth = 12
+    var maximumAccessibilityActivationAttempts = 2
+    var accessibilityActivationRetrySeconds = 1.0
+    var maximumAccessibilityActivationEntries = 64
     var minimumFloatingWindowDimension = 48.0
     var focusWindowMatchTolerance = 1.0
     var maximumClipboardSnapshotBytes = 16_777_216
@@ -63,6 +68,11 @@ struct TextDeliveryConfiguration: Codable, Sendable {
               value.maximumUnicodeDeliverySeconds.isFinite, (0.5...5).contains(value.maximumUnicodeDeliverySeconds),
               (1...32).contains(value.maximumFocusWindowCandidates),
               value.maximumFocusResolutionSeconds.isFinite, (0.05...0.5).contains(value.maximumFocusResolutionSeconds),
+              (1...512).contains(value.maximumFocusSearchNodes),
+              (1...20).contains(value.maximumFocusSearchDepth),
+              (1...3).contains(value.maximumAccessibilityActivationAttempts),
+              value.accessibilityActivationRetrySeconds.isFinite, (0.1...10).contains(value.accessibilityActivationRetrySeconds),
+              (1...256).contains(value.maximumAccessibilityActivationEntries),
               value.minimumFloatingWindowDimension.isFinite, (16...256).contains(value.minimumFloatingWindowDimension),
               value.focusWindowMatchTolerance.isFinite, (0...4).contains(value.focusWindowMatchTolerance),
               (1...67_108_864).contains(value.maximumClipboardSnapshotBytes),

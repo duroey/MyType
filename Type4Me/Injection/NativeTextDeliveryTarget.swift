@@ -5,11 +5,7 @@ import os
 
 /// Delivers to the original focused control without retaining its contents beyond a delivery.
 final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliveryTarget {
-    enum ControlAccess: Equatable {
-        case blocked
-        case opaque
-        case verifiableText
-    }
+    typealias ControlAccess = TextInputControlEligibility.Access
 
     enum FocusEvidence {
         case matched, unknown, changed, blocked
@@ -32,6 +28,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         var role: InputDeliveryDiagnostics.ControlRole = .unknown
         var isEditable: Bool?
         var isSecure: Bool?
+        var focusLookup: InputDeliveryDiagnostics.FocusLookupSnapshot?
     }
 
     private let application: NSRunningApplication
@@ -69,6 +66,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         self.contextBinding = contextBinding
         defer { logTargetDiagnostics() }
         focusSnapshot = contextBinding?.focus ?? focus ?? FocusedInputResolver.resolve(configuration: configuration)
+        diagnosticState.withLock { $0.focusLookup = focusSnapshot?.lookupDiagnostics }
         guard AXIsProcessTrusted() else {
             blocked = true
             noteFailure(.missingAX)
@@ -439,27 +437,17 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         return FocusedInputResolver.isCurrent(focusSnapshot, configuration: configuration)
     }
 
-    /// Queries focus directly; window-tree traversal must never guess the destination control.
+    /// Uses the same bounded exact-focus recovery as automatic listening, then rechecks ownership.
     private func currentFocus() -> FocusLookup {
         guard AXIsProcessTrusted() else { return .unavailable }
         guard let current = FocusedInputResolver.resolve(configuration: configuration) else { return .otherApplication }
+        diagnosticState.withLock { $0.focusLookup = current.lookupDiagnostics }
         guard current.application.processIdentifier == application.processIdentifier else { return .otherApplication }
         if let element = current.element {
             setTimeout(on: element)
             return .element(element)
         }
-        // Recheck the ordinary foreground fallback for a concrete focused control.
-        guard current.proof == .frontmostFallback else { return .otherApplication }
-        let system = AXUIElementCreateSystemWide()
-        setTimeout(on: system)
-        let app = AXUIElementCreateApplication(application.processIdentifier)
-        setTimeout(on: app)
-        guard let element = elementAttribute(kAXFocusedUIElementAttribute as CFString, from: system)
-            ?? elementAttribute(kAXFocusedUIElementAttribute as CFString, from: app)
-        else { return .unavailable }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success else { return .unavailable }
-        return pid == application.processIdentifier ? .element(element) : .otherApplication
+        return .unavailable
     }
 
     /// Classifies metadata before reading values, requiring editing evidence for opaque controls.
@@ -514,7 +502,10 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
                 role: metadata.role, isEditable: metadata.isEditable, isSecure: metadata.isSecure
             )
         }
-        InputDeliveryDiagnostics.shared.recordDelivery(reason: Self.diagnosticReason(for: result, failureReason: metadata.reason))
+        InputDeliveryDiagnostics.shared.recordDelivery(
+            reason: Self.diagnosticReason(for: result, failureReason: metadata.reason),
+            focusLookup: metadata.focusLookup
+        )
     }
 
     /// Keeps partial and uncertain sends visible after their result was copied for recovery.
@@ -557,18 +548,10 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     static func controlAccess(
         role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?, metadataReadable: Bool = true
     ) -> ControlAccess {
-        guard ![role, subrole].compactMap({ $0 }).contains(where: {
-            $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
-        }), isEnabled != false, isEditable != false else { return .blocked }
-        guard let role, ![
-            "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem",
-            "AXLink", "AXStaticText", "AXImage", "AXWindow"
-        ].contains(role) else { return .blocked }
-        if [kAXTextFieldRole as String, kAXTextAreaRole as String,
-            kAXComboBoxRole as String, "AXSearchField"].contains(role) {
-            return metadataReadable ? .verifiableText : .opaque
-        }
-        return isEditable == true ? .opaque : .blocked
+        TextInputControlEligibility.classify(
+            role: role, subrole: subrole, isEnabled: isEnabled, isEditable: isEditable,
+            metadataReadable: metadataReadable
+        )
     }
 
     /// Reads a short-lived value only after the control passes the secure-field check.

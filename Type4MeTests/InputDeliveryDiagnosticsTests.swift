@@ -56,6 +56,25 @@ final class InputDeliveryDiagnosticsTests: XCTestCase {
         XCTAssertEqual(store.snapshot().lastDelivery?.reason, .success)
     }
 
+    /// Later focus polling and manual-copy recovery cannot erase the delivery's lookup failure.
+    func testDeliveryLookupIsPinnedToItsOwnAttempt() throws {
+        let store = InputDeliveryDiagnostics(ownBundleIdentifier: "com.test.mytype")
+        let lookup = InputDeliveryDiagnostics.FocusLookupSnapshot(
+            source: .application, failure: .cannotComplete, activation: .enabled, hasElement: false
+        )
+        store.recordDelivery(reason: .noFocus, focusLookup: lookup)
+        store.recordExternalFocus(
+            bundleIdentifier: "com.test.other", proof: .system, role: .textArea,
+            isEditable: true, isSecure: false
+        )
+        store.recordDelivery(reason: .notDispatched, preservingSpecificFailure: true)
+        XCTAssertEqual(store.snapshot().lastDelivery?.focusLookup, lookup)
+        let encoded = try JSONEncoder().encode(store.snapshot())
+        XCTAssertEqual(try JSONDecoder().decode(InputDeliveryDiagnostics.Snapshot.self, from: encoded), store.snapshot())
+        store.recordDelivery(reason: .success)
+        XCTAssertNil(store.snapshot().lastDelivery?.focusLookup)
+    }
+
     /// A bounded store contains only the latest external focus and latest fixed result.
     func testNewAttemptReplacesPriorValueSnapshots() {
         let store = InputDeliveryDiagnostics(ownBundleIdentifier: "com.test.mytype")

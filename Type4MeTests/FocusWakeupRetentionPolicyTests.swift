@@ -66,11 +66,6 @@ final class FocusWakeupRetentionPolicyTests: XCTestCase {
         XCTAssertEqual(policy.update(.confirmedNoEditableFocus, at: start.addingTimeInterval(0.1)), .clear)
     }
 
-    func testWindowFallbackOnlyRunsWhenFocusedElementIsUnavailable() {
-        XCTAssertFalse(FocusWakeupController.shouldUseEditableWindowFallback(focusedElementWasUnavailable: false))
-        XCTAssertTrue(FocusWakeupController.shouldUseEditableWindowFallback(focusedElementWasUnavailable: true))
-    }
-
     /// Retains a previously verified foreground target when resolution is unavailable.
     func testUnavailableResolverRetainsExistingForegroundOwner() {
         XCTAssertTrue(FocusWakeupController.shouldRetainUnavailableFocus(

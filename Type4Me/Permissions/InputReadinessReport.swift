@@ -175,6 +175,10 @@ enum InputReadinessReport {
             lines.append("lastExternalFocus=notObserved")
         }
         lines.append("lastDelivery=\(diagnostics.lastDelivery?.reason.rawValue ?? "notAttempted")")
+        if let lookup = diagnostics.lastDelivery?.focusLookup {
+            lines.append("deliveryFocusSource=\(lookup.source.rawValue) focusElement=\(lookup.hasElement)")
+            lines.append("deliveryFocusFailure=\(lookup.failure.rawValue) manualAccessibility=\(lookup.activation.rawValue)")
+        }
         return lines.joined(separator: "\n")
     }
 }

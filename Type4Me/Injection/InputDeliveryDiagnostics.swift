@@ -60,6 +60,26 @@ final class InputDeliveryDiagnostics: @unchecked Sendable {
         fileprivate var isSpecificFailure: Bool { self != .success && self != .notDispatched }
     }
 
+    enum FocusLookupSource: String, Codable, Equatable, Sendable {
+        case system, application, window, descendant, floatingPanel, none
+    }
+
+    enum FocusLookupFailure: String, Error, Codable, Equatable, Sendable {
+        case none, noValue, unsupported, cannotComplete, deadlineExceeded
+        case invalidElement, invalidValue, ambiguous, budgetExceeded, targetChanged, untrusted, failed
+
+        /// Missing optional metadata is distinct from an interrupted or incomplete query.
+        var isAbsent: Bool { self == .noValue || self == .unsupported }
+    }
+
+    /// Fixed query categories retained with the delivery, never with background polling.
+    struct FocusLookupSnapshot: Codable, Equatable, Sendable {
+        var source: FocusLookupSource = .none
+        var failure: FocusLookupFailure = .none
+        var activation: FocusAccessibilityActivation.Outcome = .notRequested
+        var hasElement = false
+    }
+
     struct ExternalFocusSnapshot: Codable, Equatable, Sendable {
         let recordedAt: Date
         let bundleIdentifier: String?
@@ -72,6 +92,7 @@ final class InputDeliveryDiagnostics: @unchecked Sendable {
     struct DeliverySnapshot: Codable, Equatable, Sendable {
         let recordedAt: Date
         let reason: DeliveryReason
+        var focusLookup: FocusLookupSnapshot?
     }
 
     struct Snapshot: Codable, Equatable, Sendable {
@@ -124,10 +145,14 @@ final class InputDeliveryDiagnostics: @unchecked Sendable {
     /// Args:
     ///   reason: Content-free result category from the delivery attempt.
     ///   preservingSpecificFailure: Whether a generic copy must retain an existing precise failure.
-    func recordDelivery(reason: DeliveryReason, preservingSpecificFailure: Bool = false) {
+    ///   focusLookup: Fixed lookup evidence from this delivery, not a later settings refresh.
+    func recordDelivery(
+        reason: DeliveryReason, preservingSpecificFailure: Bool = false,
+        focusLookup: FocusLookupSnapshot? = nil
+    ) {
         state.withLock { snapshot in
             if preservingSpecificFailure, snapshot.lastDelivery?.reason.isSpecificFailure == true { return }
-            snapshot.lastDelivery = DeliverySnapshot(recordedAt: Date(), reason: reason)
+            snapshot.lastDelivery = DeliverySnapshot(recordedAt: Date(), reason: reason, focusLookup: focusLookup)
         }
     }
 

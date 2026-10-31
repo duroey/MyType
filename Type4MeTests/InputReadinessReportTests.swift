@@ -145,6 +145,23 @@ final class InputReadinessReportTests: XCTestCase {
         XCTAssertLessThan(report.utf8.count, 2_000)
     }
 
+    /// Lookup metadata belongs to the failed delivery even after settings reports no current focus.
+    func testReportRetainsDeliveryLookupSeparatelyFromTheCurrentStage() {
+        let store = InputDeliveryDiagnostics(ownBundleIdentifier: "com.test.mytype")
+        store.recordDelivery(reason: .noFocus, focusLookup: .init(
+            source: .descendant, failure: .budgetExceeded, activation: .enabled, hasElement: false
+        ))
+        let report = InputReadinessReport.text(
+            environment: environment(monitoringStatus: .noEditableFocus), diagnostics: store.snapshot()
+        )
+        for expected in [
+            "automaticStage=noEditableFocus", "lastDelivery=noFocus",
+            "deliveryFocusSource=descendant focusElement=false",
+            "deliveryFocusFailure=budgetExceeded manualAccessibility=enabled",
+        ] { XCTAssertTrue(report.contains(expected)) }
+        XCTAssertLessThan(report.utf8.count, 2_000)
+    }
+
     /// Builds deterministic status fixtures without camera, microphone or system permission calls.
     ///
     /// Args:

@@ -179,7 +179,18 @@ final class FocusWakeupController {
     private struct FocusSignature: Equatable {
         let pid: pid_t
         let role: String
-        let identity: String
+        let controlIdentity: CFTypeRef
+
+        /// Compares exact control identities instead of potentially empty or duplicated labels.
+        ///
+        /// Args:
+        ///   lhs: Previously admitted process and accessibility control.
+        ///   rhs: Freshly resolved control, or a local opaque identity in a hardware-free fixture.
+        /// Returns:
+        ///   True only when the process, role, and actual control all agree.
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.pid == rhs.pid && lhs.role == rhs.role && CFEqual(lhs.controlIdentity, rhs.controlIdentity)
+        }
     }
 
     private struct PreRollFrame {
@@ -203,14 +214,9 @@ final class FocusWakeupController {
 
     private typealias FocusProbe = FocusWakeupRetentionPolicy<FocusSignature>.Probe
 
-    private enum FocusedElementLookup {
-        case found(AXUIElement)
-        case unavailable
-    }
-
     private enum FocusProbeReason: String {
         case editable, permissionUnavailable, ownApplication, resolverUnavailable
-        case roleUnavailable, knownNonEditable, ownerChanged, unknownGrace
+        case focusedElementUnavailable, roleUnavailable, knownNonEditable
     }
 
     private struct Config {
@@ -307,6 +313,7 @@ final class FocusWakeupController {
     private var focusBeganAt: TimeInterval = 0
     private var lastFocusProbeReason: FocusProbeReason = .resolverUnavailable
     private var retainingUnavailableFocus = false
+    private let focusAccessibilityConfiguration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
     private var isMonitoringAudio: Bool { monitorAudio.state == .running }
     private var isFocusRecording = false
     private var isManualRecordingPaused = false
@@ -422,6 +429,68 @@ final class FocusWakeupController {
     /// Exposes only whether an explicit recovery is deferred behind capture ownership.
     var hasPendingMonitoringRecoveryForTesting: Bool { monitoringRecovery.isPending }
 
+    /// Exercises admission without enabling Look or touching an accessibility source.
+    ///
+    /// Args:
+    ///   hasFocus: Whether an earlier probe established an editable control.
+    ///   retainingUnknownFocus: Whether the latest probe only retained an unavailable control.
+    /// Returns:
+    ///   Whether the production admission path accepts this nonvisual start.
+    func automaticAdmissionForTesting(hasFocus: Bool, retainingUnknownFocus: Bool) -> Bool {
+        let previousFocus = currentFocus
+        let previousRetention = retainingUnavailableFocus
+        defer {
+            currentFocus = previousFocus
+            retainingUnavailableFocus = previousRetention
+        }
+        currentFocus = hasFocus ? FocusSignature(pid: 42, role: "AXTextField", controlIdentity: NSObject()) : nil
+        retainingUnavailableFocus = retainingUnknownFocus
+        return automaticAdmission(now: 0, requiringSpeech: false, lookToSpeakEnabled: false) != nil
+    }
+
+    /// Revalidates a queued claim using fake focus and authorization instead of devices.
+    ///
+    /// Args:
+    ///   hasKnownFocus: Whether the fresh resolver probe identifies an editable input.
+    ///   isSameControl: Whether both probes hold the same opaque identity, with identical process and role metadata.
+    ///   alreadyClaimed: Whether recording already owns the utterance.
+    /// Returns:
+    ///   The production pending-start validation result.
+    func pendingFocusValidationForTesting(
+        hasKnownFocus: Bool, isSameControl: Bool, alreadyClaimed: Bool = false
+    ) -> Bool {
+        let previousRecording = isFocusRecording
+        let previousPending = pendingAutomaticStart
+        let previousClaim = automaticStartClaim
+        let previousHandoff = externalAudioHandoff
+        defer {
+            isFocusRecording = previousRecording
+            pendingAutomaticStart = previousPending
+            automaticStartClaim = previousClaim
+            externalAudioHandoff = previousHandoff
+        }
+        let identity = NSObject()
+        let focus = FocusSignature(pid: 42, role: "AXGroup", controlIdentity: identity)
+        isFocusRecording = true
+        pendingAutomaticStart = PendingAutomaticStart(
+            focus: focus, attentionEpoch: nil, speakerSourceGeneration: nil
+        )
+        let claim = FocusAutomaticStartClaim()
+        automaticStartClaim = claim
+        if alreadyClaimed { _ = claim.claim() }
+        externalAudioHandoff.beginBuffering(maxBufferedFrames: 1)
+        return validatePendingAutomaticStart(
+            focusProbe: {
+                guard hasKnownFocus else { return .unknown(pid: focus.pid) }
+                let fresh = FocusSignature(
+                    pid: focus.pid, role: focus.role, controlIdentity: isSameControl ? identity : NSObject()
+                )
+                return .editable(fresh, pid: fresh.pid)
+            },
+            attentionAuthorizationIsCurrent: { true }
+        )
+    }
+
     /// Attaches a suspended delivery worker without opening a microphone.
     ///
     /// Args:
@@ -485,21 +554,35 @@ final class FocusWakeupController {
         attentionMonitor.cancelCalibration()
     }
 
-    /// Preserves legacy admission and rechecks focused attention for a queued start.
+    /// Rechecks focused input and optional visual authorization until the utterance is claimed.
     ///
     /// Returns:
     ///   True for an existing claim or a still-authorized pending text request.
     func validatePendingAutomaticStart() -> Bool {
+        validatePendingAutomaticStart(
+            focusProbe: currentFocusProbe,
+            attentionAuthorizationIsCurrent: { self.pendingAttentionAuthorizationIsCurrent() }
+        )
+    }
+
+    /// Rechecks a queued receiver while leaving an already claimed sentence unconstrained.
+    ///
+    /// Args:
+    ///   focusProbe: Fresh, shared-resolver focus evidence or a hardware-free test probe.
+    ///   attentionAuthorizationIsCurrent: Existing visual authorization for this pending claim.
+    /// Returns:
+    ///   True only for a claimed sentence or the same freshly confirmed editable receiver.
+    private func validatePendingAutomaticStart(
+        focusProbe: () -> FocusProbe, attentionAuthorizationIsCurrent: () -> Bool
+    ) -> Bool {
         guard isFocusRecording,
               externalAudioHandoff.phase == .buffering,
               let pendingAutomaticStart, let automaticStartClaim else { return false }
         if automaticStartClaim.isClaimed { return true }
         guard !automaticStartClaim.isCancelled else { return false }
         let valid: Bool
-        if pendingAutomaticStart.attentionEpoch == nil {
-            valid = pendingAttentionAuthorizationIsCurrent()
-        } else if case .editable(let focus, _) = currentFocusProbe() {
-            valid = focus == pendingAutomaticStart.focus && pendingAttentionAuthorizationIsCurrent()
+        if case .editable(let focus, _) = focusProbe() {
+            valid = focus == pendingAutomaticStart.focus && attentionAuthorizationIsCurrent()
         } else {
             valid = false
         }
@@ -612,20 +695,21 @@ final class FocusWakeupController {
     /// Args:
     ///   now: Monotonic process uptime shared by the audio and camera evidence.
     ///   requiringSpeech: Whether synchronized local speaker evidence is required.
+    ///   lookToSpeakEnabled: Optional nonvisual override for hardware-free admission tests.
     /// Returns:
     ///   A frozen text-focus candidate, or nil without the required fresh evidence.
-    private func automaticAdmission(now: TimeInterval, requiringSpeech: Bool) -> AutomaticAdmission? {
+    private func automaticAdmission(
+        now: TimeInterval, requiringSpeech: Bool, lookToSpeakEnabled: Bool? = nil
+    ) -> AutomaticAdmission? {
         guard !attentionMonitor.isCalibrating else { return nil }
-        guard let focus = currentFocus else { return nil }
-        guard LookToSpeakSettings.isEnabled() else {
+        // Unknown focus can keep devices warm, but cannot authorize a new utterance in either mode.
+        guard let focus = currentFocus, !retainingUnavailableFocus else { return nil }
+        guard lookToSpeakEnabled ?? LookToSpeakSettings.isEnabled() else {
             return AutomaticAdmission(
                 focus: focus, attentionEpoch: nil, speechEvidenceStart: nil, speakerSourceGeneration: nil
             )
         }
-        // Unknown focus may keep devices warm within the existing grace period,
-        // but cannot create a queued start that would immediately cancel itself.
-        guard !retainingUnavailableFocus,
-              isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
+        guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
         let evidenceStart = attentionMonitor.speechEvidenceStart(now: now, notBefore: focusBeganAt)
         if requiringSpeech {
             guard evidenceStart != nil else { return nil }
@@ -1640,36 +1724,12 @@ final class FocusWakeupController {
             return .confirmedNoEditableFocus
         }
 
-        let pid = frontmost.processIdentifier
-        let lookup: FocusedElementLookup = snapshot.element.map(FocusedElementLookup.found) ?? .unavailable
-        switch lookup {
-        case .found(let element):
-            return resolvedFocusProbe(for: element, snapshot: snapshot)
-
-        case .unavailable:
-            guard snapshot.proof == .frontmostFallback else { return .confirmedNoEditableFocus }
-            enableEnhancedAX(for: frontmost)
-            usleep(30_000)
-            guard let refreshed = FocusedInputResolver.resolve() else {
-                return unavailableFocusProbe(reason: .resolverUnavailable, resolvedOwnerPID: pid)
-            }
-            guard refreshed.application.processIdentifier == pid else {
-                lastFocusProbeReason = .ownerChanged
-                return .confirmedNoEditableFocus
-            }
-            if let element = refreshed.element {
-                return resolvedFocusProbe(for: element, snapshot: refreshed)
-            }
-            guard refreshed.proof == .frontmostFallback, refreshed.element == nil else {
-                return .confirmedNoEditableFocus
-            }
-            if Self.shouldUseEditableWindowFallback(focusedElementWasUnavailable: true),
-               let fallback = findEditableElementInApp(frontmost) {
-                return resolvedFocusProbe(for: fallback, snapshot: refreshed)
-            }
-            lastFocusProbeReason = .unknownGrace
-            return .unknown(pid: pid)
+        guard let element = snapshot.element else {
+            return unavailableFocusProbe(
+                reason: .focusedElementUnavailable, resolvedOwnerPID: frontmost.processIdentifier
+            )
         }
+        return resolvedFocusProbe(for: element, snapshot: snapshot)
     }
 
     /// Classifies a proven element separately from an unavailable role query.
@@ -1681,19 +1741,34 @@ final class FocusWakeupController {
     ///   An editable proof, confirmed non-editable focus, or a bounded unknown.
     private func resolvedFocusProbe(for element: AXUIElement, snapshot: FocusedInputResolver.Snapshot) -> FocusProbe {
         let pid = snapshot.application.processIdentifier
+        AXUIElementSetMessagingTimeout(element, Float(focusAccessibilityConfiguration.accessibilityTimeoutSeconds))
         guard let role = stringAttribute(element, kAXRoleAttribute) else {
             return unavailableFocusProbe(reason: .roleUnavailable, resolvedOwnerPID: pid)
         }
-        let focus = editableSignature(for: element, pid: pid, knownRole: role)
+        var subroleValue: CFTypeRef?
+        let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleValue)
+        let subrole = subroleValue as? String
+        let isEnabled = boolAttribute(element, kAXEnabledAttribute)
+        let isEditable = boolAttribute(element, "AXEditable")
+        let metadataReadable = (subroleResult == .success && subrole != nil)
+            || subroleResult == .attributeUnsupported || subroleResult == .noValue
+        let access = TextInputControlEligibility.classify(
+            role: role, subrole: subrole, isEnabled: isEnabled,
+            isEditable: isEditable, metadataReadable: metadataReadable
+        )
+        let isSecure: Bool? = metadataReadable ? [role, subrole].compactMap { $0 }.contains {
+            $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
+        } : nil
         InputDeliveryDiagnostics.shared.recordExternalFocus(
             bundleIdentifier: snapshot.application.bundleIdentifier,
             proof: .init(snapshot.proof), role: .init(whitelisting: role),
-            isEditable: focus != nil, isSecure: nil
+            isEditable: access != .blocked, isSecure: isSecure
         )
-        guard let focus else {
+        guard access != .blocked else {
             lastFocusProbeReason = .knownNonEditable
             return .confirmedNoEditableFocus
         }
+        let focus = focusSignature(for: element, pid: pid, role: role, subrole: subrole)
         lastFocusProbeReason = .editable
         return .editable(focus, pid: pid)
     }
@@ -1729,126 +1804,23 @@ final class FocusWakeupController {
         return resolvedOwnerPID == nil || resolvedOwnerPID == foregroundPID
     }
 
-    /// Returns whether window traversal can be used as a focus fallback.
+    /// Binds the exact focused control after the shared eligibility check accepts it.
     ///
     /// Args:
-    ///   focusedElementWasUnavailable: Whether AX failed to provide a focused element.
-    ///
-    /// Returns:
-    ///   True only when focused-element lookup failed; known non-editable focus
-    ///   must not search the whole window for unrelated inputs.
-    nonisolated static func shouldUseEditableWindowFallback(focusedElementWasUnavailable: Bool) -> Bool {
-        focusedElementWasUnavailable
-    }
-
-    /// Copies the focused UI element from an accessibility application object.
-    ///
-    /// Args:
-    ///   app: Accessibility object for the frontmost application.
-    ///
-    /// Returns:
-    ///   Focused element when available, otherwise an unknown accessibility state.
-    private func copyFocusedElement(from app: AXUIElement) -> FocusedElementLookup {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value else {
-            return .unavailable
-        }
-        return .found(unsafeDowncast(value, to: AXUIElement.self))
-    }
-
-    /// Enables enhanced accessibility on the frontmost window.
-    ///
-    /// Args:
-    ///   app: Frontmost application that may expose a lazy Chromium AX tree.
-    private func enableEnhancedAX(for app: NSRunningApplication) {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.3)
-        var windowValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            appElement,
-            kAXFocusedWindowAttribute as CFString,
-            &windowValue
-        ) == .success, let windowValue else { return }
-        let window = unsafeDowncast(windowValue, to: AXUIElement.self)
-        AXUIElementSetAttributeValue(
-            window,
-            "AXEnhancedUserInterface" as CFString,
-            true as CFTypeRef
-        )
-    }
-
-    /// Traverses the frontmost app's focused window to find an editable child.
-    ///
-    /// Args:
-    ///   app: Frontmost app to inspect.
-    ///
-    /// Returns:
-    ///   First editable accessibility element found in the focused window.
-    private func findEditableElementInApp(_ app: NSRunningApplication) -> AXUIElement? {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.5)
-        var windowValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            appElement,
-            kAXFocusedWindowAttribute as CFString,
-            &windowValue
-        ) == .success, let windowValue else { return nil }
-        let window = unsafeDowncast(windowValue, to: AXUIElement.self)
-        return findEditableChild(in: window, maxDepth: 8)
-    }
-
-    /// Searches an accessibility subtree for an editable element.
-    ///
-    /// Args:
-    ///   element: Root element to inspect.
-    ///   depth: Current recursion depth.
-    ///   maxDepth: Maximum recursion depth.
-    ///
-    /// Returns:
-    ///   Editable element when one is found.
-    private func findEditableChild(in element: AXUIElement, depth: Int = 0, maxDepth: Int) -> AXUIElement? {
-        guard depth <= maxDepth else { return nil }
-        let role = stringAttribute(element, kAXRoleAttribute) ?? ""
-        let subrole = stringAttribute(element, kAXSubroleAttribute) ?? ""
-        if isEditableRole(role: role, subrole: subrole) || isEditableAttributeSettable(element) {
-            return element
-        }
-
-        var childrenValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-            element,
-            kAXChildrenAttribute as CFString,
-            &childrenValue
-        ) == .success, let children = childrenValue as? [AXUIElement] else {
-            return nil
-        }
-        for child in children {
-            if let found = findEditableChild(in: child, depth: depth + 1, maxDepth: maxDepth) {
-                return found
-            }
-        }
-        return nil
-    }
-
-    /// Builds a stable signature for an editable accessibility element.
-    ///
-    /// Args:
-    ///   element: Candidate accessibility element.
+    ///   element: Exact focused element supplied by the shared resolver.
     ///   pid: Owning process identifier for the frontmost app.
-    ///   knownRole: Role already read by focus classification, when available.
+    ///   role: Role already read during metadata classification.
+    ///   subrole: Optional subrole already checked for protected input.
     ///
     /// Returns:
-    ///   A focus signature when the candidate is editable.
-    private func editableSignature(for element: AXUIElement, pid: pid_t, knownRole: String? = nil) -> FocusSignature? {
-        let role = knownRole ?? stringAttribute(element, kAXRoleAttribute) ?? ""
-        let subrole = stringAttribute(element, kAXSubroleAttribute) ?? ""
-        guard isEditableRole(role: role, subrole: subrole) || isEditableAttributeSettable(element) else { return nil }
-        let identity = stringAttribute(element, "AXIdentifier")
-            ?? stringAttribute(element, kAXTitleAttribute)
-            ?? stringAttribute(element, kAXDescriptionAttribute)
-            ?? ""
-        return FocusSignature(pid: pid, role: subrole.isEmpty ? role : "\(role):\(subrole)", identity: identity)
+    ///   An in-memory AX identity for retention and pending-start comparison, without reading control labels.
+    private func focusSignature(
+        for element: AXUIElement, pid: pid_t, role: String, subrole: String?
+    ) -> FocusSignature {
+        let subrole = subrole ?? ""
+        return FocusSignature(
+            pid: pid, role: subrole.isEmpty ? role : "\(role):\(subrole)", controlIdentity: element
+        )
     }
 
     /// Reads a string accessibility attribute.
@@ -1867,51 +1839,18 @@ final class FocusWakeupController {
         return value as? String
     }
 
-    /// Returns whether an accessibility role should be treated as editable text input.
+    /// Reads only an optional boolean metadata attribute from the already resolved control.
     ///
     /// Args:
-    ///   role: AX role string.
-    ///   subrole: AX subrole string.
+    ///   element: Exact focused accessibility control.
+    ///   attribute: Boolean metadata key; never a text value or selection.
     ///
     /// Returns:
-    ///   True when the element is likely to accept typed dictation text.
-    private func isEditableRole(role: String, subrole: String) -> Bool {
-        let editableRoles: Set<String> = [
-            kAXTextFieldRole,
-            kAXTextAreaRole,
-            kAXComboBoxRole,
-            "AXSearchField",
-        ]
-        if editableRoles.contains(role) { return true }
-        if role == "AXWebArea" && subrole.contains("Text") { return true }
-        if role == kAXGroupRole && subrole.contains("Text") { return true }
-        return false
-    }
-
-    /// Returns whether an accessibility element exposes editable text attributes.
-    ///
-    /// Args:
-    ///   element: Accessibility element to inspect.
-    ///
-    /// Returns:
-    ///   True when the element allows setting text selection or value.
-    private func isEditableAttributeSettable(_ element: AXUIElement) -> Bool {
-        isAttributeSettable(kAXSelectedTextRangeAttribute as CFString, on: element)
-            || isAttributeSettable(kAXValueAttribute as CFString, on: element)
-    }
-
-    /// Returns whether an accessibility attribute is settable on an element.
-    ///
-    /// Args:
-    ///   attribute: Accessibility attribute name.
-    ///   element: Accessibility element to inspect.
-    ///
-    /// Returns:
-    ///   True when the attribute is settable.
-    private func isAttributeSettable(_ attribute: CFString, on element: AXUIElement) -> Bool {
-        var settable = DarwinBoolean(false)
-        let status = AXUIElementIsAttributeSettable(element, attribute, &settable)
-        return status == .success && settable.boolValue
+    ///   The explicit boolean, or nil when that metadata is unavailable.
+    private func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? Bool
     }
 
     /// Formats focus state for bounded diagnostic logs.

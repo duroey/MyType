@@ -17,6 +17,7 @@ enum FocusedInputResolver {
         var floatingWindowID: CGWindowID?
         var floatingWindowFrame: CGRect?
         var foregroundPID: pid_t?
+        var lookupDiagnostics: InputDeliveryDiagnostics.FocusLookupSnapshot?
     }
 
     struct RevalidationEvidence {
@@ -64,13 +65,29 @@ enum FocusedInputResolver {
     static func resolve(configuration: TextDeliveryConfiguration) -> Snapshot? {
         let frontmost = frontmostApplication()
         guard AXIsProcessTrusted() else {
-            return frontmost.map { Snapshot(application: $0, element: nil, proof: .frontmostFallback) }
+            return frontmost.map {
+                Snapshot(application: $0, element: nil, proof: .frontmostFallback,
+                         lookupDiagnostics: .init(failure: .untrusted))
+            }
         }
         let reader = Reader(configuration: configuration)
         let system = AXUIElementCreateSystemWide()
         if let focused = reader.element("AXFocusedUIElement", from: system),
            let application = application(owning: focused) {
-            return Snapshot(application: application, element: focused, proof: .system)
+            return Snapshot(application: application, element: focused, proof: .system,
+                            lookupDiagnostics: .init(source: .system, hasElement: true))
+        }
+        // Request the foreground app's accessibility tree before a panel search can
+        // exhaust this pass. The flag alone never authorizes a keyboard destination.
+        let activation: FocusAccessibilityActivation.Outcome
+        if let frontmost, !frontmost.isTerminated, !reader.expired,
+           frontmost.bundleIdentifier != Bundle.main.bundleIdentifier {
+            activation = FocusAccessibilityActivation.shared.request(
+                for: frontmost, configuration: configuration,
+                timeout: min(configuration.accessibilityTimeoutSeconds, reader.remaining)
+            )
+        } else {
+            activation = .notRequested
         }
         switch floatingPanel(reader: reader, system: system) {
         case .found(let snapshot): return snapshot
@@ -78,10 +95,34 @@ enum FocusedInputResolver {
         case .absent:
             guard let frontmost, !frontmost.isTerminated else { return nil }
             let app = AXUIElementCreateApplication(frontmost.processIdentifier)
+            var recovery = FocusedInputRecovery.recover(
+                readApplication: {
+                    guard frontmostApplication()?.processIdentifier == frontmost.processIdentifier else {
+                        return .failure(.targetChanged)
+                    }
+                    return reader.elementResult("AXFocusedUIElement", from: app).flatMap { element in
+                        guard application(owning: element)?.processIdentifier == frontmost.processIdentifier else {
+                            return .failure(.targetChanged)
+                        }
+                        return .success(element)
+                    }
+                },
+                activate: {
+                    if activation != .notRequested { return activation }
+                    guard !reader.expired else { return .notRequested }
+                    return FocusAccessibilityActivation.shared.request(
+                        for: frontmost, configuration: configuration,
+                        timeout: min(configuration.accessibilityTimeoutSeconds, reader.remaining)
+                    )
+                },
+                recoverWindow: { recoverFocusedWindow(application: frontmost, app: app, reader: reader) }
+            )
+            if activation != .notRequested { recovery.diagnostics.activation = activation }
+            guard frontmostApplication()?.processIdentifier == frontmost.processIdentifier,
+                  !frontmost.isTerminated else { return nil }
             return Snapshot(
-                application: frontmost,
-                element: reader.element("AXFocusedUIElement", from: app),
-                proof: .frontmostFallback
+                application: frontmost, element: recovery.element, proof: .frontmostFallback,
+                lookupDiagnostics: recovery.diagnostics
             )
         }
     }
@@ -203,6 +244,86 @@ enum FocusedInputResolver {
             && evidence.controlIsEnabled && evidence.controlIsInsideWindow && evidence.hitTestMatches
     }
 
+    /// Recovers only explicit focus in the same foreground application's focused window.
+    ///
+    /// Args:
+    ///   application: Live foreground process captured for this resolution pass.
+    ///   app: Accessibility application object for that same process.
+    ///   reader: Shared deadline and per-call bounds.
+    /// Returns:
+    ///   One positively focused editor, or the category that prevented confirmation.
+    private static func recoverFocusedWindow(
+        application: NSRunningApplication, app: AXUIElement, reader: Reader
+    ) -> FocusedInputRecovery.Resolution<AXUIElement> {
+        typealias Failure = InputDeliveryDiagnostics.FocusLookupFailure
+        let window: AXUIElement
+        switch reader.elementResult("AXFocusedWindow", from: app) {
+        case .success(let value): window = value
+        case .failure(let failure):
+            return .init(element: nil, diagnostics: .init(source: .window, failure: failure))
+        }
+        let pid = application.processIdentifier
+        guard self.application(owning: window)?.processIdentifier == pid else {
+            return .init(element: nil, diagnostics: .init(source: .window, failure: .targetChanged))
+        }
+        let revalidate: (AXUIElement) -> Result<Bool, Failure> = { element in
+            guard !application.isTerminated, frontmostApplication()?.processIdentifier == pid else {
+                return .failure(.targetChanged)
+            }
+            switch reader.elementResult("AXFocusedWindow", from: app) {
+            case .failure(let error): return .failure(error)
+            case .success(let current) where !CFEqual(current, window): return .failure(.targetChanged)
+            case .success: break
+            }
+            return reader.focusState(of: element, within: window, owner: pid).map { $0 == .eligible }
+        }
+        switch reader.elementResult("AXFocusedUIElement", from: window) {
+        case .success(let element):
+            switch revalidate(element) {
+            case .success(true):
+                return .init(element: element, diagnostics: .init(source: .window, hasElement: true))
+            case .failure(let failure):
+                return .init(element: nil, diagnostics: .init(source: .window, failure: failure))
+            case .success(false): break
+            }
+        case .failure(let failure) where !failure.isAbsent:
+            return .init(element: nil, diagnostics: .init(source: .window, failure: failure))
+        case .failure: break
+        }
+        let search = FocusedInputRecovery.search(
+            root: ElementIdentity(window),
+            maximumNodes: reader.configuration.maximumFocusSearchNodes,
+            maximumDepth: reader.configuration.maximumFocusSearchDepth,
+            isExpired: { reader.expired },
+            inspect: { node in
+                if CFEqual(node.element, window) { return .success(.unfocused) }
+                return reader.focusState(of: node.element, within: window, owner: pid)
+            },
+            children: { node, limit in reader.children(of: node.element, maximumCount: limit).map { $0.map(ElementIdentity.init) } },
+            revalidate: { revalidate($0.element) }
+        )
+        switch search {
+        case .success(let found):
+            return .init(element: found.element, diagnostics: .init(source: .descendant, hasElement: true))
+        case .failure(let failure):
+            return .init(element: nil, diagnostics: .init(source: .descendant, failure: failure))
+        }
+    }
+
+    /// Uses AX identity for cycle detection without retaining names, values or descriptions.
+    private struct ElementIdentity: Hashable {
+        let element: AXUIElement
+
+        /// Wraps one reference used only for this bounded search pass.
+        init(_ element: AXUIElement) { self.element = element }
+
+        /// Matches two references to the same accessibility object.
+        static func == (lhs: Self, rhs: Self) -> Bool { CFEqual(lhs.element, rhs.element) }
+
+        /// Hashes the accessibility object's opaque identity.
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    }
+
     /// Rechecks one already identified panel without enumerating unrelated apps or windows.
     private static func revalidatePanel(_ snapshot: Snapshot, reader: Reader) -> Bool {
         guard let original = snapshot.element, let window = snapshot.floatingWindow,
@@ -308,7 +429,8 @@ enum FocusedInputResolver {
             return .found(Snapshot(
                 application: app, element: focused, proof: .floatingPanel,
                 floatingWindow: window, floatingWindowID: windowID,
-                floatingWindowFrame: bounds, foregroundPID: frontmostApplication()?.processIdentifier
+                floatingWindowFrame: bounds, foregroundPID: frontmostApplication()?.processIdentifier,
+                lookupDiagnostics: .init(source: .floatingPanel, hasElement: true)
             ))
         }
         return reader.expired ? .unconfirmed : .absent
@@ -342,9 +464,11 @@ enum FocusedInputResolver {
 
     /// Bounds AX requests by both a per-call timeout and a shared search deadline.
     private struct Reader {
+        typealias Failure = InputDeliveryDiagnostics.FocusLookupFailure
         let configuration: TextDeliveryConfiguration
         let deadline: TimeInterval
         var expired: Bool { ProcessInfo.processInfo.systemUptime >= deadline }
+        var remaining: TimeInterval { max(0, deadline - ProcessInfo.processInfo.systemUptime) }
 
         /// Starts one bounded resolution pass.
         init(configuration: TextDeliveryConfiguration) {
@@ -360,11 +484,95 @@ enum FocusedInputResolver {
 
         /// Reads an attribute only while the common deadline remains open.
         func attribute(_ name: String, from element: AXUIElement) -> CFTypeRef? {
-            guard !expired else { return nil }
+            try? read(name, from: element).get()
+        }
+
+        /// Preserves fixed AX errors while respecting the shared deadline.
+        func read(_ name: String, from element: AXUIElement) -> Result<CFTypeRef, Failure> {
+            guard !expired else { return .failure(.deadlineExceeded) }
             setTimeout(on: element)
             var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
-            return value
+            let result = AXUIElementCopyAttributeValue(element, name as CFString, &value)
+            guard !expired else { return .failure(.deadlineExceeded) }
+            guard result == .success else { return .failure(Self.failure(for: result)) }
+            guard let value else { return .failure(.noValue) }
+            return .success(value)
+        }
+
+        /// Converts optional metadata without turning a timeout into a missing attribute.
+        func optional<Value>(_ name: String, from element: AXUIElement, as type: Value.Type) -> Result<Value?, Failure> {
+            switch read(name, from: element) {
+            case .success(let value):
+                guard let typed = value as? Value else { return .failure(.invalidValue) }
+                return .success(typed)
+            case .failure(let error) where error.isAbsent: return .success(nil)
+            case .failure(let error): return .failure(error)
+            }
+        }
+
+        /// Reads only genuine AX objects, preserving missing and failed-query categories.
+        func elementResult(_ name: String, from element: AXUIElement) -> Result<AXUIElement, Failure> {
+            read(name, from: element).flatMap { value in
+                guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return .failure(.invalidValue) }
+                return .success(unsafeBitCast(value, to: AXUIElement.self))
+            }
+        }
+
+        /// Reads a bounded child array and rejects truncation before claiming uniqueness.
+        func children(of element: AXUIElement, maximumCount: Int) -> Result<[AXUIElement], Failure> {
+            guard !expired else { return .failure(.deadlineExceeded) }
+            setTimeout(on: element)
+            var count: CFIndex = 0
+            let countResult = AXUIElementGetAttributeValueCount(element, "AXChildren" as CFString, &count)
+            guard !expired else { return .failure(.deadlineExceeded) }
+            if countResult == .attributeUnsupported || countResult == .noValue { return .success([]) }
+            guard countResult == .success else { return .failure(Self.failure(for: countResult)) }
+            guard count >= 0, count <= maximumCount else { return .failure(.budgetExceeded) }
+            guard count > 0 else { return .success([]) }
+            var values: CFArray?
+            setTimeout(on: element)
+            let result = AXUIElementCopyAttributeValues(element, "AXChildren" as CFString, 0, maximumCount, &values)
+            guard !expired else { return .failure(.deadlineExceeded) }
+            guard result == .success else { return .failure(Self.failure(for: result)) }
+            guard let children = values as? [AXUIElement], children.count == count else { return .failure(.invalidValue) }
+            return .success(children)
+        }
+
+        /// Requires explicit focus, the same process/window and known non-secure editing metadata.
+        func focusState(of element: AXUIElement, within window: AXUIElement, owner pid: pid_t) -> Result<FocusedInputRecovery.FocusState, Failure> {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(element, &owner) == .success else { return .failure(.invalidElement) }
+            guard owner == pid else { return .failure(.targetChanged) }
+            do {
+                guard try optional("AXFocused", from: element, as: Bool.self).get() == true else { return .success(.unfocused) }
+                let actualWindow = try elementResult("AXWindow", from: element).get()
+                guard CFEqual(actualWindow, window) else { return .failure(.targetChanged) }
+                let role = try optional("AXRole", from: element, as: String.self).get()
+                let subrole = try optional("AXSubrole", from: element, as: String.self).get()
+                let enabled = try optional("AXEnabled", from: element, as: Bool.self).get()
+                let editable = try optional("AXEditable", from: element, as: Bool.self).get()
+                let secure = [role, subrole].compactMap { $0 }.contains {
+                    $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
+                }
+                if secure || enabled == false || editable == false { return .success(.blocked) }
+                let access = TextInputControlEligibility.classify(
+                    role: role, subrole: subrole, isEnabled: enabled, isEditable: editable,
+                    metadataReadable: role != nil
+                )
+                return .success(enabled == true && access != .blocked ? .eligible : .unfocused)
+            } catch { return .failure(error) }
+        }
+
+        /// Maps AX status codes to bounded diagnostic values instead of arbitrary messages.
+        static func failure(for error: AXError) -> Failure {
+            switch error {
+            case .noValue: return .noValue
+            case .attributeUnsupported, .notImplemented: return .unsupported
+            case .cannotComplete: return .cannotComplete
+            case .invalidUIElement: return .invalidElement
+            case .apiDisabled: return .untrusted
+            default: return .failed
+            }
         }
 
         /// Returns only genuine accessibility elements, never unchecked casts.

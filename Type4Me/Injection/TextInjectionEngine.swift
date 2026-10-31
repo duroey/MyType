@@ -491,14 +491,14 @@ final class TextInjectionEngine: @unchecked Sendable {
         }
     }
 
+    /// Requests the shared bounded AX activation only after correction capture is authorized.
+    ///
+    /// Args:
+    ///   app: Existing correction-observation target, without changing its input focus.
     private func enableEnhancedAX(for app: NSRunningApplication) {
-        guard AXIsProcessTrusted(), !app.isTerminated else { return }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.05)
-        _ = AXUIElementSetAttributeValue(
-            appElement,
-            "AXEnhancedUserInterface" as CFString,
-            true as CFTypeRef
+        let configuration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
+        _ = FocusAccessibilityActivation.shared.request(
+            for: app, configuration: configuration, timeout: configuration.accessibilityTimeoutSeconds
         )
     }
 

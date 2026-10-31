@@ -3,6 +3,43 @@ import os
 @testable import Type4Me
 
 final class FocusWakeupControllerTests: XCTestCase {
+    /// Unknown focus may retain a warm monitor but cannot start a new utterance without Look enabled.
+    @MainActor
+    func testUnknownFocusCannotStartWithoutLookToSpeak() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+
+        XCTAssertFalse(controller.automaticAdmissionForTesting(hasFocus: false, retainingUnknownFocus: false))
+        XCTAssertFalse(controller.automaticAdmissionForTesting(hasFocus: true, retainingUnknownFocus: true))
+        XCTAssertTrue(controller.automaticAdmissionForTesting(hasFocus: true, retainingUnknownFocus: false))
+    }
+
+    /// Queued starts need fresh focus evidence even when visual gating is disabled.
+    @MainActor
+    func testUnclaimedStartRequiresKnownFocus() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+
+        XCTAssertFalse(controller.pendingFocusValidationForTesting(hasKnownFocus: false, isSameControl: true))
+        XCTAssertTrue(controller.pendingFocusValidationForTesting(hasKnownFocus: true, isSameControl: true))
+    }
+
+    /// Two controls with identical process, role, and labels cannot authorize each other's queued start.
+    @MainActor
+    func testUnclaimedStartRejectsDifferentControlWithIdenticalMetadata() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+
+        XCTAssertFalse(controller.pendingFocusValidationForTesting(hasKnownFocus: true, isSameControl: false))
+    }
+
+    /// A claimed sentence can finish after focus or gaze moves away from its start position.
+    @MainActor
+    func testClaimedSentenceDoesNotReapplyStartFocusGate() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+
+        XCTAssertTrue(controller.pendingFocusValidationForTesting(
+            hasKnownFocus: false, isSameControl: false, alreadyClaimed: true
+        ))
+    }
+
     /// Releasing capture must not cancel the delivery task still finishing ASR or polishing.
     @MainActor
     func testCaptureReleaseKeepsFinishingDeliveryWorkerAlive() async {
