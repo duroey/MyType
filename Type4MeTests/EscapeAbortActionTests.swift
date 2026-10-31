@@ -23,25 +23,35 @@ final class EscapeAbortActionTests: XCTestCase {
         )
     }
 
-    /// Keeps a shortcut recording under explicit user control even when automatic wakeup is enabled.
-    func testEnabledFocusWakeupDoesNotAutoStopHotkeyRecording() {
-        XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true))
+    /// Ordinary shortcut dictation inherits automatic ending when Auto Focus is enabled.
+    func testEnabledFocusWakeupAutoStopsHotkeyRecording() {
+        XCTAssertTrue(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true))
     }
 
     func testDisabledFocusWakeupKeepsManualHotkeyPipelineWithoutEndRMS() {
         XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: false))
     }
 
-    /// Prevents global settings and caller overrides from changing shortcut stop ownership.
-    func testShortcutOverridesNeverEnableAutomaticStopping() {
+    /// Caller overrides cannot bypass the Auto Focus setting for ordinary shortcut starts.
+    func testOrdinaryShortcutUsesAutoFocusSettingForEveryOverride() {
         let overrides: [Bool?] = [nil, false, true]
-        for source in [RecordingStartSource.hotkey, .reviseHotkey] {
-            for enabled in [false, true] {
-                for configuredOverride in overrides {
-                    XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(
-                        source: source, focusWakeupEnabled: enabled, autoStopOnSilenceOverride: configuredOverride
-                    ))
-                }
+        for enabled in [false, true] {
+            for configuredOverride in overrides {
+                XCTAssertEqual(RMSGatePolicy.usesEndGateForPipelineStart(
+                    source: .hotkey, focusWakeupEnabled: enabled, autoStopOnSilenceOverride: configuredOverride
+                ), enabled)
+            }
+        }
+    }
+
+    /// Voice Revise retains its separate manual-stop workflow.
+    func testReviseShortcutRemainsManualForEverySettingAndOverride() {
+        for enabled in [false, true] {
+            for configuredOverride: Bool? in [nil, false, true] {
+                XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(
+                    source: .reviseHotkey, focusWakeupEnabled: enabled,
+                    autoStopOnSilenceOverride: configuredOverride
+                ))
             }
         }
     }

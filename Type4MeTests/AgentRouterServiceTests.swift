@@ -595,6 +595,85 @@ final class AgentRouterServiceTests: XCTestCase {
         await router.cancelPendingSelection()
     }
 
+    /// Natural ordinal forms select the frozen visible row without becoming a new search.
+    ///
+    /// Raises:
+    ///   Error: Bounded chooser observation or synthetic store setup failed.
+    func testNaturalOrdinalFormsUseThePendingFrozenCandidateOrder() async throws {
+        for (text, selectedIndex) in [("第一条", 0), ("第一项。", 0), ("第1条，", 0), ("选择第 2 项！", 1)] {
+            let catalog = CatalogFixture([
+                descriptor("one", title: "算法评估", updatedAt: 300),
+                descriptor("two", title: "算法评估", updatedAt: 200),
+            ])
+            let recorder = Recorder()
+            let store = AgentActivityStore(
+                accessCheck: {}, fileURL: rootURL.appendingPathComponent("ordinal-\(UUID().uuidString).json")
+            )
+            let router = makeRouter(store: store, catalog: catalog, recorder: recorder)
+            let initial = await router.handle("算法评估")
+            XCTAssertEqual(initial.outcome, .selectionRequired)
+            let frozen = try await waitForChoice(recorder)
+            let selectedID = try XCTUnwrap(frozen.indices.contains(selectedIndex) ? frozen[selectedIndex].sessionID : nil)
+            await catalog.replace(with: [
+                descriptor("one", title: "算法评估", updatedAt: 100),
+                descriptor("two", title: "算法评估", updatedAt: 500),
+            ])
+
+            let result = await router.handle(text)
+
+            XCTAssertEqual(result.outcome, .requestedOpen, text)
+            XCTAssertEqual(recorder.openedSessions().map(\.sessionID), [selectedID], text)
+            await router.cancelPendingSelection()
+        }
+    }
+
+    /// A new title beginning with an ordinal must supersede the picker rather than choose row one.
+    func testNumberedTitleRemainsANewSearchWithPendingChoices() async {
+        let recorder = Recorder()
+        let router = makeRouter(catalog: CatalogFixture([
+            descriptor("one", title: "算法评估"), descriptor("two", title: "算法评估"),
+            descriptor("strategy", title: "第一条量化策略"),
+        ]), recorder: recorder)
+        _ = await router.handle("算法评估")
+
+        let result = await router.handle("第一条量化策略")
+        let staleOrdinal = await router.handle("第一条")
+
+        XCTAssertEqual(result.outcome, .requestedOpen)
+        XCTAssertEqual(recorder.openedSessions().map(\.sessionID), ["strategy"])
+        XCTAssertEqual(staleOrdinal.outcome, .noPendingSelection)
+        await router.cancelPendingSelection()
+    }
+
+    /// Whitespace-separated digits and bare numeric titles cannot select row twelve.
+    ///
+    /// Raises:
+    ///   Error: Bounded chooser observation or synthetic store setup failed.
+    func testSeparatedNumbersAndNumericTitlesDoNotSelectRowTwelve() async throws {
+        let identifiers = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot",
+                           "golf", "hotel", "india", "juliet", "kilo", "lima"]
+        for text in ["1 2", "第1 2条", "12", "2026 10 31"] {
+            let catalog = CatalogFixture(identifiers.enumerated().map { index, identifier in
+                descriptor(identifier, title: "候选会话", updatedAt: Double(index))
+            })
+            let recorder = Recorder()
+            let store = AgentActivityStore(
+                accessCheck: {}, fileURL: rootURL.appendingPathComponent("numbered-query-\(UUID().uuidString).json")
+            )
+            let router = makeRouter(store: store, catalog: catalog, recorder: recorder)
+            let initial = await router.handle("查看事情")
+            XCTAssertEqual(initial.outcome, .selectionRequired)
+            let shown = try await waitForChoice(recorder)
+            XCTAssertEqual(shown.count, 12)
+
+            let result = await router.handle(text)
+
+            XCTAssertNotEqual(result.outcome, .requestedOpen, text)
+            XCTAssertTrue(recorder.openedSessions().isEmpty, text)
+            await router.cancelPendingSelection()
+        }
+    }
+
     /// Verifies cancellation clears ordinals without opening arbitrary candidates.
     func testCancelClearsPendingSelection() async {
         let recorder = Recorder()

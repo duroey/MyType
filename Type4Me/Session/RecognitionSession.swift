@@ -714,6 +714,30 @@ actor RecognitionSession {
     }
 
     func stoppedTextForTesting() -> String? { capturedTextOutputForTesting?.text }
+
+    /// Installs a frozen PCM end gate on an otherwise real, scripted session stop fixture.
+    ///
+    /// Args:
+    ///   policy: Start-time stop ownership, including explicit quiet fallback.
+    ///   configuration: Deterministic RMS and silence limits, without reading user preferences.
+    func configureRecordingEndGateForTesting(
+        policy: RecordingStopPolicy, configuration: BufferedRecordingEndGate.Configuration
+    ) {
+        autoStopOnSilence = policy.enabled
+        allowsFalseStartCancellation = policy.allowsFalseStartCancellation
+        let usesPCMEndGate = policy.enabled && (policy.quietThreshold != nil || !policy.allowsFalseStartCancellation)
+        recordingEndGate = usesPCMEndGate ? BufferedRecordingEndGate(policy: policy, configuration: configuration) : nil
+        speechDetected = false
+    }
+
+    /// Feeds a synthetic frame through the production owner checks and normal end path.
+    ///
+    /// Args:
+    ///   data: PCM16 capture frame, never audio from a real device.
+    ///   expectedGeneration: Explicit original owner, or the current fixture generation.
+    func consumeRecordingFrameForTesting(_ data: Data, expectedGeneration: Int? = nil) async {
+        await handleAutoStopAudioFrame(data, expectedGeneration: expectedGeneration ?? sessionGeneration)
+    }
     #endif
     #if DEBUG
     /// Test seam: test-injected LLM client override to precisely verify invocation count and input text.
@@ -1194,7 +1218,7 @@ actor RecognitionSession {
     private var onAutoCancel: (@Sendable (Int) -> Void)?
     private var autoStopOnSilence = false
     private var autoStopHadSpeech = false
-    private var quietWakeupEndGate: BufferedRecordingEndGate?
+    private var recordingEndGate: BufferedRecordingEndGate?
     private var allowsFalseStartCancellation = false
     private var autoStopSilenceStart: ContinuousClock.Instant?
     private var autoStopRMSWindow: [Float] = []
@@ -1528,11 +1552,15 @@ actor RecognitionSession {
         speechDetected = externalAudioInput && !initialAudioChunks.isEmpty
         self.autoStopOnSilence = autoStopOnSilence
         self.allowsFalseStartCancellation = allowsFalseStartCancellation
-        quietWakeupEndGate = quietWakeup ? BufferedRecordingEndGate(
-            policy: .freeze(autoStopEnabled: autoStopOnSilence, acousticMode: .quiet,
-                            calibratedQuietThreshold: autoStopThresholdOverride,
+        // Explicit starts finish speech normally, including batch ASR that cannot
+        // provide a partial before endAudio. Automatic noisy wakeup retains its
+        // existing false-start path instead of treating every noise trigger as speech.
+        let usesPCMEndGate = autoStopOnSilence && (quietWakeup || !allowsFalseStartCancellation)
+        recordingEndGate = usesPCMEndGate ? BufferedRecordingEndGate(
+            policy: .freeze(autoStopEnabled: autoStopOnSilence, acousticMode: quietWakeup ? .quiet : .noisy,
+                            calibratedQuietThreshold: quietWakeup ? autoStopThresholdOverride : nil,
                             isAutomaticTrigger: externalAudioInput),
-            configuration: .init(silenceSeconds: Self.focusAutoStopSilenceSeconds(), noisyThreshold: 0),
+            configuration: Self.recordingEndGateConfiguration(triggerThreshold: autoStopThresholdOverride),
             hadSpeech: externalAudioInput && !initialAudioChunks.isEmpty
         ) : nil
         autoStopHadSpeech = false
@@ -2175,7 +2203,7 @@ actor RecognitionSession {
                 expectedGeneration: expectedGeneration
             )
         }
-        if autoStopOnSilence && allowsFalseStartCancellation && quietWakeupEndGate == nil {
+        if autoStopOnSilence && allowsFalseStartCancellation && recordingEndGate == nil {
             scheduleAutoStopFalseStart(expectedGeneration: expectedGeneration)
         }
     }
@@ -2744,7 +2772,14 @@ actor RecognitionSession {
         let stopT0 = ContinuousClock.now
         let asrFinishingStartedAt = Date()
         restoreVolumeUnlessBufferedCapture()
-        if replayingRecording == nil { SoundFeedback.playStop() }
+        if replayingRecording == nil {
+            #if DEBUG
+            // Scripted stop fixtures never own a real audio device or audible feedback.
+            if recordedAudioForTesting == nil, !bypassBufferedHardwareForTesting { SoundFeedback.playStop() }
+            #else
+            SoundFeedback.playStop()
+            #endif
+        }
 
         // Stop only the capture stream owned by this session. Focus wakeup feeds
         // external frames from its long-lived monitor, so stopping here would
@@ -4223,7 +4258,7 @@ actor RecognitionSession {
             if !transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                transcript.displayText != previousText {
                 autoStopSilenceStart = nil
-                quietWakeupEndGate?.markSpeech()
+                recordingEndGate?.markSpeech()
             }
             if !transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !transcript.composedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -5108,7 +5143,7 @@ actor RecognitionSession {
 
     /// Clears state used by focus wakeup silence auto-stop.
     private func resetAutoStopState() {
-        quietWakeupEndGate = nil
+        recordingEndGate = nil
         allowsFalseStartCancellation = false
         autoStopOnSilence = false
         autoStopHadSpeech = false
@@ -5184,13 +5219,13 @@ actor RecognitionSession {
         }
 
         let rms = Self.rms16(data)
-        if var gate = quietWakeupEndGate {
+        if var gate = recordingEndGate {
             let ended = gate.consume(data)
-            quietWakeupEndGate = gate
+            recordingEndGate = gate
             if gate.hasDetectedSpeech { markSpeechDetected() }
             guard ended else { return }
-            // A triggered quiet session owns real buffered audio. Finish normally,
-            // even when partial ASR text has not arrived, rather than learning noise.
+            // PCM or a changed transcript established speech. Finish normally even
+            // when a batch recognizer has not yet produced text; do not cancel it.
             autoStopOnSilence = false
             onAutoStop?(workerPresentationID)
             await stopRecording(expectedGeneration: expectedGeneration)
@@ -5309,6 +5344,21 @@ actor RecognitionSession {
             noiseSnapshot: NoiseFloorStore.snapshot(),
             fallbackThreshold: fallback,
             triggerThreshold: triggerThreshold
+        )
+    }
+
+    /// Freezes the same PCM silence tuning for primary and overlapping explicit recordings.
+    ///
+    /// Args:
+    ///   triggerThreshold: Optional threshold already frozen by the capture trigger.
+    /// Returns:
+    ///   Bounded end-gate tuning captured before the recording begins to consume frames.
+    private static func recordingEndGateConfiguration(triggerThreshold: Float?) -> BufferedRecordingEndGate.Configuration {
+        BufferedRecordingEndGate.Configuration(
+            silenceSeconds: Self.focusAutoStopSilenceSeconds(),
+            noisyThreshold: Self.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold),
+            noisyWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
+                ?? BufferedRecordingEndGate.Configuration.defaultNoisyWindowFrames
         )
     }
 
@@ -6057,12 +6107,8 @@ extension RecognitionSession {
         if let stopPolicy, stopPolicy.enabled {
             bufferedEndGate = BufferedRecordingEndGate(
                 policy: stopPolicy,
-                configuration: .init(
-                    silenceSeconds: Self.focusAutoStopSilenceSeconds(),
-                    noisyThreshold: Self.autoStopEffectiveThreshold(triggerThreshold: autoStopThresholdOverride),
-                    noisyWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
-                        ?? BufferedRecordingEndGate.Configuration.defaultNoisyWindowFrames
-                ), hadSpeech: externalAudioInput && !initialAudioChunks.isEmpty
+                configuration: Self.recordingEndGateConfiguration(triggerThreshold: autoStopThresholdOverride),
+                hadSpeech: externalAudioInput && !initialAudioChunks.isEmpty
             )
         } else {
             bufferedEndGate = nil

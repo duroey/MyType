@@ -90,7 +90,8 @@ struct AgentRouterResult: Equatable, Sendable {
         case .matchedPreview:
             return zh ? "匹配到「\(title)」的 \(app) 会话。" : "Matched the \(app) conversation for “\(title)”."
         case .selectionRequired:
-            return zh ? "请选择具体会话，也可以再说“第一个”。" : "Choose a conversation, or say “the first one”."
+            return zh ? "再按 Agent 快捷键说“第一条”，或点击列表中的会话。"
+                : "Press the Agent shortcut again and say “the first one”, or click a conversation in the list."
         case .noMatch:
             let base = zh ? "没有找到足够匹配的事情，请换个称呼或查看事情列表。" : "No confident activity match. Try another name or browse activities."
             guard !unavailableApplications.isEmpty else { return base }
@@ -157,14 +158,7 @@ struct AgentActivityQuery: Equatable, Sendable {
             "continue", "continue last", "continue the last one"].contains(lower) {
             return Self(intent: .continueLast)
         }
-        let chinese = ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
-        let english = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"]
-        for index in chinese.indices {
-            let n = index + 1
-            let forms = ["第\(chinese[index])个", "第\(n)个", "选\(n)", "选择第\(chinese[index])个",
-                         "打开第\(chinese[index])个", "\(english[index])", "the \(english[index]) one", "\(n)"]
-            if forms.contains(lower) { return Self(intent: .ordinal(n)) }
-        }
+        if let number = ordinalNumber(in: value) { return Self(intent: .ordinal(number)) }
         for prefix in ["继续", "continue "] where lower.hasPrefix(prefix) {
             let query = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             return Self(intent: .search(query, continuing: true))
@@ -175,6 +169,69 @@ struct AgentActivityQuery: Equatable, Sendable {
             ))
         }
         return Self(intent: .search(value, continuing: false))
+    }
+
+    /// Parses a complete list-selection phrase without consuming a title's ordinal prefix.
+    ///
+    /// Args:
+    ///   text: Transcript after the existing outer command normalization.
+    ///
+    /// Returns:
+    ///   A bare digit from one through nine or an explicitly marked positive row number;
+    ///   nil when extra text or whitespace inside its numeric body remains.
+    private static func ordinalNumber(in text: String) -> Int? {
+        let edges = CharacterSet.whitespacesAndNewlines.union(
+            CharacterSet(charactersIn: "。.!！?？，,、；;：:\"“”‘’")
+        )
+        let normalized = text.trimmingCharacters(in: edges).lowercased()
+        let englishValue = normalized.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let english = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"]
+        for (index, word) in english.enumerated() where englishValue == word || englishValue == "the \(word) one" {
+            return index + 1
+        }
+
+        var numberText = normalized
+        var hasSelectionMarker = false
+        for prefix in ["选择", "打开", "选"] where numberText.hasPrefix(prefix) {
+            numberText = String(numberText.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            hasSelectionMarker = true
+            break
+        }
+        if numberText.hasPrefix("第") {
+            numberText = String(numberText.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            hasSelectionMarker = true
+        }
+        if ["个", "条", "项"].contains(where: { numberText.hasSuffix($0) }) {
+            numberText = String(numberText.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            hasSelectionMarker = true
+        }
+        guard !numberText.isEmpty else { return nil }
+        if numberText.utf8.allSatisfy({ (48...57).contains($0) }),
+           let number = Int(numberText), number > 0 {
+            guard hasSelectionMarker || (numberText.utf8.count == 1 && number <= english.count) else { return nil }
+            return number
+        }
+        guard hasSelectionMarker else { return nil }
+        return chineseOrdinalNumber(numberText)
+    }
+
+    /// Converts the Chinese row numbers needed by the bounded candidate list.
+    ///
+    /// Args:
+    ///   text: The complete numeric body after selection markers were removed.
+    ///
+    /// Returns:
+    ///   A value from one through ninety-nine, or nil for additional words or malformed numerals.
+    private static func chineseOrdinalNumber(_ text: String) -> Int? {
+        let digits = ["一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+                      "六": 6, "七": 7, "八": 8, "九": 9]
+        if let value = digits[text] { return value }
+        let parts = text.components(separatedBy: "十")
+        guard parts.count == 2 else { return nil }
+        let tens = parts[0].isEmpty ? 1 : digits[parts[0]]
+        let units = parts[1].isEmpty ? 0 : digits[parts[1]]
+        guard let tens, let units else { return nil }
+        return tens * 10 + units
     }
 }
 

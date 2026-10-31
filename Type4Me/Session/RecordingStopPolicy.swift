@@ -5,6 +5,7 @@ struct RecordingStopPolicy: Equatable, Sendable {
     let enabled: Bool
     let quietThreshold: Float?
     let allowsFalseStartCancellation: Bool
+    let usesUncalibratedQuietFallback: Bool
 
     /// Resolves shared acoustic settings without reading preferences or touching capture devices.
     ///
@@ -14,7 +15,8 @@ struct RecordingStopPolicy: Equatable, Sendable {
     ///   calibratedQuietThreshold: Valid onset threshold for the currently selected microphone.
     ///   isAutomaticTrigger: Whether detected speech, rather than an explicit user action, started capture.
     /// Returns:
-    ///   A policy that requires manual stopping when quiet calibration is unavailable.
+    ///   Explicit starts use a declared generic fallback when quiet calibration is unavailable;
+    ///   automatic quiet starts still require a verified threshold.
     static func freeze(
         autoStopEnabled: Bool,
         acousticMode: FocusAcousticMode,
@@ -22,18 +24,21 @@ struct RecordingStopPolicy: Equatable, Sendable {
         isAutomaticTrigger: Bool
     ) -> Self {
         guard autoStopEnabled else {
-            return Self(enabled: false, quietThreshold: nil, allowsFalseStartCancellation: false)
+            return Self(enabled: false, quietThreshold: nil, allowsFalseStartCancellation: false,
+                        usesUncalibratedQuietFallback: false)
         }
         switch acousticMode {
         case .quiet:
             guard let threshold = calibratedQuietThreshold, threshold.isFinite, threshold > 0 else {
-                return Self(enabled: false, quietThreshold: nil, allowsFalseStartCancellation: false)
+                return Self(enabled: !isAutomaticTrigger, quietThreshold: nil, allowsFalseStartCancellation: false,
+                            usesUncalibratedQuietFallback: !isAutomaticTrigger)
             }
-            return Self(enabled: true, quietThreshold: threshold, allowsFalseStartCancellation: false)
+            return Self(enabled: true, quietThreshold: threshold, allowsFalseStartCancellation: false,
+                        usesUncalibratedQuietFallback: false)
         case .noisy:
             return Self(
                 enabled: true, quietThreshold: nil,
-                allowsFalseStartCancellation: isAutomaticTrigger
+                allowsFalseStartCancellation: isAutomaticTrigger, usesUncalibratedQuietFallback: false
             )
         }
     }

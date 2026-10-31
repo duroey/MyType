@@ -15,7 +15,7 @@ final class RecordingStopPolicyTests: XCTestCase {
     }
 
     /// Verifies missing or invalid quiet calibration cannot silently select the noisy gate.
-    func testQuietRecordingWithoutUsableCalibrationRequiresManualStop() {
+    func testAutomaticQuietRecordingWithoutUsableCalibrationRequiresManualStop() {
         let thresholds: [Float?] = [nil, 0, -1, .nan, .infinity]
         for threshold in thresholds {
             let policy = RecordingStopPolicy.freeze(
@@ -24,6 +24,21 @@ final class RecordingStopPolicyTests: XCTestCase {
             )
             XCTAssertFalse(policy.enabled)
             XCTAssertNil(policy.quietThreshold)
+            XCTAssertFalse(policy.allowsFalseStartCancellation)
+            XCTAssertFalse(policy.usesUncalibratedQuietFallback)
+        }
+    }
+
+    /// An explicit start can end generically without claiming an unmeasured quiet calibration.
+    func testExplicitQuietStartWithoutCalibrationUsesDeclaredGenericFallback() {
+        for threshold: Float? in [nil, 0, -1, .nan, .infinity] {
+            let policy = RecordingStopPolicy.freeze(
+                autoStopEnabled: true, acousticMode: .quiet,
+                calibratedQuietThreshold: threshold, isAutomaticTrigger: false
+            )
+            XCTAssertTrue(policy.enabled)
+            XCTAssertNil(policy.quietThreshold)
+            XCTAssertTrue(policy.usesUncalibratedQuietFallback)
             XCTAssertFalse(policy.allowsFalseStartCancellation)
         }
     }
@@ -44,6 +59,7 @@ final class RecordingStopPolicyTests: XCTestCase {
             calibratedQuietThreshold: 50, isAutomaticTrigger: true
         )
         XCTAssertFalse(quiet.allowsFalseStartCancellation)
+        XCTAssertFalse(quiet.usesUncalibratedQuietFallback)
     }
 
     /// Verifies an explicit disabled setting wins over mode, calibration, and trigger type.

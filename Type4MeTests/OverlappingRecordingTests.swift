@@ -240,7 +240,7 @@ final class OverlappingRecordingTests: XCTestCase {
         let released = OSAllocatedUnfairLock(initialState: [Int]())
         await session.setOnCaptureReleased { id in released.withLock { $0.append(id) } }
         let policy = RecordingStopPolicy.freeze(
-            autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true),
+            autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: false),
             acousticMode: .quiet, calibratedQuietThreshold: 50, isAutomaticTrigger: false
         )
         let started = await session.startBufferedRecording(

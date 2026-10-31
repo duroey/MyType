@@ -1609,7 +1609,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSLog("[Type4Me] >>> %@: Record START (mode: %@)", source.rawValue, effectiveMode.name)
         DebugFileLogger.log(
             "\(source.rawValue) record start mode=\(effectiveMode.name) "
-                + "autoStopOnSilence=\(autoStopOnSilence) acousticMode=\(acousticMode.rawValue)"
+                + "autoStopOnSilence=\(autoStopOnSilence) acousticMode=\(acousticMode.rawValue) "
+                + "uncalibratedQuietEndFallback=\(stopPolicy.usesUncalibratedQuietFallback)"
         )
         if source != .focusWakeup {
             focusWakeupController?.resumeStartGateAfterPipelineStart()
