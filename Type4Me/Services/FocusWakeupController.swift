@@ -244,9 +244,7 @@ final class FocusWakeupController {
         ///   Focus wakeup configuration with Python MyType-compatible defaults.
         static func load() -> Config {
             let defaults = UserDefaults.standard
-            let enabled = defaults.object(forKey: "tf_focusWakeupEnabled") == nil
-                ? true
-                : defaults.bool(forKey: "tf_focusWakeupEnabled")
+            let enabled = FocusWakeupSettings.isEnabled(userDefaults: defaults)
             return Config(
                 enabled: enabled,
                 minStartRMSThreshold: Float(defaults.object(forKey: "tf_focusMinStartRMSThreshold") as? Double ?? 160),
@@ -340,7 +338,7 @@ final class FocusWakeupController {
     /// Args:
     ///   threshold: Quiet-mode threshold computed from that capture's ambient frames.
     func applyQuietCalibration(_ threshold: Float) {
-        guard !isFocusRecording,
+        guard FocusWakeupSettings.isEnabled(), !isFocusRecording,
               FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey)) == .quiet else { return }
         acousticMode = .quiet
         quietDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
@@ -353,7 +351,7 @@ final class FocusWakeupController {
     /// Returns:
     ///   A frozen quiet threshold, or nil when calibration belongs to another device.
     func calibratedQuietThresholdForRecording() -> Float? {
-        guard acousticMode == .quiet,
+        guard FocusWakeupSettings.isEnabled(), acousticMode == .quiet,
               FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey)) == .quiet,
               quietDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid else { return nil }
         return quietGate.threshold
@@ -535,6 +533,11 @@ final class FocusWakeupController {
 
     /// Starts camera-only calibration even when Settings owns the keyboard focus.
     func recalibrateAttention() {
+        guard LookToSpeakSettings.isEnabled() else {
+            cancelAttentionCalibration()
+            stopAttentionMonitoring(force: true)
+            return
+        }
         guard !attentionMonitor.isCalibrating else { return }
         // Claimed/manual recording retains its audio and destination unchanged.
         guard !isFocusRecording, !isManualRecordingPaused else {
@@ -559,7 +562,11 @@ final class FocusWakeupController {
     /// Returns:
     ///   True for an existing claim or a still-authorized pending text request.
     func validatePendingAutomaticStart() -> Bool {
-        validatePendingAutomaticStart(
+        guard automaticStartClaim?.isClaimed == true || FocusWakeupSettings.isEnabled() else {
+            _ = automaticStartClaim?.cancelUnlessClaimed()
+            return false
+        }
+        return validatePendingAutomaticStart(
             focusProbe: currentFocusProbe,
             attentionAuthorizationIsCurrent: { self.pendingAttentionAuthorizationIsCurrent() }
         )
@@ -762,7 +769,7 @@ final class FocusWakeupController {
 
     /// Publishes the actual remaining ambient samples, including samples removed by late speech evidence.
     private func publishQuietCalibrationProgress() {
-        let remaining = acousticMode == .quiet && quietGate.threshold == nil
+        let remaining = FocusWakeupSettings.isEnabled() && acousticMode == .quiet && quietGate.threshold == nil
             ? Int(ceil(Double(quietGate.calibrationRemaining) / 50)) : 0
         if appState?.quietCalibrationSecondsRemaining != remaining {
             appState?.quietCalibrationSecondsRemaining = remaining
@@ -938,7 +945,7 @@ final class FocusWakeupController {
     ///
     /// Starts or stops the local RMS monitor according to the current focus state.
     private func checkFocusedElement() {
-        guard config.enabled else { return }
+        guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
         guard !attentionMonitor.isCalibrating else { return }
@@ -1009,6 +1016,7 @@ final class FocusWakeupController {
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
     private func startAudioMonitoring() {
+        guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         guard !attentionMonitor.isCalibrating else { return }
         guard currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape, !isFocusRecording else { return }
@@ -1068,7 +1076,7 @@ final class FocusWakeupController {
 
     /// Publishes readiness only after the background driver has actually started.
     private func audioMonitorDidStart() {
-        guard config.enabled, currentFocus != nil,
+        guard config.enabled, FocusWakeupSettings.isEnabled(), currentFocus != nil,
               !isManualRecordingPaused, !isStartGatePausedByEscape else {
             stopAttentionMonitoring()
             monitorAudio.stop()
@@ -1184,7 +1192,8 @@ final class FocusWakeupController {
             }
             return
         }
-        guard currentFocus != nil, !isManualRecordingPaused, !isStartGatePausedByEscape else { return }
+        guard FocusWakeupSettings.isEnabled(), currentFocus != nil,
+              !isManualRecordingPaused, !isStartGatePausedByEscape else { return }
         guard Date() >= rearmBlockedUntil else { return }
 
         let requestedMode = FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey))
@@ -1392,7 +1401,7 @@ final class FocusWakeupController {
     ///   initialFrames: Timestamped PCM16 frames captured immediately before RMS trigger.
     ///   triggerThreshold: RMS threshold that caused this focus recording to start.
     private func startFocusRecording(initialFrames: [PreRollFrame], triggerThreshold: Float) {
-        guard !isFocusRecording else { return }
+        guard !isFocusRecording, FocusWakeupSettings.isEnabled() else { return }
         let now = ProcessInfo.processInfo.systemUptime
         guard let admission = automaticAdmission(
             now: now, requiringSpeech: LookToSpeakSettings.isEnabled()

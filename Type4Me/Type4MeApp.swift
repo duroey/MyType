@@ -805,8 +805,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] notification in
             let quietThreshold = notification.userInfo?["quietThreshold"] as? Float
+            let result = notification.userInfo?["calibrationResult"] as? NoiseFloorCalibrationResult
             MainActor.assumeIsolated { [weak self] in
-                if let quietThreshold { self?.focusWakeupController?.applyQuietCalibration(quietThreshold) }
+                if let result, NoiseFloorCalibrator.canApply(result), let quietThreshold {
+                    self?.focusWakeupController?.applyQuietCalibration(quietThreshold)
+                }
                 self?.syncFocusWakeupState()
             }
         }
@@ -990,24 +993,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         doubaoPreparationNeedsRetry = failed
     }
 
-    /// Applies the persisted Auto Focus setting to the live controller.
+    /// Applies the parent setting after the previous capture owner has released audio.
     private func syncFocusWakeupState() {
         if isFocusWakeupEnabled() {
+            syncMicrophoneKeepAlive()
+            if NoiseFloorCalibrator.isCalibrating {
+                Task { @MainActor [weak self] in
+                    guard await NoiseFloorCalibrator.waitUntilStopped(), let self,
+                          self.isFocusWakeupEnabled(), !NoiseFloorCalibrator.isCalibrating else { return }
+                    self.syncFocusWakeupState()
+                }
+                return
+            }
             focusWakeupController?.start()
-            AudioKeepAliveManager.syncMicState()
         } else {
+            NoiseFloorCalibrator.cancel()
             focusWakeupController?.stop()
             if appState.barPhase == .focusWaiting {
                 appState.cancel()
             }
-            // Disabling Focus may enable microphone keep-alive. Do not open its
-            // capture session before the asynchronous Focus teardown completes.
-            Task { @MainActor [weak self] in
-                guard let self,
-                      await self.focusWakeupController?.waitForAudioRelease() ?? true,
-                      !self.isFocusWakeupEnabled() else { return }
-                AudioKeepAliveManager.syncMicState()
-            }
+            syncMicrophoneKeepAlive()
+        }
+    }
+
+    /// Synchronizes independent keep-alive only after competing capture owners release audio.
+    private func syncMicrophoneKeepAlive() {
+        guard !isFocusWakeupEnabled() else {
+            AudioKeepAliveManager.syncMicState()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  await NoiseFloorCalibrator.waitUntilStopped(),
+                  await self.focusWakeupController?.waitForAudioRelease() ?? true,
+                  !self.isFocusWakeupEnabled(), !NoiseFloorCalibrator.isCalibrating else { return }
+            AudioKeepAliveManager.syncMicState()
         }
     }
 
@@ -1137,9 +1157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     nonisolated private static func isFocusWakeupEnabledSetting(
         defaults: UserDefaults = .standard
     ) -> Bool {
-        defaults.object(forKey: "tf_focusWakeupEnabled") == nil
-            ? true
-            : defaults.bool(forKey: "tf_focusWakeupEnabled")
+        FocusWakeupSettings.isEnabled(userDefaults: defaults)
     }
 
     // MARK: - Actual input device notification
@@ -1164,7 +1182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self?.microphoneSelectionGeneration &+= 1
                         self?.autoFocusConnectionOwner = nil
                     }
-                    AudioKeepAliveManager.syncMicState()
+                    self?.syncMicrophoneKeepAlive()
                     self?.updateEffectiveInputDevice(notify: true)
                 }
             }
@@ -1595,7 +1613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let acousticMode = source == .focusWakeup
             ? (quietWakeup ? FocusAcousticMode.quiet : .noisy)
-            : FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey))
+            : FocusWakeupSettings.effectiveAcousticMode()
         let stopPolicy = RecordingStopPolicy.freeze(
             autoStopEnabled: requestedAutoStop,
             acousticMode: acousticMode,

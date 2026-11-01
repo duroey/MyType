@@ -5,13 +5,14 @@ enum LookToSpeakSettings {
     static let enabledKey = "tf_lookToSpeakEnabled"
     static let enabledDefault = false
 
-    /// Reads the explicit opt-in without changing the stored preference.
+    /// Resolves visual admission under its parent without changing either preference.
     ///
     /// Args:
-    ///   userDefaults: Preference store containing the feature switch.
+    ///   userDefaults: Preference store containing the parent and feature switches.
     /// Returns:
-    ///   Whether visual admission was enabled by the user.
+    ///   Whether both automatic focus and the visual opt-in are currently enabled.
     static func isEnabled(userDefaults: UserDefaults = .standard) -> Bool {
+        guard FocusWakeupSettings.isEnabled(userDefaults: userDefaults) else { return false }
         guard userDefaults.object(forKey: enabledKey) != nil else { return enabledDefault }
         return userDefaults.bool(forKey: enabledKey)
     }

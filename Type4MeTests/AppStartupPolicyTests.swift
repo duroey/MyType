@@ -6,13 +6,14 @@ final class AppStartupPolicyTests: XCTestCase {
         let suiteName = "AppStartupPolicyTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
         XCTAssertTrue(AppDelegate.shouldCalibrateNoiseFloorAtStartup(defaults: defaults))
 
-        defaults.set(false, forKey: "tf_focusWakeupEnabled")
+        defaults.set(false, forKey: FocusWakeupSettings.enabledKey)
         XCTAssertFalse(AppDelegate.shouldCalibrateNoiseFloorAtStartup(defaults: defaults))
 
-        defaults.set(true, forKey: "tf_focusWakeupEnabled")
+        defaults.set(true, forKey: FocusWakeupSettings.enabledKey)
         XCTAssertTrue(AppDelegate.shouldCalibrateNoiseFloorAtStartup(defaults: defaults))
     }
 

@@ -18,6 +18,7 @@ struct NoiseFloorCalibrationResult: Sendable {
     let duration: TimeInterval
     let message: String?
     let error: String?
+    var run: NoiseFloorCalibrationRun?
 }
 
 enum NoiseFloorStore {
@@ -58,7 +59,11 @@ enum NoiseFloorCalibrator {
     /// Optional app-owned barrier for the Focus monitor's asynchronous teardown.
     @MainActor static var waitForFocusAudioRelease: (@MainActor () async -> Bool)?
     private static let samples = OSAllocatedUnfairLock(initialState: [Float]())
-    private static let isRunning = OSAllocatedUnfairLock(initialState: false)
+    private struct Runs {
+        var active: NoiseFloorCalibrationRun?
+        var latest: NoiseFloorCalibrationRun?
+    }
+    private static let runs = OSAllocatedUnfairLock(initialState: Runs())
     private static let fallbackThreshold: Float = 500
     private static let medianNoiseMargin: Float = 180
     private static let percentileNoiseMargin: Float = 80
@@ -78,6 +83,9 @@ enum NoiseFloorCalibrator {
         duration: TimeInterval = 1.5,
         minSamples: Int = 10
     ) async -> NoiseFloorCalibrationResult {
+        guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
         if let snapshot = NoiseFloorStore.snapshot() {
             return NoiseFloorCalibrationResult(
                 success: true,
@@ -110,9 +118,14 @@ enum NoiseFloorCalibrator {
         source: String,
         acousticMode: FocusAcousticMode = .noisy
     ) async -> NoiseFloorCalibrationResult {
-        let started = isRunning.withLock { running in
-            guard !running else { return false }
-            running = true
+        guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
+        let run = NoiseFloorCalibrationRun()
+        let started = runs.withLock { current in
+            guard current.active == nil else { return false }
+            current.active = run
+            current.latest = run
             return true
         }
         guard started else {
@@ -127,7 +140,78 @@ enum NoiseFloorCalibrator {
                 error: "底噪校准正在进行"
             )
         }
-        defer { isRunning.withLock { $0 = false } }
+        defer {
+            runs.withLock { current in
+                if current.active === run { current.active = nil }
+            }
+        }
+
+        return await withTaskCancellationHandler {
+            await measure(duration: duration, minSamples: minSamples, source: source,
+                          acousticMode: acousticMode, run: run)
+        } onCancel: {
+            run.cancel()
+        }
+    }
+
+    /// Cancels the current run without racing capture setup or blocking the main actor.
+    static func cancel() {
+        let run = runs.withLock { $0.latest }
+        run?.cancel()
+    }
+
+    /// Reports capture ownership until its cleanup has actually returned.
+    static var isCalibrating: Bool { runs.withLock { $0.active != nil } }
+
+    /// Rejects a completed result after opt-out or a newer calibration request.
+    ///
+    /// Args:
+    ///   result: Metadata returned by this process's calibration service.
+    /// Returns:
+    ///   True only for the latest successful run while Auto Focus remains enabled.
+    static func canApply(_ result: NoiseFloorCalibrationResult) -> Bool {
+        guard result.success, FocusWakeupSettings.isEnabled(), let run = result.run else { return false }
+        let isLatest = runs.withLock { $0.latest === run }
+        return isLatest && run.isActive
+    }
+
+    /// Waits for calibration cleanup before another feature may take the microphone.
+    ///
+    /// Args:
+    ///   timeout: Optional deadline capped by the existing audio lifecycle configuration.
+    /// Returns:
+    ///   True after the capture owner has released its device, never merely after cancellation.
+    @MainActor
+    static func waitUntilStopped(timeout: TimeInterval? = nil) async -> Bool {
+        let configuration = FocusAudioMonitor.Configuration.load()
+        let requested = timeout ?? configuration.operationTimeout
+        guard requested.isFinite, requested > 0 else { return false }
+        let deadline = ContinuousClock.now + .seconds(min(requested, configuration.operationTimeout))
+        while isCalibrating {
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            do { try await Task.sleep(for: configuration.releasePollInterval) }
+            catch { return false }
+        }
+        return !Task.isCancelled
+    }
+
+    /// Measures one owned run and rejects disabled or cancelled results at every await boundary.
+    ///
+    /// Args:
+    ///   duration: Requested ambient sample duration.
+    ///   minSamples: Required complete PCM frames.
+    ///   source: Fixed diagnostic label used by the caller.
+    ///   acousticMode: Algorithm captured for this calibration.
+    ///   run: Cancellation owner retained until the local capture has stopped.
+    /// Returns:
+    ///   Measurement metadata, or a failure without applying calibration state.
+    private static func measure(
+        duration: TimeInterval, minSamples: Int, source: String,
+        acousticMode: FocusAcousticMode, run: NoiseFloorCalibrationRun
+    ) async -> NoiseFloorCalibrationResult {
+        guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
 
         if let waitForRelease = await waitForFocusAudioRelease,
            !(await waitForRelease()) {
@@ -143,17 +227,25 @@ enum NoiseFloorCalibrator {
                 error: AudioCaptureError.converterCreationFailed.localizedDescription
             )
         }
+        guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
 
         samples.withLock { $0.removeAll(keepingCapacity: true) }
-        if acousticMode == .noisy { FocusWakeupLearningStore.resetForNoiseCalibration() }
         let engine = AudioCaptureEngine()
         engine.selectedDeviceUID = AudioInputDevicePreferenceStore.resolvedCachedDeviceUID()
         engine.onAudioFrame = { frame in
+            guard run.isActive else { return }
             let rms = rms16(frame)
             samples.withLock { $0.append(rms) }
         }
+        var captureStopped = false
+        defer { if !captureStopped { engine.stop() } }
 
         do {
+            guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+                return cancelledResult(duration: duration)
+            }
             try engine.start()
             DebugFileLogger.log("noise floor calibration started source=\(source) duration=\(duration)s")
         } catch {
@@ -170,8 +262,12 @@ enum NoiseFloorCalibrator {
             )
         }
 
-        try? await Task.sleep(for: .milliseconds(Int(duration * 1000)))
+        let completedWait = await run.wait(duration: duration)
         engine.stop()
+        captureStopped = true
+        guard completedWait, run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
 
         let values = samples.withLock { $0 }
         guard values.count >= minSamples else {
@@ -191,9 +287,18 @@ enum NoiseFloorCalibrator {
         let floor = calibration.noiseFloor
         let threshold = acousticMode == .quiet
             ? (QuietWakeupGate.calibratedThreshold(samples: values) ?? calibration.threshold) : calibration.threshold
-        if acousticMode == .noisy {
-            NoiseFloorStore.update(noiseFloor: floor, threshold: threshold, samples: values.count, source: source)
+        // Serialize committing metadata with the main-actor setting change. A
+        // cancelled run stays revoked even if Auto Focus is immediately enabled again.
+        let committed = await MainActor.run {
+            guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else { return false }
+            return run.commitIfActive {
+                if acousticMode == .noisy {
+                    FocusWakeupLearningStore.resetForNoiseCalibration()
+                    NoiseFloorStore.update(noiseFloor: floor, threshold: threshold, samples: values.count, source: source)
+                }
+            }
         }
+        guard committed, run.isActive, !Task.isCancelled else { return cancelledResult(duration: duration) }
         DebugFileLogger.log(
             "noise floor stats source=\(source) median=\(Int(calibration.noiseFloor)) p95=\(Int(calibration.p95)) mad=\(Int(calibration.mad)) threshold=\(Int(threshold))"
         )
@@ -205,7 +310,22 @@ enum NoiseFloorCalibrator {
             threshold: threshold,
             duration: duration,
             message: "底噪校准完成",
-            error: nil
+            error: nil,
+            run: run
+        )
+    }
+
+    /// Returns fixed failure metadata without opening a device or altering saved thresholds.
+    ///
+    /// Args:
+    ///   duration: Requested measurement duration retained for the calling UI.
+    /// Returns:
+    ///   A cancelled result suitable for a hidden or disabled child control.
+    private static func cancelledResult(duration: TimeInterval) -> NoiseFloorCalibrationResult {
+        NoiseFloorCalibrationResult(
+            success: false, enabled: false, samples: 0, noiseFloor: nil,
+            threshold: configuredFallbackThreshold(), duration: duration,
+            message: nil, error: L("校准已取消", "Calibration cancelled")
         )
     }
 

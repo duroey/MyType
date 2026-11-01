@@ -24,6 +24,7 @@ final class LookToSpeakMonitor {
     private var calibrationCameraStarted = false
     private var cameraDeviceID: String?
     private var cameraSourceEpoch: Int?
+    private let isEnabled: @Sendable () -> Bool
     private let activeSpeaker = ActiveSpeakerMonitor()
     private struct SpeechAdmission {
         let attentionEpoch: Int
@@ -56,12 +57,17 @@ final class LookToSpeakMonitor {
     private var lastAdmissionDiagnosticAt: TimeInterval = 0
 
     /// Creates a dormant monitor without requesting camera access or starting capture.
-    init() {
+    ///
+    /// Args:
+    ///   isEnabled: Live effective preference probe; tests can disable capture without devices.
+    init(isEnabled: @escaping @Sendable () -> Bool = { LookToSpeakSettings.isEnabled() }) {
+        self.isEnabled = isEnabled
         let configuration = LookToSpeakSettings.Configuration.load()
         self.configuration = configuration
         gate = LookToSpeakGate(configuration: configuration)
         activeSpeaker.onAvailabilityChange = { [weak self] available in
             guard let self, self.requested, !self.isCalibrating else { return }
+            guard self.isEnabled() else { self.stop(); return }
             self.publish(available ? self.gate.state : .speakerUnavailable)
         }
     }
@@ -74,7 +80,7 @@ final class LookToSpeakMonitor {
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
     func start() {
-        guard LookToSpeakSettings.isEnabled() else {
+        guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
             cameraDeviceID = nil
@@ -102,8 +108,8 @@ final class LookToSpeakMonitor {
             publish(.requestingPermission)
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 Task { @MainActor [weak self] in
-                    guard let self, self.requested, self.generation == currentGeneration,
-                          LookToSpeakSettings.isEnabled() else { return }
+                    guard let self, self.requested, self.generation == currentGeneration else { return }
+                    guard self.isEnabled() else { self.stop(); return }
                     if granted {
                         self.startCamera(generation: currentGeneration)
                     } else {
@@ -123,6 +129,7 @@ final class LookToSpeakMonitor {
 
     /// Requires fresh speech for the next segment while preserving live visual attention.
     func prepareForNextUtterance() {
+        guard isEnabled() else { stop(); return }
         guard requested, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = ProcessInfo.processInfo.systemUptime
@@ -135,7 +142,7 @@ final class LookToSpeakMonitor {
     func stop() {
         let wasCalibrating = isCalibrating
         calibration.cancel()
-        let optedOut = !LookToSpeakSettings.isEnabled()
+        let optedOut = !isEnabled()
         stopCapture(clearReference: optedOut || wasCalibrating)
         if optedOut { calibration.reset() }
         publishCalibration()
@@ -168,6 +175,7 @@ final class LookToSpeakMonitor {
     ///   startedAt: Actual first-sample uptime, never actor delivery time.
     func consumeSpeakerAudio(_ data: Data, startedAt: TimeInterval) {
         guard requested, !isCalibrating else { return }
+        guard isEnabled() else { stop(); return }
         activeSpeaker.consumeAudio(data, startedAt: startedAt)
     }
 
@@ -182,18 +190,14 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   Whether camera and audio still belong to that same current source.
     func isSpeakerSourceCurrent(generation: Int, now: TimeInterval) -> Bool {
-        requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
+        isEnabled() && requested && activeSpeaker.isSourceCurrent(generation: generation, now: now)
     }
 
     /// Starts an explicit camera-only calibration independently of text-input focus.
     func recalibrate() {
+        guard isEnabled() else { stop(); return }
         guard !isCalibrating else { return }
         stopCapture(clearReference: true)
-        guard LookToSpeakSettings.isEnabled() else {
-            calibration.reset()
-            publishCalibration()
-            return
-        }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             calibration.fail(.permissionRequired)
             publishCalibration()
@@ -223,6 +227,7 @@ final class LookToSpeakMonitor {
             catch { return }
             guard let self, !Task.isCancelled, self.generation == requestGeneration,
                   self.isCalibrating else { return }
+            guard self.isEnabled() else { self.stop(); return }
             self.advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
         }
         publishCalibration()
@@ -245,7 +250,7 @@ final class LookToSpeakMonitor {
     func isAttentive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard requested, !isCalibrating else { return false }
         refresh(now: now)
-        return LookToSpeakSettings.isEnabled()
+        return isEnabled()
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
             && gate.isAttentive(now: now)
     }
@@ -358,9 +363,10 @@ final class LookToSpeakMonitor {
 
     /// Enqueues camera configuration and Vision on their shared serial worker.
     private func startCamera(generation currentGeneration: Int) {
-        guard requested, generation == currentGeneration, LookToSpeakSettings.isEnabled() else { return }
+        guard requested, generation == currentGeneration else { return }
+        guard isEnabled() else { stop(); return }
         if camera == nil {
-            camera = LookToSpeakCameraWorker { [weak self] event, eventGeneration in
+            camera = LookToSpeakCameraWorker(isEnabled: isEnabled) { [weak self] event, eventGeneration in
                 Task { @MainActor [weak self] in
                     self?.receive(event, generation: eventGeneration)
                 }
@@ -380,7 +386,7 @@ final class LookToSpeakMonitor {
     /// Rejects frames and startup results belonging to an earlier waiting period.
     private func receive(_ event: LookToSpeakCameraEvent, generation eventGeneration: Int) {
         guard requested, eventGeneration == generation else { return }
-        guard LookToSpeakSettings.isEnabled() else {
+        guard isEnabled() else {
             stop()
             return
         }
@@ -443,7 +449,7 @@ final class LookToSpeakMonitor {
     /// Revokes stale frames promptly, including when no further callbacks arrive.
     private func refresh(now: TimeInterval) {
         guard requested else { return }
-        guard LookToSpeakSettings.isEnabled() else {
+        guard isEnabled() else {
             stop()
             return
         }
@@ -527,6 +533,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private let requestLock = NSLock()
     private var requestedGeneration: Int?
     private let receive: @Sendable (LookToSpeakCameraEvent, Int) -> Void
+    private let isEnabled: @Sendable () -> Bool
     private var session: AVCaptureSession?
     private var output: AVCaptureVideoDataOutput?
     private var sessionObservers: [NSObjectProtocol] = []
@@ -542,8 +549,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     /// Creates a worker without opening capture resources.
     ///
     /// Args:
+    ///   isEnabled: Live parent-and-child preference probe before queued camera work.
     ///   receive: Callback receiving scalar evidence and its session generation.
-    init(receive: @escaping @Sendable (LookToSpeakCameraEvent, Int) -> Void) {
+    init(isEnabled: @escaping @Sendable () -> Bool,
+         receive: @escaping @Sendable (LookToSpeakCameraEvent, Int) -> Void) {
+        self.isEnabled = isEnabled
         self.receive = receive
     }
 
@@ -570,6 +580,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
 
     /// Configures a video-only graph and keeps blocking capture startup off the UI.
     private func configure(generation: Int) {
+        guard isCurrent(generation) else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             receive(.unavailable(.permissionDenied), generation)
             return
@@ -852,7 +863,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
 
     /// Checks cancellation metadata without touching camera state across queues.
     private func isCurrent(_ generation: Int) -> Bool {
-        requestLock.withLock { requestedGeneration == generation }
+        isEnabled() && requestLock.withLock { requestedGeneration == generation }
     }
 
     /// Detaches the graph and immediately discards all image-producing resources.

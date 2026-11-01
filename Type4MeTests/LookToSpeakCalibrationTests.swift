@@ -4,6 +4,18 @@ import XCTest
 
 @MainActor
 final class LookToSpeakCalibrationTests: XCTestCase {
+    /// An ineffective parent or child preference never starts camera-only calibration.
+    func testDisabledRuntimeRejectsMonitorAndManualCalibrationWithoutCapture() {
+        let monitor = LookToSpeakMonitor(isEnabled: { false })
+        monitor.start()
+        XCTAssertEqual(monitor.state, .disabled)
+        XCTAssertFalse(monitor.isCalibrating)
+
+        monitor.recalibrate()
+        XCTAssertEqual(monitor.state, .disabled)
+        XCTAssertFalse(monitor.isCalibrating)
+    }
+
     /// Missing camera frames cannot leave an accepted attempt running indefinitely.
     func testNoFramesReachTheFixedDeadline() {
         var session = LookToSpeakCalibrationSession()

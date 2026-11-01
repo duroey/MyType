@@ -40,7 +40,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                  "Last backup \(formatted), \(snapshots.count) kept")
     }
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
-    @AppStorage("tf_focusWakeupEnabled") private var focusWakeupEnabled = true
+    @AppStorage(FocusWakeupSettings.enabledKey) private var focusWakeupEnabled = FocusWakeupSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
@@ -62,8 +62,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @State private var isRequestingCameraPermission = false
     @State private var availableMicrophones: [AudioInputDevice] = []
     @State private var availableSpeakers: [(uid: String, name: String)] = []
-    @State private var isCalibratingNoise = false
-    @State private var noiseCalibrationStatus = ""
+    @State private var noiseCalibrationTask: Task<Void, Never>?
+    @State private var noiseCalibrationRequestID: UUID?
+    @State private var noiseCalibrationStatus: NoiseCalibrationFeedback = .idle
     @State private var focusAutoStopSilenceText = FocusAutoStopSilenceSetting.formatted(FocusAutoStopSilenceSetting.defaultSeconds)
     @State private var launcherModes: [ProcessingMode] = ModeStorage().load()
     @State private var launcherHotkeyRecordingTarget: RecordingTarget?
@@ -84,6 +85,54 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         case micKeepAlive
         case focusWakeup
     }
+
+    /// Retains calibration meaning so an existing result can follow live language changes.
+    enum NoiseCalibrationFeedback: Equatable {
+        case idle
+        case calibrating(duration: TimeInterval)
+        case calibrated(noiseFloor: Int, threshold: Int)
+        case recordingActive
+        case failed
+
+        /// Renders this feedback using the language currently selected in Settings.
+        ///
+        /// Args:
+        ///   english: Whether the current interface language is English.
+        /// Returns:
+        ///   Localized progress or result, or nil when no calibration feedback is visible.
+        func message(english: Bool) -> String? {
+            switch self {
+            case .idle: return nil
+            case .calibrating(let duration):
+                let seconds = String(format: "%.1f", duration)
+                return english ? "Keep quiet for \(seconds) seconds" : "请保持安静 \(seconds) 秒"
+            case .calibrated(let noiseFloor, let threshold):
+                return english ? "Noise \(noiseFloor), trigger threshold \(threshold)" : "底噪 \(noiseFloor)，触发阈值 \(threshold)"
+            case .recordingActive:
+                return english ? "Recording is active; cannot recalibrate" : "正在录音，不能重新校准底噪"
+            case .failed:
+                return english ? "Calibration failed. Check your microphone and try again." : "底噪校准失败，请检查麦克风后重试"
+            }
+        }
+    }
+
+    /// Rejects completed calibration work after cancellation, replacement, or parent shutdown.
+    ///
+    /// Args:
+    ///   requestID: Token captured when the UI started this calibration.
+    ///   currentRequestID: Token still owned by the visible settings operation.
+    ///   parentEnabled: Current Auto Focus master preference.
+    ///   isCancelled: Whether the asynchronous task has been cancelled.
+    /// Returns:
+    ///   True only when the same active request can still apply its result.
+    nonisolated static func shouldApplyNoiseCalibrationResult(
+        requestID: UUID, currentRequestID: UUID?, parentEnabled: Bool, isCancelled: Bool
+    ) -> Bool {
+        requestID == currentRequestID && parentEnabled && !isCancelled
+    }
+
+    private static let focusChildIndent: CGFloat = 18
+    private var isCalibratingNoise: Bool { noiseCalibrationTask != nil }
 
     /// Resolves mutually exclusive microphone-owning feature preferences.
     ///
@@ -138,17 +187,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 SettingsDivider()
                 crossModeFinishRow
                 SettingsDivider()
-                focusWakeupRow
-                SettingsDivider()
-                lookToSpeakRow
-                SettingsDivider()
-                focusAcousticModeRow
-                SettingsDivider()
-                noiseCalibrationRow
-                SettingsDivider()
-                focusWakeupModeRow
-                SettingsDivider()
-                autoStopSilenceRow
+                focusWakeupSection
             }
 
             Spacer().frame(height: 16)
@@ -348,8 +387,16 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         .onChange(of: micKeepAlive) { _, _ in
             NotificationCenter.default.post(name: .focusWakeupSettingDidChange, object: nil)
         }
-        .onChange(of: focusWakeupEnabled) { _, _ in
+        .onChange(of: focusWakeupEnabled) { _, enabled in
+            if !enabled {
+                cancelSettingsCalibrations()
+            } else if lookToSpeakEnabled {
+                requestLookToSpeakCameraPermissionIfNeeded()
+            }
             NotificationCenter.default.post(name: .focusWakeupSettingDidChange, object: nil)
+        }
+        .onDisappear {
+            cancelSettingsCalibrations()
         }
         .onReceive(NotificationCenter.default.publisher(for: .modesDidChange)) { _ in
             reloadLauncherModes()
@@ -775,32 +822,39 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         NotificationCenter.default.post(name: .reviseSettingsDidChange, object: nil)
     }
 
-    private var focusWakeupRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Text(L("自动聚焦听写", "Focus Auto Dictation").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(TF.settingsTextTertiary)
-                Text("|")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary.opacity(0.5))
-                Text(L("文本框聚焦后等待声音", "Listen after text focus"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary)
+    private var focusWakeupSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            focusWakeupRow
+            if focusWakeupEnabled {
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsDivider()
+                    focusAcousticModeRow
+                    SettingsDivider()
+                    noiseCalibrationRow
+                    SettingsDivider()
+                    focusWakeupModeRow
+                    SettingsDivider()
+                    autoStopSilenceRow
+                    SettingsDivider()
+                    lookToSpeakRow
+                }
+                .padding(.leading, Self.focusChildIndent)
             }
-            settingsDropdown(
-                selection: Binding(
-                    get: { focusWakeupEnabled ? "on" : "off" },
-                    set: { applyAudioFeatureSetting(.focusWakeup, enabled: $0 == "on") }
-                ),
-                options: [
-                    ("on", L("开启", "On")),
-                    ("off", L("关闭", "Off")),
-                ]
-            )
         }
-        .padding(.vertical, 6)
+    }
+
+    private var focusWakeupRow: some View {
+        settingsToggleRow(
+            L("自动聚焦听写", "Focus Auto Dictation"),
+            subtitle: L(
+                "总开关。聚焦文本框后开口开始，开启后可设置声音触发、停顿输入和注视启动。",
+                "Master switch. Speak into a focused text field to begin. Turn on to configure sound triggers, pause-to-type and Look to Speak."
+            ),
+            isOn: Binding(
+                get: { focusWakeupEnabled },
+                set: { applyAudioFeatureSetting(.focusWakeup, enabled: $0) }
+            )
+        )
     }
 
     private var lookToSpeakRow: some View {
@@ -815,61 +869,64 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     get: { lookToSpeakEnabled },
                     set: { applyLookToSpeakSetting(enabled: $0) }
                 ),
-                isEnabled: focusWakeupEnabled || lookToSpeakEnabled
+                isEnabled: focusWakeupEnabled
             )
 
-            if lookToSpeakEnabled {
-                Text(L(
-                    "相机在等待、录音和校准期间于本机分析，不保存画面。",
-                    "The camera analyzes locally while waiting, recording or calibrating. No images are saved."
-                ))
-                .font(.system(size: 10))
-                .foregroundStyle(TF.settingsTextTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if !focusWakeupEnabled {
-                    Text(L("开启自动聚焦听写后生效。", "Takes effect when Focus Auto Dictation is on."))
-                        .font(.system(size: 10))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                }
-
-                if isRequestingCameraPermission {
-                    Text(LookToSpeakState.requestingPermission.title(english: language == "en"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                } else if cameraAuthorizationStatus != .authorized {
-                    Text(L(
-                        "需要摄像头权限才能自动开始。请在系统设置中允许访问摄像头。",
-                        "Camera permission is required to start automatically. Allow camera access in System Settings."
-                    ))
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                    Button(L("打开摄像头权限设置", "Open Camera Settings")) {
-                        openCameraPrivacySettings()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(TF.settingsAccentBlue)
-                }
-
-                LookToSpeakCalibrationControl(
-                    state: appState.lookToSpeakCalibration, runtimeState: appState.lookToSpeakState,
-                    english: language == "en",
-                    calibrationEnabled: cameraAuthorizationStatus == .authorized && !isRequestingCameraPermission,
-                    autoDictationEnabled: focusWakeupEnabled,
-                    onCalibrate: {
-                        NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
-                    },
-                    onCancel: {
-                        NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
-                    }
-                )
-                .tint(TF.settingsAccentBlue)
+            if focusWakeupEnabled && lookToSpeakEnabled {
+                lookToSpeakDetails
+                    .padding(.leading, Self.focusChildIndent)
             }
         }
         .padding(.vertical, 6)
+    }
+
+    private var lookToSpeakDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L(
+                "相机在等待、录音和校准期间于本机分析，不保存画面。",
+                "The camera analyzes locally while waiting, recording or calibrating. No images are saved."
+            ))
+            .font(.system(size: 10))
+            .foregroundStyle(TF.settingsTextTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if isRequestingCameraPermission {
+                Text(LookToSpeakState.requestingPermission.title(english: language == "en"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(TF.settingsTextSecondary)
+            } else if cameraAuthorizationStatus != .authorized {
+                Text(L(
+                    "需要摄像头权限才能自动开始。请在系统设置中允许访问摄像头。",
+                    "Camera permission is required to start automatically. Allow camera access in System Settings."
+                ))
+                .font(.system(size: 10))
+                .foregroundStyle(TF.settingsTextSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Button(L("打开摄像头权限设置", "Open Camera Settings")) {
+                    openCameraPrivacySettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(TF.settingsAccentBlue)
+            }
+
+            LookToSpeakCalibrationControl(
+                state: appState.lookToSpeakCalibration, runtimeState: appState.lookToSpeakState,
+                english: language == "en",
+                calibrationEnabled: focusWakeupEnabled && lookToSpeakEnabled
+                    && cameraAuthorizationStatus == .authorized && !isRequestingCameraPermission,
+                autoDictationEnabled: focusWakeupEnabled,
+                onCalibrate: {
+                    guard LookToSpeakSettings.isEnabled() else { return }
+                    NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
+                },
+                onCancel: {
+                    NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
+                }
+            )
+            .tint(TF.settingsAccentBlue)
+        }
     }
 
     /// Updates attention gating and requests camera access only after the user enables it.
@@ -877,10 +934,23 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     /// Args:
     ///   enabled: New value chosen using the Look to Speak switch.
     private func applyLookToSpeakSetting(enabled: Bool) {
+        guard focusWakeupEnabled else { return }
         lookToSpeakEnabled = enabled
         NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
-        guard enabled else { return }
+        guard enabled else {
+            if appState.lookToSpeakCalibration.isRunning {
+                NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
+            }
+            return
+        }
+        requestLookToSpeakCameraPermissionIfNeeded()
+    }
 
+    /// Requests camera permission only while the master and visual opt-in are both enabled.
+    ///
+    /// Late permission responses update permission metadata without reactivating a disabled feature.
+    private func requestLookToSpeakCameraPermissionIfNeeded() {
+        guard LookToSpeakSettings.isEnabled() else { return }
         cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
         guard cameraAuthorizationStatus == .notDetermined, !isRequestingCameraPermission else { return }
 
@@ -889,6 +959,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             Task { @MainActor in
                 isRequestingCameraPermission = false
                 cameraAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                guard LookToSpeakSettings.isEnabled() else { return }
                 NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
             }
         }
@@ -899,13 +970,14 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         let updatedStatus = AVCaptureDevice.authorizationStatus(for: .video)
         guard updatedStatus != cameraAuthorizationStatus else { return }
         cameraAuthorizationStatus = updatedStatus
-        if lookToSpeakEnabled {
+        if LookToSpeakSettings.isEnabled() {
             NotificationCenter.default.post(name: .lookToSpeakSettingDidChange, object: nil)
         }
     }
 
     /// Opens the macOS privacy page where the user can grant camera access.
     private func openCameraPrivacySettings() {
+        guard LookToSpeakSettings.isEnabled() else { return }
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") else { return }
         NSWorkspace.shared.open(url)
     }
@@ -946,6 +1018,11 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         )
         micKeepAlive = resolved.micKeepAlive
         focusWakeupEnabled = resolved.focusWakeupEnabled
+        if !resolved.focusWakeupEnabled {
+            cancelSettingsCalibrations()
+            // Explicit transitions cannot rely on a later, potentially coalesced AppStorage callback.
+            NoiseFloorCalibrator.cancel()
+        }
         RememberedMicrophoneProfileStore.updateFocusWakeupEnabled(resolved.focusWakeupEnabled)
         // The app coordinator waits for Focus teardown before enabling keep-alive,
         // including changes that leave Focus disabled throughout.
@@ -981,10 +1058,10 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(isCalibratingNoise)
+                .disabled(!focusWakeupEnabled || isCalibratingNoise)
             }
-            if !noiseCalibrationStatus.isEmpty {
-                Text(noiseCalibrationStatus)
+            if let message = noiseCalibrationStatus.message(english: language == "en") {
+                Text(message)
                     .font(.system(size: 10))
                     .foregroundStyle(TF.settingsTextTertiary)
                     .lineLimit(2)
@@ -1504,46 +1581,83 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     /// ask the user to stay quiet, pause focus listening, then show either the
     /// measured noise floor and stop threshold or the calibration error.
     private func recalibrateNoiseFloor() {
-        guard !isCalibratingNoise else { return }
+        guard FocusWakeupSettings.isEnabled(), !isCalibratingNoise else { return }
         if appState.barPhase == .recording || appState.barPhase == .preparing {
-            noiseCalibrationStatus = L("正在录音，不能重新校准底噪", "Recording is active; cannot recalibrate")
+            noiseCalibrationStatus = .recordingActive
             return
         }
 
         let calibrationMode = FocusAcousticMode.resolve(focusAcousticMode)
         let calibrationDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
         let duration: TimeInterval = 1.5
-        isCalibratingNoise = true
-        noiseCalibrationStatus = L(
-            "请保持安静 \(String(format: "%.1f", duration)) 秒",
-            "Keep quiet for \(String(format: "%.1f", duration)) seconds"
-        )
+        let requestID = UUID()
+        noiseCalibrationRequestID = requestID
+        noiseCalibrationStatus = .calibrating(duration: duration)
         NotificationCenter.default.post(name: .noiseFloorCalibrationWillStart, object: nil)
 
-        Task {
+        noiseCalibrationTask = Task { @MainActor in
+            var quietThreshold: Float?
+            var acceptedResult: NoiseFloorCalibrationResult?
+            defer {
+                var userInfo: [String: Any]?
+                if let acceptedResult {
+                    userInfo = ["calibrationResult": acceptedResult]
+                    if let quietThreshold { userInfo?["quietThreshold"] = quietThreshold }
+                }
+                // Every start releases the coordinator, including cancellation before capture opens.
+                NotificationCenter.default.post(name: .noiseFloorCalibrationDidFinish, object: nil,
+                    userInfo: userInfo)
+                noiseCalibrationTask = nil
+                if noiseCalibrationRequestID == requestID { noiseCalibrationRequestID = nil }
+            }
+            guard Self.shouldApplyNoiseCalibrationResult(
+                requestID: requestID, currentRequestID: noiseCalibrationRequestID,
+                parentEnabled: FocusWakeupSettings.isEnabled(), isCancelled: Task.isCancelled
+            ) else { return }
             let result = await NoiseFloorCalibrator.calibrate(
                 duration: duration,
                 minSamples: 10,
                 source: "settings",
                 acousticMode: calibrationMode
             )
-            await MainActor.run {
-                isCalibratingNoise = false
-                if result.success {
-                    let floor = Int((result.noiseFloor ?? 0).rounded())
-                    let threshold = Int(result.threshold.rounded())
-                    noiseCalibrationStatus = L(
-                        "底噪 \(floor)，触发阈值 \(threshold)",
-                        "Noise \(floor), trigger threshold \(threshold)"
-                    )
-                } else {
-                    noiseCalibrationStatus = result.error ?? L("底噪校准失败", "Noise calibration failed")
-                }
-                let sameDevice = calibrationDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
-                let quietThreshold: Float? = result.success && sameDevice && calibrationMode == .quiet ? result.threshold : nil
-                NotificationCenter.default.post(name: .noiseFloorCalibrationDidFinish, object: nil,
-                    userInfo: quietThreshold.map { ["quietThreshold": $0] })
+            guard Self.shouldApplyNoiseCalibrationResult(
+                requestID: requestID, currentRequestID: noiseCalibrationRequestID,
+                parentEnabled: FocusWakeupSettings.isEnabled(), isCancelled: Task.isCancelled
+            ) else { return }
+            let sameDevice = calibrationDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
+            let sameMode = calibrationMode == FocusAcousticMode.resolve(focusAcousticMode)
+            guard sameDevice && sameMode else {
+                noiseCalibrationStatus = .idle
+                return
             }
+            if result.success {
+                guard NoiseFloorCalibrator.canApply(result) else {
+                    noiseCalibrationStatus = .idle
+                    return
+                }
+                acceptedResult = result
+                noiseCalibrationStatus = .calibrated(
+                    noiseFloor: Int((result.noiseFloor ?? 0).rounded()), threshold: Int(result.threshold.rounded())
+                )
+                if calibrationMode == .quiet { quietThreshold = result.threshold }
+            } else {
+                noiseCalibrationStatus = .failed
+            }
+        }
+    }
+
+    /// Cancels only calibration work initiated by this settings page.
+    ///
+    /// The task handle remains owned until its cleanup finishes, preventing overlapping capture attempts.
+    private func cancelSettingsCalibrations() {
+        noiseCalibrationRequestID = nil
+        noiseCalibrationStatus = .idle
+        if let noiseCalibrationTask {
+            noiseCalibrationTask.cancel()
+            NoiseFloorCalibrator.cancel()
+        }
+        if appState.lookToSpeakCalibration.isRunning {
+            NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
         }
     }
 
@@ -1622,7 +1736,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 applicationURL: Bundle.main.bundleURL, homeURL: FileManager.default.homeDirectoryForCurrentUser
             ),
             permissions: inputPermissions, eventMonitorState: keyboardEventMonitorState,
-            automaticFocusEnabled: focusWakeupEnabled, lookEnabled: lookToSpeakEnabled,
+            automaticFocusEnabled: focusWakeupEnabled, lookEnabled: focusWakeupEnabled && lookToSpeakEnabled,
             lookState: appState.lookToSpeakState, cameraAuthorized: cameraAuthorizationStatus == .authorized,
             monitoringStatus: automaticMonitoringStatus,
             calibrationSeconds: appState.quietCalibrationSecondsRemaining,
