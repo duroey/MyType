@@ -569,24 +569,53 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        configureWhenAttached(view, coordinator: context.coordinator)
+        let view = WindowAttachmentView()
+        observeWindowAttachment(view, coordinator: context.coordinator)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.onVisibilityChanged = onVisibilityChanged
         context.coordinator.onShouldClose = onShouldClose
-        configureWhenAttached(nsView, coordinator: context.coordinator)
+        if let view = nsView as? WindowAttachmentView {
+            observeWindowAttachment(view, coordinator: context.coordinator)
+        } else {
+            configureWhenAttached(nsView, coordinator: context.coordinator)
+        }
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        (nsView as? WindowAttachmentView)?.onWindowAttached = nil
         coordinator.detach()
+    }
+
+    /// Rechecks attachment when AppKit supplies a window after the initial SwiftUI update.
+    ///
+    /// Args:
+    ///   view: Lightweight configuration view with no visible content.
+    ///   coordinator: Existing owner of the window's visibility observers.
+    private func observeWindowAttachment(_ view: WindowAttachmentView, coordinator: Coordinator) {
+        view.onWindowAttached = { [weak view] in
+            guard let view else { return }
+            configureWhenAttached(view, coordinator: coordinator)
+        }
+        configureWhenAttached(view, coordinator: coordinator)
+    }
+
+    /// Ensures a first asynchronous probe cannot permanently miss the hosting window.
+    private final class WindowAttachmentView: NSView {
+        var onWindowAttached: (() -> Void)?
+
+        /// Defers configuration until after attachment, avoiding state writes during view updates.
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil { onWindowAttached?() }
+        }
     }
 
     private func configureWhenAttached(_ view: NSView, coordinator: Coordinator) {
         DispatchQueue.main.async {
-            guard let window = view.window else { return }
+            guard !coordinator.isDetached, let window = view.window else { return }
             coordinator.attach(to: window)
             window.isOpaque = true
             // Scope AppKit fields, title bar and attached sheets to this window.
@@ -613,6 +642,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         private weak var previousDelegate: NSWindowDelegate?
         private weak var attachedWindow: NSWindow?
         private var observers: [NSObjectProtocol] = []
+        private(set) var isDetached = false
 
         init(
             windowBox: WeakSettingsWindowBox,
@@ -633,6 +663,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         /// Args:
         ///   window: Native window hosting this settings view.
         func attach(to window: NSWindow) {
+            guard !isDetached else { return }
             windowBox.window = window
             AppDelegate.settingsWindow = window
             guard attachedWindow !== window else {
@@ -676,6 +707,7 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
         }
 
         func detach() {
+            isDetached = true
             observers.forEach(NotificationCenter.default.removeObserver)
             observers.removeAll()
             if let attachedWindow, attachedWindow.delegate === self {
