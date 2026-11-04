@@ -3,39 +3,40 @@ import os
 @testable import Type4Me
 
 final class HotkeyRecordingAutoStopTests: XCTestCase {
-    /// Batch recognition receives endAudio after speech and silence, without needing an interim caption.
-    func testNoisyHotkeyWithoutPartialFinishesAndDeliversFinalText() async throws {
+    /// A batch shortcut keeps capturing through silence and receives final text after manual stop.
+    func testNoisyHotkeyWithoutPartialWaitsForManualStopAndDeliversFinalText() async throws {
         let fixture = try await makeFixture(acousticMode: .noisy)
         await feed(fixture.session, amplitude: 1_000, frames: 10)
         await assertRecording(fixture.session)
         await feed(fixture.session, amplitude: 0, frames: 60)
-        await assertNormalOutput(fixture)
+        await assertManualOutput(fixture)
     }
 
-    /// An uncalibrated explicit quiet start uses a generic end gate, never a fabricated quiet threshold.
-    func testQuietHotkeyWithoutBaselineFinishesWithGenericFallback() async throws {
+    /// A quiet shortcut without calibration stays manual instead of enabling a fallback end gate.
+    func testQuietHotkeyWithoutBaselineKeepsManualStop() async throws {
         let fixture = try await makeFixture(acousticMode: .quiet, quietThreshold: nil)
-        XCTAssertTrue(fixture.policy.usesUncalibratedQuietFallback)
+        XCTAssertFalse(fixture.policy.enabled)
+        XCTAssertFalse(fixture.policy.usesUncalibratedQuietFallback)
         XCTAssertNil(fixture.policy.quietThreshold)
         XCTAssertFalse(fixture.policy.allowsFalseStartCancellation)
         await feed(fixture.session, amplitude: 1_000, frames: 10)
         await feed(fixture.session, amplitude: 0, frames: 60)
-        await assertNormalOutput(fixture)
+        await assertManualOutput(fixture)
     }
 
-    /// The calibrated quiet algorithm keeps sustained 93-RMS speech alive and submits real silence.
-    func testCalibratedQuietHotkeyPreservesContinuousLowVolumeSpeech() async throws {
+    /// Quiet calibration cannot turn a shortcut's low-volume speech or later silence into auto stop.
+    func testCalibratedQuietHotkeyWaitsForManualStopAfterLowVolumeSpeech() async throws {
         let fixture = try await makeFixture(acousticMode: .quiet, quietThreshold: 50)
         XCTAssertFalse(fixture.policy.usesUncalibratedQuietFallback)
         await feed(fixture.session, amplitude: 93, frames: 250)
         await assertRecording(fixture.session)
         XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
         await feed(fixture.session, amplitude: 0, frames: 60)
-        await assertNormalOutput(fixture)
+        await assertManualOutput(fixture)
     }
 
-    /// Real caption changes keep generic low-level speech alive; identical repeats do not defer its end.
-    func testChangingStreamingTextRefreshesSilenceButUnchangedTextDoesNot() async throws {
+    /// Changing or repeated captions never let silence finish a manually started streaming capture.
+    func testStreamingHotkeyKeepsManualStopWithChangingOrRepeatedText() async throws {
         let fixture = try await makeFixture(acousticMode: .quiet, quietThreshold: nil, recognitionMode: .streaming)
         for index in 0..<10 {
             await fixture.session.ingestASREventForTesting(.transcript(partial("还在说\(index)")))
@@ -48,24 +49,21 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         await assertRecording(fixture.session)
         await fixture.session.ingestASREventForTesting(.transcript(last))
         await feed(fixture.session, amplitude: 0, frames: 5)
-        await assertNormalOutput(fixture)
+        await assertManualOutput(fixture)
     }
 
-    /// Disabling Auto Focus retains manual stop through a five-second pause in both acoustic modes.
-    func testDisabledAutoFocusHotkeyWaitsThroughLongPauseUntilManualStop() async throws {
-        for mode in FocusAcousticMode.allCases {
-            let fixture = try await makeFixture(acousticMode: mode, focusEnabled: false, quietThreshold: 50)
-            await feed(fixture.session, amplitude: 1_000, frames: 10)
-            await fixture.session.ingestASREventForTesting(.transcript(partial("苹果放在桌上")))
-            await feed(fixture.session, amplitude: 0, frames: 250)
-            await assertRecording(fixture.session)
-            XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
-            XCTAssertEqual(fixture.autoCancels.withLock { $0 }, 0)
-            await fixture.session.stopRecording()
-            let text = await fixture.session.stoppedTextForTesting()
-            XCTAssertEqual(text, "苹果放在桌上")
-            let ends = await fixture.client.endAudioCount
-            XCTAssertEqual(ends, 1)
+    /// Either Auto Focus setting retains manual stop through a five-second pause in both modes.
+    func testHotkeyWaitsThroughLongPauseWithEitherAutoFocusSetting() async throws {
+        for focusEnabled in [false, true] {
+            for mode in FocusAcousticMode.allCases {
+                let fixture = try await makeFixture(
+                    acousticMode: mode, focusEnabled: focusEnabled, quietThreshold: 50
+                )
+                await feed(fixture.session, amplitude: 1_000, frames: 10)
+                await fixture.session.ingestASREventForTesting(.transcript(partial("苹果放在桌上")))
+                await feed(fixture.session, amplitude: 0, frames: 250)
+                await assertManualOutput(fixture)
+            }
         }
     }
 
@@ -79,11 +77,11 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         await assertRecording(fixture.session)
         XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
         await feed(fixture.session, amplitude: 0, frames: 60, generation: current)
-        await assertNormalOutput(fixture)
+        await assertManualOutput(fixture)
     }
 
-    /// A shortcut's captured setting stays fixed even when the global switch changes mid-sentence.
-    func testCapturedAutoFocusSettingDoesNotChangeDuringRecording() async throws {
+    /// A shortcut remains manual when Auto Focus changes during the captured sentence.
+    func testAutoFocusChangesCannotAutoStopAnActiveShortcutRecording() async throws {
         let defaults = UserDefaults.standard
         let saved = defaults.object(forKey: "tf_focusWakeupEnabled")
         defer {
@@ -96,18 +94,12 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
             await feed(fixture.session, amplitude: 1_000, frames: 10)
             await fixture.session.ingestASREventForTesting(.transcript(partial("苹果放在桌上")))
             await feed(fixture.session, amplitude: 0, frames: 250)
-            if enabledAtStart {
-                await assertNormalOutput(fixture)
-            } else {
-                await assertRecording(fixture.session)
-                XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
-                await fixture.session.stopRecording()
-            }
+            await assertManualOutput(fixture)
         }
     }
 
-    /// A new shortcut buffer seals normally behind an older worker, then delivers its own final result.
-    func testHotkeyBufferAutoStopsNormallyAndRejectsOldGenerationSilence() async throws {
+    /// A shortcut buffer rejects stale audio and only seals after its explicit manual stop.
+    func testHotkeyBufferWaitsForManualStopAndRejectsOldGenerationSilence() async throws {
         let defaults = UserDefaults.standard
         let savedDelay = defaults.object(forKey: FocusAutoStopSilenceSetting.storageKey)
         let savedWindow = defaults.object(forKey: "tf_focusAutoStopRMSWindowFrames")
@@ -145,6 +137,12 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         let stillRecording = await session.bufferedSnapshotForTesting()
         XCTAssertEqual(stillRecording.activeID, id)
         for _ in 0..<60 { await session.acceptExternalAudioFrame(silence, expectedGeneration: id) }
+        let pausedSpeech = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(pausedSpeech.activeID, id)
+        XCTAssertTrue(pausedSpeech.pendingIDs.isEmpty)
+        XCTAssertTrue(released.withLock { $0 }.isEmpty)
+        XCTAssertEqual(cancellations.withLock { $0 }, 0)
+        await session.stopRecording(expectedGeneration: id)
         let sealed = await session.bufferedSnapshotForTesting()
         XCTAssertNil(sealed.activeID)
         XCTAssertEqual(sealed.pendingIDs, [id])
@@ -239,10 +237,15 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertEqual(state, .recording)
     }
 
-    /// Requires normal finalization and the real formatted output boundary, never cancellation.
-    private func assertNormalOutput(_ fixture: Fixture) async {
-        XCTAssertEqual(fixture.autoStops.withLock { $0 }, 1)
+    /// Requires manual finalization and the real formatted output boundary after uninterrupted capture.
+    ///
+    /// Args:
+    ///   fixture: Scripted capture that must still be recording before the explicit stop.
+    private func assertManualOutput(_ fixture: Fixture) async {
+        await assertRecording(fixture.session)
+        XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
         XCTAssertEqual(fixture.autoCancels.withLock { $0 }, 0)
+        await fixture.session.stopRecording()
         let text = await fixture.session.stoppedTextForTesting()
         XCTAssertEqual(text, "苹果放在桌上")
         let ends = await fixture.client.endAudioCount

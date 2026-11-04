@@ -23,23 +23,23 @@ final class EscapeAbortActionTests: XCTestCase {
         )
     }
 
-    /// Ordinary shortcut dictation inherits automatic ending when Auto Focus is enabled.
-    func testEnabledFocusWakeupAutoStopsHotkeyRecording() {
-        XCTAssertTrue(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true))
+    /// Ordinary shortcut dictation keeps manual ending even when Auto Focus is enabled.
+    func testEnabledFocusWakeupKeepsHotkeyRecordingManual() {
+        XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: true))
     }
 
     func testDisabledFocusWakeupKeepsManualHotkeyPipelineWithoutEndRMS() {
         XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: false))
     }
 
-    /// Caller overrides cannot bypass the Auto Focus setting for ordinary shortcut starts.
-    func testOrdinaryShortcutUsesAutoFocusSettingForEveryOverride() {
+    /// Neither Auto Focus nor a caller override can enable silence ending for a shortcut.
+    func testOrdinaryShortcutRemainsManualForEverySettingAndOverride() {
         let overrides: [Bool?] = [nil, false, true]
         for enabled in [false, true] {
             for configuredOverride in overrides {
-                XCTAssertEqual(RMSGatePolicy.usesEndGateForPipelineStart(
+                XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(
                     source: .hotkey, focusWakeupEnabled: enabled, autoStopOnSilenceOverride: configuredOverride
-                ), enabled)
+                ))
             }
         }
     }

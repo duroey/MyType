@@ -26,8 +26,8 @@ enum RMSGatePolicy {
     /// Returns whether a pipeline start should use RMS-based auto stop.
     ///
     /// Args:
-    ///   source: Recording trigger; the Voice Revise shortcut retains explicit stopping.
-    ///   focusWakeupEnabled: Whether the automatic wakeup workflow is enabled.
+    ///   source: Recording trigger; keyboard shortcuts always retain explicit stopping.
+    ///   focusWakeupEnabled: Default silence-ending setting for non-shortcut triggers.
     ///   autoStopOnSilenceOverride: Optional policy supplied by a non-shortcut trigger.
     ///
     /// Returns:
@@ -37,8 +37,7 @@ enum RMSGatePolicy {
         focusWakeupEnabled: Bool,
         autoStopOnSilenceOverride: Bool? = nil
     ) -> Bool {
-        if source == .reviseHotkey { return false }
-        if source == .hotkey { return focusWakeupEnabled }
+        if source == .hotkey || source == .reviseHotkey { return false }
         return autoStopOnSilenceOverride ?? focusWakeupEnabled
     }
 }
