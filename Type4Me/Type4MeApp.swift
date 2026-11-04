@@ -1631,7 +1631,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 + "uncalibratedQuietEndFallback=\(stopPolicy.usesUncalibratedQuietFallback)"
         )
         if source != .focusWakeup {
-            focusWakeupController?.resumeStartGateAfterPipelineStart()
             focusWakeupController?.pauseForManualRecording()
         }
         if source == .focusWakeup {
@@ -1757,7 +1756,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let startToken = beginRecordingStartAttempt()
         DebugFileLogger.log("\(source.rawValue) revise start")
-        focusWakeupController?.resumeStartGateAfterPipelineStart()
         focusWakeupController?.pauseForManualRecording()
         if source == .reviseMenuBar {
             hotkeyManager.setExternalRecordingOwner(owner: .globalAction(.revise))
@@ -2360,9 +2358,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Selection Ask follow-ups keep their v2.3 coordinator semantics. Auto
-        // Focus adds a waiting-state pause, while active sessions retain the
-        // v2.3 cancellation policy (ASR/history may finish without injection).
+        // Selection Ask follow-ups keep their coordinator semantics. Waiting
+        // leaves Escape to the current app; active capture and processing retain
+        // their cancellation policy (ASR/history may finish without injection).
         hotkeyManager.onESCAbort = { [weak self] in
             guard let self else { return false }
             if self.isEditingManualInput {
@@ -2377,17 +2375,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             let phase = MainActor.assumeIsolated { self.appState.barPhase }
-            if EscapeAbortAction.action(for: phase) == .pauseFocusWakeupWaiting {
-                NSLog("[Type4Me] >>> HOTKEY: ESC pause focus wakeup waiting")
-                DebugFileLogger.log("hotkey ESC pause focus wakeup waiting")
-                MainActor.assumeIsolated {
-                    self.focusWakeupController?.pauseStartGateForEscape()
-                    self.hotkeyManager.isProcessing = false
-                    self.safeResetHotkeyState()
-                }
-                return true
-            }
-            guard phase == .recording || phase == .processing || phase == .preparing else {
+            guard EscapeAbortAction.action(for: phase) == .cancelActiveSession else {
                 return false
             }
             NSLog("[Type4Me] >>> HOTKEY: ESC abort injection (phase=%@)", String(describing: phase))
@@ -2459,7 +2447,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugFileLogger.log("selectionAsk follow-up start")
         let generation = selectionAskFollowUpStartGate.begin()
         let startToken = beginRecordingStartAttempt()
-        focusWakeupController?.resumeStartGateAfterPipelineStart()
         focusWakeupController?.pauseForManualRecording()
         appState.selectModeForRecording(effectiveMode)
         appState.startRecording()

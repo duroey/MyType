@@ -30,4 +30,23 @@ final class ModifierTapStateTests: XCTestCase {
         XCTAssertTrue(manager.handleEscapeAbort())
         XCTAssertEqual(callCount, 1)
     }
+
+    /// The global handler declines standby Escape while retaining cancellation after capture starts.
+    func testEscapePassesThroughStandbyAndHandlesAnActiveCapture() {
+        let manager = HotkeyManager()
+        var phase = FloatingBarPhase.focusWaiting
+        var cancellations = 0
+        manager.onESCAbort = {
+            guard EscapeAbortAction.action(for: phase) == .cancelActiveSession else { return false }
+            cancellations += 1
+            return true
+        }
+
+        XCTAssertFalse(manager.handleEscapeAbort())
+        XCTAssertEqual(cancellations, 0)
+
+        phase = .recording
+        XCTAssertTrue(manager.handleEscapeAbort())
+        XCTAssertEqual(cancellations, 1)
+    }
 }

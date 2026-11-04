@@ -221,7 +221,6 @@ final class FocusWakeupControllerTests: XCTestCase {
             isMonitoringAudio: true,
             isFocusRecording: false,
             isManualRecordingPaused: false,
-            isStartGatePausedByEscape: false,
             hasCurrentFocus: true,
             rearmBlockedUntil: Date(timeIntervalSinceReferenceDate: 99),
             now: now,

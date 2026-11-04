@@ -2,25 +2,23 @@ import XCTest
 @testable import Type4Me
 
 final class EscapeAbortActionTests: XCTestCase {
-    func testFocusWaitingEscapePausesFocusWakeup() {
-        XCTAssertEqual(
-            EscapeAbortAction.action(for: .focusWaiting),
-            .pauseFocusWakeupWaiting
-        )
+    /// Escape in automatic-listening standby belongs to the current application.
+    func testFocusWaitingEscapePassesThrough() {
+        XCTAssertEqual(EscapeAbortAction.action(for: .focusWaiting), .passThrough)
     }
 
+    /// Already-triggered capture and processing retain their existing cancellation policy.
     func testRecordingEscapeCancelsActiveSession() {
-        XCTAssertEqual(
-            EscapeAbortAction.action(for: .recording),
-            .cancelActiveSession
-        )
+        for phase in [FloatingBarPhase.preparing, .recording, .processing] {
+            XCTAssertEqual(EscapeAbortAction.action(for: phase), .cancelActiveSession)
+        }
     }
 
+    /// Idle, result and recovery phases retain the application's existing pass-through behavior.
     func testHiddenEscapePassesThrough() {
-        XCTAssertEqual(
-            EscapeAbortAction.action(for: .hidden),
-            .passThrough
-        )
+        for phase in [FloatingBarPhase.hidden, .done, .error, .recovering] {
+            XCTAssertEqual(EscapeAbortAction.action(for: phase), .passThrough)
+        }
     }
 
     /// Ordinary shortcut dictation keeps manual ending even when Auto Focus is enabled.

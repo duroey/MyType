@@ -1,6 +1,5 @@
 enum EscapeAbortAction: Equatable {
     case passThrough
-    case pauseFocusWakeupWaiting
     case cancelActiveSession
 
     /// Returns how Escape should be handled for the current floating bar phase.
@@ -9,14 +8,12 @@ enum EscapeAbortAction: Equatable {
     ///   phase: Current floating bar phase.
     ///
     /// Returns:
-    ///   Escape handling action for the phase.
+    ///   Cancellation for active capture or processing; waiting leaves Escape to the current app.
     static func action(for phase: FloatingBarPhase) -> EscapeAbortAction {
         switch phase {
-        case .focusWaiting:
-            return .pauseFocusWakeupWaiting
-        case .recording, .processing, .preparing, .recovering:
+        case .recording, .processing, .preparing:
             return .cancelActiveSession
-        case .hidden, .done, .error:
+        case .hidden, .focusWaiting, .done, .error, .recovering:
             return .passThrough
         }
     }

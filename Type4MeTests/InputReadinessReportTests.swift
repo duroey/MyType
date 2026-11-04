@@ -67,7 +67,7 @@ final class InputReadinessReportTests: XCTestCase {
 
     /// A pause or active recording must take precedence over a stale failed visual state.
     func testCaptureLifecycleStateOverridesStaleCameraFailure() {
-        for status in [FocusWakeupDiagnosticStatus.recording, .manualPaused, .escapePaused, .releasingAudio, .audioFailed] {
+        for status in [FocusWakeupDiagnosticStatus.recording, .manualPaused, .releasingAudio, .audioFailed] {
             let environment = environment(lookState: .cameraUnavailable, monitoringStatus: status)
             XCTAssertEqual(
                 InputReadinessReport.summary(environment: environment, language: .zh),
@@ -80,7 +80,7 @@ final class InputReadinessReportTests: XCTestCase {
     func testAllMonitoringAndDeliveryMessagesAreBilingual() {
         let statuses: [FocusWakeupDiagnosticStatus] = [
             .disabled, .waitingForAccessibility, .waitingForMicrophone, .noEditableFocus,
-            .manualPaused, .escapePaused, .releasingAudio, .audioFailed, .startingAudio,
+            .manualPaused, .releasingAudio, .audioFailed, .startingAudio,
             .calibratingAmbient, .cameraUnavailable, .waitingForAttention, .waitingForSpeaker,
             .ready, .recording,
         ]

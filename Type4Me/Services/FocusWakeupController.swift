@@ -315,7 +315,6 @@ final class FocusWakeupController {
     private var isMonitoringAudio: Bool { monitorAudio.state == .running }
     private var isFocusRecording = false
     private var isManualRecordingPaused = false
-    private var isStartGatePausedByEscape = false
     private var rearmBlockedUntil = Date.distantPast
     private var rmsWindow: [Float] = []
     private var preRollFrames: [PreRollFrame] = []
@@ -371,7 +370,6 @@ final class FocusWakeupController {
         config = Config.load()
         guard config.enabled else { return }
         monitoringRecovery.request()
-        isStartGatePausedByEscape = false
         if timer == nil { start() }
         performPendingMonitoringRecovery()
         checkFocusedElement()
@@ -382,7 +380,6 @@ final class FocusWakeupController {
         guard config.enabled, timer != nil else { return .disabled }
         if isFocusRecording { return .recording }
         if isManualRecordingPaused { return .manualPaused }
-        if isStartGatePausedByEscape { return .escapePaused }
         if monitoringRecovery.isPending || monitorAudio.state == .stopping { return .releasingAudio }
         if !AXIsProcessTrusted() { return .waitingForAccessibility }
         if !PermissionManager.hasMicrophonePermission { return .waitingForMicrophone }
@@ -616,7 +613,7 @@ final class FocusWakeupController {
               PermissionManager.hasMicrophonePermission,
               automaticStartClaim?.isClaimed != true,
               currentFocus != nil,
-              !isManualRecordingPaused, !isStartGatePausedByEscape,
+              !isManualRecordingPaused,
               monitorAudio.state != .failed && monitorAudio.state != .stopping,
               Date() >= rearmBlockedUntil,
               !isFocusRecording || externalAudioHandoff.phase == .buffering else { return }
@@ -823,7 +820,6 @@ final class FocusWakeupController {
             monitoringRecovery.request()
         }
         focusRetentionPolicy.updateConfig(config.focusRetentionConfig)
-        isStartGatePausedByEscape = false
         guard config.enabled else {
             monitoringRecovery.cancel()
             stopAttentionMonitoring()
@@ -848,7 +844,6 @@ final class FocusWakeupController {
         let shouldCancelRecording = isFocusRecording
         timer?.invalidate()
         timer = nil
-        isStartGatePausedByEscape = false
         stopAudioMonitoring(hideWaiting: true)
         currentFocus = nil
         focusRetentionPolicy.reset()
@@ -858,19 +853,6 @@ final class FocusWakeupController {
         if shouldCancelRecording {
             onRecordingCancellationRequested?()
         }
-    }
-
-    /// Pauses only the start RMS gate after the user presses Escape in waiting state.
-    ///
-    /// The end RMS gate remains part of the next recording pipeline. The start gate
-    /// is resumed when the user next starts the pipeline with a hotkey.
-    func pauseStartGateForEscape() {
-        cancelAttentionCalibration()
-        isStartGatePausedByEscape = true
-        stopAudioMonitoring(hideWaiting: true)
-        currentFocus = nil
-        focusRetentionPolicy.reset()
-        DebugFileLogger.log("focus wakeup: start RMS gate paused by ESC")
     }
 
     /// Pauses focus wakeup while a manual hotkey recording owns the microphone.
@@ -886,13 +868,6 @@ final class FocusWakeupController {
     ///   True only after actual teardown; false when cancelled or the driver is stuck.
     func waitForAudioRelease() async -> Bool {
         await monitorAudio.waitUntilStopped()
-    }
-
-    /// Resumes the start RMS gate when a hotkey starts the main pipeline.
-    func resumeStartGateAfterPipelineStart() {
-        guard isStartGatePausedByEscape else { return }
-        isStartGatePausedByEscape = false
-        DebugFileLogger.log("focus wakeup: start RMS gate resumed by hotkey pipeline start")
     }
 
     /// Marks a recording as finished and allows focus wakeup to re-arm.
@@ -950,10 +925,6 @@ final class FocusWakeupController {
         guard !monitoringRecovery.isPending else { return }
         guard !attentionMonitor.isCalibrating else { return }
         guard !isManualRecordingPaused else { return }
-        guard !isStartGatePausedByEscape else {
-            stopAudioMonitoring(hideWaiting: true)
-            return
-        }
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                pendingAutomaticStart?.attentionEpoch != nil,
@@ -1019,7 +990,7 @@ final class FocusWakeupController {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         guard !attentionMonitor.isCalibrating else { return }
         guard currentFocus != nil,
-              !isManualRecordingPaused, !isStartGatePausedByEscape, !isFocusRecording else { return }
+              !isManualRecordingPaused, !isFocusRecording else { return }
         let audioMonitor = monitorAudio
         guard microphonePermissionGate.prepareForCapture(
             hasPermission: PermissionManager.hasMicrophonePermission,
@@ -1077,7 +1048,7 @@ final class FocusWakeupController {
     /// Publishes readiness only after the background driver has actually started.
     private func audioMonitorDidStart() {
         guard config.enabled, FocusWakeupSettings.isEnabled(), currentFocus != nil,
-              !isManualRecordingPaused, !isStartGatePausedByEscape else {
+              !isManualRecordingPaused else {
             stopAttentionMonitoring()
             monitorAudio.stop()
             return
@@ -1100,7 +1071,6 @@ final class FocusWakeupController {
             isMonitoringAudio: isMonitoringAudio,
             isFocusRecording: isFocusRecording,
             isManualRecordingPaused: isManualRecordingPaused,
-            isStartGatePausedByEscape: isStartGatePausedByEscape,
             hasCurrentFocus: currentFocus != nil,
             rearmBlockedUntil: rearmBlockedUntil,
             now: now,
@@ -1118,7 +1088,6 @@ final class FocusWakeupController {
     ///   isMonitoringAudio: Whether the local RMS monitor is already running.
     ///   isFocusRecording: Whether a focus-triggered recognition session is active.
     ///   isManualRecordingPaused: Whether manual hotkey recording owns the microphone.
-    ///   isStartGatePausedByEscape: Whether Escape has paused the start RMS gate.
     ///   hasCurrentFocus: Whether an editable element is currently retained.
     ///   rearmBlockedUntil: Timestamp before which the next focus wakeup is blocked.
     ///   now: Current timestamp.
@@ -1130,7 +1099,6 @@ final class FocusWakeupController {
         isMonitoringAudio: Bool,
         isFocusRecording: Bool,
         isManualRecordingPaused: Bool,
-        isStartGatePausedByEscape: Bool,
         hasCurrentFocus: Bool,
         rearmBlockedUntil: Date,
         now: Date,
@@ -1139,7 +1107,6 @@ final class FocusWakeupController {
         guard isMonitoringAudio,
               !isFocusRecording,
               !isManualRecordingPaused,
-              !isStartGatePausedByEscape,
               hasCurrentFocus,
               now >= rearmBlockedUntil else {
             return false
@@ -1193,7 +1160,7 @@ final class FocusWakeupController {
             return
         }
         guard FocusWakeupSettings.isEnabled(), currentFocus != nil,
-              !isManualRecordingPaused, !isStartGatePausedByEscape else { return }
+              !isManualRecordingPaused else { return }
         guard Date() >= rearmBlockedUntil else { return }
 
         let requestedMode = FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey))

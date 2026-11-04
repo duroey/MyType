@@ -40,6 +40,6 @@ struct FocusMonitoringRecoveryPolicy {
 /// Content-free diagnostic categories, rendered in the current UI language by the caller.
 enum FocusWakeupDiagnosticStatus: String, Sendable {
     case disabled, waitingForAccessibility, waitingForMicrophone, noEditableFocus
-    case manualPaused, escapePaused, releasingAudio, audioFailed, startingAudio
+    case manualPaused, releasingAudio, audioFailed, startingAudio
     case calibratingAmbient, cameraUnavailable, waitingForAttention, waitingForSpeaker, ready, recording
 }

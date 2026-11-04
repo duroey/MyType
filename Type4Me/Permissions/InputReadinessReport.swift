@@ -66,7 +66,7 @@ enum InputReadinessReport {
             return monitoringMessage(.disabled, language: language)
         }
         switch environment.monitoringStatus {
-        case .manualPaused, .escapePaused, .releasingAudio, .audioFailed:
+        case .manualPaused, .releasingAudio, .audioFailed:
             return monitoringMessage(environment.monitoringStatus, language: language)
         default: break
         }
@@ -107,7 +107,6 @@ enum InputReadinessReport {
         case .waitingForMicrophone: return zh ? "等待麦克风授权" : "Waiting for microphone access"
         case .noEditableFocus: return zh ? "尚未识别到外部输入框" : "No external input field identified"
         case .manualPaused: return zh ? "手动录音期间暂停自动监听" : "Automatic listening is paused during manual recording"
-        case .escapePaused: return zh ? "已按 Escape 暂停，需重新开始监听" : "Paused by Escape. Restart listening to continue"
         case .releasingAudio: return zh ? "正在释放麦克风，请稍候" : "Releasing the microphone"
         case .audioFailed: return zh ? "麦克风监听已暂停，请重新检查" : "Microphone monitoring stopped. Check again"
         case .startingAudio: return zh ? "正在启动麦克风监听" : "Starting microphone monitoring"
