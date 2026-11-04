@@ -457,7 +457,6 @@ final class LookToSpeakIndicatorController {
     private func dismissPanel(animated: Bool) {
         let wasPresented = isPresented
         isPresented = false
-        indicatorView.stopCueMotion()
         guard panel.isVisible else { return }
         guard animated, !reduceMotion, wasPresented else {
             indicatorView.setVisible(false, animated: false)

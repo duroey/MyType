@@ -36,7 +36,8 @@ enum CameraCompanionPuppyStyle {
     static let eyeCenters = [NSPoint(x: 19.2, y: 17.4), NSPoint(x: 24.7, y: 17)]
     static let pupilRect = NSRect(x: 1.4, y: 0.8, width: 1.1, height: 2.2)
     static let relaxedEyeOpening: CGFloat = 0.56
-    static let waitingEyeOpening: CGFloat = 0.28
+    static let waitingEyeOpening: CGFloat = 0.48
+    static let closedEyeOpening: CGFloat = 0.10
     static let attentiveEyeOpening: CGFloat = 1.10
     static let restingHeadOffset: CGFloat = -2.2
     static let waitingHeadOffset = NSPoint(x: -0.2, y: -2.6)
@@ -63,16 +64,16 @@ enum CameraCompanionPuppyStyle {
     static let attentionStart = NSPoint(x: 3.5, y: 1.9)
     static let attentionEnd = NSPoint(x: 3.5, y: 3.8)
     static let attentionDot = NSRect(x: 3.05, y: 0.2, width: 0.9, height: 0.9)
-    static let listeningDuration: TimeInterval = 0.9
+    static let listeningDuration: TimeInterval = 1.12
     static let listeningBarValues: [[NSNumber]] = [
         [1, 0.5, 0.8, 0.6, 1], [1, 0.75, 0.45, 0.85, 1], [1, 0.55, 0.95, 0.5, 1],
     ]
     static let listeningTimes: [NSNumber] = [0, 0.25, 0.5, 0.75, 1]
-    static let tailWag: CGFloat = 0.22
+    static let tailWag: CGFloat = 0.18
     static let tailWagValues: [CGFloat] = [0, 1, 0, -1, 0]
-    static let blinkDuration: TimeInterval = 0.34
-    static let blinkValues: [CGFloat] = [1, 1, 0.10, 0.10, 1, 1]
-    static let blinkTimes: [NSNumber] = [0, 0.18, 0.30, 0.42, 0.64, 1]
+    static let blinkDuration: TimeInterval = 0.28
+    static let blinkValues: [CGFloat] = [1, 0.10, 0.10, 1]
+    static let blinkTimes: [NSNumber] = [0, 0.28, 0.40, 1]
     static let glanceCadence: UInt = 3
     static let glanceBeat: UInt = 1
     static let glanceDuration: TimeInterval = 0.78
@@ -80,11 +81,16 @@ enum CameraCompanionPuppyStyle {
     static let glanceValues: [CGFloat] = [0, 1, 1, 0]
     static let glanceTimes: [NSNumber] = [0, 0.30, 0.70, 1]
     static let idleEarTilt: CGFloat = 0.035
-    static let nodDuration: TimeInterval = 0.44
-    static let nodDistance: CGFloat = 0.9
-    static let nodValues: [CGFloat] = [0, 1, 0, -0.25, 0]
-    static let nodTimes: [NSNumber] = [0, 0.28, 0.55, 0.76, 1]
-    static let poseTransitionDuration: TimeInterval = 0.22
+    static let nodDuration: TimeInterval = 0.46
+    static let nodDistance: CGFloat = 0.60
+    static let nodSettleDistance: CGFloat = -0.10
+    static let nodTimes: [NSNumber] = [0, 0.60, 0.80, 1]
+    static let poseTransitionDuration: TimeInterval = 0.30
+    static let listeningTransitionDuration: TimeInterval = 0.22
+    static let restingTransitionDuration: TimeInterval = 0.36
+    static let eyeTransitionDuration: TimeInterval = 0.22
+    static let earTransitionDuration: TimeInterval = 0.34
+    static let signalTransitionDuration: TimeInterval = 0.14
 }
 
 /// Original short-coated puppy, sitting in three-quarter view within a 36-by-28 canvas.
@@ -281,6 +287,12 @@ final class CameraCompanionPuppyView: NSView {
     private var eyeOpening: CGFloat = 1
     private var renderedSize = NSSize.zero
 
+    /// Captures the displayed pose before an interrupted animation is removed.
+    private struct VisiblePose {
+        let transforms: [(layer: CALayer, value: CATransform3D)]
+        let opacities: [(layer: CALayer, value: Float)]
+    }
+
     /// Builds the side-sitting puppy from native vector shapes with no image resources.
     init() {
         super.init(frame: .zero)
@@ -361,8 +373,8 @@ final class CameraCompanionPuppyView: NSView {
     ) {
         let newScale = max(CameraCompanionPuppyStyle.minimumBackingScale, scale)
         let semanticChanged = self.presentation != presentation
-        let previousHeadPose = headLayer.presentation()?.transform ?? headLayer.transform
-        let changed = self.presentation != presentation || self.compact != compact || self.scale != newScale
+        let previousPose = visiblePose()
+        let changed = semanticChanged || self.compact != compact || self.scale != newScale
         let motionChanged = self.reduceMotion != reduceMotion
         let layoutChanged = renderedSize != bounds.size
         if stopMotion || changed || motionChanged || layoutChanged { stopCueMotion() }
@@ -377,17 +389,18 @@ final class CameraCompanionPuppyView: NSView {
             layoutPuppy()
             refreshColors()
         }
-        if semanticChanged, isVisible, !compact, !reduceMotion, !acknowledge,
-           presentation != .minimal, presentation != .hidden {
-            animatePoseTransition(from: previousHeadPose)
+        let animatePose = (changed || stopMotion || layoutChanged) && isVisible && !reduceMotion
+            && presentation != .hidden
+        if animatePose {
+            animatePoseTransition(from: previousPose, acknowledge: acknowledge && presentation == .ready && !compact)
         }
-        if acknowledge, presentation == .ready, !compact, !reduceMotion { acknowledgeReady() }
-        updateStateMotion(reduceMotion: reduceMotion)
+        updateStateMotion(reduceMotion: reduceMotion,
+                          settlingDuration: animatePose ? poseTransitionDuration : 0)
     }
 
     /// Removes every character and state animation while preserving static poses.
     func stopCueMotion() {
-        for mark in [puppyLayer, tailLayer, headLayer, leftEarLayer, rightEarLayer] + eyeLayers + pupils + signalBars {
+        for mark in poseLayers + [signalLayer, closedEyes] + signalBars {
             mark.removeAllAnimations()
         }
         stateMotionActive = false
@@ -404,8 +417,14 @@ final class CameraCompanionPuppyView: NSView {
     ///   visible: Requested final visibility.
     ///   animated: Whether a finite appearance or disappearance fade is permitted.
     func setVisible(_ visible: Bool, animated: Bool) {
+        let previousPose = visiblePose()
         isVisible = visible
-        if !visible { stopCueMotion() }
+        if !visible {
+            stopCueMotion()
+            if animated && !reduceMotion && !compact {
+                animatePoseTransition(from: previousPose, acknowledge: false)
+            }
+        }
         guard let layer else { return }
         let start = layer.presentation()?.opacity ?? layer.opacity
         layer.removeAnimation(forKey: "visibility")
@@ -435,6 +454,7 @@ final class CameraCompanionPuppyView: NSView {
             blink.values = CameraCompanionPuppyStyle.blinkValues.map { NSNumber(value: Double($0 * eyeOpening)) }
             blink.keyTimes = CameraCompanionPuppyStyle.blinkTimes
             blink.duration = CameraCompanionPuppyStyle.blinkDuration
+            blink.timingFunctions = segmentTimingFunctions(count: CameraCompanionPuppyStyle.blinkTimes.count)
             eye.add(blink, forKey: "idleBlink")
         }
         // Waiting and ready keep their attention poses. An idle gesture must not
@@ -466,10 +486,16 @@ final class CameraCompanionPuppyView: NSView {
     ///
     /// Args:
     ///   reduceMotion: Latest accessibility preference supplied by the controller.
-    func updateStateMotion(reduceMotion: Bool) {
+    ///   settlingDuration: Time for an interrupted tail to settle before its next loop.
+    func updateStateMotion(reduceMotion: Bool, settlingDuration: TimeInterval = 0) {
         self.reduceMotion = reduceMotion
         guard isVisible, presentation == .listening, !reduceMotion else {
-            if stateMotionActive || reduceMotion || presentation == .minimal { stopCueMotion() }
+            if stateMotionActive {
+                tailLayer.removeAnimation(forKey: "listeningTail")
+                for bar in signalBars { bar.removeAnimation(forKey: "listeningBar") }
+                stateMotionActive = false
+            }
+            if reduceMotion { stopCueMotion() }
             if reduceMotion { finishVisibilityTransition() }
             return
         }
@@ -484,7 +510,8 @@ final class CameraCompanionPuppyView: NSView {
             wag.duration = CameraCompanionPuppyStyle.listeningDuration
             wag.repeatCount = .infinity
             wag.isAdditive = true
-            wag.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            wag.calculationMode = .cubic
+            wag.beginTime = tailLayer.convertTime(CACurrentMediaTime(), from: nil) + settlingDuration
             tailLayer.add(wag, forKey: "listeningTail")
         }
         for index in signalBars.indices {
@@ -493,7 +520,7 @@ final class CameraCompanionPuppyView: NSView {
             pulse.keyTimes = CameraCompanionPuppyStyle.listeningTimes
             pulse.duration = CameraCompanionPuppyStyle.listeningDuration
             pulse.repeatCount = .infinity
-            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            pulse.timingFunctions = segmentTimingFunctions(count: CameraCompanionPuppyStyle.listeningTimes.count)
             signalBars[index].add(pulse, forKey: "listeningBar")
         }
     }
@@ -552,7 +579,7 @@ final class CameraCompanionPuppyView: NSView {
         let position: NSPoint
         if simplified {
             let headBounds = CameraCompanionPuppyStyle.compactHeadBounds
-            let reserved = showsSignal ? CameraCompanionPuppyStyle.compactSignalSpace : 0
+            let reserved = CameraCompanionPuppyStyle.compactSignalSpace
             drawingUnit = max(0, min(
                 (bounds.width - CameraCompanionPuppyStyle.compactInset * 2) / headBounds.width,
                 (bounds.height - reserved - CameraCompanionPuppyStyle.compactInset * 2) / headBounds.height
@@ -602,7 +629,8 @@ final class CameraCompanionPuppyView: NSView {
                 width: signalSize.width * drawingUnit, height: signalSize.height * drawingUnit
             )
         }
-        signalLayer.isHidden = !showsSignal || presentation == .hidden
+        signalLayer.isHidden = presentation == .hidden
+        signalLayer.opacity = showsSignal ? 1 : 0
         let signalUnit = signalLayer.bounds.width / signalSize.width
         for index in signalBars.indices {
             let rect = CameraCompanionPuppyStyle.signalBars[index]
@@ -634,7 +662,8 @@ final class CameraCompanionPuppyView: NSView {
         let waiting = presentation == .waiting
         let relaxed = !attentive && presentation != .thinking
         let sleeping = presentation == .minimal || presentation == .hidden
-        eyeOpening = attentive ? CameraCompanionPuppyStyle.attentiveEyeOpening
+        eyeOpening = sleeping ? CameraCompanionPuppyStyle.closedEyeOpening
+            : attentive ? CameraCompanionPuppyStyle.attentiveEyeOpening
             : waiting ? CameraCompanionPuppyStyle.waitingEyeOpening
             : relaxed ? CameraCompanionPuppyStyle.relaxedEyeOpening : 1
         for index in eyeLayers.indices {
@@ -645,7 +674,7 @@ final class CameraCompanionPuppyView: NSView {
             eyeLayers[index].setAffineTransform(CGAffineTransform(
                 scaleX: CameraCompanionPuppyStyle.eyeWidthScales[index], y: eyeOpening
             ))
-            eyeLayers[index].isHidden = sleeping
+            eyeLayers[index].opacity = sleeping ? 0 : 1
             eyeWhites[index].frame = eyeLayers[index].bounds
             eyeWhites[index].path = CGPath(ellipseIn: eyeWhites[index].bounds, transform: nil)
             pupils[index].transform = CATransform3DIdentity
@@ -655,7 +684,7 @@ final class CameraCompanionPuppyView: NSView {
                 : attentive ? CameraCompanionPuppyStyle.attentivePupilOffset : .zero
             pupils[index].setAffineTransform(CGAffineTransform(translationX: gaze.x, y: gaze.y))
         }
-        closedEyes.isHidden = !sleeping
+        closedEyes.opacity = sleeping ? 1 : 0
         var pose = CGAffineTransform.identity
         if waiting {
             let offset = simplified ? CameraCompanionPuppyStyle.compactWaitingHeadOffset
@@ -748,29 +777,92 @@ final class CameraCompanionPuppyView: NSView {
          paws, signalLayer, attention] + eyeLayers + eyeWhites + pupils + signalBars
     }
 
-    /// Plays one small upward nod without changing the default character or palette.
-    private func acknowledgeReady() {
-        let nod = CAKeyframeAnimation(keyPath: "transform.translation.y")
-        nod.values = CameraCompanionPuppyStyle.nodValues.map {
-            NSNumber(value: Double($0 * CameraCompanionPuppyStyle.nodDistance))
-        }
-        nod.keyTimes = CameraCompanionPuppyStyle.nodTimes
-        nod.duration = CameraCompanionPuppyStyle.nodDuration
-        nod.isAdditive = true
-        nod.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        headLayer.add(nod, forKey: "readyNod")
+    /// Lists articulated layers whose visible transforms must survive interruption.
+    private var poseLayers: [CALayer] {
+        [puppyLayer, tailLayer, headLayer, leftEarLayer, rightEarLayer] + eyeLayers + pupils
     }
 
-    /// Softens a state response from the pose currently visible on screen.
+    /// Chooses a quick response when listening and a slower return to a resting pose.
+    private var poseTransitionDuration: TimeInterval {
+        switch presentation {
+        case .listening: return CameraCompanionPuppyStyle.listeningTransitionDuration
+        case .minimal, .standby, .paused, .waiting:
+            return CameraCompanionPuppyStyle.restingTransitionDuration
+        default: return CameraCompanionPuppyStyle.poseTransitionDuration
+        }
+    }
+
+    /// Samples every moving part before removing its animations.
+    ///
+    /// Returns:
+    ///   Transforms and opacity values currently displayed by the compositor.
+    private func visiblePose() -> VisiblePose {
+        VisiblePose(
+            transforms: poseLayers.map { ($0, $0.presentation()?.transform ?? $0.transform) },
+            opacities: (eyeLayers + [closedEyes, signalLayer]).map {
+                ($0, $0.presentation()?.opacity ?? $0.opacity)
+            }
+        )
+    }
+
+    /// Applies an independent smooth acceleration and deceleration to each segment.
     ///
     /// Args:
-    ///   previous: Presentation-layer pose sampled before replacing the model pose.
-    private func animatePoseTransition(from previous: CATransform3D) {
-        let response = CABasicAnimation(keyPath: "transform")
-        response.fromValue = NSValue(caTransform3D: previous)
-        response.toValue = NSValue(caTransform3D: headLayer.transform)
-        response.duration = CameraCompanionPuppyStyle.poseTransitionDuration
-        response.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        headLayer.add(response, forKey: "poseResponse")
+    ///   count: Number of key times in a finite gesture or repeating signal.
+    /// Returns:
+    ///   One easing function per interval between consecutive keys.
+    private func segmentTimingFunctions(count: Int) -> [CAMediaTimingFunction] {
+        Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: max(0, count - 1))
+    }
+
+    /// Connects the complete face and tail to their next pose without snapping back.
+    ///
+    /// Args:
+    ///   previous: Displayed values sampled before replacing the model pose.
+    ///   acknowledge: Whether the head should settle through one small ready nod.
+    private func animatePoseTransition(from previous: VisiblePose, acknowledge: Bool) {
+        for item in previous.transforms {
+            if item.layer === headLayer, acknowledge {
+                let target = headLayer.transform
+                let nod = CAKeyframeAnimation(keyPath: "transform")
+                nod.values = [
+                    item.value,
+                    CATransform3DTranslate(target, 0, CameraCompanionPuppyStyle.nodDistance, 0),
+                    CATransform3DTranslate(target, 0, CameraCompanionPuppyStyle.nodSettleDistance, 0),
+                    target,
+                ].map { NSValue(caTransform3D: $0) }
+                nod.keyTimes = CameraCompanionPuppyStyle.nodTimes
+                nod.duration = CameraCompanionPuppyStyle.nodDuration
+                nod.timingFunctions = segmentTimingFunctions(count: CameraCompanionPuppyStyle.nodTimes.count)
+                headLayer.add(nod, forKey: "poseResponse")
+                continue
+            }
+            guard !CATransform3DEqualToTransform(item.value, item.layer.transform) else { continue }
+            let response = CABasicAnimation(keyPath: "transform")
+            response.fromValue = NSValue(caTransform3D: item.value)
+            response.toValue = NSValue(caTransform3D: item.layer.transform)
+            if eyeLayers.contains(where: { $0 === item.layer }) || pupils.contains(where: { $0 === item.layer }) {
+                response.duration = CameraCompanionPuppyStyle.eyeTransitionDuration
+            } else if item.layer === leftEarLayer || item.layer === rightEarLayer {
+                response.duration = CameraCompanionPuppyStyle.earTransitionDuration
+            } else {
+                response.duration = poseTransitionDuration
+            }
+            response.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            item.layer.add(response, forKey: "poseResponse")
+        }
+        for item in previous.opacities {
+            // Recording has ended as soon as its owner says so. Never keep an old
+            // waveform visible merely to finish a decorative exit animation.
+            if item.layer === signalLayer, signalLayer.opacity == 0 { continue }
+            guard item.value != item.layer.opacity else { continue }
+            let response = CABasicAnimation(keyPath: "opacity")
+            response.fromValue = item.value
+            response.toValue = item.layer.opacity
+            response.duration = item.layer === signalLayer
+                ? CameraCompanionPuppyStyle.signalTransitionDuration : CameraCompanionPuppyStyle.eyeTransitionDuration
+            response.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            item.layer.add(response, forKey: "poseOpacity")
+        }
     }
 }
