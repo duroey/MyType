@@ -27,10 +27,10 @@ final class TextInjectionOutcomeTests: XCTestCase {
         let outcome = InjectionOutcome.copiedToClipboardNeedsAccessibility
         UserDefaults.standard.set("zh", forKey: "tf_language")
         XCTAssertEqual(outcome.completionMessage, "已复制，核对后按 ⌘V；请开启辅助功能")
-        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "已复制，核对后按 ⌘V 输入")
+        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "已复制")
         UserDefaults.standard.set("en", forKey: "tf_language")
         XCTAssertEqual(outcome.completionMessage, "Copied. Check text, then ⌘V; enable Accessibility")
-        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "Copied. Check text before pasting with ⌘V")
+        XCTAssertEqual(InjectionOutcome.copiedToClipboard.completionMessage, "Copied")
     }
 
     func testShouldRestoreClipboardMatchesPolicy() {

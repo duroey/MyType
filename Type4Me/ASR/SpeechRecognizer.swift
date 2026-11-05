@@ -123,7 +123,7 @@ enum InjectionOutcome: Sendable, Equatable {
         case .pasteAttemptedClipboardRetained:
             return L("已复制到剪贴板", "Copied to clipboard")
         case .copiedToClipboard:
-            return L("已复制，核对后按 ⌘V 输入", "Copied. Check text before pasting with ⌘V")
+            return L("已复制", "Copied")
         case .copiedToClipboardNeedsAccessibility:
             return L("已复制，核对后按 ⌘V；请开启辅助功能", "Copied. Check text, then ⌘V; enable Accessibility")
         case .actionFailed(let message):
