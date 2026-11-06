@@ -18,18 +18,14 @@ struct MenuBarStatusLabel: View {
         )
         Group {
             if CameraCompanionControlState.shared.isVisible && CameraCompanionControlState.shared.displaysStatus {
-                statusIcon
+                Image(systemName: "mic")
                     .accessibilityLabel(L("MyType 菜单", "MyType menu"))
                     .help(L("也可以点击 Personal Agent 查看消息，右键打开菜单",
                             "Click Personal Agent for messages, or right-click it for this menu."))
             } else if case .agent = fallbackBadge {
-                Label {
-                    Text(fallbackBadge.text(language: currentLanguage))
-                } icon: {
-                    statusIcon
-                }
-                .labelStyle(.titleAndIcon)
-                .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
+                Label(fallbackBadge.text(language: currentLanguage),
+                      systemImage: "bubble.left.and.bubble.right")
+                    .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
             } else if appState.quietCalibrationSecondsRemaining > 0 {
                 Label {
                     Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
@@ -66,9 +62,10 @@ struct MenuBarStatusLabel: View {
         AppDelegate.openSetupAction = { [openWindow] in openWindow(id: "setup") }
     }
 
-    /// Keeps the same companion identity regardless of queue membership or recording state.
+    /// Preserves the microphone and replaces only the former inbox robot with the companion.
     private var statusIcon: Image {
-        Image(nsImage: PersonalAgentStatusIcon.image(dark: colorScheme == .dark))
+        if inbox.items.isEmpty { return Image(systemName: "mic").renderingMode(.template) }
+        return Image(nsImage: PersonalAgentStatusIcon.image(dark: colorScheme == .dark))
             .renderingMode(.original)
     }
 }
