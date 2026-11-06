@@ -155,7 +155,7 @@ private final class LookToSpeakIndicatorPanel: NSPanel {
         ignoresMouseEvents = false
         hidesOnDeactivate = false
         isMovableByWindowBackground = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .stationary, .ignoresCycle]
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         animationBehavior = .none
     }
 
@@ -177,6 +177,9 @@ final class LookToSpeakIndicatorController {
     private var generation: UInt = 0
     private var idleTask: Task<Void, Never>?
     private var visibilityTask: Task<Void, Never>?
+    private var placementRetention = CameraCompanionPlacementRetention()
+    private var placementExpiryTask: Task<Void, Never>?
+    private var scheduledPlacementDeadline: TimeInterval?
     private var motionObserver: NSObjectProtocol?
     private var surface: NSHostingView<CameraCompanionSurface>?
     private var menuContent: AnyView?
@@ -245,6 +248,7 @@ final class LookToSpeakIndicatorController {
     deinit {
         idleTask?.cancel()
         visibilityTask?.cancel()
+        placementExpiryTask?.cancel()
         if let motionObserver { workspaceNotifications.removeObserver(motionObserver) }
     }
 
@@ -288,15 +292,39 @@ final class LookToSpeakIndicatorController {
             invalidatePendingWork()
             requestedPresentation = presentation
         }
-        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first,
-              let placement = CameraCompanionSurfaceLayout.placement(badge: badge, resolve: { preferred, compact in
-                CameraCompanionGeometry.layout(
+        guard let screen = screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            placementRetention.reset()
+            synchronizePlacementExpiry()
+            invalidatePendingWork()
+            dismissPanel(animated: false)
+            CameraCompanionControlState.shared.publish(frame: nil)
+            return
+        }
+        let menuBarHeight = NSStatusBar.system.thickness
+        let candidate = CameraCompanionSurfaceLayout.placement(badge: badge, resolve: { preferred, compact in
+            CameraCompanionGeometry.layout(
                 preferredSize: preferred, compactSize: compact,
                 screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-                safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: NSStatusBar.system.thickness,
+                safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: menuBarHeight,
                 auxiliaryLeftArea: screen.auxiliaryTopLeftArea, auxiliaryRightArea: screen.auxiliaryTopRightArea,
                 occupiedMenuFrames: occupiedMenuFrames, backingScale: screen.backingScaleFactor
-              ) }) else {
+            )
+        })
+        let context = CameraCompanionPlacementRetention.Context(
+            displayID: (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value,
+            screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
+            safeAreaTop: screen.safeAreaInsets.top, menuBarHeight: menuBarHeight,
+            auxiliaryLeftArea: screen.auxiliaryTopLeftArea, auxiliaryRightArea: screen.auxiliaryTopRightArea,
+            backingScale: screen.backingScaleFactor
+        )
+        let placement = placementRetention.resolve(
+            candidate: candidate.map { .init(layout: $0.layout, badge: $0.badge) }, context: context,
+            menuGeometryUnknown: occupiedMenuFrames == nil,
+            mayRetainVisiblePlacement: isPresented && panel.isVisible,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        synchronizePlacementExpiry()
+        guard let placement else {
             invalidatePendingWork()
             dismissPanel(animated: false)
             CameraCompanionControlState.shared.publish(frame: nil)
@@ -383,9 +411,32 @@ final class LookToSpeakIndicatorController {
     ///   animated: Whether an already visible companion may use a short exit fade.
     func hide(animated: Bool = true) {
         CameraCompanionControlState.shared.publish(frame: nil)
+        placementRetention.reset()
+        synchronizePlacementExpiry()
         invalidatePendingWork()
         requestedPresentation = nil
         dismissPanel(animated: animated)
+    }
+
+    /// Keeps one fixed placement deadline independent of pose changes and idle animation tasks.
+    private func synchronizePlacementExpiry() {
+        let deadline = placementRetention.expiry
+        guard scheduledPlacementDeadline != deadline else { return }
+        placementExpiryTask?.cancel()
+        placementExpiryTask = nil
+        scheduledPlacementDeadline = deadline
+        guard let deadline else { return }
+        placementExpiryTask = Task { @MainActor [weak self] in
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard !Task.isCancelled, let self,
+                  self.placementRetention.expire(expectedDeadline: deadline) else { return }
+            self.placementExpiryTask = nil
+            self.scheduledPlacementDeadline = nil
+            self.invalidatePendingWork()
+            self.dismissPanel(animated: false)
+            CameraCompanionControlState.shared.publish(frame: nil)
+        }
     }
 
     /// Invalidates every pending callback before a semantic or layout transition.

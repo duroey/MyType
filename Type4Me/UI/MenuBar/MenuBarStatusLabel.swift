@@ -6,7 +6,6 @@ struct MenuBarStatusLabel: View {
     @ObservedObject var inbox: AgentInboxStore
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let summary = AgentInboxSummary(items: inbox.items)
@@ -23,9 +22,13 @@ struct MenuBarStatusLabel: View {
                     .help(L("也可以点击 Personal Agent 查看消息，右键打开菜单",
                             "Click Personal Agent for messages, or right-click it for this menu."))
             } else if case .agent = fallbackBadge {
-                Label(fallbackBadge.text(language: currentLanguage),
-                      systemImage: "bubble.left.and.bubble.right")
-                    .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
+                Label {
+                    Text(fallbackBadge.text(language: currentLanguage))
+                } icon: {
+                    statusIcon
+                }
+                .labelStyle(.titleAndIcon)
+                .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
             } else if appState.quietCalibrationSecondsRemaining > 0 {
                 Label {
                     Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
@@ -62,10 +65,8 @@ struct MenuBarStatusLabel: View {
         AppDelegate.openSetupAction = { [openWindow] in openWindow(id: "setup") }
     }
 
-    /// Preserves the microphone and replaces only the former inbox robot with the companion.
+    /// Keeps the menu entry's microphone identity independent of companion visibility or inbox state.
     private var statusIcon: Image {
-        if inbox.items.isEmpty { return Image(systemName: "mic").renderingMode(.template) }
-        return Image(nsImage: PersonalAgentStatusIcon.image(dark: colorScheme == .dark))
-            .renderingMode(.original)
+        Image(systemName: "mic").renderingMode(.template)
     }
 }
