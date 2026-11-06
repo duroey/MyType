@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// One session count shared by the status item, menu entry, and inbox heading.
@@ -45,41 +44,6 @@ struct AgentInboxSummary {
         let noun = count == 1 ? "conversation" : "conversations"
         return "Agent Inbox: \(count) \(noun) working or needing attention"
     }
-}
-
-/// Menu bar robot silhouette, drawn once and tinted by the native surface.
-enum AgentInboxIdentity {
-    static let symbol: NSImage = {
-        let image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { _ in
-            NSColor.black.setStroke()
-            NSColor.black.setFill()
-            let head = NSBezierPath(roundedRect: NSRect(x: 2, y: 2, width: 12, height: 10),
-                                    xRadius: 2.5, yRadius: 2.5)
-            head.lineWidth = 1.25
-            head.stroke()
-
-            let details = NSBezierPath()
-            details.lineWidth = 1.25
-            details.lineCapStyle = .round
-            for (start, end) in [
-                (NSPoint(x: 8, y: 12), NSPoint(x: 8, y: 14)),
-                (NSPoint(x: 0.75, y: 6), NSPoint(x: 2, y: 6)),
-                (NSPoint(x: 14, y: 6), NSPoint(x: 15.25, y: 6)),
-                (NSPoint(x: 6, y: 4.5), NSPoint(x: 10, y: 4.5)),
-            ] {
-                details.move(to: start)
-                details.line(to: end)
-            }
-            details.stroke()
-            for eyeX in [CGFloat(5.25), 10.75] {
-                NSBezierPath(ovalIn: NSRect(x: eyeX - 0.9, y: 7.1, width: 1.8, height: 1.8)).fill()
-            }
-            NSBezierPath(ovalIn: NSRect(x: 7, y: 13.5, width: 2, height: 2)).fill()
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }()
 }
 
 /// A live, counted inbox destination in the native menu, matching the status item.

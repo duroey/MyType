@@ -5,6 +5,7 @@ import QuartzCore
 enum CameraCompanionPuppyStyle {
     static let preferredSize = NSSize(width: 36, height: 28)
     static let compactSize = NSSize(width: 14, height: 18)
+    static let menuBarSize = NSSize(width: 26, height: 22)
     static let appearDuration: TimeInterval = 0.16
     static let disappearDuration: TimeInterval = 0.16
     static let idleInterval: ClosedRange<TimeInterval> = 6...10

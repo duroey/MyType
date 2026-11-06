@@ -6,6 +6,7 @@ struct MenuBarStatusLabel: View {
     @ObservedObject var inbox: AgentInboxStore
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let summary = AgentInboxSummary(items: inbox.items)
@@ -17,14 +18,18 @@ struct MenuBarStatusLabel: View {
         )
         Group {
             if CameraCompanionControlState.shared.isVisible && CameraCompanionControlState.shared.displaysStatus {
-                Image(systemName: "mic")
+                statusIcon
                     .accessibilityLabel(L("MyType 菜单", "MyType menu"))
                     .help(L("也可以点击 Personal Agent 查看消息，右键打开菜单",
                             "Click Personal Agent for messages, or right-click it for this menu."))
             } else if case .agent = fallbackBadge {
-                Label(fallbackBadge.text(language: currentLanguage),
-                      systemImage: "bubble.left.and.bubble.right")
-                    .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
+                Label {
+                    Text(fallbackBadge.text(language: currentLanguage))
+                } icon: {
+                    statusIcon
+                }
+                .labelStyle(.titleAndIcon)
+                .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
             } else if appState.quietCalibrationSecondsRemaining > 0 {
                 Label {
                     Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
@@ -61,9 +66,9 @@ struct MenuBarStatusLabel: View {
         AppDelegate.openSetupAction = { [openWindow] in openWindow(id: "setup") }
     }
 
-    /// Selects the icon from queue membership, independently of recording state or badge count.
+    /// Keeps the same companion identity regardless of queue membership or recording state.
     private var statusIcon: Image {
-        (inbox.items.isEmpty ? Image(systemName: "mic") : Image(nsImage: AgentInboxIdentity.symbol))
-            .renderingMode(.template)
+        Image(nsImage: PersonalAgentStatusIcon.image(dark: colorScheme == .dark))
+            .renderingMode(.original)
     }
 }
