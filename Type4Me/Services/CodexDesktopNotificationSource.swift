@@ -922,7 +922,8 @@ final class CodexInboxSocket {
         if let packet = try takeFrame() { return packet }
         do { try wait(events: Int16(POLLIN), timeout: configuration.socketPollSeconds) }
         catch CodexInboxError.timeout { return nil }
-        var bytes = [UInt8](repeating: 0, count: min(configuration.maximumFrameBytes + 4 - buffer.count, 65_536))
+        var bytes = [UInt8](repeating: 0, count: min(configuration.maximumFrameBytes + 4 - buffer.count,
+                                                   AgentNotificationConfiguration.codexReceiveChunkBytes))
         guard !bytes.isEmpty else { throw CodexInboxError.capacityExceeded }
         let count = Darwin.recv(descriptor, &bytes, bytes.count, 0)
         if count > 0 {
@@ -983,8 +984,26 @@ final class CodexInboxSocket {
         guard buffer.count >= size + 4 else { return nil }
         let body = Data(buffer.dropFirst(4).prefix(size))
         guard let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw CodexInboxError.protocolMismatch }
-        buffer.removeFirst(size + 4)
+        consumePrefix(size + 4, from: &buffer)
         return object
+    }
+
+    /// Reclaims consumed storage without repeatedly copying a larger coalesced tail.
+    ///
+    /// Args:
+    ///   count: Number of validated or deliberately discarded bytes to consume.
+    ///   buffer: Receive storage whose remaining frame bytes must remain unchanged.
+    private static func consumePrefix(_ count: Int, from buffer: inout Data) {
+        guard count > 0 else { return }
+        buffer.removeFirst(count)
+        if buffer.isEmpty {
+            // Data.removeFirst only advances slice bounds, including for an empty slice.
+            buffer = Data()
+        } else if buffer.startIndex >= AgentNotificationConfiguration.codexReceiveChunkBytes,
+                  buffer.startIndex >= buffer.count {
+            // Copy only live bytes; another slice would keep the consumed allocation alive.
+            buffer = buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: $0.count) }
+        }
     }
 
     /// Tracks an oversized payload across socket reads without losing subsequent frame boundaries.
@@ -1000,7 +1019,7 @@ final class CodexInboxSocket {
         while true {
             if discardRemainingBytes > 0 {
                 let consumed = min(discardRemainingBytes, buffer.count)
-                buffer.removeFirst(consumed)
+                consumePrefix(consumed, from: &buffer)
                 discardRemainingBytes -= consumed
                 guard discardRemainingBytes == 0 else { return nil }
             }
@@ -1010,7 +1029,7 @@ final class CodexInboxSocket {
             if size > maximumBytes {
                 Logger(subsystem: "com.mytype.app", category: "AgentInbox")
                     .notice("Draining oversized Codex frame: \(size, privacy: .public) bytes")
-                buffer.removeFirst(4)
+                consumePrefix(4, from: &buffer)
                 discardRemainingBytes = size
                 continue
             }

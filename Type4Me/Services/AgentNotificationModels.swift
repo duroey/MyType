@@ -70,6 +70,9 @@ struct AgentInboxUpdate: Sendable {
 
 /// Bounded, non-secret defaults shared by the two passive native observers.
 struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
+    /// Bounds each socket read and the consumed prefix retained before amortized compaction.
+    static let codexReceiveChunkBytes = 65_536
+
     var discoveryIntervalSeconds: Double = 30
     var reconnectDelaySeconds: Double = 3
     var ioTimeoutSeconds: Double = 3
