@@ -15,7 +15,7 @@ struct Type4MeApp: App {
                 .environment(appDelegate.menuBarControlCenterModel)
                 .environment(appDelegate.menuBarActionCoordinator)
         } label: {
-            MenuBarStatusLabel(appState: appDelegate.appState, inbox: .shared)
+            MenuBarStatusLabel()
         }
 
         Window(L("MyType 设置", "MyType Settings"), id: "settings") {

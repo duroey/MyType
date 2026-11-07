@@ -1,58 +1,17 @@
 import SwiftUI
 
-/// Shows active and actionable Agent sessions together in a compact menu bar label.
+/// Keeps the microphone entry independent of the companion's Agent states and badges.
 struct MenuBarStatusLabel: View {
-    let appState: AppState
-    @ObservedObject var inbox: AgentInboxStore
     @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let summary = AgentInboxSummary(items: inbox.items)
         let currentLanguage = AppLanguage(rawValue: language) ?? .en
-        let fallbackBadge = CameraCompanionBadge.resolve(
-            calibrationSeconds: appState.quietCalibrationSecondsRemaining,
-            sessionCount: summary.count,
-            agentEngaged: PersonalAgentEngagement.resolve(phase: appState.barPhase, modeID: appState.currentMode.id)
-        )
-        Group {
-            if CameraCompanionControlState.shared.isVisible && CameraCompanionControlState.shared.displaysStatus {
-                Image(systemName: "mic")
-                    .accessibilityLabel(L("MyType 菜单", "MyType menu"))
-                    .help(L("也可以点击 Personal Agent 查看消息，右键打开菜单",
-                            "Click Personal Agent for messages, or right-click it for this menu."))
-            } else if case .agent = fallbackBadge {
-                Label {
-                    Text(fallbackBadge.text(language: currentLanguage))
-                } icon: {
-                    statusIcon
-                }
-                .labelStyle(.titleAndIcon)
-                .help(fallbackBadge.accessibilityLabel(language: currentLanguage))
-            } else if appState.quietCalibrationSecondsRemaining > 0 {
-                Label {
-                    Text(L("安静 \(appState.quietCalibrationSecondsRemaining)秒",
-                           "Quiet \(appState.quietCalibrationSecondsRemaining)s"))
-                } icon: {
-                    statusIcon
-                }
-                .labelStyle(.titleAndIcon)
-            } else if summary.count > 0 {
-                Label {
-                    Text(summary.countText).monospacedDigit()
-                } icon: {
-                    statusIcon
-                }
-                .labelStyle(.titleAndIcon)
-                .font(.system(.callout, weight: .medium))
-                .accessibilityLabel(summary.accessibilityLabel(language: currentLanguage))
-                .help(summary.accessibilityLabel(language: currentLanguage))
-            } else {
-                statusIcon
-                    .accessibilityLabel("MyType")
-            }
-        }
-        .onAppear(perform: registerWindowActions)
+        Image(systemName: "mic")
+            .renderingMode(.template)
+            .accessibilityLabel(currentLanguage == .zh ? "MyType 菜单" : "MyType menu")
+            .help(currentLanguage == .zh ? "MyType 菜单" : "MyType menu")
+            .onAppear(perform: registerWindowActions)
     }
 
     /// Registers scene-backed destinations before the companion opens its native menu.
@@ -63,10 +22,5 @@ struct MenuBarStatusLabel: View {
         AppDelegate.openSettingsAction = { [openWindow] in openWindow(id: "settings") }
         AppDelegate.openPermissionGuideAction = { [openWindow] in openWindow(id: "permission-guide") }
         AppDelegate.openSetupAction = { [openWindow] in openWindow(id: "setup") }
-    }
-
-    /// Keeps the menu entry's microphone identity independent of companion visibility or inbox state.
-    private var statusIcon: Image {
-        Image(systemName: "mic").renderingMode(.template)
     }
 }
