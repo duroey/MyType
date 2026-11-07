@@ -35,7 +35,7 @@ enum AgentInboxCopy {
         case .dismiss: values = ("从队列移除", "Remove from inbox")
         case .dismissHint: values = ("仅隐藏这条消息，不会结束会话或批准操作。", "Hides this update without stopping the conversation or approving anything.")
         case .acknowledge: values = ("我知道了", "Got it")
-        case .acknowledgeHint: values = ("移除这条完成消息，不打开会话。", "Remove this completed update without opening the conversation.")
+        case .acknowledgeHint: values = ("移除这条消息，不打开会话。", "Remove this update without opening the conversation.")
         case .running: values = ("正在运行", "Working")
         case .waiting: values = ("等待中", "Waiting")
         case .idle: values = ("空闲", "Idle")
@@ -118,7 +118,7 @@ final class AgentInboxViewModel: ObservableObject {
         self.markRead = markRead
     }
 
-    /// Acknowledges a completed report locally without opening or modifying its native conversation.
+    /// Acknowledges a completed or failed update without opening or modifying its native conversation.
     ///
     /// Args:
     ///   item: Exact displayed snapshot; the store preserves any newer native update.

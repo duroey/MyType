@@ -22,8 +22,10 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
     var isUnread: Bool
     var id: String { session.id }
 
-    /// Whether this finished report can be acknowledged without visiting its conversation.
-    var canAcknowledge: Bool { status == .completed && pendingRequests.isEmpty }
+    /// Whether this completed or failed update can be acknowledged without visiting its conversation.
+    var canAcknowledge: Bool {
+        (status == .completed || status == .failed) && pendingRequests.isEmpty
+    }
 
     /// Whether the row still needs attention, independently of its execution state.
     var needsAttention: Bool {

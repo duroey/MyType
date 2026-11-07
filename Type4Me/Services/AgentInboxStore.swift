@@ -122,7 +122,7 @@ final class AgentInboxStore: ObservableObject {
         items = Array(items.prefix(configuration.maximumInboxItems))
         trimBookkeeping()
         // Native read state consumes only this observed result, never an unanswered request.
-        if update.nativeHasUnreadTurn == false, next.status == .completed, next.pendingRequests.isEmpty {
+        if update.nativeHasUnreadTurn == false, next.canAcknowledge {
             dismiss(next.id)
             return
         }
@@ -198,7 +198,7 @@ final class AgentInboxStore: ObservableObject {
     ///   selected: Exact row snapshot whose native conversation was successfully opened.
     func acknowledgeOpened(_ selected: AgentInboxItem) {
         guard items.first(where: { $0.id == selected.id }) == selected else { return }
-        if selected.pendingRequests.isEmpty, selected.status == .completed || selected.status == .idle {
+        if selected.canAcknowledge || (selected.status == .idle && selected.pendingRequests.isEmpty) {
             dismiss(selected.id)
         } else {
             markRead(selected.id)

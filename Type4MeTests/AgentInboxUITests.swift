@@ -195,9 +195,9 @@ final class AgentInboxUITests: XCTestCase {
     /// Acknowledgement copy describes MyType's local action in both supported languages.
     func testAcknowledgementCopyDoesNotPromiseNativeReadSync() {
         XCTAssertEqual(AgentInboxCopy.text(.acknowledgeHint, language: .zh),
-                       "移除这条完成消息，不打开会话。")
+                       "移除这条消息，不打开会话。")
         XCTAssertEqual(AgentInboxCopy.text(.acknowledgeHint, language: .en),
-                       "Remove this completed update without opening the conversation.")
+                       "Remove this update without opening the conversation.")
     }
 
     /// Neither unanswered questions nor an active agent can be acknowledged through a checkmark.
