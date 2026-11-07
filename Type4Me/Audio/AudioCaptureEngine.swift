@@ -454,8 +454,12 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
         nonisolated(unsafe) var hasData = true
         let tracksTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
-        let normalPriming = !tracksTimestamps || converter.primeMethod == .normal
-        let primeInfo = tracksTimestamps ? converter.primeInfo : AVAudioConverterPrimeInfo(leadingFrames: 0, trailingFrames: 0)
+        // PCM format-only conversion has no resampling history; its priming properties do not apply.
+        let needsResamplingPriming = tracksTimestamps
+            && converter.inputFormat.sampleRate != converter.outputFormat.sampleRate
+        let normalPriming = !needsResamplingPriming || converter.primeMethod == .normal
+        let primeInfo = needsResamplingPriming
+            ? converter.primeInfo : AVAudioConverterPrimeInfo(leadingFrames: 0, trailingFrames: 0)
         let historyDuration = (Double(primeInfo.leadingFrames) + Double(primeInfo.trailingFrames))
             / pcmBuffer.format.sampleRate
 
