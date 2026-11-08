@@ -7,6 +7,83 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
     private let httpsPort = 52123
     private let debugPort = 52120
 
+    /// Native CDP accepts JSON text frames and closes connections carrying binary commands.
+    func testCommandsUseTextWebSocketFrames() throws {
+        let message = try AntigravityDesktopNavigator.commandMessage(id: 7, method: "Page.getFrameTree")
+        guard case .string(let text) = message else {
+            XCTFail("CDP page commands must be WebSocket text frames; binary frames close the native connection.")
+            return
+        }
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        XCTAssertEqual(object["id"] as? Int, 7)
+        XCTAssertEqual(object["method"] as? String, "Page.getFrameTree")
+        XCTAssertEqual((object["params"] as? [String: Any])?.count, 0)
+    }
+
+    /// Encoding cannot introduce JavaScript evaluation, an unknown command or an invalid receipt ID.
+    func testCommandEncoderRejectsUnsupportedOperations() {
+        XCTAssertThrowsError(try AntigravityDesktopNavigator.commandMessage(id: 0, method: "Page.getFrameTree"))
+        XCTAssertThrowsError(try AntigravityDesktopNavigator.commandMessage(id: 1, method: "Runtime.evaluate"))
+    }
+
+    /// Uses the production message encoder for a real read-only page command when explicitly enabled.
+    ///
+    /// Raises:
+    ///   Error: Local identity validation, connection or native CDP request fails.
+    func testOptedInLiveReadOnlyCommandFrame() async throws {
+        guard ProcessInfo.processInfo.environment["MYTYPE_ANTIGRAVITY_READ_PROBE"] == "1" else {
+            throw XCTSkip("Enable the read-only Antigravity probe to query the current page without navigation.")
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var allowed = previous
+        allowed[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
+        allowed[AgentHistorySearchPreference.storageKey] = true
+        defaults.setVolatileDomain(allowed, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+        let configuration = AgentNotificationConfiguration()
+        let endpoint = try XCTUnwrap(AntigravityLocalRuntime.discover(configuration: configuration))
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let directory = home.appendingPathComponent("Library/Application Support/Antigravity", isDirectory: true)
+        try AntigravityLocalRuntime.validateDirectoryTree(home: home, directory: directory)
+        let metadata = try AntigravityLocalRuntime.readOwnedFile(directory.appendingPathComponent("DevToolsActivePort"),
+            maximumBytes: configuration.maximumRegistryFileBytes, privatePermissions: false)
+        let port = try AntigravityDesktopNavigator.debuggerPort(metadata)
+        XCTAssertTrue(AntigravityLocalRuntime.ownsLoopbackListener(pid: endpoint.appProcessID, port: port,
+            maximumDescriptors: configuration.maximumAntigravityDescriptors))
+        let request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/json/list")!)
+        let inventory = try await AntigravityLocalRuntime.execute(request, configuration: configuration,
+            maximumBytes: configuration.maximumAntigravityResponseBytes)
+        let targets = try JSONDecoder().decode([AntigravityDesktopNavigator.Target].self, from: inventory)
+        let target = try AntigravityDesktopNavigator.selectTarget(targets, sessionID: sessionID,
+            httpsPort: endpoint.httpsPort, debugPort: port)
+        let url = try XCTUnwrap(AntigravityDesktopNavigator.socketURL(target: target, httpsPort: endpoint.httpsPort, debugPort: port))
+        let session = AntigravityLocalRuntime.makeSession(configuration: configuration)
+        let socket = session.webSocketTask(with: url)
+        socket.maximumMessageSize = configuration.maximumAntigravityResponseBytes
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(configuration.ioTimeoutSeconds)) }
+            catch { return }
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { timeout.cancel(); socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel() }
+        socket.resume()
+        try await socket.send(AntigravityDesktopNavigator.commandMessage(id: 1, method: "Page.getFrameTree"))
+        let response = try await socket.receive()
+        let data: Data
+        switch response {
+        case .string(let value): data = Data(value.utf8)
+        case .data(let value): data = value
+        @unknown default: throw AntigravityRuntimeError.invalidResponse
+        }
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["id"] as? Int, 1)
+        XCTAssertNil(object["error"])
+        let result = try XCTUnwrap(object["result"] as? [String: Any])
+        XCTAssertNotNil(result["frameTree"])
+        XCTAssertTrue(endpoint.isCurrent())
+    }
+
     /// Builds an exact native UUID route without carrying a previous conversation's project query.
     func testDestinationUsesExactNativeConversation() throws {
         let url = try AntigravityDesktopNavigator.destinationURL(sessionID: sessionID.uppercased(), httpsPort: httpsPort)

@@ -25,7 +25,7 @@ enum AgentInboxCopy {
         case .entryDetail: values = ("查看 Agent 进度、完成消息和待办请求", "View agent progress, results, and requests")
         case .close: values = ("收起消息队列", "Hide inbox")
         case .emptyTitle: values = ("消息会出现在这里", "Your agents’ updates appear here")
-        case .emptyDetail: values = ("Codex、Claude，以及另行开启的 Antigravity 会自动更新工作状态，完成或需要你处理时提醒。", "Codex, Claude, and separately enabled Antigravity activity updates appear here when work finishes or needs your attention.")
+        case .emptyDetail: values = ("开启本地会话后，Codex、Claude 和 Antigravity 会自动更新工作状态，完成或需要你处理时提醒。", "With local conversations enabled, Codex, Claude, and Antigravity activity updates appear here when work finishes or needs your attention.")
         case .unread: values = ("未读", "Unread")
         case .open: values = ("打开会话继续回复", "Open conversation to reply")
         case .opening: values = ("正在打开会话…", "Opening conversation…")
@@ -157,6 +157,10 @@ final class AgentInboxViewModel: ObservableObject {
             guard generation == token else { return }
             openingID = nil
             if error is CancellationError { return }
+            if !Task.isCancelled, (error as? URLError)?.code != .cancelled {
+                DebugFileLogger.log("[AgentInbox] open_failed source=\(item.session.application.rawValue) "
+                    + "error_type=\(String(describing: type(of: error))) error_code=\((error as NSError).code)")
+            }
             failedID = item.id
             failure = .openFailed
         }

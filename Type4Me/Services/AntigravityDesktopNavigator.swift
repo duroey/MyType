@@ -234,6 +234,24 @@ enum AntigravityDesktopNavigator {
         }
     }
 
+    /// Encodes one allowlisted page command for the native debugging connection.
+    ///
+    /// Args:
+    ///   id: Positive per-connection correlation identifier.
+    ///   method: One of the three supported page navigation operations.
+    ///   parameters: Native page parameters, never agent messages or executable scripts.
+    /// Returns:
+    ///   One UTF-8 JSON text frame, as required by the native CDP endpoint.
+    /// Raises:
+    ///   Error: The identifier, method or JSON parameters are invalid.
+    static func commandMessage(id: Int, method: String, parameters: [String: Any] = [:]) throws -> URLSessionWebSocketTask.Message {
+        guard id > 0, ["Page.getFrameTree", "Page.navigate", "Page.bringToFront"].contains(method) else {
+            throw AntigravityRuntimeError.navigationUnavailable
+        }
+        let payload = try JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": parameters])
+        return .string(String(decoding: payload, as: UTF8.self))
+    }
+
     /// Rechecks consent, both native process generations and main-process debugger ownership.
     ///
     /// Args:
@@ -282,14 +300,11 @@ enum AntigravityDesktopNavigator {
         /// Raises:
         ///   Error: Identity, cancellation, message bounds, CDP errors or request correlation fails.
         func command(_ method: String, parameters: [String: Any] = [:]) async throws -> [String: Any] {
-            guard ["Page.getFrameTree", "Page.navigate", "Page.bringToFront"].contains(method) else {
-                throw AntigravityRuntimeError.navigationUnavailable
-            }
             try AntigravityDesktopNavigator.validate(endpoint: endpoint, debugPort: debugPort)
             nextID += 1
             let id = nextID
-            let payload = try JSONSerialization.data(withJSONObject: ["id": id, "method": method, "params": parameters])
-            try await socket.send(.data(payload))
+            let message = try AntigravityDesktopNavigator.commandMessage(id: id, method: method, parameters: parameters)
+            try await socket.send(message)
             for _ in 0..<configuration.maximumSessions {
                 try Task.checkCancellation()
                 let message = try await socket.receive()
