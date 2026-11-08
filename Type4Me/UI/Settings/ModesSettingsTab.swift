@@ -1640,7 +1640,7 @@ private struct ModeDetailInner: View, SettingsCardHelpers {
                         Text(L("支持变量：", "Variables: "))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(TF.settingsTextSecondary)
-                        Text("{text}  {selected}  {clipboard}")
+                        Text("{text}")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(TF.settingsAccentBlue)
                     }
@@ -1869,7 +1869,7 @@ private struct FormalWritingDetailInner: View, SettingsCardHelpers {
                         Text(L("支持变量：", "Variables: "))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(TF.settingsTextSecondary)
-                        Text("{text}  {selected}  {clipboard}")
+                        Text("{text}")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(TF.settingsAccentBlue)
                     }
