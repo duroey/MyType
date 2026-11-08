@@ -119,7 +119,7 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         let waiting: [[String: Any]] = [["stepIndex": 3, "step": ["status": "CORTEX_STEP_STATUS_WAITING",
             "requestedInteraction": ["askQuestion": ["questions": [["question": "Continue?"]]]]]]]
         let native = try summary(extra: ["waitingSteps": waiting,
-                                        "annotations": ["lastUserViewTime": "2033-05-18T03:33:31Z"]])
+                                        "annotations": ["lastUserViewTime": "2033-05-18T03:33:22Z"]])
         var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
         let old = AntigravityTranscriptTail(stepIndex: 1, date: start, text: "Old reply")
         let update = projection.apply(summaries: [identifier: native], tails: [identifier: old], runtimeIdentity: "one").first

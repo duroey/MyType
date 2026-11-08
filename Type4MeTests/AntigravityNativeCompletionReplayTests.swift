@@ -19,16 +19,8 @@ final class AntigravityNativeCompletionReplayTests: XCTestCase {
     /// Raises:
     ///   XCTSkip: The probe is disabled or no complete native sample exercises this precision boundary.
     func testOptedInNativeCompletionReplayPreservesOutcomeAndReadBoundary() async throws {
-        guard ProcessInfo.processInfo.environment["MYTYPE_ANTIGRAVITY_READ_PROBE"] == "1" else {
-            throw XCTSkip("Set MYTYPE_ANTIGRAVITY_READ_PROBE=1 to replay a completed local turn without navigation.")
-        }
-        let defaults = UserDefaults.standard
-        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-        var permitted = previous
-        permitted[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
-        permitted[AgentHistorySearchPreference.storageKey] = true
-        defaults.setVolatileDomain(permitted, forName: UserDefaults.argumentDomain)
-        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+        let previous = try beginReadProbe()
+        defer { UserDefaults.standard.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
 
         do {
             let configuration = AgentNotificationConfiguration()
@@ -69,6 +61,10 @@ final class AntigravityNativeCompletionReplayTests: XCTestCase {
 
             let repeated = projection.apply(summaries: original, tails: tails, runtimeIdentity: endpoint.identity)
             XCTAssertTrue(repeated.allSatisfy { $0.completionID == nil })
+            let restarted = projection.apply(summaries: original, tails: [:],
+                runtimeIdentity: endpoint.identity + ":read-replay-restart")
+            XCTAssertEqual(restarted.last?.nativeHasUnreadTurn, expectedUnread(sample))
+            XCTAssertTrue(restarted.allSatisfy { $0.completionID == nil })
             XCTAssertTrue(endpoint.isCurrent())
         } catch let skip as XCTSkip {
             throw skip
@@ -76,6 +72,66 @@ final class AntigravityNativeCompletionReplayTests: XCTestCase {
             // Decoder errors may contain a native conversation ID in their coding path.
             XCTFail("The read-only native replay could not obtain or decode a consistent native snapshot.")
         }
+    }
+
+    /// Verifies an actual native viewing annotation still synchronizes with an empty reply cache.
+    ///
+    /// Raises:
+    ///   XCTSkip: The probe is disabled or no quiescent native conversation has been viewed since its latest update.
+    func testOptedInNativeReadReceiptSurvivesEmptyCacheAndRestart() async throws {
+        let previous = try beginReadProbe()
+        defer { UserDefaults.standard.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+        do {
+            let configuration = AgentNotificationConfiguration()
+            guard let endpoint = try AntigravityLocalRuntime.discover(configuration: configuration) else {
+                throw XCTSkip("No verified running native Antigravity app is available for the read-only probe.")
+            }
+            let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
+            let summaries = try AntigravityInboxProjection.decodeSummaries(data)
+            let viewed = AntigravityInboxProjection.select(summaries, maximum: configuration.maximumSessions).first { record in
+                let native = record.value
+                guard native.status == "CASCADE_RUN_STATUS_IDLE", !native.isWorking, native.turnID != nil,
+                      native.annotations?.markedAsUnread != true,
+                      let inputAt = AntigravityInboxProjection.date(native.lastUserInputTime),
+                      let modifiedAt = AntigravityInboxProjection.date(native.lastModifiedTime), modifiedAt >= inputAt,
+                      let viewedAt = AntigravityInboxProjection.date(native.annotations?.lastUserViewTime) else { return false }
+                return viewedAt >= modifiedAt
+            }
+            guard let viewed else {
+                throw XCTSkip("No quiescent native conversation currently has a view after its latest update.")
+            }
+            var projection = AntigravityInboxProjection(configuration: configuration)
+            let original = [viewed.key: viewed.value]
+            for runtime in [endpoint.identity, endpoint.identity + ":read-replay-restart"] {
+                let updates = projection.apply(summaries: original, tails: [:], runtimeIdentity: runtime)
+                XCTAssertEqual(updates.last?.nativeHasUnreadTurn, false)
+                XCTAssertTrue(updates.allSatisfy { $0.completionID == nil })
+            }
+            XCTAssertTrue(endpoint.isCurrent())
+        } catch let skip as XCTSkip {
+            throw skip
+        } catch {
+            XCTFail("The read-only native probe could not obtain or decode a consistent viewing snapshot.")
+        }
+    }
+
+    /// Enables read access only in this test process's volatile argument domain.
+    ///
+    /// Returns:
+    ///   The prior volatile domain, which each caller restores on exit.
+    /// Raises:
+    ///   XCTSkip: The explicit local probe flag is absent.
+    private func beginReadProbe() throws -> [String: Any] {
+        guard ProcessInfo.processInfo.environment["MYTYPE_ANTIGRAVITY_READ_PROBE"] == "1" else {
+            throw XCTSkip("Set MYTYPE_ANTIGRAVITY_READ_PROBE=1 to read native metadata without navigation.")
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var permitted = previous
+        permitted[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
+        permitted[AgentHistorySearchPreference.storageKey] = true
+        defaults.setVolatileDomain(permitted, forName: UserDefaults.argumentDomain)
+        return previous
     }
 
     /// Selects a successful top-level native turn whose final JSONL timestamp loses input fractions.

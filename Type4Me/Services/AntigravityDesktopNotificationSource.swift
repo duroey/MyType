@@ -289,19 +289,27 @@ struct AntigravityInboxProjection {
             entry.status = status
             entries[id] = entry
             let tail = tails[id]
-            var unread: Bool?
-            if native.annotations?.markedAsUnread == true { unread = true }
-            else if requests.isEmpty, [.idle, .completed].contains(status),
-                    let userIndex = native.lastUserInputStepIndex, let userDate = Self.date(native.lastUserInputTime),
-                    let viewed = Self.date(native.annotations?.lastUserViewTime), let tail,
-                    tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1,
-                    tail.wasCreated(atOrAfter: userDate), let completedAt = Self.date(native.lastModifiedTime),
-                    viewed >= completedAt { unread = false }
             updates.append(AgentInboxUpdate(session: session, status: status,
                 pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
-                preview: tail?.text ?? "", completionID: completion, nativeHasUnreadTurn: unread, observedAt: observedAt))
+                preview: tail?.text ?? "", completionID: completion,
+                nativeHasUnreadTurn: Self.nativeReadState(native), observedAt: observedAt))
         }
         return updates
+    }
+
+    /// Derives an exact conversation's read receipt independently of its cached reply transcript.
+    ///
+    /// Args:
+    ///   native: Fresh native summary containing the current turn and viewing annotations.
+    /// Returns:
+    ///   Explicit unread, verified viewing after the latest quiescent update, or nil without evidence.
+    private static func nativeReadState(_ native: AntigravityNativeSummary) -> Bool? {
+        if native.annotations?.markedAsUnread == true { return true }
+        guard native.status == "CASCADE_RUN_STATUS_IDLE", !native.isWorking, native.turnID != nil,
+              let inputAt = Self.date(native.lastUserInputTime),
+              let modifiedAt = Self.date(native.lastModifiedTime), modifiedAt >= inputAt,
+              let viewedAt = Self.date(native.annotations?.lastUserViewTime), viewedAt >= modifiedAt else { return nil }
+        return false
     }
 
     /// Emits loss of observation once, preserving successful notifications and pending requests in the store.
