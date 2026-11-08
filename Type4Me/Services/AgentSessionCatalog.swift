@@ -5,6 +5,7 @@ import SQLite3
 enum AgentSessionOpenCapability: String, Codable, Sendable {
     case codexDeepLink
     case claudeNativeDeepLink
+    case antigravityLocalNavigation
     case unsupported
 }
 
@@ -65,7 +66,8 @@ struct AgentSessionDescriptor: Codable, Equatable, Identifiable, Sendable {
     // Navigation is supported by the matching app; acceptance is not a GUI location receipt.
     var canOpenExistingConversation: Bool {
         switch (application, openCapability) {
-        case (.codex, .codexDeepLink), (.claudeCode, .claudeNativeDeepLink): return true
+        case (.codex, .codexDeepLink), (.claudeCode, .claudeNativeDeepLink),
+             (.antigravity, .antigravityLocalNavigation): return true
         default: return false
         }
     }

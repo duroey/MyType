@@ -5,14 +5,18 @@ import Foundation
 enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
     case codex
     case claudeCode
+    case antigravity
 
     static let storageKey = "tf_agentLauncherApplication"
     static let defaultValue: AgentDesktopApplication = .codex
+    /// Applications with verified native task-composer and handoff capabilities.
+    static let supportedNewTaskApplications: [AgentDesktopApplication] = [.codex, .claudeCode]
 
     var displayName: String {
         switch self {
         case .codex: return "Codex"
         case .claudeCode: return "Claude Code"
+        case .antigravity: return "Antigravity"
         }
     }
 
@@ -20,6 +24,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
         switch self {
         case .codex: return "com.openai.codex"
         case .claudeCode: return "com.anthropic.claudefordesktop"
+        case .antigravity: return "com.google.antigravity"
         }
     }
 
@@ -27,6 +32,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
         switch self {
         case .codex: return ["ChatGPT.app", "Codex.app"]
         case .claudeCode: return ["Claude.app"]
+        case .antigravity: return ["Antigravity.app"]
         }
     }
 }
@@ -276,6 +282,14 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         guard let applicationURL = installation.applicationURL else {
             throw AgentDesktopLauncherError.applicationNotInstalled(application)
         }
+        if application == .antigravity {
+            guard let sessionID, UUID(uuidString: sessionID) != nil else {
+                throw AgentDesktopLauncherError.invalidSessionIdentifier
+            }
+            try validateApplication(applicationURL, application: application)
+            try await AntigravityDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL)
+            return
+        }
         if application == .claudeCode, let sessionID {
             let destinationURL = try Self.destinationURL(for: application, sessionID: sessionID)
             try await openApplication(
@@ -343,6 +357,9 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     /// Raises:
     ///   AgentDesktopLauncherError: The requested native destination cannot be opened.
     func openNewTask(application: AgentDesktopApplication, destination: AgentNewTaskDestination, prompt: String) async throws {
+        guard AgentDesktopApplication.supportedNewTaskApplications.contains(application) else {
+            throw AgentDesktopLauncherError.unsupportedSession(application)
+        }
         switch destination {
         case .project(let projectURL):
             try await openNewTask(application: application, projectURL: projectURL, prompt: prompt)
@@ -449,6 +466,9 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         prompt: String? = nil,
         configuration: Configuration = Configuration()
     ) throws -> URL? {
+        guard AgentDesktopApplication.supportedNewTaskApplications.contains(application) else {
+            throw AgentDesktopLauncherError.unsupportedSession(application)
+        }
         if let prompt {
             guard sessionID == nil else { throw AgentDesktopLauncherError.invalidDestination }
             guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -497,6 +517,8 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                     components.queryItems = [URLQueryItem(name: "folder", value: projectURL.standardizedFileURL.path)]
                 }
             }
+        case .antigravity:
+            throw AgentDesktopLauncherError.unsupportedSession(application)
         }
         if let prompt {
             var queryItems = components.queryItems ?? []
@@ -599,6 +621,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     /// Returns:
     ///   Explicit command candidates in preference order.
     private func commandCandidates(for application: AgentDesktopApplication, applicationURL: URL?) -> [URL] {
+        guard AgentDesktopApplication.supportedNewTaskApplications.contains(application) else { return [] }
         let commandName = application == .codex ? "codex" : "claude"
         var candidates = [".local/bin", ".npm-global/bin", ".bun/bin"].map {
             homeDirectory.appendingPathComponent($0, isDirectory: true).appendingPathComponent(commandName)
@@ -624,6 +647,8 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                     "Contents/Resources/claude-code/claude",
                     "Contents/Resources/claude",
                 ]
+            case .antigravity:
+                return []
             }
             candidates.append(contentsOf: embeddedPaths.map { applicationURL.appendingPathComponent($0) })
         }

@@ -141,9 +141,13 @@ final class AgentInboxFailedAcknowledgementTests: XCTestCase {
     /// Returns:
     ///   Provider-qualified identity for isolated navigation tests.
     private func session(_ application: AgentDesktopApplication, id: String = "failed-update") -> AgentSessionDescriptor {
-        AgentSessionDescriptor(sessionID: id, application: application, title: "Synthetic task",
-                               workspacePath: nil, updatedAt: 1, matchTexts: [],
-                               openCapability: application == .codex ? .codexDeepLink : .claudeNativeDeepLink)
+        let capability: AgentSessionOpenCapability = switch application {
+        case .codex: .codexDeepLink
+        case .claudeCode: .claudeNativeDeepLink
+        case .antigravity: .antigravityLocalNavigation
+        }
+        return AgentSessionDescriptor(sessionID: id, application: application, title: "Synthetic task",
+                                      workspacePath: nil, updatedAt: 1, matchTexts: [], openCapability: capability)
     }
 
     /// Provides deterministic observation times so stale-snapshot checks cannot depend on wall time.

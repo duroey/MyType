@@ -116,7 +116,9 @@ final class AgentNewTaskViewModel: ObservableObject {
 
     var canOpen: Bool {
         !isOpening && !openingRequested && projectID != nil
-            && application.map { installedApplications.contains($0) } == true
+            && application.map {
+                AgentDesktopApplication.supportedNewTaskApplications.contains($0) && installedApplications.contains($0)
+            } == true
             && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && text.utf16.count <= maximumPromptUTF16
     }

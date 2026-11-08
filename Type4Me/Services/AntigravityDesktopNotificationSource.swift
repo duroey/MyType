@@ -1,0 +1,454 @@
+import Darwin
+import Foundation
+
+/// Keeps the additional conversation source opt-in without changing existing consent.
+enum AntigravityInboxPreference {
+    static let storageKey = "tf_antigravityInboxEnabled"
+    static var isEnabled: Bool { isEnabled(in: .standard) }
+
+    /// Reads only this source's explicit choice, independently of the global permission.
+    ///
+    /// Args:
+    ///   defaults: Preference store, replaceable with an isolated test suite.
+    /// Returns:
+    ///   True only after the user explicitly enables Antigravity monitoring.
+    static func isEnabled(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: storageKey) }
+}
+
+/// Selected fields of the native summary protocol; unknown fields are never persisted.
+struct AntigravityNativeSummary: Decodable {
+    struct Annotations: Decodable {
+        let title: String?
+        let lastUserViewTime: String?
+        let markedAsUnread: Bool?
+    }
+    struct Workspace: Decodable { let workspaceFolderAbsoluteUri: String? }
+    struct Metadata: Decodable { let parentConversationId: String? }
+    struct Questions: Decodable {
+        struct Question: Decodable { let question: String? }
+        let questions: [Question]?
+    }
+    struct Permission: Decodable { let actionDescription: String?; let reason: String? }
+    struct Elicitation: Decodable { let message: String? }
+    struct Interaction: Decodable {
+        let askQuestion: Questions?
+        let permission: Permission?
+        let elicitation: Elicitation?
+    }
+    struct NotifyUser: Decodable { let notificationContent: String? }
+    struct WaitingStep: Decodable {
+        struct Step: Decodable {
+            let type: String?
+            let status: String?
+            let requestedInteraction: Interaction?
+            let askQuestion: Questions?
+            let notifyUser: NotifyUser?
+        }
+        let stepIndex: Int?
+        let step: Step?
+    }
+    let summary: String?
+    let trajectoryId: String?
+    let stepCount: Int?
+    let lastModifiedTime: String?
+    let lastUserInputTime: String?
+    let lastUserInputStepIndex: Int?
+    let status: String?
+    let waitingSteps: [WaitingStep]?
+    let workspaces: [Workspace]?
+    let annotations: Annotations?
+    let trajectoryMetadata: Metadata?
+    let notFullyIdle: Bool?
+    let killed: Bool?
+    let interrupted: Bool?
+    let cloud: Bool?
+    let latestExecutorTerminationReason: String?
+
+    var isWorking: Bool {
+        notFullyIdle == true || ["CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY",
+                                "CASCADE_RUN_STATUS_CANCELING"].contains(status ?? "")
+    }
+    var turnID: String? {
+        guard let index = lastUserInputStepIndex, index >= 0,
+              let time = lastUserInputTime, AntigravityInboxProjection.date(time) != nil else { return nil }
+        return "\(index):\(time)"
+    }
+}
+
+/// A completed user-visible assistant message, excluding all tool and thinking payloads.
+struct AntigravityTranscriptTail {
+    let stepIndex: Int
+    let date: Date
+    let text: String
+
+    /// Selects only complete JSONL records containing finished visible replies.
+    ///
+    /// Args:
+    ///   data: Bounded transcript tail beginning at a complete record boundary.
+    ///   maximumCharacters: Maximum retained visible reply length.
+    /// Returns:
+    ///   The latest valid assistant reply, or nil for missing or incomplete evidence.
+    static func parse(_ data: Data, maximumCharacters: Int) -> Self? {
+        var result: Self?
+        let records = data.split(separator: 10, omittingEmptySubsequences: false)
+        // The final component may still be being written; an empty last component is harmless.
+        for record in records.dropLast() where !record.isEmpty {
+            guard let value = try? JSONSerialization.jsonObject(with: Data(record)) as? [String: Any],
+                  value["source"] as? String == "MODEL", value["status"] as? String == "DONE",
+                  ["PLANNER_RESPONSE", "NOTIFY_USER"].contains(value["type"] as? String ?? ""),
+                  let index = value["step_index"] as? Int, index >= 0,
+                  let timestamp = value["created_at"] as? String,
+                  let date = AntigravityInboxProjection.date(timestamp),
+                  let text = value["content"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  (value["tool_calls"] as? [Any] ?? []).isEmpty else { continue }
+            if result.map({ index > $0.stepIndex }) ?? true {
+                result = Self(stepIndex: index, date: date, text: String(text.prefix(maximumCharacters)))
+            }
+        }
+        return result
+    }
+
+    /// Reads one fixed native transcript path without following symlinks or retaining the full log.
+    ///
+    /// Args:
+    ///   sessionID: Valid native UUID; never a user-provided filesystem path.
+    ///   home: User home containing Antigravity's desktop data.
+    ///   configuration: File and preview bounds.
+    /// Returns:
+    ///   Visible reply evidence, or nil when the native log is absent or unverifiable.
+    static func read(sessionID: String, home: URL, configuration: AgentNotificationConfiguration) -> Self? {
+        guard UUID(uuidString: sessionID) != nil else { return nil }
+        let components = [".gemini", "antigravity", "brain", sessionID, ".system_generated", "logs"]
+        var directory = home
+        for component in components {
+            directory.appendPathComponent(component, isDirectory: true)
+            guard AgentHandoffDeliveryService.isOwnedItem(directory, kind: S_IFDIR, privatePermissions: false) else { return nil }
+        }
+        let url = directory.appendingPathComponent("transcript.jsonl")
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o022 == 0, info.st_size >= 0 else { return nil }
+        let count = min(Int64(configuration.maximumTranscriptTailBytes), info.st_size)
+        let offset = info.st_size - count
+        var data = Data(count: Int(count))
+        let readCount = data.withUnsafeMutableBytes { buffer in
+            pread(descriptor, buffer.baseAddress, buffer.count, offset)
+        }
+        guard readCount >= 0 else { return nil }
+        data = data.prefix(readCount)
+        if offset > 0 {
+            guard let boundary = data.firstIndex(of: 10) else { return nil }
+            data = data.suffix(from: data.index(after: boundary))
+        }
+        return parse(data, maximumCharacters: configuration.maximumPreviewCharacters)
+    }
+}
+
+/// Projects native snapshots while keeping history, task outcome, and unread state independent.
+struct AntigravityInboxProjection {
+    private struct Entry {
+        var session: AgentSessionDescriptor
+        var turnID: String?
+        var activeTurn: String?
+        var completedID: String?
+        var status: AgentInboxStatus
+    }
+    private let configuration: AgentNotificationConfiguration
+    private let startedAt: Date
+    private var runtimeIdentity: String?
+    private var entries: [String: Entry] = [:]
+
+    /// Creates a bounded projection without loading or restoring historical notifications.
+    ///
+    /// Args:
+    ///   configuration: Queue, request and preview bounds.
+    ///   startedAt: Source startup time used to identify newly created conversations.
+    init(configuration: AgentNotificationConfiguration, startedAt: Date = Date()) {
+        self.configuration = configuration
+        self.startedAt = startedAt
+    }
+
+    /// Decodes the native response envelope rather than treating a missing map as an empty catalog.
+    ///
+    /// Args:
+    ///   data: Size-checked response from the authenticated local read endpoint.
+    /// Returns:
+    ///   Native conversation summaries keyed by exact native conversation ID.
+    /// Raises:
+    ///   DecodingError: The endpoint no longer provides the expected protocol shape.
+    static func decodeSummaries(_ data: Data) throws -> [String: AntigravityNativeSummary] {
+        struct Response: Decodable { let trajectorySummaries: [String: AntigravityNativeSummary] }
+        return try JSONDecoder().decode(Response.self, from: data).trajectorySummaries
+    }
+
+    /// Parses native UTC timestamps with or without fractional seconds.
+    ///
+    /// Args:
+    ///   text: A native timestamp, bounded before parsing.
+    /// Returns:
+    ///   A valid date, or nil for absent or malformed timestamps.
+    static func date(_ text: String?) -> Date? {
+        guard let text, text.utf8.count <= 64 else { return nil }
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
+            ?? (try? Date.ISO8601FormatStyle().parse(text))
+    }
+
+    /// Identifies logs worth refreshing without scanning every historical conversation.
+    ///
+    /// Args:
+    ///   sessionID: Exact native conversation ID.
+    ///   summary: Current native snapshot.
+    /// Returns:
+    ///   True when active work or a newly observed turn needs visible reply evidence.
+    func needsTail(sessionID: String, summary: AntigravityNativeSummary) -> Bool {
+        summary.isWorking || entries[sessionID]?.activeTurn != nil
+            || (entries[sessionID] != nil && entries[sessionID]?.turnID != summary.turnID)
+            || (entries[sessionID] == nil && Self.date(summary.lastUserInputTime).map { $0 >= startedAt } == true)
+    }
+
+    /// Merges one consistent native snapshot and emits completion only for a correlated successful turn.
+    ///
+    /// Args:
+    ///   summaries: Bounded, top-level desktop conversations.
+    ///   tails: User-visible reply evidence read from exact native paths.
+    ///   runtimeIdentity: Verified PID and kernel start identity; changes discard old active cycles.
+    ///   observedAt: Receipt time used by the shared queue to reject late updates.
+    /// Returns:
+    ///   State updates containing no tool, thinking, or credential payloads.
+    mutating func apply(summaries: [String: AntigravityNativeSummary], tails: [String: AntigravityTranscriptTail],
+                        runtimeIdentity: String, observedAt: Date = Date()) -> [AgentInboxUpdate] {
+        var updates: [AgentInboxUpdate] = []
+        let restarting = self.runtimeIdentity != nil && self.runtimeIdentity != runtimeIdentity
+        if self.runtimeIdentity != runtimeIdentity {
+            for key in entries.keys.sorted() {
+                if let previous = entries[key] {
+                    updates.append(AgentInboxUpdate(session: previous.session, status: .unknown, observedAt: observedAt))
+                }
+            }
+            entries.removeAll()
+            self.runtimeIdentity = runtimeIdentity
+        }
+        let selected = Self.select(summaries, maximum: configuration.maximumSessions)
+        let present = Set(selected.map(\.key))
+        for key in entries.keys.sorted() where !present.contains(key) {
+            if let previous = entries.removeValue(forKey: key) {
+                updates.append(AgentInboxUpdate(session: previous.session, status: .unknown, observedAt: observedAt))
+            }
+        }
+        for (id, native) in selected {
+            let title = String((native.annotations?.title ?? native.summary ?? "").prefix(configuration.maximumPreviewCharacters))
+            let workspace = native.workspaces?.compactMap(\.workspaceFolderAbsoluteUri).first
+                .flatMap { URL(string: $0) }.flatMap { $0.isFileURL ? $0.path : nil }
+            let session = AgentSessionDescriptor(sessionID: id, application: .antigravity, title: title,
+                workspacePath: workspace, updatedAt: Self.date(native.lastModifiedTime)?.timeIntervalSince1970 ?? 0,
+                matchTexts: title.isEmpty ? [] : [title], openCapability: .antigravityLocalNavigation)
+            var entry = entries[id] ?? Entry(session: session, turnID: native.turnID, status: .idle)
+            let newConversation = !restarting && entries[id] == nil
+                && Self.date(native.lastUserInputTime).map { $0 >= startedAt } == true
+            if native.turnID != entry.turnID || native.isWorking || newConversation {
+                if entry.turnID != native.turnID { entry.completedID = nil }
+                entry.activeTurn = native.turnID
+            }
+            entry.session = session
+            entry.turnID = native.turnID
+            let requests = requests(native, sessionID: id)
+            var status: AgentInboxStatus
+            var completion: String?
+            let reason = native.latestExecutorTerminationReason ?? ""
+            if !requests.isEmpty { status = .waiting }
+            else if native.killed == true || native.interrupted == true
+                || (native.status == "CASCADE_RUN_STATUS_IDLE" && reason == "EXECUTOR_TERMINATION_REASON_USER_CANCELED") {
+                status = .interrupted
+                entry.activeTurn = nil
+            } else if native.isWorking { status = .running }
+            else if native.status == "CASCADE_RUN_STATUS_IDLE" {
+                let failures = ["ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"]
+                if failures.contains(where: { reason == "EXECUTOR_TERMINATION_REASON_" + $0 }) {
+                    status = .failed
+                    entry.activeTurn = nil
+                } else {
+                    status = .idle
+                    let success = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"]
+                        .contains { reason == "EXECUTOR_TERMINATION_REASON_" + $0 }
+                    if success, entry.activeTurn != nil { status = .unknown }
+                    if success, let turn = entry.activeTurn, turn == native.turnID,
+                       let userIndex = native.lastUserInputStepIndex,
+                       let userDate = Self.date(native.lastUserInputTime), let tail = tails[id],
+                       tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1, tail.date >= userDate,
+                       let modified = Self.date(native.lastModifiedTime), tail.date <= modified,
+                       !tail.text.isEmpty {
+                        let receipt = "\(turn):\(tail.stepIndex)"
+                        if receipt != entry.completedID { completion = receipt; entry.completedID = receipt }
+                        entry.activeTurn = nil
+                        status = .completed
+                    }
+                }
+            } else { status = .unknown }
+            entry.status = status
+            entries[id] = entry
+            let tail = tails[id]
+            var unread: Bool?
+            if native.annotations?.markedAsUnread == true { unread = true }
+            else if requests.isEmpty, [.idle, .completed].contains(status),
+                    let userIndex = native.lastUserInputStepIndex, let userDate = Self.date(native.lastUserInputTime),
+                    let viewed = Self.date(native.annotations?.lastUserViewTime), let tail,
+                    tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1,
+                    tail.date >= userDate, viewed >= tail.date { unread = false }
+            updates.append(AgentInboxUpdate(session: session, status: status,
+                pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
+                preview: tail?.text ?? "", completionID: completion, nativeHasUnreadTurn: unread, observedAt: observedAt))
+        }
+        return updates
+    }
+
+    /// Emits loss of observation once, preserving successful notifications and pending requests in the store.
+    ///
+    /// Returns:
+    ///   Unknown states only for conversations that were previously observed.
+    mutating func disconnected() -> [AgentInboxUpdate] {
+        entries.keys.sorted().compactMap { id in
+            guard var entry = entries[id], entry.status != .unknown else { return nil }
+            entry.status = .unknown
+            entries[id] = entry
+            return AgentInboxUpdate(session: entry.session, status: .unknown)
+        }
+    }
+
+    /// Prioritizes active top-level work while bounding retained conversations.
+    ///
+    /// Args:
+    ///   summaries: Native summary map.
+    ///   maximum: Maximum retained conversation count.
+    /// Returns:
+    ///   Native UUIDs and summaries, with cloud and child trajectories excluded.
+    static func select(_ summaries: [String: AntigravityNativeSummary], maximum: Int)
+        -> [(key: String, value: AntigravityNativeSummary)] {
+        summaries.filter {
+            UUID(uuidString: $0.key) != nil && $0.value.cloud != true
+                && ($0.value.trajectoryMetadata?.parentConversationId ?? "").isEmpty
+        }.sorted {
+            let left = $0.value.isWorking || !($0.value.waitingSteps ?? []).isEmpty
+            let right = $1.value.isWorking || !($1.value.waitingSteps ?? []).isEmpty
+            if left != right { return left }
+            let a = $0.value.lastModifiedTime ?? "", b = $1.value.lastModifiedTime ?? ""
+            return a == b ? $0.key < $1.key : a > b
+        }.prefix(maximum).map { (key: $0.key, value: $0.value) }
+    }
+
+    /// Projects authoritative unresolved steps without executing or approving their requested actions.
+    ///
+    /// Args:
+    ///   native: Current conversation summary.
+    ///   sessionID: Exact conversation identity used to namespace native step indices.
+    /// Returns:
+    ///   Bounded user questions and approvals using only native visible descriptions.
+    private func requests(_ native: AntigravityNativeSummary, sessionID: String) -> [AgentInboxRequest] {
+        var seen = Set<Int>()
+        return (native.waitingSteps ?? []).prefix(configuration.maximumPendingRequests).compactMap { pending in
+            guard let index = pending.stepIndex, index >= 0, let step = pending.step,
+                  step.status == "CORTEX_STEP_STATUS_WAITING", seen.insert(index).inserted else { return nil }
+            let interaction = step.requestedInteraction
+            let questions = interaction?.askQuestion ?? step.askQuestion
+            let input = questions != nil || interaction?.elicitation != nil || step.notifyUser != nil
+            let question = questions?.questions?.compactMap(\.question).joined(separator: "\n")
+            let text = question ?? interaction?.elicitation?.message ?? step.notifyUser?.notificationContent
+                ?? interaction?.permission?.actionDescription ?? interaction?.permission?.reason ?? ""
+            return AgentInboxRequest(id: "\(sessionID):\(index)", kind: input ? .input : .approval,
+                                     text: String(text.prefix(configuration.maximumPreviewCharacters)))
+        }
+    }
+}
+
+/// Owns only passive native reads and never starts an agent or installs synchronous execution hooks.
+final class AntigravityDesktopNotificationSource: @unchecked Sendable {
+    private let configuration: AgentNotificationConfiguration
+    private let home: URL
+    private let accessCheck: @Sendable () -> Bool
+
+    /// Creates an observer with independently revocable access to the additional source.
+    ///
+    /// Args:
+    ///   configuration: Polling, network and transcript bounds.
+    ///   home: User home, replaceable for isolated filesystem fixtures.
+    ///   accessCheck: Permission gate checked before and after every asynchronous read.
+    init(configuration: AgentNotificationConfiguration = .init(), home: URL = FileManager.default.homeDirectoryForCurrentUser,
+         accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed && AntigravityInboxPreference.isEnabled }) {
+        self.configuration = configuration
+        self.home = home
+        self.accessCheck = accessCheck
+    }
+
+    /// Reconciles native snapshots until cancellation or permission withdrawal.
+    ///
+    /// Args:
+    ///   emit: Receives verified updates on the existing queue's lifecycle generation.
+    func run(emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async {
+        var projection = AntigravityInboxProjection(configuration: configuration)
+        var endpoint: AntigravityLocalRuntime.Endpoint?
+        var nextDiscovery: TimeInterval = 0
+        var tails: [String: AntigravityTranscriptTail] = [:]
+        var tailCursor = 0
+        var previousIdentity: String?
+        var lastFailureCategory: String?
+        while !Task.isCancelled, accessCheck() {
+            do {
+                let now = ProcessInfo.processInfo.systemUptime
+                if endpoint == nil || now >= nextDiscovery || endpoint?.isCurrent() != true {
+                    endpoint = try AntigravityLocalRuntime.discover(configuration: configuration, home: home)
+                    nextDiscovery = now + configuration.discoveryIntervalSeconds
+                }
+                guard !Task.isCancelled, accessCheck() else { break }
+                if let endpoint {
+                    let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
+                    guard !Task.isCancelled, accessCheck() else { break }
+                    let summaries = try AntigravityInboxProjection.decodeSummaries(data)
+                    if previousIdentity != endpoint.identity { tails.removeAll(); previousIdentity = endpoint.identity; tailCursor = 0 }
+                    let selected = AntigravityInboxProjection.select(summaries, maximum: configuration.maximumSessions)
+                    let present = Set(selected.map(\.key))
+                    tails = tails.filter { present.contains($0.key) }
+                    let needed = selected.filter { projection.needsTail(sessionID: $0.key, summary: $0.value) }
+                    if !needed.isEmpty {
+                        let count = min(needed.count, configuration.maximumAntigravityTranscriptReads)
+                        for offset in 0..<count {
+                            guard !Task.isCancelled, accessCheck() else { return }
+                            let id = needed[(tailCursor + offset) % needed.count].key
+                            if let tail = AntigravityTranscriptTail.read(sessionID: id, home: home, configuration: configuration) { tails[id] = tail }
+                        }
+                        tailCursor = (tailCursor + count) % needed.count
+                    }
+                    guard !Task.isCancelled, accessCheck() else { break }
+                    guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
+                    lastFailureCategory = nil
+                    for update in projection.apply(summaries: summaries, tails: tails, runtimeIdentity: endpoint.identity) {
+                        guard !Task.isCancelled, accessCheck() else { return }
+                        await emit(update)
+                    }
+                } else {
+                    for update in projection.disconnected() {
+                        guard !Task.isCancelled, accessCheck() else { return }
+                        await emit(update)
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, accessCheck() else { break }
+                endpoint = nil
+                // Endpoint addresses, bearer material and conversation contents never enter logs.
+                let category = String(describing: type(of: error))
+                if lastFailureCategory != category {
+                    NSLog("[AgentInbox] Antigravity native observation unavailable (%@).", category)
+                    lastFailureCategory = category
+                }
+                for update in projection.disconnected() {
+                    guard !Task.isCancelled, accessCheck() else { return }
+                    await emit(update)
+                }
+            }
+            do { try await Task.sleep(for: .seconds(configuration.antigravityReconcileIntervalSeconds)) }
+            catch { break }
+        }
+    }
+}

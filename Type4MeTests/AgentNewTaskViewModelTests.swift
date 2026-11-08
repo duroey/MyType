@@ -38,7 +38,7 @@ final class AgentNewTaskViewModelTests: XCTestCase {
 
     /// Uses verified Codex No Folder and an explicitly reviewed Claude context, preserving task text.
     func testFolderlessConfirmationPreservesNativeDestinationAndTask() async {
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let calls = NewTaskCallRecorder()
             let ready = AgentNewTaskPreparation(
                 projects: [], suggestedProjectID: AgentNewTaskService.independentProjectID,
@@ -56,6 +56,26 @@ final class AgentNewTaskViewModelTests: XCTestCase {
             XCTAssertEqual(result.destinations, [application == .codex ? .nativeNoFolder : .reviewContextInApplication])
             XCTAssertEqual(result.prompts, ["整理这次研究\nA+B & C"])
         }
+    }
+
+    /// Rejects an inbox-only provider even when an injected preparation lists it as installed.
+    func testInboxOnlyProviderCannotOpenATaskDraft() async {
+        let calls = NewTaskCallRecorder()
+        let ready = AgentNewTaskPreparation(
+            projects: [], suggestedProjectID: AgentNewTaskService.independentProjectID,
+            suggestedApplication: .antigravity, installedApplications: [.antigravity], needsProjectChoice: false
+        )
+        let model = AgentNewTaskViewModel(prepare: { _, _ in ready }, open: { app, destination, text in
+            await calls.open(app, directory: destination, prompt: text)
+        })
+        _ = model.begin("Create a task")
+        await model.load(context: context)
+
+        XCTAssertFalse(model.canOpen)
+        let opened = await model.openConfirmedDraft()
+        XCTAssertFalse(opened)
+        let result = await calls.snapshot()
+        XCTAssertTrue(result.prompts.isEmpty)
     }
 
     /// Verifies a failed opening does not allocate a different workspace on an explicit retry.

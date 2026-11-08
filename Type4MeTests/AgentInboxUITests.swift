@@ -42,7 +42,7 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertEqual(AgentInboxCopy.statusLabels(for: fixture(status: .interrupted)), [.interrupted])
     }
 
-    /// Opens the exact provider-qualified session and marks it read after acceptance only.
+    /// Opens each exact provider-qualified session and marks it read after acceptance only.
     @MainActor
     func testNavigationPreservesNativeIdentityForBothProviders() async {
         for provider in AgentDesktopApplication.allCases {
@@ -401,11 +401,16 @@ final class AgentInboxUITests: XCTestCase {
         capability: AgentSessionOpenCapability? = nil
     ) -> AgentInboxItem {
         let id = "12345678-1234-1234-1234-123456789abc"
+        let nativeCapability: AgentSessionOpenCapability = switch application {
+        case .codex: .codexDeepLink
+        case .claudeCode: .claudeNativeDeepLink
+        case .antigravity: .antigravityLocalNavigation
+        }
         let session = AgentSessionDescriptor(
-            sessionID: application == .codex ? id : "local_" + id,
+            sessionID: application == .claudeCode ? "local_" + id : id,
             application: application, title: "MyType 体验包", workspacePath: "/fixture/unused",
             updatedAt: 100, matchTexts: [],
-            openCapability: capability ?? (application == .codex ? .codexDeepLink : .claudeNativeDeepLink)
+            openCapability: capability ?? nativeCapability
         )
         return AgentInboxItem(
             session: session, status: status, pendingRequests: pending,

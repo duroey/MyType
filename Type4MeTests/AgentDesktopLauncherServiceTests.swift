@@ -90,15 +90,48 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         XCTAssertEqual(installation.commandURL, commandURL)
     }
 
-    /// Verifies both supported choices stay visible when neither is installed.
-    func testDetectionReportsBothUnavailableAppsWithoutCommands() {
+    /// Verifies every supported app is discoverable without starting a runtime.
+    func testDetectionReportsUnavailableAppsWithoutCommands() {
         let recorder = Recorder()
         let installations = makeService(recorder: recorder).detectInstallations()
 
-        XCTAssertEqual(installations.map(\.application), [.codex, .claudeCode])
+        XCTAssertEqual(installations.map(\.application), [.codex, .claudeCode, .antigravity])
         XCTAssertTrue(installations.allSatisfy { !$0.isInstalled })
         XCTAssertTrue(recorder.commands.isEmpty)
         XCTAssertTrue(recorder.opens.isEmpty)
+    }
+
+    /// Verifies an Antigravity bundle does not acquire an unrelated Claude helper.
+    ///
+    /// Raises:
+    ///   Error: The isolated app fixture could not be written.
+    func testAntigravityDetectionUsesItsBundleIdentityWithoutACommand() throws {
+        let appURL = try makeApplication(named: "Antigravity.app", application: .antigravity)
+        let installation = makeService(executableValidator: { _ in true }).detectInstallation(for: .antigravity)
+
+        XCTAssertEqual(installation.applicationURL, appURL)
+        XCTAssertNil(installation.commandURL)
+        XCTAssertEqual(AgentDesktopApplication.antigravity.bundleIdentifier, "com.google.antigravity")
+    }
+
+    /// Verifies inbox navigation cannot be mistaken for a public URL or task-creation capability.
+    func testAntigravityRejectsGuessedDeepLinksAndTaskCreation() async throws {
+        XCTAssertEqual(AgentDesktopApplication.supportedNewTaskApplications, [.codex, .claudeCode])
+        XCTAssertThrowsError(try AgentDesktopLauncherService.destinationURL(
+            for: .antigravity, sessionID: "11111111-1111-4111-8111-111111111111"
+        )) { error in
+            XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(.antigravity))
+        }
+        let recorder = Recorder()
+        let service = makeService(recorder: recorder)
+        do {
+            try await service.openNewTask(application: .antigravity, destination: .nativeNoFolder, prompt: "New task")
+            XCTFail("Inbox-only applications must not create tasks")
+        } catch {
+            XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(.antigravity))
+        }
+        XCTAssertTrue(recorder.opens.isEmpty)
+        XCTAssertTrue(recorder.commands.isEmpty)
     }
 
     /// Verifies an identity plist cannot hide a missing app entry executable.
@@ -251,7 +284,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
     ///   Error: Public deep links could not be created.
     func testProjectDeepLinksEncodePathsAndNeverIncludePrompt() throws {
         let projectURL = URL(fileURLWithPath: "/Users/example/中文 + A&B #50% ?' Project", isDirectory: true)
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let url = try XCTUnwrap(AgentDesktopLauncherService.destinationURL(for: application, projectURL: projectURL))
             let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
             let expectedKey = application == .codex ? "path" : "folder"
@@ -271,7 +304,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
     func testNewTaskDeepLinksPreserveUnicodeReservedCharactersAndNewlines() throws {
         let projectURL = URL(fileURLWithPath: "/Users/example/中文 + A&B #50%", isDirectory: true)
         let prompt = "  检查 A+B & C，保留 #1、50% 和 ?\n再看第二行 😀  "
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let url = try XCTUnwrap(AgentDesktopLauncherService.destinationURL(
                 for: application, projectURL: projectURL, prompt: prompt
             ))
@@ -291,7 +324,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
 
     /// Verifies adding draft text cannot accidentally modify an existing conversation link.
     func testExistingSessionRejectsPromptForBothApplications() {
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let sessionID = application == .codex ? "thread-abc" : "local_existing"
             XCTAssertThrowsError(try AgentDesktopLauncherService.destinationURL(
                 for: application, sessionID: sessionID, prompt: "new work"
@@ -303,7 +336,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
 
     /// Verifies empty and null-containing prompts never produce a new task request.
     func testNewTaskRejectsInvalidPromptWithoutTrimmingContent() {
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             for prompt in ["", " \n\t ", "first\0second"] {
                 XCTAssertThrowsError(try AgentDesktopLauncherService.destinationURL(
                     for: application, prompt: prompt
@@ -321,7 +354,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
     func testNewTaskPromptAndEncodedURLBoundsFailWithoutTruncating() throws {
         var configuration = AgentDesktopLauncherService.Configuration()
         configuration.maximumNewTaskPromptUTF16Units = 4
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let url = try XCTUnwrap(AgentDesktopLauncherService.destinationURL(
                 for: application, prompt: "😀😀", configuration: configuration
             ))
@@ -356,7 +389,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         let projectURL = try makeProject()
         let recorder = Recorder()
         let service = makeService(recorder: recorder, executableValidator: { _ in true })
-        for application in AgentDesktopApplication.allCases {
+        for application in AgentDesktopApplication.supportedNewTaskApplications {
             let appURL = try makeApplication(
                 named: application == .codex ? "ChatGPT.app" : "Claude.app", application: application
             )

@@ -105,7 +105,7 @@ struct AgentNewTaskConfiguration: Codable, Sendable {
               (1...2097152).contains(maximumSearchResponseBytes), (1...512).contains(maximumQueryCharacters),
               (1...65536).contains(maximumRequestBytes), (1...65536).contains(maximumResponseBytes),
               probabilitySumTolerance.isFinite, (0...0.05).contains(probabilitySumTolerance),
-              Set(providerPatterns.keys) == Set(AgentDesktopApplication.allCases.map(\.rawValue)),
+              Set(providerPatterns.keys) == Set(AgentDesktopApplication.supportedNewTaskApplications.map(\.rawValue)),
               [instructions, projectInstructions, providerInstructions, projectCriterion, independentCriterion, unknownCriterion]
                 .allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16384 }),
               (try? NSRegularExpression(pattern: projectLocationPattern))?.numberOfCaptureGroups == 1,
@@ -209,7 +209,7 @@ actor AgentNewTaskService {
         preferredApplication: AgentDesktopApplication? = nil, configuration: AgentNewTaskConfiguration
     ) -> AgentNewTaskPreparation {
         let utterance = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let installed = AgentDesktopApplication.allCases.filter { installedApplications.contains($0) }
+        let installed = AgentDesktopApplication.supportedNewTaskApplications.filter { installedApplications.contains($0) }
         let explicitApplication = commandApplication(utterance, configuration: configuration)
         let foreground = context.application.flatMap { installed.contains($0) ? $0 : nil }
         let saved = preferredApplication.flatMap { installed.contains($0) ? $0 : nil }
@@ -518,7 +518,7 @@ actor AgentNewTaskService {
     private nonisolated static func commandApplication(
         _ text: String, configuration: AgentNewTaskConfiguration
     ) -> AgentDesktopApplication? {
-        let applications = AgentDesktopApplication.allCases.filter { application in
+        let applications = AgentDesktopApplication.supportedNewTaskApplications.filter { application in
             guard let pattern = configuration.providerPatterns[application.rawValue],
                   let expression = try? NSRegularExpression(pattern: pattern) else { return false }
             return expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).contains { match in

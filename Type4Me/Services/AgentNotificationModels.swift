@@ -70,7 +70,7 @@ struct AgentInboxUpdate: Sendable {
     }
 }
 
-/// Bounded, non-secret defaults shared by the two passive native observers.
+/// Bounded, non-secret defaults shared by passive native observers.
 struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     /// Bounds each socket read and the consumed prefix retained before amortized compaction.
     static let codexReceiveChunkBytes = 65_536
@@ -80,6 +80,11 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     var ioTimeoutSeconds: Double = 3
     var socketPollSeconds: Double = 0.25
     var claudeReconcileIntervalSeconds: Double = 2
+    var antigravityReconcileIntervalSeconds: Double = 2
+    var maximumAntigravityResponseBytes = 8_388_608
+    var maximumAntigravityDescriptors = 4_096
+    var maximumAntigravityTranscriptReads = 8
+    var antigravitySigningTeamIdentifier = "EQHXZ8M8AV"
     var codexReadReconcileIntervalSeconds: Double = 2
     var maximumCodexReadRefreshes = 4
     var completionAlertDelaySeconds: Double = 2.5
@@ -134,6 +139,11 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
                          socketPollSeconds, claudeReconcileIntervalSeconds,
                          viewingPollSeconds, viewingStableSeconds, viewingEvidenceMaxAgeSeconds]
         guard intervals.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= 300 }),
+              antigravityReconcileIntervalSeconds.isFinite, (0.5...30).contains(antigravityReconcileIntervalSeconds),
+              (1_024...16_777_216).contains(maximumAntigravityResponseBytes),
+              (128...16_384).contains(maximumAntigravityDescriptors),
+              (1...32).contains(maximumAntigravityTranscriptReads),
+              antigravitySigningTeamIdentifier == "EQHXZ8M8AV",
               discoveryIntervalSeconds >= 5, reconnectDelaySeconds >= 1,
               socketPollSeconds >= 0.05, claudeReconcileIntervalSeconds >= 0.5,
               codexReadReconcileIntervalSeconds.isFinite, (0.5...30).contains(codexReadReconcileIntervalSeconds),

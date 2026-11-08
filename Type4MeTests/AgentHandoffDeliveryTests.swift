@@ -8,6 +8,15 @@ final class AgentHandoffDeliveryTests: XCTestCase {
     private let engineID = "22222222-2222-4222-8222-222222222222"
     private var temporaryDirectories: [URL] = []
 
+    /// Keeps inbox-only navigation from granting permission to send a task to that provider.
+    func testAntigravityIsNotAHandoffDeliveryTarget() {
+        let session = AgentSessionDescriptor(
+            sessionID: codexID, application: .antigravity, title: "Task", workspacePath: nil,
+            updatedAt: 100, matchTexts: [], openCapability: .antigravityLocalNavigation
+        )
+        XCTAssertFalse(AgentHandoffDeliveryService.isValidTarget(session))
+    }
+
     /// Removes only fixture directories created by this test instance.
     override func tearDown() {
         for directory in temporaryDirectories { try? FileManager.default.removeItem(at: directory) }

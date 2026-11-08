@@ -145,7 +145,7 @@ private struct AgentNewTaskView: View {
                     Spacer()
                     Picker(copy(.application), selection: $model.application) {
                         Text(copy(.chooseApplication)).tag(AgentDesktopApplication?.none)
-                        ForEach(AgentDesktopApplication.allCases, id: \.self) { application in
+                        ForEach(AgentDesktopApplication.supportedNewTaskApplications, id: \.self) { application in
                             Text(application.displayName + (model.installedApplications.contains(application) ? "" : " · " + copy(.notInstalled)))
                                 .tag(Optional(application))
                         }

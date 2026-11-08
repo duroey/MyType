@@ -182,6 +182,8 @@ actor AgentHandoffDeliveryService {
             guard packet.count <= config.maximumClaudePacketBytes else { throw AgentHandoffDeliveryError.invalidInstruction }
             try await inboxWriter(inbox, packet, config.socketTimeoutSeconds)
             return AgentHandoffDeliveryReceipt(route: .claudeInbox, messageID: messageID, target: target, usesHistoryFile: usesFile)
+        case .antigravity:
+            throw AgentHandoffDeliveryError.invalidSession
         }
     }
 
@@ -198,6 +200,7 @@ actor AgentHandoffDeliveryService {
         case .claudeCode:
             return AgentSessionMetadataValidation.isValidClaudeNativeIdentifier(target.sessionID)
                 && target.engineSessionID.flatMap(UUID.init(uuidString:)) != nil
+        case .antigravity: return false
         }
     }
 

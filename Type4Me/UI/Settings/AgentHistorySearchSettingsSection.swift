@@ -8,6 +8,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
     @AppStorage(AgentSessionPrivacy.consentVersionKey) private var consentVersion = 0
     @AppStorage(AgentSemanticSearchPreference.storageKey)
     private var semanticEnabled = AgentSemanticSearchPreference.defaultEnabled
+    @AppStorage(AntigravityInboxPreference.storageKey) private var antigravityInboxEnabled = false
     @State private var checking = false
     @State private var showsAdvancedDetails = false
     @State private var showsConsent = false
@@ -62,7 +63,17 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                 .padding(.top, 12)
 
             if historyEnabled {
-                settingsGroupCard(copy("可选功能", "Optional feature"), icon: "sparkles") {
+                settingsGroupCard(copy("可选功能", "Optional features"), icon: "sparkles") {
+                    settingsToggleRow(
+                        AgentSessionPrivacyCopy.text(.antigravityInboxTitle, language: currentLanguage),
+                        subtitle: AgentSessionPrivacyCopy.text(.antigravityInboxDetail, language: currentLanguage),
+                        isOn: $antigravityInboxEnabled
+                    )
+                    .onChange(of: antigravityInboxEnabled) { _, _ in
+                        AgentSessionPrivacyController.shared.applyCurrentChoice()
+                    }
+
+                    SettingsDivider()
                     settingsToggleRow(
                         copy("按意思查找", "Search by meaning"),
                         subtitle: copy("记不清原话，也能找到相关会话。", "Find related conversations even when you don't remember the exact words."),
@@ -185,6 +196,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                 Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log")
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
+                Text(AgentSessionPrivacyCopy.text(.antigravityInboxDetail, language: currentLanguage))
                 Text(copy("允许后，会整理最近 30 天活跃会话中的可见对话并持续更新；提醒会读取会话的运行状态。不会遍历整个磁盘。", "After you allow access, visible dialogue from sessions active in the last 30 days is indexed and kept up to date. Updates use conversation activity status. This feature does not scan the whole disk."))
                 Text(AgentSessionPrivacyCopy.text(.control, language: currentLanguage))
                 Text(index.status.summary(language: currentLanguage))

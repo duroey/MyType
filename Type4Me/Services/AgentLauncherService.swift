@@ -147,12 +147,14 @@ final class AgentLauncherService: @unchecked Sendable {
     /// Returns:
     ///   Stored desktop agent, or the first installed app with Codex preferred.
     func preferredApplication() -> AgentDesktopApplication {
-        if let preferredApplicationProvider { return preferredApplicationProvider() }
+        if let application = preferredApplicationProvider?(),
+           AgentDesktopApplication.supportedNewTaskApplications.contains(application) { return application }
         if let stored = UserDefaults.standard.string(forKey: AgentDesktopApplication.storageKey),
-           let application = AgentDesktopApplication(rawValue: stored) {
+           let application = AgentDesktopApplication(rawValue: stored),
+           AgentDesktopApplication.supportedNewTaskApplications.contains(application) {
             return application
         }
-        return AgentDesktopApplication.allCases.first(where: installationChecker)
+        return AgentDesktopApplication.supportedNewTaskApplications.first(where: installationChecker)
             ?? AgentDesktopApplication.defaultValue
     }
 

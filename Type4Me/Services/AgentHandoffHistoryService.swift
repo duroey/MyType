@@ -502,6 +502,8 @@ actor AgentHandoffHistoryService {
                 throw AgentHandoffHistoryError.invalidSource
             }
             return uuid.uuidString.lowercased()
+        case .antigravity:
+            throw AgentHandoffHistoryError.invalidSource
         }
     }
 
@@ -770,6 +772,8 @@ actor AgentHandoffHistoryService {
             }
             guard matches.count == 1, let match = matches.first else { throw AgentHandoffHistoryError.sourceUnavailable }
             return match
+        case .antigravity:
+            throw AgentHandoffHistoryError.sourceUnavailable
         }
     }
 

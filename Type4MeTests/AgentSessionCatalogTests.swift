@@ -6,6 +6,20 @@ import XCTest
 final class AgentSessionCatalogTests: XCTestCase {
     private var rootURL: URL!
 
+    /// Restricts Antigravity opening to its verified local navigation capability.
+    func testAntigravityRequiresItsOwnConversationNavigationCapability() {
+        let id = "11111111-1111-4111-8111-111111111111"
+        for capability in [AgentSessionOpenCapability.codexDeepLink, .claudeNativeDeepLink,
+                           .unsupported, .antigravityLocalNavigation] {
+            let session = AgentSessionDescriptor(
+                sessionID: id, application: .antigravity, title: "Task", workspacePath: nil,
+                updatedAt: 100, matchTexts: [], openCapability: capability
+            )
+            XCTAssertEqual(session.id, "antigravity:" + id)
+            XCTAssertEqual(session.canOpenExistingConversation, capability == .antigravityLocalNavigation)
+        }
+    }
+
     /// Reads a closed WAL database without recreating sidecars or changing its contents.
     ///
     /// Raises:

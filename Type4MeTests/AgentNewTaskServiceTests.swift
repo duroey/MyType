@@ -3,6 +3,30 @@ import XCTest
 @testable import Type4Me
 
 final class AgentNewTaskServiceTests: XCTestCase {
+    /// Keeps an inbox-only provider out of installed task targets and foreground suggestions.
+    ///
+    /// Raises:
+    ///   Error: The existing two-provider task configuration fails validation.
+    func testInboxOnlyApplicationCannotBecomeANewTaskTarget() throws {
+        let configuration = AgentNewTaskConfiguration()
+        try configuration.validate()
+        let result = AgentNewTaskService.initialPreparation(
+            "Create an agent to research travel", context: .init(application: .antigravity, sessionID: nil),
+            installedApplications: [.antigravity, .codex], preferredApplication: .antigravity,
+            configuration: configuration
+        )
+
+        XCTAssertEqual(result.installedApplications, [.codex])
+        XCTAssertEqual(result.suggestedApplication, .codex)
+        let inboxOnly = AgentNewTaskService.initialPreparation(
+            "Create an agent to research travel", context: .init(application: .antigravity, sessionID: nil),
+            installedApplications: [.antigravity], preferredApplication: .antigravity,
+            configuration: configuration
+        )
+        XCTAssertTrue(inboxOnly.installedApplications.isEmpty)
+        XCTAssertNil(inboxOnly.suggestedApplication)
+    }
+
     /// Checks the synchronous draft has usable independent-task defaults before any metadata or model request.
     func testInitialPreparationDefaultsToIndependentWithoutHistoricalMetadata() {
         for utterance in ["新开一个 Agent 帮我安排旅行", "新开 Agent 研究项目管理", "Create an agent to research project management"] {

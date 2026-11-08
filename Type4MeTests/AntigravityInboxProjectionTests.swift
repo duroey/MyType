@@ -1,0 +1,196 @@
+import XCTest
+@testable import Type4Me
+
+final class AntigravityInboxProjectionTests: XCTestCase {
+    private let identifier = "00000000-0000-4000-8000-000000000001"
+    private let start = Date(timeIntervalSince1970: 2_000_000_000)
+
+    /// Builds a native summary without reading a real desktop conversation.
+    ///
+    /// Args:
+    ///   status: Native execution state.
+    ///   reason: Native loop termination reason.
+    ///   extra: Additional synthetic native fields.
+    /// Returns:
+    ///   Decoded native summary using the same parser as production.
+    private func summary(_ status: String = "IDLE", reason: String = "NO_TOOL_CALL",
+                         extra: [String: Any] = [:]) throws -> AntigravityNativeSummary {
+        var fields: [String: Any] = [
+            "summary": "Same title", "stepCount": 5, "lastUserInputStepIndex": 0,
+            "lastUserInputTime": "2033-05-18T03:33:10Z", "lastModifiedTime": "2033-05-18T03:33:30Z",
+            "status": "CASCADE_RUN_STATUS_" + status,
+            "latestExecutorTerminationReason": "EXECUTOR_TERMINATION_REASON_" + reason,
+        ]
+        fields.merge(extra) { _, new in new }
+        let data = try JSONSerialization.data(withJSONObject: ["trajectorySummaries": [identifier: fields]])
+        return try AntigravityInboxProjection.decodeSummaries(data)[identifier]!
+    }
+
+    /// Historical idle snapshots are quiet; one observed successful turn alerts exactly once.
+    func testHistoryAndRepeatedCompletionStayQuiet() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let idle = try summary()
+        let tail = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Done")
+        XCTAssertNil(projection.apply(summaries: [identifier: idle], tails: [identifier: tail], runtimeIdentity: "one").first?.completionID)
+        let running = try summary("RUNNING")
+        XCTAssertEqual(projection.apply(summaries: [identifier: running], tails: [:], runtimeIdentity: "one").first?.status, .running)
+        let completed = projection.apply(summaries: [identifier: idle], tails: [identifier: tail], runtimeIdentity: "one")
+        XCTAssertEqual(completed.first?.status, .completed)
+        XCTAssertNotNil(completed.first?.completionID)
+        XCTAssertNil(projection.apply(summaries: [identifier: idle], tails: [identifier: tail], runtimeIdentity: "one").first?.completionID)
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: idle))
+    }
+
+    /// Terminal errors, cancellation and background work cannot become successful completions.
+    func testTerminalFailuresAndBackgroundWorkDoNotComplete() throws {
+        let tail = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Earlier reply")
+        for (reason, expected) in [("ERROR", AgentInboxStatus.failed), ("USER_CANCELED", .interrupted),
+                                   ("MAX_TOKEN_BUDGET_EXCEEDED", .failed)] {
+            var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+            _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [:], runtimeIdentity: "one")
+            let update = projection.apply(summaries: [identifier: try summary(reason: reason)], tails: [identifier: tail], runtimeIdentity: "one").first
+            XCTAssertEqual(update?.status, expected)
+            XCTAssertNil(update?.completionID)
+        }
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [:], runtimeIdentity: "one")
+        let pending = try summary(extra: ["notFullyIdle": true])
+        XCTAssertEqual(projection.apply(summaries: [identifier: pending], tails: [identifier: tail], runtimeIdentity: "one").first?.status, .running)
+    }
+
+    /// Native waiting steps preserve exact request identity and distinguish questions from permissions.
+    func testRequestsAreIndependentOfIdleAndCompletion() throws {
+        let waiting: [[String: Any]] = [
+            ["stepIndex": 2, "step": ["status": "CORTEX_STEP_STATUS_WAITING", "requestedInteraction": ["askQuestion": ["questions": [["question": "Which branch?"]]]]]],
+            ["stepIndex": 3, "step": ["status": "CORTEX_STEP_STATUS_WAITING", "requestedInteraction": ["permission": ["actionDescription": "Run the requested build"]]]],
+        ]
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let native = try summary(extra: ["waitingSteps": waiting])
+        let update = projection.apply(summaries: [identifier: native], tails: [:], runtimeIdentity: "one").first
+        XCTAssertEqual(update?.status, .waiting)
+        XCTAssertEqual(update?.pendingRequests?.map(\.kind), [.input, .approval])
+        XCTAssertEqual(update?.pendingRequests?.first?.text, "Which branch?")
+        XCTAssertNil(update?.completionID)
+    }
+
+    /// A new process and a missing or stale reply cannot manufacture completion evidence.
+    func testProcessRestartAndStaleTailAreNotCompletions() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [:], runtimeIdentity: "one")
+        let tail = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Done")
+        XCTAssertNil(projection.apply(summaries: [identifier: try summary()], tails: [identifier: tail], runtimeIdentity: "two").first?.completionID)
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [:], runtimeIdentity: "two")
+        let stale = AntigravityTranscriptTail(stepIndex: 0, date: start.addingTimeInterval(-60), text: "Old reply")
+        XCTAssertNil(projection.apply(summaries: [identifier: try summary()], tails: [identifier: stale], runtimeIdentity: "two").first?.completionID)
+    }
+
+    /// Transcript previews never include thinking, tool arguments, errors, or an unfinished line.
+    func testTranscriptOnlyAcceptsFinishedVisibleReplies() throws {
+        let rows: [[String: Any]] = [
+            ["step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "thinking": "private"],
+            ["step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "ERROR", "content": "tool secret"],
+            ["step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "created_at": "2033-05-18T03:33:30Z", "content": "Visible answer"],
+        ]
+        var data = Data()
+        for row in rows { data.append(try JSONSerialization.data(withJSONObject: row)); data.append(10) }
+        data.append(Data("{\"content\":\"unfinished".utf8))
+        let tail = AntigravityTranscriptTail.parse(data, maximumCharacters: 1_000)
+        XCTAssertEqual(tail?.text, "Visible answer")
+        XCTAssertEqual(tail?.stepIndex, 3)
+    }
+
+    /// Permission defaults are isolated, opt-in, and never inferred from the global history switch.
+    func testPreferenceDefaultsToOff() {
+        let name = "AntigravityInboxTests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertFalse(AntigravityInboxPreference.isEnabled(in: defaults))
+        defaults.set(true, forKey: AgentHistorySearchPreference.storageKey)
+        XCTAssertFalse(AntigravityInboxPreference.isEnabled(in: defaults))
+        defaults.set(true, forKey: AntigravityInboxPreference.storageKey)
+        XCTAssertTrue(AntigravityInboxPreference.isEnabled(in: defaults))
+    }
+
+    /// A task completed between polls is new work only when the native user-turn identity changed.
+    func testFastTurnBetweenPollsAndNativeReadReceipt() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: try summary()], tails: [:], runtimeIdentity: "one")
+        let next = try summary(extra: ["stepCount": 9, "lastUserInputStepIndex": 5,
+                                      "lastUserInputTime": "2033-05-18T03:33:25Z",
+                                      "annotations": ["lastUserViewTime": "2033-05-18T03:33:31Z"]])
+        let tail = AntigravityTranscriptTail(stepIndex: 8, date: start.addingTimeInterval(10), text: "New reply")
+        let update = projection.apply(summaries: [identifier: next], tails: [identifier: tail], runtimeIdentity: "one").first
+        XCTAssertEqual(update?.status, .completed)
+        XCTAssertNotNil(update?.completionID)
+        XCTAssertEqual(update?.nativeHasUnreadTurn, false)
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: next))
+    }
+
+    /// A read receipt for an older reply cannot consume a newly pending user question.
+    func testOldReadReceiptDoesNotConsumeQuestion() throws {
+        let waiting: [[String: Any]] = [["stepIndex": 3, "step": ["status": "CORTEX_STEP_STATUS_WAITING",
+            "requestedInteraction": ["askQuestion": ["questions": [["question": "Continue?"]]]]]]]
+        let native = try summary(extra: ["waitingSteps": waiting,
+                                        "annotations": ["lastUserViewTime": "2033-05-18T03:33:31Z"]])
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let old = AntigravityTranscriptTail(stepIndex: 1, date: start, text: "Old reply")
+        let update = projection.apply(summaries: [identifier: native], tails: [identifier: old], runtimeIdentity: "one").first
+        XCTAssertNil(update?.nativeHasUnreadTurn)
+        XCTAssertEqual(update?.pendingRequests?.count, 1)
+    }
+
+    /// Denied access exits before discovery, filesystem reads or callbacks.
+    func testDeniedSourceReturnsWithoutObserving() async {
+        let source = AntigravityDesktopNotificationSource(home: URL(fileURLWithPath: "/nonexistent-antigravity-fixture"), accessCheck: { false })
+        await source.run { _ in XCTFail("A denied observer must never emit session data") }
+    }
+
+    /// Cached progress text cannot stand in for a final reply that has not reached the transcript yet.
+    func testSameTurnProgressCannotCompleteOrConsumeFinalReply() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let progress = AntigravityTranscriptTail(stepIndex: 1, date: start.addingTimeInterval(1), text: "Working")
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [identifier: progress], runtimeIdentity: "one")
+        let idle = try summary(extra: ["annotations": ["lastUserViewTime": "2033-05-18T03:33:22Z"]])
+        let pending = projection.apply(summaries: [identifier: idle], tails: [identifier: progress], runtimeIdentity: "one").first
+        XCTAssertEqual(pending?.status, .unknown)
+        XCTAssertNil(pending?.completionID)
+        XCTAssertNil(pending?.nativeHasUnreadTurn)
+        let final = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Final result")
+        let complete = projection.apply(summaries: [identifier: idle], tails: [identifier: final], runtimeIdentity: "one").first
+        XCTAssertEqual(complete?.status, .completed)
+        XCTAssertNotNil(complete?.completionID)
+        XCTAssertNil(complete?.nativeHasUnreadTurn)
+    }
+
+    /// A daemon restart cannot leave a now-absent conversation permanently displayed as running.
+    func testRestartMarksMissingOldConversationsUnknown() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING")], tails: [:], runtimeIdentity: "one")
+        let updates = projection.apply(summaries: [:], tails: [:], runtimeIdentity: "two")
+        XCTAssertEqual(updates.map(\.session.sessionID), [identifier])
+        XCTAssertEqual(updates.first?.status, .unknown)
+        XCTAssertNil(updates.first?.completionID)
+    }
+
+    /// A previous loop's cancellation reason cannot override the next loop's native running state.
+    func testPreviousCancellationDoesNotInterruptNewRunningTurn() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: try summary(reason: "USER_CANCELED")], tails: [:], runtimeIdentity: "one")
+        let running = try summary("RUNNING", reason: "USER_CANCELED", extra: ["lastUserInputStepIndex": 5,
+            "lastUserInputTime": "2033-05-18T03:33:25Z", "stepCount": 6])
+        let update = projection.apply(summaries: [identifier: running], tails: [:], runtimeIdentity: "one").first
+        XCTAssertEqual(update?.status, .running)
+        XCTAssertNil(update?.completionID)
+    }
+
+    /// Restart baselines stay quiet even for a conversation created after this observer started.
+    func testRestartDoesNotReplayRecentCompletedConversation() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let extra: [String: Any] = ["lastUserInputTime": "2033-05-18T03:33:25Z"]
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING", extra: extra)], tails: [:], runtimeIdentity: "one")
+        let final = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Final reply")
+        let restarted = projection.apply(summaries: [identifier: try summary(extra: extra)], tails: [identifier: final], runtimeIdentity: "two")
+        XCTAssertTrue(restarted.allSatisfy { $0.completionID == nil })
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: try summary(extra: extra)))
+    }
+}

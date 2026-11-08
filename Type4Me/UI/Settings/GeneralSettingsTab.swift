@@ -1285,7 +1285,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         language: AppLanguage,
         installations: [AgentDesktopInstallation]
     ) -> String {
-        let names = AgentDesktopApplication.allCases.filter { application in
+        let names = AgentDesktopApplication.supportedNewTaskApplications.filter { application in
             installations.contains { $0.application == application && $0.isInstalled }
         }.map(\.displayName)
         guard !names.isEmpty else {
