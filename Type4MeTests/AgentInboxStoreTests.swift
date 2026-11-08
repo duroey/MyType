@@ -69,6 +69,72 @@ final class AgentInboxStoreTests: XCTestCase {
         XCTAssertTrue(store.items.isEmpty)
     }
 
+    /// Interrupted work disappears for every source while other work and later turns remain visible.
+    func testInterruptedWithoutRequestsDisappearsAndRefreshesStayQuiet() {
+        for application in AgentDesktopApplication.allCases {
+            let store = immediateStore()
+            let interrupted = session(application)
+            let other = session(application, id: "other")
+            let start = Date(timeIntervalSince1970: 100)
+            var completions = 0
+            store.onCompletion = { _ in completions += 1 }
+            store.apply(.init(session: other, status: .running, observedAt: start))
+            store.apply(.init(session: interrupted, status: .running, observedAt: start))
+            store.apply(.init(session: interrupted, status: .interrupted, pendingRequests: [],
+                              observedAt: start.addingTimeInterval(1)))
+            XCTAssertEqual(store.items.map(\.id), [other.id])
+            for (index, status) in [AgentInboxStatus.interrupted, .unknown, .idle, .interrupted].enumerated() {
+                store.apply(.init(session: interrupted, status: status, pendingRequests: [],
+                                  observedAt: start.addingTimeInterval(Double(index + 2))))
+                XCTAssertEqual(store.items.map(\.id), [other.id])
+            }
+            XCTAssertEqual(completions, 0)
+            store.apply(.init(session: interrupted, status: .running, observedAt: start.addingTimeInterval(6)))
+            XCTAssertEqual(store.items.count, 2)
+            store.apply(.init(session: interrupted, status: .completed, completionID: "next-turn",
+                              observedAt: start.addingTimeInterval(7)))
+            XCTAssertTrue(store.items.first(where: { $0.id == interrupted.id })?.isUnread == true)
+            XCTAssertEqual(completions, 1)
+        }
+    }
+
+    /// Interruption cannot resolve an outstanding question or approval without native confirmation.
+    func testInterruptedPreservesRequestsUntilTheyAreResolved() {
+        for kind in [AgentInboxRequest.Kind.input, .approval] {
+            let store = immediateStore()
+            let request = AgentInboxRequest(id: "pending", kind: kind, text: "Review")
+            store.apply(.init(session: session(), status: .waiting, pendingRequests: [request]))
+            store.apply(.init(session: session(), status: .interrupted))
+            XCTAssertEqual(store.items.first?.pendingRequests, [request])
+            store.markRead(session().id)
+            XCTAssertTrue(store.items.first?.needsAttention == true)
+            store.apply(.init(session: session(), status: .interrupted, pendingRequests: [request]))
+            XCTAssertEqual(store.items.first?.pendingRequests, [request])
+            store.apply(.init(session: session(), status: .interrupted, pendingRequests: []))
+            XCTAssertTrue(store.items.isEmpty)
+        }
+    }
+
+    /// Interruption cancels a delayed completion popup, and an older interruption cannot erase new work.
+    func testInterruptedCancelsPopupAndRejectsStaleInterruption() async throws {
+        var configuration = AgentNotificationConfiguration()
+        configuration.completionAlertDelaySeconds = 0.03
+        let store = AgentInboxStore(configuration: configuration)
+        let start = Date(timeIntervalSince1970: 100)
+        var completions = 0
+        store.onCompletion = { _ in completions += 1 }
+        store.apply(.init(session: session(), status: .completed, completionID: "old-turn", observedAt: start))
+        store.apply(.init(session: session(), status: .interrupted, pendingRequests: [],
+                          observedAt: start.addingTimeInterval(1)))
+        XCTAssertTrue(store.items.isEmpty)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(completions, 0)
+        store.apply(.init(session: session(), status: .running, observedAt: start.addingTimeInterval(3)))
+        store.apply(.init(session: session(), status: .interrupted, pendingRequests: [],
+                          observedAt: start.addingTimeInterval(2)))
+        XCTAssertEqual(store.items.first?.status, .running)
+    }
+
     /// A completed turn containing a question is not a completion notification to preserve.
     func testResolvedQuestionDoesNotSurviveAnIdleOrUnknownUpdate() {
         for status in [AgentInboxStatus.idle, .unknown] {
@@ -234,9 +300,9 @@ final class AgentInboxStoreTests: XCTestCase {
                           observedAt: Date(timeIntervalSince1970: 400)))
 
         XCTAssertEqual(store.items.map(\.session.sessionID), [
-            "completed", "unknown", "idle", "interrupted", "failed", "approval", "question", "waiting", "worker", "read"
+            "completed", "unknown", "idle", "failed", "approval", "question", "waiting", "worker", "read"
         ])
-        XCTAssertTrue(store.items.prefix(7).allSatisfy(\.needsAttention))
+        XCTAssertTrue(store.items.prefix(6).allSatisfy(\.needsAttention))
         XCTAssertTrue(store.items.suffix(3).allSatisfy { !$0.needsAttention })
     }
 
@@ -265,8 +331,8 @@ final class AgentInboxStoreTests: XCTestCase {
         XCTAssertEqual(store.items.first?.id, newer.id)
         XCTAssertEqual(store.items.first?.updatedAt, start.addingTimeInterval(11))
         store.apply(.init(session: older, status: .interrupted, observedAt: start.addingTimeInterval(12)))
-        XCTAssertEqual(store.items.first?.id, older.id)
-        XCTAssertEqual(store.items.first?.updatedAt, start.addingTimeInterval(12))
+        XCTAssertEqual(store.items.map(\.id), [newer.id])
+        XCTAssertEqual(store.items.first?.updatedAt, start.addingTimeInterval(11))
     }
 
     /// Leaves an old unanswered request in place when its owner streams or reconnects.

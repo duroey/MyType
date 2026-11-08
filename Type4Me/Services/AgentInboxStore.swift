@@ -36,7 +36,7 @@ final class AgentInboxStore: ObservableObject {
         self.configuration = configuration
     }
 
-    /// Merges a native observation and pops only a newly verified successful completion.
+    /// Merges native activity, removes inactive rows and alerts for newly verified successful completions.
     ///
     /// Args:
     ///   update: Identity-checked state from one original desktop application.
@@ -50,10 +50,10 @@ final class AgentInboxStore: ObservableObject {
             return
         }
         let pending = update.pendingRequests ?? old?.pendingRequests ?? []
-        if update.status == .idle, pending.isEmpty {
+        if update.status == .idle || update.status == .interrupted, pending.isEmpty {
             // A completion is a notification, not the agent's availability. Keep it unread
-            // until viewed, but never retain an idle worker as a queue entry.
-            if previous?.status == .completed, previous?.isUnread == true,
+            // across idle heartbeats; an explicit interruption ends the current work.
+            if update.status == .idle, previous?.status == .completed, previous?.isUnread == true,
                previous?.pendingRequests.isEmpty == true,
                update.nativeHasUnreadTurn != false {
                 lastObserved[update.session.id] = update.observedAt
@@ -61,12 +61,12 @@ final class AgentInboxStore: ObservableObject {
             }
             cancelCompletionAlert(update.session.id)
             if let previous {
-                var idle = previous
-                idle.status = .idle
-                idle.pendingRequests = []
-                idle.isUnread = false
-                dismissed[idle.id] = idle
-                items.removeAll { $0.id == idle.id }
+                var inactive = previous
+                inactive.status = update.status
+                inactive.pendingRequests = []
+                inactive.isUnread = false
+                dismissed[inactive.id] = inactive
+                items.removeAll { $0.id == inactive.id }
             }
             lastObserved[update.session.id] = update.observedAt
             trimBookkeeping()

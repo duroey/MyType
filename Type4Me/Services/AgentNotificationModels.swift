@@ -31,9 +31,9 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
     var needsAttention: Bool {
         if !pendingRequests.isEmpty { return true }
         switch status {
-        case .failed, .interrupted: return true
+        case .failed: return true
         case .completed, .idle, .unknown: return isUnread
-        case .running, .waiting: return false
+        case .running, .waiting, .interrupted: return false
         }
     }
 }

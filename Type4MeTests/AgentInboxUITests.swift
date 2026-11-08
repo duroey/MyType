@@ -309,16 +309,18 @@ final class AgentInboxUITests: XCTestCase {
     func testQuietPolicyPreservesAttentionAndNavigationFeedback() {
         for reason in [AgentInboxPresentation.taskCompleted, .needsResponse] {
             XCTAssertTrue(reason.shouldHideWhenQuiet(items: []))
-            for status in [AgentInboxStatus.running, .waiting] {
+            for status in [AgentInboxStatus.running, .waiting, .interrupted] {
                 XCTAssertTrue(reason.shouldHideWhenQuiet(items: [fixture(status: status)]))
             }
-            for status in [AgentInboxStatus.completed, .failed, .interrupted, .unknown, .idle] {
+            for status in [AgentInboxStatus.completed, .failed, .unknown, .idle] {
                 XCTAssertFalse(reason.shouldHideWhenQuiet(items: [fixture(status: status)]))
             }
             for kind in [AgentInboxRequest.Kind.input, .approval] {
-                var item = fixture(status: .running, pending: [.init(id: "request", kind: kind, text: "Review")])
-                item.isUnread = false
-                XCTAssertFalse(reason.shouldHideWhenQuiet(items: [item]))
+                for status in [AgentInboxStatus.running, .interrupted] {
+                    var item = fixture(status: status, pending: [.init(id: "request", kind: kind, text: "Review")])
+                    item.isUnread = false
+                    XCTAssertFalse(reason.shouldHideWhenQuiet(items: [item]))
+                }
             }
             XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], configurationError: true))
             XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], isOpening: true))
