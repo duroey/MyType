@@ -99,18 +99,6 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         XCTAssertEqual(tail?.stepIndex, 3)
     }
 
-    /// Permission defaults are isolated, opt-in, and never inferred from the global history switch.
-    func testPreferenceDefaultsToOff() {
-        let name = "AntigravityInboxTests-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: name)!
-        defer { defaults.removePersistentDomain(forName: name) }
-        XCTAssertFalse(AntigravityInboxPreference.isEnabled(in: defaults))
-        defaults.set(true, forKey: AgentHistorySearchPreference.storageKey)
-        XCTAssertFalse(AntigravityInboxPreference.isEnabled(in: defaults))
-        defaults.set(true, forKey: AntigravityInboxPreference.storageKey)
-        XCTAssertTrue(AntigravityInboxPreference.isEnabled(in: defaults))
-    }
-
     /// A task completed between polls is new work only when the native user-turn identity changed.
     func testFastTurnBetweenPollsAndNativeReadReceipt() throws {
         var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)

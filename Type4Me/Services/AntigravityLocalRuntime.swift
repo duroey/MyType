@@ -10,7 +10,7 @@ enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unavailable:
-            return L("Antigravity 未运行或消息队列监听未启用。", "Antigravity is not running or inbox monitoring is disabled.")
+            return L("Antigravity 未运行。", "Antigravity is not running.")
         case .untrustedRuntime:
             return L("无法验证 Antigravity 本地连接，请重新打开该应用后重试。", "Could not verify the local Antigravity connection. Reopen the app and try again.")
         case .invalidRegistry:
@@ -178,14 +178,13 @@ enum AntigravityLocalRuntime {
         !token.isEmpty && token.utf8.count <= 4_096 && token.utf8.allSatisfy { (33...126).contains($0) }
     }
 
-    /// Enforces both the existing session notice and the separate Antigravity opt-in.
+    /// Enforces the existing conversation permission shared by all inbox sources.
     ///
     /// Raises:
-    ///   Error: Either independent permission has been withdrawn.
+    ///   Error: Conversation access has been withdrawn or the task was cancelled.
     static func requireAccess() throws {
         try Task.checkCancellation()
         try AgentSessionPrivacy.requireAccess()
-        guard AntigravityInboxPreference.isEnabled else { throw AntigravityRuntimeError.unavailable }
     }
 
     /// Reads only a validated loopback URL, refusing proxying, cookies and redirects.

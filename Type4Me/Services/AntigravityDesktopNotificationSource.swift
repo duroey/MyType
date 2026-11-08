@@ -1,20 +1,6 @@
 import Darwin
 import Foundation
 
-/// Keeps the additional conversation source opt-in without changing existing consent.
-enum AntigravityInboxPreference {
-    static let storageKey = "tf_antigravityInboxEnabled"
-    static var isEnabled: Bool { isEnabled(in: .standard) }
-
-    /// Reads only this source's explicit choice, independently of the global permission.
-    ///
-    /// Args:
-    ///   defaults: Preference store, replaceable with an isolated test suite.
-    /// Returns:
-    ///   True only after the user explicitly enables Antigravity monitoring.
-    static func isEnabled(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: storageKey) }
-}
-
 /// Selected fields of the native summary protocol; unknown fields are never persisted.
 struct AntigravityNativeSummary: Decodable {
     struct Annotations: Decodable {
@@ -369,14 +355,14 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     private let home: URL
     private let accessCheck: @Sendable () -> Bool
 
-    /// Creates an observer with independently revocable access to the additional source.
+    /// Creates an observer governed by the same conversation permission as the other sources.
     ///
     /// Args:
     ///   configuration: Polling, network and transcript bounds.
     ///   home: User home, replaceable for isolated filesystem fixtures.
     ///   accessCheck: Permission gate checked before and after every asynchronous read.
     init(configuration: AgentNotificationConfiguration = .init(), home: URL = FileManager.default.homeDirectoryForCurrentUser,
-         accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed && AntigravityInboxPreference.isEnabled }) {
+         accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed }) {
         self.configuration = configuration
         self.home = home
         self.accessCheck = accessCheck

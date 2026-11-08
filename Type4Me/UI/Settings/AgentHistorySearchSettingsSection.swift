@@ -8,7 +8,6 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
     @AppStorage(AgentSessionPrivacy.consentVersionKey) private var consentVersion = 0
     @AppStorage(AgentSemanticSearchPreference.storageKey)
     private var semanticEnabled = AgentSemanticSearchPreference.defaultEnabled
-    @AppStorage(AntigravityInboxPreference.storageKey) private var antigravityInboxEnabled = false
     @State private var checking = false
     @State private var showsAdvancedDetails = false
     @State private var showsConsent = false
@@ -33,7 +32,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
             SettingsSectionHeader(
                 label: "Agent",
                 title: "Agent",
-                description: copy("找回以前在 Claude 和 Codex 里聊过的内容。", "Find what you discussed in Claude and Codex.")
+                description: copy("找回以前的对话，查看 Agent 的工作进度。", "Find past conversations and follow your agents' progress.")
             )
 
             settingsGroupCard(copy("本地会话", "Local conversations"), icon: "text.magnifyingglass") {
@@ -48,7 +47,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                     recordStatus
                 } else {
                     SettingsDivider()
-                    Text(copy("由你决定是否开启。允许后才会读取 Codex 和 Claude 的本地会话。", "It's your choice. Codex and Claude conversations are read only after you allow access."))
+                    Text(copy("由你决定是否开启。开启后，可搜索本地会话，并接收 Codex、Claude、Antigravity 的消息提醒。", "It's your choice. Enable this to search local conversations and receive updates from Codex, Claude, and Antigravity."))
                         .font(.system(size: 11))
                         .foregroundStyle(TF.settingsTextSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -63,17 +62,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                 .padding(.top, 12)
 
             if historyEnabled {
-                settingsGroupCard(copy("可选功能", "Optional features"), icon: "sparkles") {
-                    settingsToggleRow(
-                        AgentSessionPrivacyCopy.text(.antigravityInboxTitle, language: currentLanguage),
-                        subtitle: AgentSessionPrivacyCopy.text(.antigravityInboxDetail, language: currentLanguage),
-                        isOn: $antigravityInboxEnabled
-                    )
-                    .onChange(of: antigravityInboxEnabled) { _, _ in
-                        AgentSessionPrivacyController.shared.applyCurrentChoice()
-                    }
-
-                    SettingsDivider()
+                settingsGroupCard(copy("可选功能", "Optional feature"), icon: "sparkles") {
                     settingsToggleRow(
                         copy("按意思查找", "Search by meaning"),
                         subtitle: copy("记不清原话，也能找到相关会话。", "Find related conversations even when you don't remember the exact words."),

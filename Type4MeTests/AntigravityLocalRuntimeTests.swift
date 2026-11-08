@@ -144,7 +144,6 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         var permitted = previous
         permitted[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
         permitted[AgentHistorySearchPreference.storageKey] = true
-        permitted[AntigravityInboxPreference.storageKey] = true
         defaults.setVolatileDomain(permitted, forName: UserDefaults.argumentDomain)
         defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
 
