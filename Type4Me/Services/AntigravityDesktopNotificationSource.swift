@@ -67,6 +67,17 @@ struct AntigravityTranscriptTail {
     let date: Date
     let text: String
 
+    /// Compares creation times at the whole-second precision retained by native JSONL logs.
+    ///
+    /// Args:
+    ///   turnStartedAt: Precise input time from the native summary protocol.
+    /// Returns:
+    ///   True when the log timestamp is not earlier at its recorded precision. Callers must
+    ///   independently match the native user and final step indices before trusting the reply.
+    func wasCreated(atOrAfter turnStartedAt: Date) -> Bool {
+        date.timeIntervalSince1970.rounded(.down) >= turnStartedAt.timeIntervalSince1970.rounded(.down)
+    }
+
     /// Selects only complete JSONL records containing finished visible replies.
     ///
     /// Args:
@@ -264,7 +275,8 @@ struct AntigravityInboxProjection {
                     if success, let turn = entry.activeTurn, turn == native.turnID,
                        let userIndex = native.lastUserInputStepIndex,
                        let userDate = Self.date(native.lastUserInputTime), let tail = tails[id],
-                       tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1, tail.date >= userDate,
+                       tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1,
+                       tail.wasCreated(atOrAfter: userDate),
                        let modified = Self.date(native.lastModifiedTime), tail.date <= modified,
                        !tail.text.isEmpty {
                         let receipt = "\(turn):\(tail.stepIndex)"
@@ -283,7 +295,8 @@ struct AntigravityInboxProjection {
                     let userIndex = native.lastUserInputStepIndex, let userDate = Self.date(native.lastUserInputTime),
                     let viewed = Self.date(native.annotations?.lastUserViewTime), let tail,
                     tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1,
-                    tail.date >= userDate, viewed >= tail.date { unread = false }
+                    tail.wasCreated(atOrAfter: userDate), let completedAt = Self.date(native.lastModifiedTime),
+                    viewed >= completedAt { unread = false }
             updates.append(AgentInboxUpdate(session: session, status: status,
                 pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
                 preview: tail?.text ?? "", completionID: completion, nativeHasUnreadTurn: unread, observedAt: observedAt))

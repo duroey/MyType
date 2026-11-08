@@ -181,4 +181,43 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         XCTAssertTrue(restarted.allSatisfy { $0.completionID == nil })
         XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: try summary(extra: extra)))
     }
+
+    /// JSONL timestamps lose fractional seconds even when a reply starts in the input's same second.
+    func testSecondResolutionReplyCompletesFractionalNativeTurn() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let fields: [String: Any] = ["lastUserInputTime": "2033-05-18T03:33:25.843774Z",
+                                     "lastModifiedTime": "2033-05-18T03:33:32.845420Z"]
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING", extra: fields)], tails: [:], runtimeIdentity: "one")
+        let reply = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(5), text: "Final result")
+        let completed = projection.apply(summaries: [identifier: try summary(extra: fields)], tails: [identifier: reply], runtimeIdentity: "one").first
+        XCTAssertEqual(completed?.status, .completed)
+        XCTAssertNotNil(completed?.completionID)
+        XCTAssertNil(completed?.nativeHasUnreadTurn)
+    }
+
+    /// Precision normalization cannot make a reply from an earlier whole second part of a new turn.
+    func testEarlierSecondReplyCannotCompleteNewTurn() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let fields: [String: Any] = ["lastUserInputTime": "2033-05-18T03:33:25.843774Z",
+                                     "lastModifiedTime": "2033-05-18T03:33:32.845420Z"]
+        _ = projection.apply(summaries: [identifier: try summary("RUNNING", extra: fields)], tails: [:], runtimeIdentity: "one")
+        let stale = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(4), text: "Old result")
+        let update = projection.apply(summaries: [identifier: try summary(extra: fields)], tails: [identifier: stale], runtimeIdentity: "one").first
+        XCTAssertEqual(update?.status, .unknown)
+        XCTAssertNil(update?.completionID)
+    }
+
+    /// Viewing the page during generation is not evidence of having read its eventual final result.
+    func testReadReceiptMustFollowNativeCompletionBoundary() throws {
+        for (viewed, expectedRead) in [("2033-05-18T03:33:26.500Z", false), ("2033-05-18T03:33:33.100Z", true)] {
+            var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+            let fields: [String: Any] = ["lastUserInputTime": "2033-05-18T03:33:23.100Z",
+                "lastModifiedTime": "2033-05-18T03:33:32.845420Z", "annotations": ["lastUserViewTime": viewed]]
+            _ = projection.apply(summaries: [identifier: try summary("RUNNING", extra: fields)], tails: [:], runtimeIdentity: "one")
+            let reply = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(5), text: "Final result")
+            let update = projection.apply(summaries: [identifier: try summary(extra: fields)], tails: [identifier: reply], runtimeIdentity: "one").first
+            XCTAssertEqual(update?.status, .completed)
+            XCTAssertEqual(update?.nativeHasUnreadTurn == false, expectedRead)
+        }
+    }
 }
