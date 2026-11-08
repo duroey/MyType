@@ -672,13 +672,13 @@ struct CorrectionLearningLedger {
         return text as String
     }
 
-    /// Verifies one exact replacement or a proper-name insertion before a dictionary write.
+    /// Verifies an exact replacement or vocabulary-only name before a dictionary write.
     ///
     /// Args:
     ///   candidate: The word pair accepted by the lexical analyzer.
     ///   observedText: The current, reliably resolved dictated span.
     /// Returns:
-    ///   Original and observed anchors, or nil for additional or overlapping edits.
+    ///   Comparison and name anchors, or nil for unsupported or overlapping edits.
     func prepare(_ candidate: CorrectionCandidate, observedText: String) -> Entry? {
         let baseline = comparisonText
         guard !candidate.correctedText.isEmpty, candidate.wrongText != candidate.correctedText else { return nil }
@@ -687,12 +687,12 @@ struct CorrectionLearningLedger {
         let learnedRange: NSRange
         if candidate.wrongText.isEmpty {
             guard candidate.learningScope == .vocabularyOnly,
-                  let insertion = ProperNounInsertion.resolve(
+                  let edit = ProperNounEditAnchor.resolve(
                       original: baseline, edited: observedText, term: candidate.correctedText
                   ) else { return nil }
-            replacement = insertion.originalRange
-            replacementText = insertion.insertedText
-            learnedRange = insertion.termRange
+            replacement = edit.originalRange
+            replacementText = edit.replacementText
+            learnedRange = edit.termRange
         } else {
             guard let range = Self.exactReplacementRange(candidate, baseline: baseline, edited: observedText) else { return nil }
             replacement = range
@@ -719,7 +719,7 @@ struct CorrectionLearningLedger {
         }
         let originalRange = NSRange(location: replacement.location - offset, length: replacement.length)
         guard let range = Range(originalRange, in: originalText),
-              String(originalText[range]) == candidate.wrongText,
+              String(originalText[range]) == (baseline as NSString).substring(with: replacement),
               !entries.contains(where: {
                   $0.originalRange.location == originalRange.location
                       && (originalRange.length != 0 || $0.originalRange.length != 0 || !precedingIDs.contains($0.id))
@@ -753,6 +753,14 @@ struct CorrectionLearningLedger {
     ///   Entries to retract before analyzing any further correction.
     func supersededEntries(currentText: String, budget: Duration) -> [Entry] {
         entries.filter { entry in
+            let name = entry.candidate.correctedText
+            // Vocabulary ownership survives surrounding repairs when the same complete name is unique.
+            if entry.candidate.learningScope == .vocabularyOnly, entry.candidate.wrongText.isEmpty,
+               currentText.utf16.count <= SemanticCorrectionConfiguration.production.maximumInputUTF16Length,
+               ProperNounEditAnchor.termRanges(of: name, in: entry.learnedText) == [entry.learnedRange],
+               ProperNounEditAnchor.termRanges(of: name, in: currentText).count == 1 {
+                return false
+            }
             let resolution = InjectedTextResolver.resolve(
                 baseline: entry.learnedText, injectedRange: entry.learnedRange,
                 current: currentText, budget: budget

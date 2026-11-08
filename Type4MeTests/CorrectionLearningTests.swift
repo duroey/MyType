@@ -782,6 +782,110 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
 }
 
 final class CorrectionLearningLedgerTests: XCTestCase {
+    /// Mixed ASR repairs save one word, retain its checkpoint, and remain independently undoable.
+    func testMixedNameRepairSavesVocabularyAndRetractsOnlyWhenTheNameChanges() throws {
+        let original = "🙂 Antigra 没什么问题，状态暂不可用"
+        let edited = "🙂 antigravity，状态暂不可用"
+        let candidate = CorrectionCandidate(
+            wrongText: "", correctedText: "antigravity", sourceRecordID: "mixed-repair",
+            bundleIdentifier: "test", learningScope: .vocabularyOnly
+        )
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: original)
+        let entry = try XCTUnwrap(ledger.prepare(candidate, observedText: edited))
+        XCTAssertEqual((edited as NSString).substring(with: entry.learnedRange), "antigravity")
+        let receipt = try XCTUnwrap(store.learn(candidate))
+        ledger.record(entry, receipt: receipt)
+        XCTAssertEqual(ledger.comparisonText, edited)
+        XCTAssertEqual(persistence.hotwords, ["antigravity"])
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        XCTAssertTrue(persistence.references.isEmpty)
+        XCTAssertNil(try store.learn(candidate))
+        XCTAssertNil(ledger.prepare(candidate, observedText: edited))
+        XCTAssertTrue(ledger.supersededEntries(
+            currentText: "🙂 antigravity，状态可用", budget: .seconds(1)
+        ).isEmpty)
+        XCTAssertTrue(ledger.supersededEntries(
+            currentText: "👩‍💻 antigravity，状态可用", budget: .seconds(1)
+        ).isEmpty)
+        XCTAssertEqual(ledger.supersededEntries(
+            currentText: "🙂 Antigravity，状态暂不可用", budget: .seconds(1)
+        ).map(\.id), [entry.id])
+        XCTAssertEqual(ledger.supersededEntries(
+            currentText: "🙂 状态暂不可用", budget: .seconds(1)
+        ).map(\.id), [entry.id])
+        try store.undo(receipt)
+        ledger.clearReceipt(receipt)
+        XCTAssertTrue(persistence.hotwords.isEmpty)
+        XCTAssertEqual(ledger.comparisonText, edited)
+        XCTAssertNil(ledger.entries.first?.receipt)
+    }
+
+    /// Only the vocabulary-only path may checkpoint unrelated edits around a confirmed name.
+    func testMixedNameRepairKeepsExistingReplacementAndReferenceGuards() {
+        let original = "今天用 Antigra，不行"
+        let edited = "明天用 antigravity，行"
+        for scope in [CorrectionLearningScope.replacementRule, .contextualReference] {
+            let candidate = CorrectionCandidate(
+                wrongText: "Antigra", correctedText: "antigravity", sourceRecordID: "mixed-repair",
+                bundleIdentifier: "test", learningScope: scope
+            )
+            XCTAssertNil(CorrectionLearningLedger(originalText: original).prepare(candidate, observedText: edited))
+        }
+        let candidate = CorrectionCandidate(
+            wrongText: "", correctedText: "antigravity", sourceRecordID: "mixed-repair",
+            bundleIdentifier: "test", learningScope: .vocabularyOnly
+        )
+        XCTAssertNil(CorrectionLearningLedger(originalText: "今天用 antigravity，不行").prepare(
+            candidate, observedText: edited
+        ))
+    }
+
+    /// A later disjoint name repair preserves the earlier word's checkpoint and ownership.
+    func testMixedNameRepairAfterAnIndependentCorrection() throws {
+        let original = "用 ghosty，然后用 Antigra，不行"
+        let firstText = "用 Ghostty，然后用 Antigra，不行"
+        var ledger = CorrectionLearningLedger(originalText: original)
+        let first = try XCTUnwrap(ledger.prepare(
+            candidate(wrong: "ghosty", corrected: "Ghostty"), observedText: firstText
+        ))
+        ledger.record(first, receipt: nil)
+        let name = CorrectionCandidate(
+            wrongText: "", correctedText: "antigravity", sourceRecordID: "mixed-repair",
+            bundleIdentifier: "test", learningScope: .vocabularyOnly
+        )
+        XCTAssertNil(ledger.prepare(name, observedText: "使用 Ghostty，然后用 antigravity，行"))
+        XCTAssertEqual(ledger.entries.map(\.id), [first.id])
+        let edited = "用 Ghostty，然后用 antigravity，行"
+        let second = try XCTUnwrap(ledger.prepare(name, observedText: edited))
+        ledger.record(second, receipt: nil)
+        XCTAssertEqual(ledger.comparisonText, edited)
+        XCTAssertEqual(ledger.entries.map(\.candidate.correctedText), ["Ghostty", "antigravity"])
+    }
+
+    /// Learning a mixed repair never acquires undo ownership of vocabulary that already exists.
+    func testMixedNameRepairPreservesPreexistingVocabulary() throws {
+        let candidate = CorrectionCandidate(
+            wrongText: "", correctedText: "antigravity", sourceRecordID: "mixed-repair",
+            bundleIdentifier: "test", learningScope: .vocabularyOnly
+        )
+        let persistence = FakeCorrectionPersistence()
+        persistence.hotwords = ["antigravity"]
+        let store = CorrectionLearningStore(persistence: persistence)
+        var ledger = CorrectionLearningLedger(originalText: "今天用 Antigra，不行")
+        let edited = "明天用 antigravity，行"
+        let entry = try XCTUnwrap(ledger.prepare(candidate, observedText: edited))
+        let receipt = try store.learn(candidate)
+        XCTAssertNil(receipt)
+        ledger.record(entry, receipt: receipt)
+        XCTAssertEqual(ledger.comparisonText, edited)
+        let retracted = ledger.supersededEntries(currentText: "明天用别的，行", budget: .seconds(1))
+        XCTAssertEqual(retracted.map(\.id), [entry.id])
+        XCTAssertNil(retracted.first?.receipt)
+        XCTAssertEqual(persistence.hotwords, ["antigravity"])
+    }
+
     func testAppendedProperNamePassesTheExistingObservationSpanBoundary() throws {
         let original = "今天开会"
         let edited = "今天开会，联系张珊"

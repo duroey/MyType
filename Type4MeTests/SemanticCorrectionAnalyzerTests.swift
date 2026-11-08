@@ -2,6 +2,48 @@ import XCTest
 @testable import Type4Me
 
 final class SemanticCorrectionAnalyzerTests: XCTestCase {
+    /// A corrected product name remains learnable when adjacent ASR errors are removed.
+    func testMixedASRRepairLearnsOnlyTheConfirmedName() {
+        let original = "我看它现在显示的这个 Antigra 没什么问题，状态是状态暂不可用"
+        let edited = "我看它现在显示的这个 antigravity，状态是状态暂不可用"
+        XCTAssertNil(SemanticCorrectionAnalyzer.inputRejection(original: original, edited: edited))
+        for wrong in ["", "Antigra"] {
+            XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+                decision(wrong: wrong, corrected: "antigravity"), original: original, edited: edited
+            ), .candidate(wrongText: "", correctedText: "antigravity"))
+        }
+    }
+
+    /// Changed surrounding facts and punctuation do not become part of the learned name.
+    func testMixedEditsKeepExactNameSpellingBesideEmojiAndChinese() {
+        for (original, edited, name) in [
+            ("🙂今天试试 Antigra，不行", "👩‍💻明天试试 Antigravity，行", "Antigravity"),
+            ("明天 10 点找加好，不开会", "明天 11 点找佳豪，开会", "佳豪"),
+            ("继续研究项目", "继续研究不要香菜项目，明天开始", "不要香菜"),
+        ] {
+            XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+                decision(wrong: "", corrected: name), original: original, edited: edited
+            ), .candidate(wrongText: "", correctedText: name))
+        }
+    }
+
+    /// An unchanged or ambiguous name cannot be inferred from changes elsewhere in the passage.
+    func testMixedEditsRejectUnchangedRepeatedAndPartialNames() {
+        for (original, edited, name) in [
+            ("今天用 antigravity，不用别的", "明天用 antigravity，用别的", "antigravity"),
+            ("今天用 Antigra", "明天用 antigravity 和 antigravity", "antigravity"),
+            ("今天用 Antigra", "明天用 antigravity2", "antigravity"),
+            ("今天用 Antigra", "明天用 foo-antigravity", "antigravity"),
+            ("今天用 Antigra", "明天用 Antigravity", "antigravity"),
+            ("今天用原名", "明天用人人人", "人人"),
+            ("今天用", "今天用人人人", "人人"),
+        ] {
+            XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+                decision(wrong: "", corrected: name), original: original, edited: edited
+            ), .rejected(.invalidCandidate))
+        }
+    }
+
     /// Common-word corrections must not become personal vocabulary.
     func testGeneralNounsAndGenericTechnicalTermsAreNotLearned() {
         for category in ["lexical_correction", "technical_term"] {
@@ -46,11 +88,12 @@ final class SemanticCorrectionAnalyzerTests: XCTestCase {
         }
     }
 
-    func testAdditionMustNotAlsoIntroduceUnrelatedNumbersOrNegation() {
+    /// Surrounding facts remain outside vocabulary even when a new name is confirmed.
+    func testAddedNameIsIndependentOfSurroundingNumbersAndNegation() {
         for edited in ["明天开会，联系张珊，10点", "明天开会，不联系张珊"] {
             XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
                 decision(wrong: "", corrected: "张珊"), original: "明天开会", edited: edited
-            ), .rejected(.invalidCandidate))
+            ), .candidate(wrongText: "", correctedText: "张珊"))
         }
         XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
             decision(wrong: "", corrected: "张珊"), original: "张珊明天开会", edited: "张珊明天开会，更新议程"
@@ -102,11 +145,11 @@ final class SemanticCorrectionAnalyzerTests: XCTestCase {
         }
     }
 
-    func testCandidateMustExplainExactlyOneObservedReplacement() {
+    /// Fabricated, ambiguous, and partial-token evidence must not produce learned names.
+    func testCandidateMustUseObservedWholeNamesAndUnambiguousEvidence() {
         let cases = [
             ("用 Tableau", "用 typeless", "TypeScript", "typeless"),
             ("用 Tableau", "用 typeless", "Tableau", "Typeless"),
-            ("用 Tableau 和 Notion", "用 typeless 和 notion", "Tableau", "typeless"),
             ("Tableau 和 Tableau", "typeless 和 typeless", "Tableau", "typeless"),
             ("Please use Claude", "Please use Cloud", "laude", "loud"),
         ]
@@ -118,6 +161,17 @@ final class SemanticCorrectionAnalyzerTests: XCTestCase {
                 .rejected(.invalidCandidate)
             )
         }
+    }
+
+    /// A reliable name inside several repairs contributes vocabulary without inventing a mapping.
+    func testAdditionalChangesDowngradeTheSpellingReferenceToVocabulary() {
+        XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+            decision(wrong: "Tableau", corrected: "typeless"),
+            original: "用 Tableau 和 Notion", edited: "用 typeless 和 notion"
+        ), .candidate(wrongText: "", correctedText: "typeless"))
+        XCTAssertEqual(SemanticCorrectionAnalyzer.validateResponse(
+            decision(wrong: "Python2", corrected: "Python3"), original: "用 Python2", edited: "用 Python3"
+        ), .candidate(wrongText: "", correctedText: "Python3"))
     }
 
     func testAddedOrDeletedWholeWordIsNotLearned() {
@@ -135,17 +189,20 @@ final class SemanticCorrectionAnalyzerTests: XCTestCase {
         }
     }
 
+    /// Model responses cannot turn quantities or complete sentence edits into vocabulary.
     func testNumbersNegationAndSentenceRewritesCannotBecomeTerms() {
-        for (original, edited) in [
-            ("费用是 100 元", "费用是 200 元"),
-            ("用 Python2", "用 Python3"),
-            ("不要发送", "要发送"),
-            ("I do not agree", "I do agree"),
+        for (original, edited, wrong, corrected) in [
+            ("费用是 100 元", "费用是 200 元", "100", "200"),
+            ("不要发送", "要发送", "不要发送", "要发送"),
+            ("I do not agree", "I do agree", "I do not agree", "I do agree"),
         ] {
-            XCTAssertEqual(
-                SemanticCorrectionAnalyzer.inputRejection(original: original, edited: edited),
-                .invalidCandidate
+            let result = SemanticCorrectionAnalyzer.validateResponse(
+                decision(wrong: wrong, corrected: corrected), original: original, edited: edited
             )
+            guard case .rejected = result else {
+                XCTFail("A quantity or sentence edit must not become vocabulary: \(result)")
+                continue
+            }
         }
         XCTAssertEqual(
             SemanticCorrectionAnalyzer.validateResponse(

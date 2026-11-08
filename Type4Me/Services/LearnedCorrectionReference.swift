@@ -109,6 +109,69 @@ enum LearnedCorrectionReferenceStorage {
     }
 }
 
+/// Separates a confirmed name's ownership from other edits in the same observed passage.
+struct ProperNounEditAnchor {
+    let originalRange: NSRange
+    let replacementText: String
+    let termRange: NSRange
+
+    /// Anchors an added name or one unique changed name without treating nearby repairs as vocabulary.
+    ///
+    /// Args:
+    ///   original: Precisely located passage before editing.
+    ///   edited: Reliable contents of the same passage after editing.
+    ///   term: Complete proper name confirmed by the semantic analyzer.
+    /// Returns:
+    ///   A comparison checkpoint and a separate name range, or nil for unchanged or ambiguous names.
+    static func resolve(original: String, edited: String, term: String) -> Self? {
+        let configuration = SemanticCorrectionConfiguration.production
+        guard !term.isEmpty, original != edited,
+              term.count <= configuration.maximumTermLength,
+              original.utf16.count <= configuration.maximumInputUTF16Length,
+              edited.utf16.count <= configuration.maximumInputUTF16Length else { return nil }
+        if let insertion = ProperNounInsertion.resolve(original: original, edited: edited, term: term),
+           let range = Range(insertion.termRange, in: edited),
+           SemanticCorrectionAnalyzer.hasLatinBoundaries(in: edited, range: range) {
+            return Self(originalRange: insertion.originalRange,
+                        replacementText: insertion.insertedText, termRange: insertion.termRange)
+        }
+        let names = termRanges(of: term, in: edited)
+        // A broad diff may surround an unchanged name. Require independent evidence of a new spelling.
+        guard names.count == 1, termRanges(of: term, in: original).isEmpty else { return nil }
+        let old = Array(original), new = Array(edited)
+        var prefix = 0
+        while prefix < min(old.count, new.count), old[prefix] == new[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < min(old.count, new.count) - prefix,
+              old[old.count - suffix - 1] == new[new.count - suffix - 1] { suffix += 1 }
+        let location = String(old[..<prefix]).utf16.count
+        let removed = String(old[prefix..<(old.count - suffix)])
+        return Self(originalRange: NSRange(location: location, length: removed.utf16.count),
+                    replacementText: String(new[prefix..<(new.count - suffix)]), termRange: names[0])
+    }
+
+    /// Finds exact complete names without accepting a substring inside a Latin identifier.
+    ///
+    /// Args:
+    ///   term: Literal spelling, including the user's case.
+    ///   text: Bounded passage in which to locate it.
+    /// Returns:
+    ///   UTF-16 ranges for complete occurrences, empty when none are present.
+    static func termRanges(of term: String, in text: String) -> [NSRange] {
+        guard !term.isEmpty else { return [] }
+        var start = text.startIndex
+        var ranges: [NSRange] = []
+        while start < text.endIndex,
+              let range = text.range(of: term, options: .literal, range: start..<text.endIndex) {
+            if SemanticCorrectionAnalyzer.hasLatinBoundaries(in: text, range: range) {
+                ranges.append(NSRange(range, in: text))
+            }
+            start = text.index(after: range.lowerBound)
+        }
+        return ranges
+    }
+}
+
 /// Locates a newly typed name inside one small insertion, including its connecting text.
 struct ProperNounInsertion {
     let originalRange: NSRange
@@ -132,7 +195,7 @@ struct ProperNounInsertion {
               let range = edited.range(of: term, options: .literal, range: start..<edited.endIndex) {
             let candidate = NSRange(range, in: edited)
             if NSIntersectionRange(candidate, addedRange).length > 0 { matches.append(candidate) }
-            start = range.upperBound
+            start = edited.index(after: range.lowerBound)
         }
         guard matches.count == 1 else { return nil }
         return Self(originalRange: insertion.range, insertedText: insertion.text, termRange: matches[0])
