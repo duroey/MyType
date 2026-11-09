@@ -217,6 +217,9 @@ if [ "$SIGNING_IDENTITY" != "-" ]; then
 
     while IFS= read -r -d '' file; do
         [ "$file" = "$APP/Contents/MacOS/Type4Me" ] && continue
+        # package-app.sh signs this dependency tree before its framework seals.
+        # Re-signing individual files here would invalidate those seals and worker entitlements.
+        case "$file" in "$APP/Contents/Resources/DoubaoOffline/"*) continue ;; esac
         if file "$file" | grep -q 'Mach-O'; then
             if [ -n "$HELPER_ENTITLEMENTS" ] && [ -f "$HELPER_ENTITLEMENTS" ]; then
                 codesign "${COMMON[@]}" --entitlements "$HELPER_ENTITLEMENTS" "$file"

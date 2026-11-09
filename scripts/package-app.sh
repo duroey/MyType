@@ -54,6 +54,20 @@ else
     ARCH="${ARCH:-universal}"
 fi
 BUNDLED_CREDENTIALS_FILE="${BUNDLED_CREDENTIALS_FILE:-}"
+DOUBAO_OFFLINE_RUNTIME_DIR="${DOUBAO_OFFLINE_RUNTIME_DIR:-}"
+DOUBAO_BUNDLE_DIR="$APP_PATH/Contents/Resources/DoubaoOffline"
+if [ -n "$DOUBAO_OFFLINE_RUNTIME_DIR" ]; then
+    if [ "$ARCH" != "arm64" ]; then
+        echo "ERROR: Bundled offline speech requires an arm64-only application."
+        exit 1
+    fi
+    python3 "$PROJECT_DIR/scripts/bundle-doubao-offline-runtime.py" \
+        --runtime-directory "$DOUBAO_OFFLINE_RUNTIME_DIR" \
+        --deployment-target "$MIN_SYSTEM_VERSION" --validate-only
+elif [ -e "$DOUBAO_BUNDLE_DIR" ]; then
+    echo "ERROR: Candidate contains an old offline runtime. Use a fresh APP_PATH."
+    exit 1
+fi
 # Agent conversation search is part of every MyType package, including first installation.
 # Reject an omitted helper or a newer deployment target before building or signing.
 if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
@@ -117,6 +131,37 @@ codesign_macho_tree() {
             codesign_file "$f"
         fi
     done < <(find "$root" -type f \( -name "*.dylib" -o -name "*.so" -o -perm -111 \))
+}
+
+# Sign the offline runtime in dependency order, including files named *.bundle.
+# Args:
+#   $1: Fresh runtime copied into this candidate application.
+codesign_doubao_runtime() {
+    local root="$1"
+    [ -d "$root" ] || return 0
+    local image
+    while IFS= read -r -d '' image; do
+        if file -b "$image" | grep -q "Mach-O"; then
+            codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" \
+                --sign "$SIGNING_IDENTITY" "$image"
+        fi
+    done < <(find "$root/Frameworks" -type f -print0)
+    while IFS= read -r -d '' image; do
+        codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" \
+            --sign "$SIGNING_IDENTITY" "$image"
+    done < <(find "$root/Frameworks" -depth -type d -name '*.framework' -print0)
+    codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" \
+        --sign "$SIGNING_IDENTITY" "$root/DoubaoEngine.bundle"
+    # Self-signed identities have no Team ID; their worker must allow the native dlopen.
+    codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" \
+        --sign "$SIGNING_IDENTITY" \
+        --entitlements "$PROJECT_DIR/scripts/doubao-offline-worker.entitlements.plist" \
+        "$root/bin/MyTypeDoubaoWorker"
+    codesign --verify --strict "$root/DoubaoEngine.bundle"
+    codesign --verify --strict "$root/bin/MyTypeDoubaoWorker"
+    while IFS= read -r -d '' image; do
+        codesign --verify --deep --strict "$image"
+    done < <(find "$root/Frameworks" -depth -type d -name '*.framework' -print0)
 }
 
 # Compiles the native model before signing, preserving its required bundle subdirectory.
@@ -507,6 +552,12 @@ else
     echo "Cloud variant: skipping model bundling."
 fi
 
+if [ -n "$DOUBAO_OFFLINE_RUNTIME_DIR" ]; then
+    python3 "$PROJECT_DIR/scripts/bundle-doubao-offline-runtime.py" \
+        --runtime-directory "$DOUBAO_OFFLINE_RUNTIME_DIR" --output "$DOUBAO_BUNDLE_DIR" \
+        --deployment-target "$MIN_SYSTEM_VERSION"
+fi
+
 # Include the product terms and preserved upstream notices in every distribution.
 # Missing notices are a packaging error, so these copies must not silently fail.
 for required_notice in \
@@ -549,6 +600,7 @@ if [ "$NEEDS_SIGN" = "1" ]; then
     codesign_macho_tree "$APP_PATH/Contents/Resources/qwen3-asr-server-dist"
 
     codesign_macho_tree "$APP_PATH/Contents/Helpers"
+    codesign_doubao_runtime "$DOUBAO_BUNDLE_DIR"
 
     # Sign the wrapper script in Contents/MacOS
     Q3_WRAPPER="$APP_PATH/Contents/MacOS/qwen3-asr-server"

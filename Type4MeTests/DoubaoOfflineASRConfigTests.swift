@@ -8,7 +8,51 @@ final class DoubaoOfflineASRConfigTests: XCTestCase {
         XCTAssertEqual(config.runtimeDirectory, DoubaoOfflineASRConfig.defaultRuntimeDirectory)
         XCTAssertEqual(Set(config.toCredentials().keys), ["runtimeDirectory"])
         XCTAssertTrue(DoubaoOfflineASRConfig.credentialFields.allSatisfy { !$0.isSecure })
+        XCTAssertEqual(DoubaoOfflineASRConfig.credentialFields.first?.defaultValue, "")
         XCTAssertTrue(ASRProvider.doubaoOffline.isLocal)
+    }
+
+    /// A complete bundled runtime is available even without a separate user installation.
+    func testDefaultDirectoryUsesCompleteBundledRuntime() throws {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let resources = temporary.appendingPathComponent("Resources")
+        let home = temporary.appendingPathComponent("User")
+        let bundled = resources.appendingPathComponent("DoubaoOffline")
+        try createRuntime(at: bundled)
+        try createRuntime(at: home.appendingPathComponent("Library/Application Support/Type4Me/doubao-offline"))
+        XCTAssertEqual(
+            DoubaoOfflineASRConfig.resolveDefaultRuntimeDirectory(resourceDirectory: resources, homeDirectory: home),
+            bundled.path
+        )
+    }
+
+    /// Missing or incomplete app resources preserve the existing user installation default.
+    func testDefaultDirectoryFallsBackWhenBundledRuntimeIsIncomplete() throws {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("User")
+        let resources = temporary.appendingPathComponent("Resources")
+        let expected = home.appendingPathComponent("Library/Application Support/Type4Me/doubao-offline").path
+        XCTAssertEqual(
+            DoubaoOfflineASRConfig.resolveDefaultRuntimeDirectory(resourceDirectory: nil, homeDirectory: home),
+            expected
+        )
+        let bundled = resources.appendingPathComponent("DoubaoOffline")
+        try FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: bundled.appendingPathComponent("runtime.json"))
+        XCTAssertEqual(
+            DoubaoOfflineASRConfig.resolveDefaultRuntimeDirectory(resourceDirectory: resources, homeDirectory: home),
+            expected
+        )
+    }
+
+    /// A user-selected external runtime always retains its explicit path.
+    func testExplicitRuntimeDirectoryIsPreserved() throws {
+        let selected = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": selected]))
+        XCTAssertEqual(config.runtimeDirectory, selected)
+        XCTAssertEqual(config.toCredentials()["runtimeDirectory"], selected)
     }
 
     /// Runtime labels and errors follow the current language without cached UI copy.
@@ -59,6 +103,27 @@ final class DoubaoOfflineASRConfigTests: XCTestCase {
         XCTAssertThrowsError(try value.resourceURL("../worker", root: root))
         XCTAssertThrowsError(try value.resourceURL("/usr/bin/true", root: root))
         XCTAssertThrowsError(try value.resourceURL("", root: root))
+    }
+
+    /// Create metadata and nonempty entry fixtures without executing a native runtime.
+    ///
+    /// Args:
+    ///   directory: Temporary runtime root owned by the calling test.
+    private func createRuntime(at directory: URL) throws {
+        let files = FileManager.default
+        try files.createDirectory(at: directory.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        let metadata: [String: Any] = [
+            "schemaVersion": 1, "protocolVersion": 1, "clientVersion": "1.0.2",
+            "clientBuild": "1000207", "architecture": "arm64",
+            "imageUUID": "8F8CE856-27EB-3934-8635-6183EAAF14B6",
+            "engine": "DoubaoEngine.bundle", "model": "full.model", "executor": "universal_asr_executor",
+            "sampleRate": 16_000, "channels": 1, "sampleFormat": "s16le", "worker": "bin/MyTypeDoubaoWorker"
+        ]
+        try JSONSerialization.data(withJSONObject: metadata).write(to: directory.appendingPathComponent("runtime.json"))
+        for name in ["DoubaoEngine.bundle", "full.model", "bin/MyTypeDoubaoWorker"] {
+            try Data([0]).write(to: directory.appendingPathComponent(name))
+        }
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.appendingPathComponent("bin/MyTypeDoubaoWorker").path)
     }
 
     /// Build a metadata-only fixture without creating or executing a runtime.

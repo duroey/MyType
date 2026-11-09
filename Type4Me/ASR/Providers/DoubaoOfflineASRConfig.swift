@@ -11,8 +11,25 @@ struct DoubaoOfflineASRConfig: ASRProviderConfig, Sendable {
     )
     static var displayName: String { L("离线语音", "Offline Speech") }
     static var defaultRuntimeDirectory: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Type4Me/doubao-offline").path
+        resolveDefaultRuntimeDirectory(
+            resourceDirectory: Bundle.main.resourceURL,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser
+        )
+    }
+
+    /// Prefer a complete app-bundled runtime before the separate user installation.
+    ///
+    /// Args:
+    ///   resourceDirectory: Resources directory of the running application, when available.
+    ///   homeDirectory: Current user's home directory for an externally installed runtime.
+    /// Returns:
+    ///   A validated bundled directory or the existing user installation location.
+    static func resolveDefaultRuntimeDirectory(resourceDirectory: URL?, homeDirectory: URL) -> String {
+        if let bundled = resourceDirectory?.appendingPathComponent("DoubaoOffline", isDirectory: true),
+           let config = Self(credentials: ["runtimeDirectory": bundled.path]), config.isValid {
+            return bundled.path
+        }
+        return homeDirectory.appendingPathComponent("Library/Application Support/Type4Me/doubao-offline").path
     }
     static var credentialFields: [CredentialField] {
         [CredentialField(
@@ -21,13 +38,13 @@ struct DoubaoOfflineASRConfig: ASRProviderConfig, Sendable {
             placeholder: defaultRuntimeDirectory,
             isSecure: false,
             isOptional: true,
-            defaultValue: defaultRuntimeDirectory
+            defaultValue: ""
         )]
     }
 
     let runtimeDirectory: String
 
-    /// Resolve an explicitly configured directory or the local installation default.
+    /// Resolve an explicitly configured directory or the current bundled/local default.
     ///
     /// Args:
     ///   credentials: Saved non-secret provider settings.
