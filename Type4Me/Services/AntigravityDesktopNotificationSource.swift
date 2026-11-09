@@ -2,28 +2,28 @@ import Darwin
 import Foundation
 
 /// Selected fields of the native summary protocol; unknown fields are never persisted.
-struct AntigravityNativeSummary: Decodable {
-    struct Annotations: Decodable {
+struct AntigravityNativeSummary: Decodable, Sendable {
+    struct Annotations: Decodable, Sendable {
         let title: String?
         let lastUserViewTime: String?
         let markedAsUnread: Bool?
     }
-    struct Workspace: Decodable { let workspaceFolderAbsoluteUri: String? }
-    struct Metadata: Decodable { let parentConversationId: String? }
-    struct Questions: Decodable {
-        struct Question: Decodable { let question: String? }
+    struct Workspace: Decodable, Sendable { let workspaceFolderAbsoluteUri: String? }
+    struct Metadata: Decodable, Sendable { let parentConversationId: String? }
+    struct Questions: Decodable, Sendable {
+        struct Question: Decodable, Sendable { let question: String? }
         let questions: [Question]?
     }
-    struct Permission: Decodable { let actionDescription: String?; let reason: String? }
-    struct Elicitation: Decodable { let message: String? }
-    struct Interaction: Decodable {
+    struct Permission: Decodable, Sendable { let actionDescription: String?; let reason: String? }
+    struct Elicitation: Decodable, Sendable { let message: String? }
+    struct Interaction: Decodable, Sendable {
         let askQuestion: Questions?
         let permission: Permission?
         let elicitation: Elicitation?
     }
-    struct NotifyUser: Decodable { let notificationContent: String? }
-    struct WaitingStep: Decodable {
-        struct Step: Decodable {
+    struct NotifyUser: Decodable, Sendable { let notificationContent: String? }
+    struct WaitingStep: Decodable, Sendable {
+        struct Step: Decodable, Sendable {
             let type: String?
             let status: String?
             let requestedInteraction: Interaction?
@@ -178,7 +178,7 @@ struct AntigravityInboxProjection {
     /// Raises:
     ///   DecodingError: The endpoint no longer provides the expected protocol shape.
     static func decodeSummaries(_ data: Data) throws -> [String: AntigravityNativeSummary] {
-        struct Response: Decodable { let trajectorySummaries: [String: AntigravityNativeSummary] }
+        struct Response: Decodable, Sendable { let trajectorySummaries: [String: AntigravityNativeSummary] }
         return try JSONDecoder().decode(Response.self, from: data).trajectorySummaries
     }
 

@@ -107,18 +107,27 @@ final class AgentSessionCatalog: @unchecked Sendable {
     private let accessCheck: @Sendable () throws -> Void
     private let codexLoader: SessionLoader
     private let claudeLoader: SessionLoader
+    private let workBuddyLoader: SessionLoader
+    private let antigravityLoader: SessionLoader
 
-    /// Creates independent metadata providers without starting either desktop agent.
+    /// Creates independent metadata providers without starting a desktop agent.
     ///
     /// Args:
     ///   accessCheck: Current session permission, checked before and after each metadata provider.
     ///   codexLoader: Optional metadata reader for isolated fixtures.
     ///   claudeLoader: Optional native Desktop metadata reader for isolated fixtures.
+    ///   workBuddyLoader: Optional current-account WorkBuddy metadata reader for isolated fixtures.
+    ///   antigravityLoader: Optional owned native-log candidate reader for isolated fixtures.
     init(accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
-         codexLoader: SessionLoader? = nil, claudeLoader: SessionLoader? = nil) {
+         codexLoader: SessionLoader? = nil, claudeLoader: SessionLoader? = nil,
+         workBuddyLoader: SessionLoader? = nil, antigravityLoader: SessionLoader? = nil) {
         self.accessCheck = accessCheck
         self.codexLoader = codexLoader ?? { try CodexMetadataSessionCatalog().loadSessions() }
         self.claudeLoader = claudeLoader ?? { try ClaudeCodeSessionCatalog().loadSessions() }
+        self.workBuddyLoader = workBuddyLoader ?? {
+            try WorkBuddySessionCatalog(configuration: AgentNotificationConfiguration.bundled()).loadSessions()
+        }
+        self.antigravityLoader = antigravityLoader ?? { try AntigravitySessionCatalog().loadSessions() }
     }
 
     /// Collects native conversations independently of whether they have a display title.
@@ -163,6 +172,38 @@ final class AgentSessionCatalog: @unchecked Sendable {
             // Native metadata is optional; a failed provider must not hide Codex candidates.
             unavailable.append(.claudeCode)
             DebugFileLogger.log("agent catalog provider=claude available=false error_code=\((error as NSError).code)")
+        }
+        try accessCheck()
+        try Task.checkCancellation()
+        do {
+            let nativeSessions = try workBuddyLoader().filter { $0.application == .workBuddy }
+            sessions += nativeSessions
+            if nativeSessions.contains(where: { !$0.canOpenExistingConversation }) {
+                unavailable.append(.workBuddy)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch AgentSessionCatalogError.metadataUnavailable {
+            unavailable.append(.workBuddy)
+            absent.append(.workBuddy)
+        } catch WorkBuddyLocalStateError.accountUnavailable {
+            unavailable.append(.workBuddy)
+            absent.append(.workBuddy)
+        } catch {
+            unavailable.append(.workBuddy)
+            DebugFileLogger.log("agent catalog provider=workbuddy available=false error_code=\((error as NSError).code)")
+        }
+        try accessCheck()
+        try Task.checkCancellation()
+        do {
+            sessions += try antigravityLoader().filter { $0.application == .antigravity }
+        } catch is CancellationError { throw CancellationError() }
+        catch AgentSessionCatalogError.metadataUnavailable {
+            unavailable.append(.antigravity)
+            absent.append(.antigravity)
+        } catch {
+            unavailable.append(.antigravity)
+            DebugFileLogger.log("agent catalog provider=antigravity available=false error_code=\((error as NSError).code)")
         }
         try accessCheck()
         try Task.checkCancellation()

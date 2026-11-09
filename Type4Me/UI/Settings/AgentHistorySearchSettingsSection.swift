@@ -182,10 +182,10 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
         DisclosureGroup(isExpanded: $showsAdvancedDetails) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(AgentSessionPrivacyCopy.text(.sources, language: currentLanguage))
-                Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log")
+                Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log\n~/.workbuddy/workbuddy.db · ~/.workbuddy/projects/\n~/.gemini/antigravity/brain/<UUID>/.system_generated/logs/")
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
-                Text(AgentSessionPrivacyCopy.text(.inboxOnlySourcesDetail, language: currentLanguage))
+                Text(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: currentLanguage))
                 Text(copy("允许后，会整理最近 30 天活跃会话中的可见对话并持续更新；提醒会读取会话的运行状态。不会遍历整个磁盘。", "After you allow access, visible dialogue from sessions active in the last 30 days is indexed and kept up to date. Updates use conversation activity status. This feature does not scan the whole disk."))
                 Text(AgentSessionPrivacyCopy.text(.control, language: currentLanguage))
                 Text(index.status.summary(language: currentLanguage))

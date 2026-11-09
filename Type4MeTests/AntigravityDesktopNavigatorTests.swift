@@ -7,6 +7,35 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
     private let httpsPort = 52123
     private let debugPort = 52120
 
+    /// Retries explicit cold-start transport failures while preserving hard protocol, identity and consent failures.
+    func testColdStartRetryAllowlistDoesNotRetryHardFailures() {
+        for error in [URLError(.cannotConnectToHost), URLError(.networkConnectionLost), URLError(.timedOut)] {
+            XCTAssertTrue(AntigravityDesktopNavigator.isTransientStartupError(error))
+        }
+        XCTAssertTrue(AntigravityDesktopNavigator.isTransientStartupError(AntigravityRuntimeError.warmingUp))
+        let hardFailures: [Error] = [AntigravityRuntimeError.invalidResponse, AntigravityRuntimeError.untrustedRuntime,
+                                     AgentSessionPrivacyError.accessRequired, CancellationError(), URLError(.cancelled)]
+        for error in hardFailures {
+            XCTAssertFalse(AntigravityDesktopNavigator.isTransientStartupError(error))
+        }
+    }
+
+    /// Authorizes exact local top-level UUIDs only after native membership is reloaded for the explicit choice.
+    func testMembershipRejectsCloudChildrenMissingAndAmbiguousNativeIDs() throws {
+        let data = Data("""
+            {"trajectorySummaries":{
+              "\(sessionID)":{"summary":"visible"},
+              "11111111-1111-4111-8111-111111111111":{"cloud":true},
+              "22222222-2222-4222-8222-222222222222":{"trajectoryMetadata":{"parentConversationId":"\(sessionID)"}}
+            }}
+            """.utf8)
+        let summaries = try AntigravityInboxProjection.decodeSummaries(data)
+        XCTAssertTrue(AntigravityDesktopNavigator.confirmsMembership(sessionID: sessionID, summaries: summaries))
+        for id in ["missing", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"] {
+            XCTAssertFalse(AntigravityDesktopNavigator.confirmsMembership(sessionID: id, summaries: summaries))
+        }
+    }
+
     /// Native CDP accepts JSON text frames and closes connections carrying binary commands.
     func testCommandsUseTextWebSocketFrames() throws {
         let message = try AntigravityDesktopNavigator.commandMessage(id: 7, method: "Page.getFrameTree")

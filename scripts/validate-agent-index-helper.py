@@ -52,13 +52,15 @@ def version_components(value: str) -> tuple[int, int, int]:
     return tuple((parts + [0, 0])[:3])
 
 
-def validate_helper(binary: Path, architecture: str, deployment_target: str) -> dict:
+def validate_helper(binary: Path, architecture: str, deployment_target: str,
+                    require_workbuddy_account_scope: bool = False) -> dict:
     """Checks every required slice and its direct runtime dependencies.
 
     Args:
         binary: Explicitly selected helper; no unrelated PATH executable is used.
         architecture: Universal release or Apple Silicon local build.
         deployment_target: Oldest macOS release supported by the containing app.
+        require_workbuddy_account_scope: Whether MyType requires the fail-closed managed-source capability.
 
     Returns:
         Architecture, deployment target, and system-library evidence for packaging.
@@ -107,13 +109,20 @@ def validate_helper(binary: Path, architecture: str, deployment_target: str) -> 
             if (not path.is_absolute() or ".." in path.parts
                     or not path.as_posix().startswith(("/usr/lib/", "/System/Library/Frameworks/"))):
                 raise HelperValidationError(f"The {item} index helper requires an unbundled library: {dependency}")
+    if require_workbuddy_account_scope:
+        help_text = run_tool([str(binary), "serve", "--help"])
+        if re.search(r"^\s*--require-workbuddy-account-scope(?:\s|$)", help_text, flags=re.MULTILINE) is None:
+            raise HelperValidationError(
+                "The index helper lacks managed WorkBuddy account-scoped search; use the updated release component"
+            )
     return {"binary": str(binary), "architectures": sorted(architectures),
             "minimum_macos": minimums, "app_deployment_target": deployment_target,
+            "workbuddy_account_scope_required": require_workbuddy_account_scope,
             "system_dependencies": dependencies}
 
 
 def main() -> int:
-    """Parses release parameters and reports component readiness without launching it.
+    """Parses release parameters and reports readiness without starting an index service.
 
     Returns:
         Zero for a compatible component, or one with a concise failure explanation.
@@ -122,9 +131,11 @@ def main() -> int:
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--arch", choices=("universal", "arm64"), default="universal")
     parser.add_argument("--deployment-target", default="14.0")
+    parser.add_argument("--require-workbuddy-account-scope", action="store_true")
     args = parser.parse_args()
     try:
-        result = validate_helper(args.binary, args.arch, args.deployment_target)
+        result = validate_helper(args.binary, args.arch, args.deployment_target,
+                                 require_workbuddy_account_scope=args.require_workbuddy_account_scope)
     except HelperValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

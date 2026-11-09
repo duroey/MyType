@@ -57,7 +57,7 @@ struct AgentSessionConsentView: View {
 enum AgentSessionPrivacyCopy {
     enum Key: CaseIterable {
         case title, purpose, localProcessing, control, sources, otherServices, localSummary, allow, notNow
-        case inboxOnlySourcesDetail
+        case searchSourcesDetail
     }
 
     /// Keeps the permission notice and its permanent explanation consistent in both languages.
@@ -74,8 +74,8 @@ enum AgentSessionPrivacyCopy {
         case .title:
             return zh ? "允许整理本地会话？" : "Allow access to local conversations?"
         case .purpose:
-            return zh ? "MyType 将整理这台 Mac 上 Codex 和 Claude 的会话，帮你找回之前的工作，并读取 Codex、Claude、Antigravity、WorkBuddy 的运行状态和可见助手回复，在消息队列中提醒。不会扫描整个磁盘。"
-                : "MyType organizes Codex and Claude conversations on this Mac to help you find past work, and reads activity status and visible assistant replies from Codex, Claude, Antigravity, and WorkBuddy for inbox updates. It does not scan the whole disk."
+            return zh ? "MyType 将整理这台 Mac 上 Codex、Claude、Antigravity 和当前账号的 WorkBuddy 本地会话，帮你找回之前的工作，并读取运行状态和可见助手回复，在消息队列中提醒。不会扫描整个磁盘。"
+                : "MyType organizes local Codex, Claude, Antigravity, and the current account's WorkBuddy conversations on this Mac to help you find past work, and reads activity status and visible assistant replies for inbox updates. It does not scan the whole disk."
         case .localProcessing:
             return zh ? "会话内容在本机整理、搜索和推荐，不会自动上传。可选的“按意思查找”也只在这台 Mac 上运行。"
                 : "Your conversations are organized, searched, and suggested on this Mac, without automatic uploads. Optional search by meaning also runs locally."
@@ -83,11 +83,11 @@ enum AgentSessionPrivacyCopy {
             return zh ? "你可以随时在 Agent 中关闭。关闭后停止读取和更新，已整理的记录仍会保留在本机。"
                 : "You can turn this off anytime in Agent. Reading and updates will stop; records already organized will remain on this Mac."
         case .sources:
-            return zh ? "四家共用“整理本地会话”开关：Codex、Claude 用于会话搜索与消息提醒；Antigravity、WorkBuddy 用于消息提醒。"
-                : "The Organize local conversations switch controls all four sources: Codex and Claude for search and inbox updates; Antigravity and WorkBuddy for inbox updates."
-        case .inboxOnlySourcesDetail:
-            return zh ? "Antigravity 和 WorkBuddy 的本地会话标题、助手回复和运行状态用于消息队列提醒，不会加入历史搜索。"
-                : "Local conversation titles, assistant replies, and activity status from Antigravity and WorkBuddy are used for inbox updates. These conversations are not added to history search."
+            return zh ? "四家共用“整理本地会话”开关：Codex、Claude、Antigravity 和当前账号的 WorkBuddy 均用于会话搜索与消息提醒。"
+                : "The Organize local conversations switch controls all four sources for search and inbox updates: Codex, Claude, Antigravity, and the current account's WorkBuddy conversations."
+        case .searchSourcesDetail:
+            return zh ? "搜索使用已有的本地对话内容。原生记录缺失或不完整时，部分对话可能无法找到；未提供标题的会话显示为“未命名会话”。"
+                : "Search uses available local conversation text. Missing or incomplete native records can limit results. Conversations without a native title appear as Untitled conversation."
         case .otherServices:
             return zh ? "语音识别、语音指令理解和文字润色可能联网发送本次输入；你确认交接后，所选会话会发送给接收方 Agent。"
                 : "Speech recognition, voice command interpretation, and text polishing may send your current input to online services. A selected conversation is sent to the receiving Agent only after you confirm a handoff."

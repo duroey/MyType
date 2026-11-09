@@ -273,13 +273,15 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///   application: Explicit desktop app selected by the user.
     ///   projectURL: Optional existing local directory to open.
     ///   sessionID: Optional native conversation ID validated by its owning app adapter.
+    ///   waitForReadReceipt: Whether inbox navigation requires the native view or read receipt.
     ///
     /// Raises:
     ///   AgentDesktopLauncherError: The app, directory, chat ID, or launch is unavailable.
     func open(
         application: AgentDesktopApplication,
         projectURL: URL? = nil,
-        sessionID: String? = nil
+        sessionID: String? = nil,
+        waitForReadReceipt: Bool = false
     ) async throws {
         try Task.checkCancellation()
         let installation = detectInstallation(for: application)
@@ -291,7 +293,8 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 throw AgentDesktopLauncherError.invalidSessionIdentifier
             }
             try validateApplication(applicationURL, application: application)
-            try await WorkBuddyDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL)
+            try await WorkBuddyDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL,
+                                                     waitForReadReceipt: waitForReadReceipt)
             return
         }
         if application == .antigravity {
@@ -299,7 +302,8 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 throw AgentDesktopLauncherError.invalidSessionIdentifier
             }
             try validateApplication(applicationURL, application: application)
-            try await AntigravityDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL)
+            try await AntigravityDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL,
+                                                       waitForReadReceipt: waitForReadReceipt)
             return
         }
         if application == .claudeCode, let sessionID {

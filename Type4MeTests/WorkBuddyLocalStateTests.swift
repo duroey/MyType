@@ -107,6 +107,93 @@ final class WorkBuddyLocalStateTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["a-older"])
     }
 
+    /// Finds older native conversations without borrowing the inbox's smaller active-session limit.
+    ///
+    /// Raises:
+    ///   Error: The isolated account, metadata or catalog cannot be read.
+    func testCatalogUsesIndependentLimitAndKeepsExactNativeIdentityWithoutRunningApp() throws {
+        let database = try makeDatabase()
+        defer { sqlite3_close(database) }
+        try insertSession(database, id: "a-older", status: "completed", unread: 0)
+        try insertSession(database, id: "z-newer", status: "completed", unread: 0)
+        try execute(database, """
+            UPDATE sessions SET title='Older searchable task', last_activity_at=1000 WHERE id='a-older';
+            UPDATE sessions SET title='Latest searchable task', last_activity_at=3000 WHERE id='z-newer';
+            INSERT INTO sessions VALUES ('other-account', '/fixture/project', 'fixture-other-user', 'hidden', NULL,
+                'completed', 1000, 9000, 9000, NULL, 'local', 0);
+            """)
+        configuration.maximumSessions = 1
+        let catalog = WorkBuddySessionCatalog(home: home, configuration: configuration, accessCheck: {})
+
+        let sessions = try catalog.loadSessions()
+
+        XCTAssertEqual(sessions.map(\.sessionID), ["z-newer", "a-older"])
+        XCTAssertEqual(sessions.last?.id, "workbuddy:a-older")
+        XCTAssertEqual(sessions.last?.title, "Older searchable task")
+        XCTAssertEqual(sessions.last?.matchTexts, ["Older searchable task"])
+        XCTAssertEqual(sessions.last?.openCapability, .workBuddyNativeNavigation)
+        XCTAssertEqual(sessions.last?.updatedAt, 1)
+        XCTAssertNil(sessions.last?.transcriptPath)
+    }
+
+    /// Treats a user with no WorkBuddy metadata as an absent provider, without starting the application.
+    func testCatalogWithoutNativeDatabaseIsAbsent() {
+        let catalog = WorkBuddySessionCatalog(home: home, configuration: configuration, accessCheck: {})
+        XCTAssertThrowsError(try catalog.loadSessions()) {
+            XCTAssertEqual($0 as? AgentSessionCatalogError, .metadataUnavailable)
+        }
+    }
+
+    /// Reads checkpointed native WAL metadata after shutdown without recreating source sidecars.
+    ///
+    /// Raises:
+    ///   Error: The isolated closed-WAL fixture or metadata read fails.
+    func testClosedWALCatalogReadsWithoutChangingNativeFiles() throws {
+        try writeClosedWALDatabase()
+        let original = try Data(contentsOf: databaseFile)
+        let before = try FileManager.default.contentsOfDirectory(atPath: databaseFile.deletingLastPathComponent().path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseFile.path + "-wal"))
+
+        let sessions = try WorkBuddySessionCatalog(home: home, configuration: configuration, accessCheck: {}).loadSessions()
+
+        XCTAssertEqual(sessions.map(\.sessionID), ["closed-native-chat"])
+        XCTAssertEqual(try Data(contentsOf: databaseFile), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: databaseFile.deletingLastPathComponent().path), before)
+    }
+
+    /// Refuses an oversized closed database before making a private copy or changing the native source.
+    ///
+    /// Raises:
+    ///   Error: The synthetic database cannot be prepared or inspected.
+    func testClosedDatabaseSnapshotHonorsByteLimit() throws {
+        try writeClosedWALDatabase()
+        let original = try Data(contentsOf: databaseFile)
+        configuration.maximumWorkBuddyDatabaseSnapshotBytes = original.count - 1
+
+        XCTAssertThrowsError(try WorkBuddyLocalState.readSessions(home: home, configuration: configuration,
+                                                                 accessCheck: {})) {
+            XCTAssertEqual($0 as? WorkBuddyLocalStateError, .snapshotChanged)
+        }
+        XCTAssertEqual(try Data(contentsOf: databaseFile), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseFile.path + "-wal"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseFile.path + "-shm"))
+    }
+
+    /// Refuses an incomplete native WAL state instead of asking SQLite to recreate its missing sidecar.
+    ///
+    /// Raises:
+    ///   Error: Only the synthetic database or empty transaction sidecar cannot be written.
+    func testIncompleteNativeWALDoesNotCreateMissingSharedMemory() throws {
+        try writeClosedWALDatabase()
+        try Data().write(to: URL(fileURLWithPath: databaseFile.path + "-wal"))
+
+        XCTAssertThrowsError(try WorkBuddyLocalState.readSessions(home: home, configuration: configuration,
+                                                                 accessCheck: {})) {
+            XCTAssertEqual($0 as? WorkBuddyLocalStateError, .snapshotChanged)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseFile.path + "-shm"))
+    }
+
     /// Fails closed for an incompatible native schema instead of guessing column meaning.
     ///
     /// Raises:
@@ -170,6 +257,30 @@ final class WorkBuddyLocalStateTests: XCTestCase {
             calls.count += 1
             if calls.count == 4 { try replacement.write(to: accountFile) }
         })) {
+            XCTAssertEqual($0 as? WorkBuddyLocalStateError, .snapshotChanged)
+        }
+    }
+
+    /// Rejects A-to-B-to-A switching even when the inner and outer reads each see a stable account.
+    ///
+    /// Raises:
+    ///   Error: The isolated closed database or synthetic account envelopes cannot be written.
+    func testClosedSnapshotBindsInnerQueryToOuterAccountAcrossABASwitch() throws {
+        try writeClosedWALDatabase()
+        let accountFile = authenticationFile
+        let original = try Data(contentsOf: accountFile)
+        defer { try? original.write(to: accountFile) }
+        let replacement = try JSONSerialization.data(withJSONObject: ["account": ["uid": "fixture-other-user"]])
+        let calls = AccessCounter()
+        let privateCopyReadyCheck = 8
+        let outerPublicationCheck = 20
+
+        XCTAssertThrowsError(try WorkBuddyLocalState.readSessions(home: home, configuration: configuration,
+            accessCheck: {
+                calls.count += 1
+                if calls.count == privateCopyReadyCheck { try replacement.write(to: accountFile) }
+                if calls.count == outerPublicationCheck { try original.write(to: accountFile) }
+            })) {
             XCTAssertEqual($0 as? WorkBuddyLocalStateError, .snapshotChanged)
         }
     }
@@ -322,6 +433,39 @@ final class WorkBuddyLocalStateTests: XCTestCase {
         XCTAssertEqual(try WorkBuddyLocalState.parseTranscript(data, configuration: limited, accessCheck: {})?.text, "甲乙丙")
     }
 
+    /// Reads the actual selected-account search catalog without launching WorkBuddy or exporting metadata.
+    ///
+    /// Raises:
+    ///   XCTSkip: The explicitly enabled probe has no signed-in local account to inspect.
+    func testOptedInNativeCatalogReadWithoutLaunchingApp() throws {
+        guard ProcessInfo.processInfo.environment["MYTYPE_WORKBUDDY_READ_PROBE"] == "1" else {
+            throw XCTSkip("Native read-only probes require explicit opt-in.")
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+        var permitted = previous
+        permitted[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
+        permitted[AgentHistorySearchPreference.storageKey] = true
+        defaults.setVolatileDomain(permitted, forName: UserDefaults.argumentDomain)
+        do {
+            try WorkBuddyLocalState.validateApplication(URL(fileURLWithPath: "/Applications/WorkBuddy.app"),
+                                                        configuration: configuration)
+            let catalog = try WorkBuddySessionCatalog(configuration: configuration).loadSessions()
+            XCTAssertTrue(catalog.count <= configuration.maximumWorkBuddyCatalogSessions)
+            XCTAssertTrue(catalog.allSatisfy {
+                $0.application == .workBuddy && WorkBuddyNativeSession.isValidID($0.sessionID)
+                    && $0.openCapability == .workBuddyNativeNavigation
+            })
+        } catch WorkBuddyLocalStateError.accountUnavailable {
+            throw XCTSkip("No selected signed-in WorkBuddy account is available for the read-only catalog probe.")
+        } catch {
+            let category = (error as? WorkBuddyLocalStateError).map { String(describing: $0) }
+                ?? String(describing: type(of: error))
+            XCTFail("The read-only native catalog probe could not obtain verified local metadata (\(category)).")
+        }
+    }
+
     /// Reads the exact native project history path and rejects a linked replacement.
     ///
     /// Raises:
@@ -368,6 +512,12 @@ final class WorkBuddyLocalStateTests: XCTestCase {
             let rows = try WorkBuddyLocalState.sessions(runtime: runtime, configuration: configuration)
             XCTAssertTrue(rows.count <= configuration.maximumSessions)
             XCTAssertTrue(rows.allSatisfy { WorkBuddyNativeSession.isValidID($0.id) })
+            let catalog = try WorkBuddySessionCatalog(configuration: configuration).loadSessions()
+            XCTAssertTrue(catalog.count <= configuration.maximumWorkBuddyCatalogSessions)
+            XCTAssertTrue(catalog.allSatisfy {
+                $0.application == .workBuddy && WorkBuddyNativeSession.isValidID($0.sessionID)
+                    && $0.openCapability == .workBuddyNativeNavigation
+            })
             guard let sample = rows.first(where: { $0.status == "completed" && $0.workspacePath != nil }),
                   let evidence = WorkBuddyLocalState.transcript(session: sample,
                     home: FileManager.default.homeDirectoryForCurrentUser, configuration: configuration) else {
@@ -381,6 +531,28 @@ final class WorkBuddyLocalStateTests: XCTestCase {
             XCTAssertTrue(runtime.isCurrent())
         } catch let skip as XCTSkip { throw skip }
         catch { XCTFail("The read-only native probe could not obtain a consistent verified local snapshot.") }
+    }
+
+    /// Creates a checkpointed native WAL fixture with no transaction sidecars, as after WorkBuddy exits.
+    ///
+    /// Raises:
+    ///   Error: Only this test's synthetic database or sidecars cannot be prepared.
+    private func writeClosedWALDatabase() throws {
+        let database = try makeDatabase()
+        try execute(database, "PRAGMA journal_mode=WAL;")
+        try insertSession(database, id: "closed-native-chat", status: "completed", unread: 0)
+        try execute(database, """
+            INSERT INTO sessions VALUES ('closed-other-account', '/fixture/project', 'fixture-other-user',
+                'Other account fixture', NULL, 'completed', 1000, 2000, 2000, NULL, 'local', 0);
+            """)
+        try execute(database, "PRAGMA wal_checkpoint(TRUNCATE);")
+        XCTAssertEqual(sqlite3_close(database), SQLITE_OK)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: databaseFile.path + suffix)
+            if FileManager.default.fileExists(atPath: sidecar.path) {
+                try FileManager.default.removeItem(at: sidecar)
+            }
+        }
     }
 
     private enum FixtureFailure: Error { case denied }

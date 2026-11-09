@@ -20,7 +20,11 @@ final class AgentIndexBootstrapTests: XCTestCase {
             XCTAssertTrue(text.contains("[vector]\nenabled = false"))
             XCTAssertTrue(text.contains("run_after_sync = false"))
             XCTAssertTrue(text.contains("archive_content = \"dialogue\""))
-            XCTAssertTrue(text.contains("reconcile_agents = [\"claude\", \"codex\"]"))
+            XCTAssertTrue(text.contains("reconcile_agents = [\"claude\", \"codex\", \"workbuddy\", \"antigravity\"]"))
+            XCTAssertTrue(text.contains("[agents.workbuddy]\ndirs = [\"\(root.path)/home/.workbuddy/projects\"]\ncurrent_account_only = true"))
+            XCTAssertFalse(try policy().disabledAgents.contains("workbuddy"))
+            XCTAssertFalse(try policy().disabledAgents.contains("antigravity"))
+            XCTAssertTrue(text.contains("[agents.antigravity]\ndirs = [\"\(root.path)/home/.gemini/antigravity\"]"))
             XCTAssertEqual(try permissions(profile), 0o700)
             XCTAssertEqual(try permissions(profile.appendingPathComponent("config.toml")), 0o600)
         }

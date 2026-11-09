@@ -486,7 +486,7 @@ actor AgentsViewSearchService {
         ]
         if !timeOnly, mode == .semantic { components.queryItems?.append(URLQueryItem(name: "scope", value: "top")) }
         if let agent {
-            guard ["codex", "claude"].contains(agent) else { throw AgentsViewSearchError.invalidConfiguration }
+            guard ["codex", "claude", "workbuddy", "antigravity"].contains(agent) else { throw AgentsViewSearchError.invalidConfiguration }
             components.queryItems?.append(URLQueryItem(name: "agent", value: agent))
         }
         if let messageInterval {
@@ -563,7 +563,7 @@ actor AgentsViewSearchService {
                       timestamp < messageInterval.end else { continue }
             }
             guard !hit.sessionID.isEmpty, hit.sessionID.count <= configuration.maximumSessionIdentifierCharacters,
-                  !hit.sessionID.contains("\0"), ["codex", "claude"].contains(hit.agent),
+                  !hit.sessionID.contains("\0"), ["codex", "claude", "workbuddy", "antigravity"].contains(hit.agent),
                   hit.ordinal.map({ $0 >= 0 }) ?? true,
                   hit.ordinalRange.map({ $0.count <= configuration.maximumOrdinalRangeEntries && $0.allSatisfy { $0 >= 0 } }) ?? true,
                   hit.score.map({ $0.isFinite }) ?? true else { continue }
@@ -609,6 +609,19 @@ actor AgentsViewSearchService {
                 $0.application == .claudeCode && AgentSessionMetadataValidation.isValidClaudeNativeIdentifier($0.sessionID)
                     && $0.engineSessionID.flatMap { UUID(uuidString: $0) } == engineID
             }
+            return matches.count == 1 ? matches.first : nil
+        case "workbuddy":
+            let prefix = "workbuddy:"
+            guard !hit.subordinate, hit.sessionID.hasPrefix(prefix) else { return nil }
+            let nativeID = String(hit.sessionID.dropFirst(prefix.count))
+            guard WorkBuddyNativeSession.isValidID(nativeID) else { return nil }
+            let matches = sessions.filter { $0.application == .workBuddy && $0.sessionID == nativeID }
+            return matches.count == 1 ? matches.first : nil
+        case "antigravity":
+            let prefix = "antigravity:"
+            guard !hit.subordinate, hit.sessionID.hasPrefix(prefix),
+                  let nativeID = UUID(uuidString: String(hit.sessionID.dropFirst(prefix.count))) else { return nil }
+            let matches = sessions.filter { $0.application == .antigravity && UUID(uuidString: $0.sessionID) == nativeID }
             return matches.count == 1 ? matches.first : nil
         default:
             return nil

@@ -3,18 +3,20 @@ import XCTest
 @testable import Type4Me
 
 final class AgentSessionAccessBoundaryTests: XCTestCase {
-    /// Rejects both metadata providers when permission has not been granted.
+    /// Rejects every metadata provider when permission has not been granted.
     func testDeniedCatalogDoesNotReadProviders() {
         let permission = PermissionFixture(allowed: false)
         let catalog = AgentSessionCatalog(accessCheck: { try permission.check() },
             codexLoader: { permission.record("codex"); return [] },
-            claudeLoader: { permission.record("claude"); return [] })
+            claudeLoader: { permission.record("claude"); return [] },
+            workBuddyLoader: { permission.record("workbuddy"); return [] }, antigravityLoader: { permission.record("antigravity"); return [] })
 
         XCTAssertThrowsError(try catalog.loadSessions()) { error in
             XCTAssertEqual(error as? AgentSessionPrivacyError, .accessRequired)
         }
         XCTAssertEqual(permission.count("codex"), 0)
         XCTAssertEqual(permission.count("claude"), 0)
+        XCTAssertEqual(permission.count("workbuddy"), 0)
     }
 
     /// Discards an already read provider result and prevents further reads after withdrawal.
@@ -23,12 +25,27 @@ final class AgentSessionAccessBoundaryTests: XCTestCase {
         let candidate = descriptor()
         let catalog = AgentSessionCatalog(accessCheck: { try permission.check() },
             codexLoader: { permission.revoke(); return [candidate] },
-            claudeLoader: { permission.record("claude"); return [] })
+            claudeLoader: { permission.record("claude"); return [] },
+            workBuddyLoader: { permission.record("workbuddy"); return [] }, antigravityLoader: { permission.record("antigravity"); return [] })
 
         XCTAssertThrowsError(try catalog.loadSessions()) { error in
             XCTAssertEqual(error as? AgentSessionPrivacyError, .accessRequired)
         }
         XCTAssertEqual(permission.count("claude"), 0)
+        XCTAssertEqual(permission.count("workbuddy"), 0)
+    }
+
+    /// Discards prior metadata and never reads WorkBuddy after permission is withdrawn by Claude.
+    func testWithdrawalAfterSecondProviderDoesNotReadWorkBuddy() {
+        let permission = PermissionFixture(allowed: true)
+        let catalog = AgentSessionCatalog(accessCheck: { try permission.check() }, codexLoader: { [] },
+            claudeLoader: { permission.revoke(); return [] },
+            workBuddyLoader: { permission.record("workbuddy"); return [] }, antigravityLoader: { permission.record("antigravity"); return [] })
+
+        XCTAssertThrowsError(try catalog.loadSessions()) {
+            XCTAssertEqual($0 as? AgentSessionPrivacyError, .accessRequired)
+        }
+        XCTAssertEqual(permission.count("workbuddy"), 0)
     }
 
     /// Keeps background warm-up silent while an explicit browse request opens the explanation.

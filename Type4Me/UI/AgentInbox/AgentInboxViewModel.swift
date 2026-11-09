@@ -109,7 +109,8 @@ final class AgentInboxViewModel: ObservableObject {
     init(
         opener: @escaping Opener = { session in
             try await AgentDesktopLauncherService.shared.open(
-                application: session.application, projectURL: nil, sessionID: session.sessionID
+                application: session.application, projectURL: nil, sessionID: session.sessionID,
+                waitForReadReceipt: true
             )
         },
         markRead: @escaping (AgentInboxItem) -> Void

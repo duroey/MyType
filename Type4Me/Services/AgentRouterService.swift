@@ -312,7 +312,8 @@ actor AgentRouterService {
         store: AgentActivityStore = .shared,
         catalogProvider: @escaping CatalogProvider = {
             let worker = Task.detached(priority: .utility) { try AgentSessionCatalog.shared.loadSessions() }
-            return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            return try await AntigravitySessionCatalog().enrich(snapshot)
         },
         opener: @escaping SessionOpener = { session in
             try await AgentDesktopLauncherService.shared.open(application: session.application, sessionID: session.sessionID)
@@ -455,13 +456,25 @@ actor AgentRouterService {
                             }
                             let matched = historyCandidates(hits: eligible, candidates: scoped, sessions: catalog.sessions)
                             let unmapped = eligible.filter { AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) == nil }.count
-                            DebugFileLogger.log("agent search trace=\(traceID) hits_codex=\(hits.filter { $0.agent == "codex" }.count) hits_claude=\(hits.filter { $0.agent == "claude" }.count) eligible=\(eligible.count) unmapped=\(unmapped) shown_codex=\(matched.filter { $0.application == .codex }.count) shown_claude=\(matched.filter { $0.application == .claudeCode }.count) elapsed=\(started.duration(to: .now))")
+                            DebugFileLogger.log("agent search trace=\(traceID) hits_codex=\(hits.filter { $0.agent == "codex" }.count) hits_claude=\(hits.filter { $0.agent == "claude" }.count) hits_workbuddy=\(hits.filter { $0.agent == "workbuddy" }.count) hits_antigravity=\(hits.filter { $0.agent == "antigravity" }.count) eligible=\(eligible.count) unmapped=\(unmapped) shown_codex=\(matched.filter { $0.application == .codex }.count) shown_claude=\(matched.filter { $0.application == .claudeCode }.count) shown_workbuddy=\(matched.filter { $0.application == .workBuddy }.count) shown_antigravity=\(matched.filter { $0.application == .antigravity }.count) elapsed=\(started.duration(to: .now))")
                             guard !eligible.isEmpty else { return AgentRouterResult(outcome: .noMatch) }
                             let codexHits = eligible.filter { $0.agent == "codex" }
                             if !codexHits.isEmpty, !codexHits.contains(where: {
                                 AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
                             }) {
                                 return AgentRouterResult(outcome: .historyMappingUnavailable, application: .codex)
+                            }
+                            let workBuddyHits = eligible.filter { $0.agent == "workbuddy" }
+                            if !workBuddyHits.isEmpty, !workBuddyHits.contains(where: {
+                                AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
+                            }) {
+                                return AgentRouterResult(outcome: .historyMappingUnavailable, application: .workBuddy)
+                            }
+                            let antigravityHits = eligible.filter { $0.agent == "antigravity" }
+                            if !antigravityHits.isEmpty, !antigravityHits.contains(where: {
+                                AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
+                            }) {
+                                return AgentRouterResult(outcome: .historyMappingUnavailable, application: .antigravity)
                             }
                             guard !matched.isEmpty else {
                                 return AgentRouterResult(outcome: .historyMappingUnavailable)
@@ -541,13 +554,17 @@ actor AgentRouterService {
     ///
     /// Args:
     ///   application: Catalog application identity.
-    ///   agent: Explicit archive provider or nil for both supported providers.
+    ///   agent: Explicit archive provider or nil for all four indexed providers.
     ///
     /// Returns:
     ///   Whether the application belongs to the requested source.
     private func matchesSource(_ application: AgentDesktopApplication, agent: String?) -> Bool {
-        guard let agent else { return true }
-        return agent == (application == .codex ? "codex" : "claude")
+        switch application {
+        case .codex: return agent == nil || agent == "codex"
+        case .claudeCode: return agent == nil || agent == "claude"
+        case .workBuddy: return agent == nil || agent == "workbuddy"
+        case .antigravity: return agent == nil || agent == "antigravity"
+        }
     }
 
     /// Records search-stage counts and constraints without transcripts, titles or paths.
@@ -560,7 +577,7 @@ actor AgentRouterService {
         let interval = search.messageInterval.map {
             "\(ISO8601DateFormatter().string(from: $0.start))/\(ISO8601DateFormatter().string(from: $0.end))"
         } ?? "none"
-        DebugFileLogger.log("agent search trace=\(traceID) source=\(search.agent ?? "all") message_interval=\(interval) timezone=\(search.timezoneIdentifier) refinement=\(search.isRefinement) catalog_codex=\(catalog.sessions.filter { $0.application == .codex }.count) catalog_claude=\(catalog.sessions.filter { $0.application == .claudeCode }.count) unavailable_count=\(catalog.unavailableApplications.count) absent_count=\(catalog.absentApplications.count)")
+        DebugFileLogger.log("agent search trace=\(traceID) source=\(search.agent ?? "all") message_interval=\(interval) timezone=\(search.timezoneIdentifier) refinement=\(search.isRefinement) catalog_codex=\(catalog.sessions.filter { $0.application == .codex }.count) catalog_claude=\(catalog.sessions.filter { $0.application == .claudeCode }.count) catalog_workbuddy=\(catalog.sessions.filter { $0.application == .workBuddy }.count) catalog_antigravity=\(catalog.sessions.filter { $0.application == .antigravity }.count) unavailable_count=\(catalog.unavailableApplications.count) absent_count=\(catalog.absentApplications.count)")
     }
 
     /// Reuses only exact names the user has explicitly assigned or confirmed by choosing.

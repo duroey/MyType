@@ -557,7 +557,8 @@ final class AgentIndexService {
         try requireOwner(owner)
         let process = Process()
         process.executableURL = paths.helper
-        process.arguments = ["serve", "--host", "127.0.0.1", "--port", "18742", "--no-browser", "--no-update-check", "--skip-initial-sync"]
+        process.arguments = ["serve", "--host", "127.0.0.1", "--port", "18742", "--no-browser", "--no-update-check",
+                             "--skip-initial-sync", "--require-workbuddy-account-scope"]
         process.environment = [
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",

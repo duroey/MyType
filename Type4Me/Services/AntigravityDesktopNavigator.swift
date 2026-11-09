@@ -15,19 +15,32 @@ enum AntigravityDesktopNavigator {
     /// Args:
     ///   sessionID: Exact native conversation UUID selected in the inbox.
     ///   applicationURL: Application whose identity was checked by the desktop launcher.
+    ///   waitForReadReceipt: Whether inbox consumption requires the exact displayed-conversation receipt.
     /// Raises:
     ///   Error: Consent, native identity, conversation existence or exact navigation cannot be verified.
-    static func open(sessionID: String, applicationURL: URL) async throws {
+    static func open(sessionID: String, applicationURL: URL, waitForReadReceipt: Bool = true) async throws {
         try AntigravityLocalRuntime.requireAccess()
         let configuration = try AgentNotificationConfiguration.bundled()
-        guard let identifier = UUID(uuidString: sessionID)?.uuidString.lowercased(),
-              let endpoint = try AntigravityLocalRuntime.discover(configuration: configuration,
-                                                                 applicationURL: applicationURL) else {
+        guard let identifier = UUID(uuidString: sessionID)?.uuidString.lowercased() else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
-        let summaryData = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
-        let summaries = try AntigravityInboxProjection.decodeSummaries(summaryData)
-        guard summaries.keys.filter({ $0.lowercased() == identifier }).count == 1 else {
+        try AntigravityLocalRuntime.validateApplication(applicationURL, configuration: configuration)
+        var discovered = try AntigravityLocalRuntime.discover(configuration: configuration, applicationURL: applicationURL)
+        var startupDeadline: TimeInterval?
+        if discovered == nil {
+            let deadline = ProcessInfo.processInfo.systemUptime
+                + configuration.ioTimeoutSeconds * Double(configuration.maximumSnapshotRetries)
+            startupDeadline = deadline
+            try await startApplication(applicationURL, timeout: max(0, deadline - ProcessInfo.processInfo.systemUptime))
+            while discovered == nil, ProcessInfo.processInfo.systemUptime < deadline {
+                try AntigravityLocalRuntime.requireAccess()
+                discovered = try AntigravityLocalRuntime.discover(configuration: configuration, applicationURL: applicationURL)
+                if discovered == nil { try await Task.sleep(for: .seconds(configuration.socketPollSeconds)) }
+            }
+        }
+        guard let endpoint = discovered else { throw AntigravityRuntimeError.navigationUnavailable }
+        let summaries = try await readSummaries(endpoint: endpoint, configuration: configuration, startupDeadline: startupDeadline)
+        guard confirmsMembership(sessionID: identifier, summaries: summaries) else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -71,8 +84,9 @@ enum AntigravityDesktopNavigator {
                 let destination = try destinationURL(sessionID: identifier, httpsPort: endpoint.httpsPort)
                 let acknowledgement = try await connection.command("Page.navigate", parameters: ["url": destination.absoluteString])
                 guard acknowledgement["errorText"] == nil else { throw AntigravityRuntimeError.navigationUnavailable }
-                var confirmed = false
+                var confirmed = !waitForReadReceipt
                 for attempt in 0..<configuration.maximumSnapshotRetries {
+                    if confirmed { break }
                     let current = try await connection.command("Page.getFrameTree")
                     if confirmsConversation(current, sessionID: identifier, httpsPort: endpoint.httpsPort) {
                         confirmed = true
@@ -98,6 +112,106 @@ enum AntigravityDesktopNavigator {
         } onCancel: {
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
+        }
+    }
+
+    /// Confirms one exact current local top-level native UUID, independent of offline log or search evidence.
+    static func confirmsMembership(sessionID: String, summaries: [String: AntigravityNativeSummary]) -> Bool {
+        guard let identifier = UUID(uuidString: sessionID) else { return false }
+        let matches = summaries.filter { UUID(uuidString: $0.key) == identifier }
+        return matches.count == 1 && matches.first?.value.cloud != true
+            && (matches.first?.value.trajectoryMetadata?.parentConversationId ?? "").isEmpty
+    }
+
+    /// Retries only native startup connection or explicit gateway-warming failures within the original launch budget.
+    private static func readSummaries(endpoint: AntigravityLocalRuntime.Endpoint,
+                                      configuration: AgentNotificationConfiguration,
+                                      startupDeadline: TimeInterval?) async throws -> [String: AntigravityNativeSummary] {
+        while true {
+            try AntigravityLocalRuntime.requireAccess()
+            var settings = configuration
+            if let startupDeadline {
+                let remaining = startupDeadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw AntigravityRuntimeError.navigationUnavailable }
+                settings.ioTimeoutSeconds = min(settings.ioTimeoutSeconds, remaining)
+            }
+            do {
+                let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: settings)
+                return try AntigravityInboxProjection.decodeSummaries(data)
+            } catch {
+                guard let startupDeadline, isTransientStartupError(error) else { throw error }
+                let remaining = startupDeadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { throw error }
+                try AntigravityLocalRuntime.requireAccess()
+                try await Task.sleep(for: .seconds(min(configuration.socketPollSeconds, remaining)))
+            }
+        }
+    }
+
+    /// Keeps malformed protocol data, rejected identity, permission failures and cancellation outside retries.
+    static func isTransientStartupError(_ error: Error) -> Bool {
+        if let error = error as? URLError {
+            return [.cannotConnectToHost, .networkConnectionLost, .timedOut].contains(error.code)
+        }
+        return (error as? AntigravityRuntimeError) == .warmingUp
+    }
+
+    /// Starts only the explicitly selected signed application; it never creates a task or submits a prompt.
+    @MainActor
+    private static func startApplication(_ applicationURL: URL, timeout: TimeInterval) async throws {
+        try AntigravityLocalRuntime.requireAccess()
+        guard timeout.isFinite, timeout > 0 else { throw AntigravityRuntimeError.navigationUnavailable }
+        let receipt = ApplicationStartReceipt()
+        let timer = Task {
+            do { try await Task.sleep(for: .seconds(timeout)) } catch { return }
+            receipt.finish(.failure(AntigravityRuntimeError.navigationUnavailable))
+        }
+        defer { timer.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                receipt.install(continuation)
+                guard !Task.isCancelled, AgentSessionPrivacy.isAllowed else {
+                    receipt.finish(.failure(CancellationError()))
+                    return
+                }
+                let options = NSWorkspace.OpenConfiguration()
+                options.activates = true
+                NSWorkspace.shared.openApplication(at: applicationURL, configuration: options) { app, error in
+                    guard error == nil, app?.bundleIdentifier == "com.google.antigravity",
+                          app?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL
+                            == applicationURL.resolvingSymlinksInPath().standardizedFileURL else {
+                        receipt.finish(.failure(AntigravityRuntimeError.navigationUnavailable))
+                        return
+                    }
+                    receipt.finish(.success(()))
+                }
+            }
+        } onCancel: { receipt.finish(.failure(CancellationError())) }
+        try AntigravityLocalRuntime.requireAccess()
+    }
+
+    /// Resolves the system callback, cancellation and bounded startup deadline exactly once.
+    private final class ApplicationStartReceipt: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var result: Result<Void, Error>?
+
+        /// Installs a callback while preserving cancellation that arrived before registration.
+        func install(_ continuation: CheckedContinuation<Void, Error>) {
+            lock.lock()
+            if let result { lock.unlock(); continuation.resume(with: result) }
+            else { self.continuation = continuation; lock.unlock() }
+        }
+
+        /// Completes once and ignores any later system callback or timeout.
+        func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            guard self.result == nil else { lock.unlock(); return }
+            self.result = result
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result)
         }
     }
 

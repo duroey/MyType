@@ -58,6 +58,7 @@ enum AgentIndexBootstrap {
                   !disabledAgents.isEmpty, disabledAgents.count <= 128,
                   Set(disabledAgents).count == disabledAgents.count,
                   !disabledAgents.contains("claude"), !disabledAgents.contains("codex"),
+                  !disabledAgents.contains("workbuddy"), !disabledAgents.contains("antigravity"),
                   disabledAgents.allSatisfy({ $0.range(of: "^[a-z][a-z0-9-]{0,63}$", options: .regularExpression) != nil }) else {
                 throw AgentIndexError.invalidConfiguration
             }
@@ -85,7 +86,7 @@ enum AgentIndexBootstrap {
     ///
     /// Args:
     ///   directory: MyType's private index directory, never a source archive.
-    ///   home: User home used to locate the two supported local transcript roots.
+    ///   home: User home used to locate supported local transcript roots.
     ///   semanticEnabled: Whether a verified local runtime can currently serve the model.
     ///   configuration: Packaged privacy policy and bounded defaults.
     ///
@@ -149,7 +150,7 @@ enum AgentIndexBootstrap {
     /// Renders an allowlisted config while retaining only compatible embedding identity and local helper secrets.
     ///
     /// Args:
-    ///   home: User home that supplies local Claude and Codex transcript roots.
+    ///   home: User home supplying Claude, Codex and current-account WorkBuddy transcripts.
     ///   semanticEnabled: Whether to enable local vector construction and queries.
     ///   previous: Optional prior configuration, bounded by the caller.
     ///   configuration: Packaged defaults and privacy limits.
@@ -187,13 +188,20 @@ enum AgentIndexBootstrap {
         [agents.codex]
         dirs = [\(quote(home.appendingPathComponent(".codex/sessions").path)), \(quote(home.appendingPathComponent(".codex/archived_sessions").path))]
 
+        [agents.workbuddy]
+        dirs = [\(quote(home.appendingPathComponent(".workbuddy/projects").path))]
+        current_account_only = true
+
+        [agents.antigravity]
+        dirs = [\(quote(home.appendingPathComponent(".gemini/antigravity").path))]
+
         [index_scope]
         active_days = \(configuration.indexDays)
         reconcile_interval = \(quote(configuration.indexReconciliationInterval))
 
         [source_sync]
         reconcile_interval = \(quote(configuration.sourceReconciliationInterval))
-        reconcile_agents = ["claude", "codex"]
+        reconcile_agents = ["claude", "codex", "workbuddy", "antigravity"]
 
         [vector]
         enabled = \(semanticEnabled)

@@ -461,7 +461,7 @@ final class AgentSessionCatalogTests: XCTestCase {
         let catalog = AgentSessionCatalog(
             accessCheck: {},
             codexLoader: { throw AgentSessionCatalogError.metadataUnavailable },
-            claudeLoader: { [candidate] }
+            claudeLoader: { [candidate] }, workBuddyLoader: { [] }, antigravityLoader: { [] }
         )
 
         let snapshot = try catalog.loadSessions()
@@ -481,7 +481,7 @@ final class AgentSessionCatalogTests: XCTestCase {
         let catalog = AgentSessionCatalog(
             accessCheck: {},
             codexLoader: { [codex] },
-            claudeLoader: { throw AgentSessionCatalogError.metadataReadFailed }
+            claudeLoader: { throw AgentSessionCatalogError.metadataReadFailed }, workBuddyLoader: { [] }, antigravityLoader: { [] }
         )
 
         let snapshot = try catalog.loadSessions()
@@ -499,7 +499,7 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testSupportedNativeClaudeProviderRemainsAvailable() throws {
         let codex = descriptor(application: .codex, capability: .codexDeepLink)
         let claude = descriptor(application: .claudeCode, capability: .claudeNativeDeepLink)
-        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] })
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] }, workBuddyLoader: { [] }, antigravityLoader: { [] })
 
         let snapshot = try catalog.loadSessions()
 
@@ -532,11 +532,38 @@ final class AgentSessionCatalogTests: XCTestCase {
     func testDescriptorIdentityAndCodablePreserveApplication() throws {
         let codex = descriptor(application: .codex, capability: .codexDeepLink)
         let claude = descriptor(application: .claudeCode, capability: .unsupported)
-        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] })
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [claude] }, workBuddyLoader: { [] }, antigravityLoader: { [] })
 
         XCTAssertNotEqual(codex.id, claude.id)
         XCTAssertEqual(try JSONDecoder().decode(AgentSessionDescriptor.self, from: JSONEncoder().encode(codex)), codex)
         XCTAssertEqual(try catalog.loadSessions().sessions.count, 2)
+    }
+
+    /// Includes WorkBuddy independently while rejecting cross-provider descriptors from its loader.
+    func testWorkBuddyProviderJoinsSearchCatalogWithExactOpeningCapability() throws {
+        let workBuddy = descriptor(application: .workBuddy, capability: .workBuddyNativeNavigation)
+        let codex = descriptor(application: .codex, capability: .codexDeepLink)
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [] },
+            workBuddyLoader: { [workBuddy, codex] }, antigravityLoader: { [] })
+
+        let snapshot = try catalog.loadSessions()
+
+        XCTAssertEqual(Set(snapshot.sessions.map(\.id)), Set([codex.id, workBuddy.id]))
+        XCTAssertTrue(snapshot.unavailableApplications.isEmpty)
+        XCTAssertTrue(workBuddy.canOpenExistingConversation)
+    }
+
+    /// Keeps healthy providers available when WorkBuddy has no selected native account.
+    func testLoggedOutWorkBuddyIsAbsentForUnscopedSearch() throws {
+        let codex = descriptor(application: .codex, capability: .codexDeepLink)
+        let catalog = AgentSessionCatalog(accessCheck: {}, codexLoader: { [codex] }, claudeLoader: { [] },
+            workBuddyLoader: { throw WorkBuddyLocalStateError.accountUnavailable }, antigravityLoader: { [] })
+
+        let snapshot = try catalog.loadSessions()
+
+        XCTAssertEqual(snapshot.sessions, [codex])
+        XCTAssertEqual(snapshot.unavailableApplications, [.workBuddy])
+        XCTAssertEqual(snapshot.absentApplications, [.workBuddy])
     }
 
     /// Creates an inert conversation descriptor for provider-boundary tests.

@@ -89,6 +89,8 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     var workBuddyDatabaseBusyTimeoutMilliseconds: Int32 = 100
     var workBuddyDatabaseQueryTimeoutSeconds: Double = 1
     var workBuddyDatabaseProgressInterval: Int32 = 1_000
+    var maximumWorkBuddyCatalogSessions = 2_000
+    var maximumWorkBuddyDatabaseSnapshotBytes = 16_777_216
     var maximumWorkBuddyTranscriptReads = 8
     var workBuddyNavigationConfirmationSamples = 2
     var workBuddyNavigationTimeoutSeconds: Double = 15
@@ -156,6 +158,8 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
               (1...1_000).contains(workBuddyDatabaseBusyTimeoutMilliseconds),
               workBuddyDatabaseQueryTimeoutSeconds.isFinite, (0.1...5).contains(workBuddyDatabaseQueryTimeoutSeconds),
               (100...10_000).contains(workBuddyDatabaseProgressInterval),
+              (1...2_000).contains(maximumWorkBuddyCatalogSessions), maximumWorkBuddyCatalogSessions >= maximumSessions,
+              (1_048_576...134_217_728).contains(maximumWorkBuddyDatabaseSnapshotBytes),
               (1...32).contains(maximumWorkBuddyTranscriptReads),
               (2...4).contains(workBuddyNavigationConfirmationSamples),
               workBuddyNavigationTimeoutSeconds.isFinite, (3...30).contains(workBuddyNavigationTimeoutSeconds),

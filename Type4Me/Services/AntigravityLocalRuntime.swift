@@ -5,7 +5,7 @@ import Security
 
 /// Failure categories deliberately omit native tokens, conversation text and URLs.
 enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
-    case unavailable, untrustedRuntime, invalidRegistry, invalidResponse, responseTooLarge, navigationUnavailable
+    case unavailable, untrustedRuntime, invalidRegistry, invalidResponse, responseTooLarge, navigationUnavailable, warmingUp
 
     var errorDescription: String? {
         switch self {
@@ -15,7 +15,7 @@ enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
             return L("无法验证 Antigravity 本地连接，请重新打开该应用后重试。", "Could not verify the local Antigravity connection. Reopen the app and try again.")
         case .invalidRegistry:
             return L("Antigravity 本地连接记录不可用。", "The local Antigravity connection record is unavailable.")
-        case .invalidResponse, .responseTooLarge:
+        case .invalidResponse, .responseTooLarge, .warmingUp:
             return L("无法读取 Antigravity 的当前状态。", "Could not read the current Antigravity state.")
         case .navigationUnavailable:
             return L("暂时无法定位 Antigravity 会话，请打开该应用后重试。", "Could not locate the Antigravity conversation. Open the app and try again.")
@@ -145,6 +145,30 @@ enum AntigravityLocalRuntime {
         return data
     }
 
+    /// Validates the installed Google application before an explicit user choice can start it.
+    ///
+    /// Args:
+    ///   applicationURL: Exact bundle chosen by the desktop launcher.
+    ///   configuration: Pinned Google publisher identity.
+    /// Raises:
+    ///   Error: Permission, bundle identity or strict installed signature validation failed.
+    static func validateApplication(_ applicationURL: URL, configuration: AgentNotificationConfiguration) throws {
+        try requireAccess()
+        guard configuration.antigravitySigningTeamIdentifier == "EQHXZ8M8AV",
+              AgentDesktopLauncherService.isValidApplication(at: applicationURL, bundleIdentifier: "com.google.antigravity") else {
+            throw AntigravityRuntimeError.untrustedRuntime
+        }
+        var installed: SecStaticCode?
+        var requirement: SecRequirement?
+        let expression = "anchor apple generic and identifier \"com.google.antigravity\" and certificate leaf[subject.OU] = \"EQHXZ8M8AV\""
+        guard SecStaticCodeCreateWithPath(applicationURL as CFURL, [], &installed) == errSecSuccess, let installed,
+              SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCheckValidity(installed, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess else {
+            throw AntigravityRuntimeError.untrustedRuntime
+        }
+        try requireAccess()
+    }
+
     /// Builds a fixed loopback read request without accepting a caller-supplied API path.
     ///
     /// Args:
@@ -215,9 +239,11 @@ enum AntigravityLocalRuntime {
         defer { session.invalidateAndCancel() }
         return try await withTaskCancellationHandler {
             let (bytes, response) = try await session.bytes(for: request)
-            guard let response = response as? HTTPURLResponse, response.statusCode == 200 else {
+            guard let response = response as? HTTPURLResponse else {
                 throw AntigravityRuntimeError.invalidResponse
             }
+            if [502, 503].contains(response.statusCode) { throw AntigravityRuntimeError.warmingUp }
+            guard response.statusCode == 200 else { throw AntigravityRuntimeError.invalidResponse }
             guard response.expectedContentLength <= Int64(maximumBytes) else {
                 throw AntigravityRuntimeError.responseTooLarge
             }
@@ -324,7 +350,7 @@ enum AntigravityLocalRuntime {
     ///   Stable sorted filenames, with no conversation or credential contents.
     /// Raises:
     ///   AntigravityRuntimeError: The directory cannot be read or exceeds its configured bound.
-    private static func entries(in directory: URL, maximumEntries: Int) throws -> [String] {
+    static func entries(in directory: URL, maximumEntries: Int) throws -> [String] {
         guard maximumEntries > 0, let handle = opendir(directory.path) else { throw AntigravityRuntimeError.invalidRegistry }
         defer { closedir(handle) }
         var result: [String] = []

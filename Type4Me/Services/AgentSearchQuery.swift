@@ -29,6 +29,16 @@ struct AgentSearchQuery: Equatable, Sendable {
                 #"(?i)(?<![A-Za-z0-9])(?:claude|cloud)(?:\s+code)?(?![A-Za-z0-9])\s*的\s*(?=(?:那个|这个|会话|对话|agent)(?:\s|$|[，,。.!！?？]))"#,
                 #"(?i)\b(?:in|from|on)\s+(?:claude|cloud)(?:\s+code)?\b"#,
             ],
+            "workbuddy": [
+                #"(?i)(?<![A-Za-z0-9])(?:在\s*)?(?:work\s*buddy|workbody)(?![A-Za-z0-9])\s*(?:里面|里|中)(?:\s*的)?"#,
+                #"(?i)(?<![A-Za-z0-9])(?:work\s*buddy|workbody)(?![A-Za-z0-9])\s*的\s*(?=(?:那个|这个|会话|对话|agent)(?:\s|$|[，,。.!！?？]))"#,
+                #"(?i)\b(?:in|from|on)\s+(?:work\s*buddy|workbody)\b"#,
+            ],
+            "antigravity": [
+                #"(?i)(?<![A-Za-z0-9])(?:在\s*)?(?:antigravity|anti\s+gravity|antigrappy|antigramity)(?![A-Za-z0-9])\s*(?:里面|里|中)(?:\s*的)?"#,
+                #"(?i)(?<![A-Za-z0-9])(?:antigravity|anti\s+gravity|antigrappy|antigramity)(?![A-Za-z0-9])\s*的\s*(?=(?:那个|这个|会话|对话|agent)(?:\s|$|[，,。.!！?？]))"#,
+                #"(?i)\b(?:in|from|on)\s+(?:antigravity|anti\s+gravity|antigrappy|antigramity)\b"#,
+            ],
         ]
         var timePatterns = [
             #"(前天|昨天|今天|本周|这周|上周)\s*(?=(?:我(?:们)?\s*)?(?:聊(?:过|天)?|讨论(?:过)?|谈(?:过)?|交流(?:过)?|提到(?:过)?|说过))"#,
@@ -37,7 +47,7 @@ struct AgentSearchQuery: Equatable, Sendable {
             #"(?i)\b(?:the\s+)?(?:conversation|chat|session)\s+(?:from|on)\s+(?:the\s+)?(day before yesterday|yesterday|today|this week|last week)\b"#,
             #"(?i)\b(?:(?:we|i)\s+)?(?:discussed|talked|chatted|spoke)\s+(?:on\s+)?(day before yesterday|yesterday|today|this week|last week)\b(?!['’])"#,
         ]
-        var ambiguousSourcePattern = #"(?i)^\s*(?:在\s*)?(?:codex|code\s*x|claude(?:\s+code)?|cloud(?:\s+code)?)\s*(?:和|或(?:者)?|、|/|\band\b|\bor\b)\s*(?:codex|code\s*x|claude(?:\s+code)?|cloud(?:\s+code)?)(?![A-Za-z0-9])\s*(?:里面|里|中|的)"#
+        var ambiguousSourcePattern = #"(?i)^\s*(?:(?:the\s+)?(?:one|conversation|session|chat)\s+)?(?:(?:在|in|from|on)\s*)?(?:codex|code\s*x|claude(?:\s+code)?|cloud(?:\s+code)?|work\s*buddy|workbody|antigravity|anti\s+gravity|antigrappy|antigramity)(?![A-Za-z0-9])\s*(?:和|或(?:者)?|、|/|\band\b|\bor\b)\s*(?:codex|code\s*x|claude(?:\s+code)?|cloud(?:\s+code)?|work\s*buddy|workbody|antigravity|anti\s+gravity|antigrappy|antigramity)(?![A-Za-z0-9])(?:\s*(?:里面|里|中|的)|(?=\s|$|[，,。.!！?？]))"#
         var ambiguousTimePattern = #"(?:前天|昨天|今天|本周|这周|上周)\s*(?:或(?:者)?|和|、|/)?\s*(?:前天|昨天|今天|本周|这周|上周)\s*(?:的\s*)?(?=聊|讨论|谈|交流|提到|说过|那个|这个|会话|对话)"#
         var negatedMetadataPrefixPattern = #"(?i)(?:不是|不要|别|并非|非|不在|不想(?:找|要)?|不|\bnot|\bexcept|\bexcluding|\banything\s+but)\s*$"#
         var dayOffsets = ["今天": 0, "昨天": -1, "前天": -2, "today": 0, "yesterday": -1, "day before yesterday": -2]
@@ -80,7 +90,7 @@ struct AgentSearchQuery: Equatable, Sendable {
         func validate() throws {
             guard (1...8_192).contains(maximumInputCharacters), (1...32_768).contains(maximumInputBytes),
                   contextLifetimeSeconds.isFinite, (1...3_600).contains(contextLifetimeSeconds),
-                  Set(providerPatterns.keys) == ["codex", "claude"],
+                  Set(providerPatterns.keys) == ["codex", "claude", "workbuddy", "antigravity"],
                   providerPatterns.values.allSatisfy({ !$0.isEmpty && $0.count <= 8 }),
                   !timePatterns.isEmpty, timePatterns.count <= 16, topicCleanupPatterns.count <= 8,
                   !dayOffsets.isEmpty, dayOffsets.count <= 32, !weekOffsets.isEmpty, weekOffsets.count <= 16,
@@ -111,7 +121,7 @@ struct AgentSearchQuery: Equatable, Sendable {
     ///
     /// Args:
     ///   text: Topic content without confirmed ownership or conversation-date phrases.
-    ///   agent: Explicit source, either codex or claude, or nil when unspecified.
+    ///   agent: Explicit codex, claude, workbuddy or antigravity source, or nil when unspecified.
     ///   messageInterval: Local-calendar conversation interval, treated as start-inclusive/end-exclusive.
     ///   timezoneIdentifier: Time zone used when resolving relative conversation dates.
     ///   isRefinement: Whether this utterance only supplied metadata for an earlier topic.

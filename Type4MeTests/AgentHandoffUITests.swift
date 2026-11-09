@@ -3,6 +3,21 @@ import XCTest
 @testable import Type4Me
 
 final class AgentHandoffUITests: XCTestCase {
+    /// Keeps search-only providers from becoming selectable, unsupported handoff destinations.
+    @MainActor
+    func testWorkBuddySearchCatalogDoesNotExpandHandoffCapabilities() async {
+        let codex = session(number: 1)
+        let workBuddy = session(number: 2, application: .workBuddy)
+        let model = AgentHandoffViewModel(catalogLoader: {
+            AgentSessionCatalogSnapshot(sessions: [codex, workBuddy], unavailableApplications: [.workBuddy])
+        })
+
+        await model.refreshSessions()
+
+        XCTAssertEqual(model.sessions.map(\.id), [codex.id])
+        XCTAssertTrue(model.unavailableApplications.isEmpty)
+    }
+
     /// Verifies persistent window copy follows language changes without translating source text.
     ///
     /// Returns:

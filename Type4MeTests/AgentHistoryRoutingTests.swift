@@ -25,6 +25,55 @@ final class AgentHistoryRoutingTests: XCTestCase {
             continuation = nil
         }
     }
+
+    private actor ChoiceGate {
+        private var continuation: CheckedContinuation<AgentActivityCandidate?, Never>?
+        private var released = false
+        private var selected: AgentActivityCandidate?
+
+        /// Keeps the inert picker pending until the test issues an explicit choice or cancellation.
+        ///
+        /// Returns:
+        ///   The test-owned choice supplied at release.
+        func choose() async -> AgentActivityCandidate? {
+            if released { return selected }
+            return await withCheckedContinuation { continuation = $0 }
+        }
+
+        /// Releases the pending picker without showing UI or navigating an installed application.
+        ///
+        /// Args:
+        ///   candidate: Explicit synthetic choice, or nil when another command dismissed the picker.
+        func release(_ candidate: AgentActivityCandidate? = nil) {
+            released = true
+            selected = candidate
+            continuation?.resume(returning: candidate)
+            continuation = nil
+        }
+    }
+
+    private final class AccessGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var allowed = true
+
+        /// Rejects access after the fixture revokes consent without changing real user preferences.
+        ///
+        /// Raises:
+        ///   AgentSessionPrivacyError: Synthetic session access has been withdrawn.
+        func requireAccess() throws {
+            lock.lock()
+            defer { lock.unlock() }
+            guard allowed else { throw AgentSessionPrivacyError.accessRequired }
+        }
+
+        /// Withdraws only the permission state owned by this fixture.
+        func revoke() {
+            lock.lock()
+            defer { lock.unlock() }
+            allowed = false
+        }
+    }
+
     private final class Capture: @unchecked Sendable {
         private let lock = NSLock()
         private var choices: [AgentActivityCandidate] = []
@@ -139,6 +188,172 @@ final class AgentHistoryRoutingTests: XCTestCase {
         XCTAssertEqual(capture.snapshot().0.map(\.application), [.codex])
         XCTAssertTrue(capture.snapshot().1.isEmpty)
         await router.cancelPendingSelection()
+    }
+
+    /// Filters WorkBuddy evidence before presentation and opens only the native row explicitly selected.
+    func testWorkBuddyHistoryRequiresChoiceBeforeExactNativeOpen() async throws {
+        let first = descriptor("work-first", title: "同名会话", application: .workBuddy)
+        let target = descriptor("local:work_target.2", title: "同名会话", application: .workBuddy)
+        let codex = descriptor("other-app", title: "同名会话")
+        let capture = Capture()
+        let chooser = ChoiceGate()
+        let router = makeRouter(sessions: [codex, first, target], capture: capture,
+                                chooser: { _, _, _, _ in await chooser.choose() }) { query in
+            capture.searched(query)
+            return [
+                .init(sessionID: "codex:other-app", agent: "codex", snippet: "最高排名", score: 0.9),
+                .init(sessionID: "workbuddy:work-first", agent: "workbuddy", snippet: "第一条线索", score: 0.8),
+                .init(sessionID: "workbuddy:local:work_target.2", agent: "workbuddy", snippet: "明确选择的线索", score: 0.1),
+            ]
+        }
+        let result = await router.handle("WorkBuddy里的MyType")
+        XCTAssertEqual(result.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(capture.searchQueries().first?.agent, "workbuddy")
+        XCTAssertEqual(capture.searchTopics(), ["MyType"])
+        XCTAssertEqual(rows.map(\.sessionID), [first.sessionID, target.sessionID])
+        XCTAssertEqual(rows.map(\.application), [.workBuddy, .workBuddy])
+        XCTAssertTrue(capture.snapshot().1.isEmpty, "History rank must not dispatch a navigation request")
+        let chosen = await router.handle("第二个")
+        await chooser.release()
+        XCTAssertEqual(chosen.outcome, .requestedOpen)
+        XCTAssertEqual(chosen.application, .workBuddy)
+        XCTAssertEqual(capture.snapshot().1, [target])
+        XCTAssertEqual(capture.snapshot().1.first?.openCapability, .workBuddyNativeNavigation)
+    }
+
+    /// Keeps an offline Antigravity content hit pending until an explicit choice requests its exact native UUID.
+    func testAntigravityHistoryRequiresChoiceBeforeExactNativeOpen() async throws {
+        let id = "11111111-1111-4111-8111-111111111111"
+        let target = descriptor(id, title: "", application: .antigravity)
+        let capture = Capture()
+        let chooser = ChoiceGate()
+        let router = makeRouter(sessions: [target], capture: capture, chooser: { _, _, _, _ in await chooser.choose() }) { query in
+            capture.searched(query)
+            return [.init(sessionID: "antigravity:" + id, agent: "antigravity", snippet: "visible fixture", score: 1)]
+        }
+        let initial = await router.handle("Antigrappy里的fixture")
+        XCTAssertEqual(initial.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.map(\.sessionID), [id])
+        XCTAssertEqual(capture.searchQueries().first?.agent, "antigravity")
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        let selected = await router.handle("第一个")
+        await chooser.release()
+        XCTAssertEqual(selected.outcome, .requestedOpen)
+        XCTAssertEqual(capture.snapshot().1, [target])
+    }
+
+    /// Treats Claude, WorkBuddy and Antigravity as distinct native applications for source-only filters.
+    func testClaudeMetadataFilterDoesNotIncludeWorkBuddyOrAntigravity() async throws {
+        let claude = descriptor("local_claude", title: "MyType", application: .claudeCode)
+        let capture = Capture()
+        let router = makeRouter(sessions: [
+            claude, descriptor("work-target", title: "MyType", application: .workBuddy),
+            descriptor("gravity-target", title: "MyType", application: .antigravity),
+        ], capture: capture) { query in capture.searched(query); return [] }
+        let result = await router.handle("Claude 的那个", launch: false)
+        XCTAssertEqual(result.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.map(\.application), [.claudeCode])
+        XCTAssertTrue(capture.searchQueries().isEmpty)
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        await router.cancelPendingSelection()
+    }
+
+    /// Keeps an unavailable WorkBuddy catalog from blocking an explicitly scoped Claude lookup.
+    func testWorkBuddyCatalogFailureDoesNotImpersonateClaudeFailure() async throws {
+        let engineID = "22222222-2222-4222-8222-222222222222"
+        let claude = AgentSessionDescriptor(
+            sessionID: "local_claude", application: .claudeCode, title: "MyType", workspacePath: nil,
+            updatedAt: 1, matchTexts: [], openCapability: .claudeNativeDeepLink, engineSessionID: engineID
+        )
+        let capture = Capture()
+        let router = makeRouter(sessions: [claude], capture: capture, unavailable: [.workBuddy]) { _ in
+            [.init(sessionID: engineID, agent: "claude", snippet: "MyType")]
+        }
+        let result = await router.handle("Claude里聊MyType", launch: false)
+        XCTAssertEqual(result.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.map(\.application), [.claudeCode])
+        await router.cancelPendingSelection()
+    }
+
+    /// Reports an unmapped WorkBuddy archive lead instead of opening a similarly titled native session.
+    func testUnmappedWorkBuddyHitPreservesOwningSourceAndDoesNotOpenByTitle() async throws {
+        let capture = Capture()
+        let router = makeRouter(
+            sessions: [descriptor("work-recent", title: "MyType", application: .workBuddy)], capture: capture
+        ) { _ in [.init(sessionID: "workbuddy:work-missing", agent: "workbuddy", snippet: "MyType")] }
+        let result = await router.handle("WorkBuddy里的MyType")
+        XCTAssertEqual(result.outcome, .historyMappingUnavailable)
+        XCTAssertEqual(result.application, .workBuddy)
+        XCTAssertTrue(capture.snapshot().0.isEmpty)
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+    }
+
+    /// Preserves half-open matched-message dates when WorkBuddy is the explicit source.
+    func testWorkBuddyMessageDateIsRecheckedBeforeOfferingNativeRows() async throws {
+        let target = descriptor("work-target", title: "MyType", application: .workBuddy)
+        let end = descriptor("work-end", title: "MyType", application: .workBuddy)
+        let capture = Capture()
+        let router = makeRouter(sessions: [target, end], capture: capture) { query in
+            capture.searched(query)
+            let interval = try XCTUnwrap(query.messageInterval)
+            return [
+                .init(sessionID: "workbuddy:work-target", agent: "workbuddy", snippet: "旧消息",
+                      timestamp: interval.start.addingTimeInterval(-1), score: 0.9),
+                .init(sessionID: "workbuddy:work-target", agent: "workbuddy", snippet: "当天消息",
+                      timestamp: interval.start, score: 0.1),
+                .init(sessionID: "workbuddy:work-end", agent: "workbuddy", snippet: "结束边界",
+                      timestamp: interval.end),
+            ]
+        }
+        let result = await router.handle("WorkBuddy里昨天聊MyType", launch: false)
+        XCTAssertEqual(result.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(capture.searchQueries().first?.agent, "workbuddy")
+        XCTAssertEqual(rows.map(\.sessionID), [target.sessionID])
+        XCTAssertEqual(rows.first?.evidence?.snippet, "当天消息")
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        await router.cancelPendingSelection()
+    }
+
+    /// Drops a WorkBuddy search response when permission is revoked while the provider is awaiting data.
+    func testWorkBuddySearchCannotPresentAfterPermissionRevocation() async throws {
+        let capture = Capture()
+        let access = AccessGate()
+        let router = makeRouter(
+            sessions: [descriptor("work-target", title: "MyType", application: .workBuddy)], capture: capture,
+            accessCheck: { try access.requireAccess() }
+        ) { _ in
+            access.revoke()
+            return [.init(sessionID: "workbuddy:work-target", agent: "workbuddy", snippet: "MyType")]
+        }
+        let result = await router.handle("WorkBuddy里的MyType")
+        XCTAssertEqual(result.outcome, .cancelled)
+        XCTAssertTrue(capture.snapshot().0.isEmpty)
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+    }
+
+    /// Rechecks permission when an explicit ordinal attempts to open a previously offered WorkBuddy row.
+    func testWorkBuddyChoiceCannotOpenAfterPermissionRevocation() async throws {
+        let capture = Capture()
+        let access = AccessGate()
+        let chooser = ChoiceGate()
+        let router = makeRouter(
+            sessions: [descriptor("work-target", title: "MyType", application: .workBuddy)], capture: capture,
+            accessCheck: { try access.requireAccess() }, chooser: { _, _, _, _ in await chooser.choose() }
+        ) { _ in [.init(sessionID: "workbuddy:work-target", agent: "workbuddy", snippet: "MyType")] }
+        let initial = await router.handle("WorkBuddy里的MyType")
+        XCTAssertEqual(initial.outcome, .selectionRequired)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.count, 1)
+        access.revoke()
+        let result = await router.handle("第一个")
+        await chooser.release()
+        XCTAssertEqual(result.outcome, .sessionAccessRequired)
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
     }
 
     /// Carries dates into a source correction, but does not leak constraints into a new topic.
@@ -288,7 +503,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
         let metadataURL = URL(fileURLWithPath: directory, isDirectory: true)
         let catalog = AgentSessionCatalog(codexLoader: {
             try CodexMetadataSessionCatalog(metadataDirectory: metadataURL).loadSessions()
-        })
+        }, claudeLoader: { [] }, workBuddyLoader: { [] }, antigravityLoader: { [] })
         let snapshot = try catalog.loadSessions()
         XCTAssertTrue(snapshot.sessions.contains { $0.application == .codex && $0.sessionID == target })
         let capture = Capture()
@@ -463,6 +678,8 @@ final class AgentHistoryRoutingTests: XCTestCase {
     ///   store: Optional prepopulated confirmed associations in this test's directory.
     ///   unavailable: Providers whose catalog could not be read.
     ///   absent: Providers without any local native metadata.
+    ///   accessCheck: Isolated permission boundary used to reproduce access revocation.
+    ///   chooser: Optional inert chooser override for explicit-selection fixtures.
     ///   now: Clock used to expire refinement context deterministically.
     ///   search: Injected history provider that never accesses real transcripts.
     ///
@@ -471,15 +688,21 @@ final class AgentHistoryRoutingTests: XCTestCase {
     private func makeRouter(
         sessions: [AgentSessionDescriptor], capture: Capture, store: AgentActivityStore? = nil,
         unavailable: [AgentDesktopApplication] = [], absent: [AgentDesktopApplication] = [],
+        accessCheck: @escaping @Sendable () throws -> Void = {},
+        chooser: AgentRouterService.CandidateChooser? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         search: @escaping AgentRouterService.ContentSearchProvider
     ) -> AgentRouterService {
         AgentRouterService(
-            accessCheck: {}, accessRequester: {},
-            store: store ?? AgentActivityStore(accessCheck: {}, fileURL: root.appendingPathComponent("activities.json")),
+            accessCheck: accessCheck, accessRequester: {},
+            store: store ?? AgentActivityStore(accessCheck: accessCheck, fileURL: root.appendingPathComponent("activities.json")),
             catalogProvider: { .init(sessions: sessions, unavailableApplications: unavailable, absentApplications: absent) },
             opener: { capture.open($0) },
-            chooser: { _, rows, _, _ in capture.offered(rows); return nil },
+            chooser: { query, rows, rename, link in
+                capture.offered(rows)
+                if let chooser { return await chooser(query, rows, rename, link) }
+                return nil
+            },
             resultSink: { _ in }, contentSearchProvider: search, now: now
         )
     }
@@ -507,17 +730,25 @@ final class AgentHistoryRoutingTests: XCTestCase {
         }
     }
 
-    /// Creates an inert Codex descriptor whose identifiers need no real application.
+    /// Creates an inert descriptor whose native identifiers need no real application.
     ///
     /// Args:
     ///   identifier: Stable fixture identifier.
     ///   title: Metadata title, deliberately independent of the historical message.
+    ///   application: Owning native application.
     ///
     /// Returns:
     ///   A syntactically navigable fixture descriptor.
-    private func descriptor(_ identifier: String, title: String) -> AgentSessionDescriptor {
-        .init(sessionID: identifier, application: .codex, title: title, workspacePath: nil,
-              updatedAt: 1, matchTexts: [title], openCapability: .codexDeepLink)
+    private func descriptor(_ identifier: String, title: String,
+                            application: AgentDesktopApplication = .codex) -> AgentSessionDescriptor {
+        let capability: AgentSessionOpenCapability = switch application {
+        case .codex: .codexDeepLink
+        case .claudeCode: .claudeNativeDeepLink
+        case .antigravity: .antigravityLocalNavigation
+        case .workBuddy: .workBuddyNativeNavigation
+        }
+        return .init(sessionID: identifier, application: application, title: title, workspacePath: nil,
+                     updatedAt: 1, matchTexts: [title], openCapability: capability)
     }
 
     /// Waits briefly for the asynchronously presented inert chooser to capture its rows.

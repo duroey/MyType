@@ -28,6 +28,53 @@ final class AgentsViewSearchServiceTests: XCTestCase {
         XCTAssertNil(values["date"], "Session lifetime overlap must not impersonate matched-message time")
     }
 
+    /// Accepts only the canonical WorkBuddy provider while preserving exact message-time request bounds.
+    func testWorkBuddyRequestUsesCanonicalSourceAndMessageBounds() throws {
+        let interval = DateInterval(start: Date(timeIntervalSince1970: 10), end: Date(timeIntervalSince1970: 20))
+        let request = try AgentsViewSearchService.request(
+            query: "MyType", configuration: .init(), agent: "workbuddy", messageInterval: interval
+        )
+        let components = try XCTUnwrap(URLComponents(url: XCTUnwrap(request.url), resolvingAgainstBaseURL: false))
+        let values = Dictionary((components.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+                                uniquingKeysWith: { first, _ in first })
+        XCTAssertEqual(values["agent"], "workbuddy")
+        XCTAssertEqual(values["pattern"], "MyType")
+        XCTAssertEqual(values["message_from"], "1970-01-01T00:00:10Z")
+        XCTAssertEqual(values["message_to"], "1970-01-01T00:00:20Z")
+        for unsupported in ["workbody", "work buddy", "WorkBuddy", "antigravity-cli"] {
+            XCTAssertThrowsError(try AgentsViewSearchService.request(
+                query: "MyType", configuration: .init(), agent: unsupported
+            ), unsupported)
+        }
+    }
+
+    /// Rechecks WorkBuddy source, top-level scope and half-open message bounds before evidence aggregation.
+    func testWorkBuddyResponseFiltersSourceScopeAndMessageTime() throws {
+        let data = try payload([
+            ["session_id": "workbuddy:target", "agent": "workbuddy", "snippet": "old", "timestamp": "1970-01-01T00:00:09Z", "score": 0.9],
+            ["session_id": "codex:other", "agent": "codex", "snippet": "other app", "timestamp": "1970-01-01T00:00:11Z"],
+            ["session_id": "workbuddy:target", "agent": "workbuddy", "snippet": "correct day", "timestamp": "1970-01-01T00:00:10Z", "score": 0.1],
+            ["session_id": "workbuddy:child", "agent": "workbuddy", "snippet": "child", "timestamp": "1970-01-01T00:00:11Z", "subordinate": true],
+            ["session_id": "workbuddy:end", "agent": "workbuddy", "snippet": "exclusive end", "timestamp": "1970-01-01T00:00:20Z"],
+            ["session_id": "workbuddy:missing", "agent": "workbuddy", "snippet": "missing time"],
+        ], timeFilterApplied: true)
+        let hits = try AgentsViewSearchService.decodeResponse(
+            data, configuration: .init(), agent: "workbuddy",
+            messageInterval: DateInterval(start: Date(timeIntervalSince1970: 10), end: Date(timeIntervalSince1970: 20)),
+            excludeSubordinate: true
+        )
+        XCTAssertEqual(hits.map(\.sessionID), ["workbuddy:target"])
+        XCTAssertEqual(hits.first?.snippet, "correct day")
+        XCTAssertEqual(try AgentsViewSearchService.decodeResponse(
+            payload([["session_id": "workbuddy:target", "agent": "workbuddy", "snippet": "canonical"]]),
+            configuration: .init()
+        ).first?.agent, "workbuddy")
+        XCTAssertTrue(try AgentsViewSearchService.decodeResponse(
+            payload([["session_id": "workbuddy:target", "agent": "workbody", "snippet": "untrusted alias"]]),
+            configuration: .init()
+        ).isEmpty)
+    }
+
     /// Rejects an old helper that silently ignores unknown message-time parameters.
     ///
     /// Raises:
@@ -233,6 +280,49 @@ final class AgentsViewSearchServiceTests: XCTestCase {
         XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: [session, session]))
     }
 
+    /// Joins WorkBuddy hits only to one exact top-level identity owned by its native catalog.
+    func testWorkBuddyMappingRequiresPrefixValidIDAndUniqueOwningCatalogEntry() {
+        let nativeID = "local:work_2.1"
+        let session = descriptor(id: nativeID, application: .workBuddy)
+        let otherApp = descriptor(id: nativeID, application: .codex)
+        let hit = AgentsViewSearchHit(sessionID: "workbuddy:" + nativeID, agent: "workbuddy", snippet: "delivery")
+        XCTAssertEqual(AgentsViewSearchService.nativeSession(for: hit, in: [otherApp, session]), session)
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: []))
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: [otherApp]))
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: [session, session]))
+        for identifier in [nativeID, "workbuddy:", "WorkBuddy:" + nativeID, "codex:" + nativeID,
+                           "workbuddy:missing", "workbuddy:../escape", "workbuddy:" + nativeID + "/child",
+                           "workbuddy:workbuddy:" + nativeID] {
+            XCTAssertNil(AgentsViewSearchService.nativeSession(
+                for: .init(sessionID: identifier, agent: "workbuddy", snippet: "delivery"), in: [session]
+            ), identifier)
+        }
+        let invalid = descriptor(id: "../escape", application: .workBuddy)
+        XCTAssertNil(AgentsViewSearchService.nativeSession(
+            for: .init(sessionID: "workbuddy:../escape", agent: "workbuddy", snippet: "delivery"), in: [invalid]
+        ))
+        XCTAssertNil(AgentsViewSearchService.nativeSession(
+            for: .init(sessionID: hit.sessionID, agent: "workbuddy", snippet: "child", subordinate: true), in: [session]
+        ))
+    }
+
+    /// Accepts the desktop Antigravity provider and maps only one exact UUID in its owning native catalog.
+    func testAntigravityRequestDecodeAndExactNativeMapping() throws {
+        let request = try AgentsViewSearchService.request(query: "fixture", configuration: .init(), agent: "antigravity")
+        XCTAssertTrue(request.url?.query?.contains("agent=antigravity") == true)
+        let hit = try XCTUnwrap(AgentsViewSearchService.decodeResponse(payload([
+            ["session_id": "antigravity:" + codexID, "agent": "antigravity", "snippet": "visible fixture"],
+        ]), configuration: .init()).first)
+        let native = descriptor(id: codexID, application: .antigravity)
+        XCTAssertEqual(AgentsViewSearchService.nativeSession(for: hit, in: [native]), native)
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: [descriptor(id: codexID, application: .codex)]))
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: hit, in: [native, native]))
+        for id in [codexID, "antigravity:fake", "antigravity-cli:" + codexID, "antigravity:" + codexID + "/child"] {
+            XCTAssertNil(AgentsViewSearchService.nativeSession(for: .init(sessionID: id, agent: "antigravity", snippet: "fixture"), in: [native]))
+        }
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: .init(sessionID: hit.sessionID, agent: "antigravity", snippet: "child", subordinate: true), in: [native]))
+    }
+
     /// Verifies the Claude transcript UUID joins native metadata without replacing the local ID.
     func testClaudeMappingUsesExactEngineUUIDAndPreservesNativeIdentity() {
         let session = descriptor(id: "local_native-one", application: .claudeCode, engineID: claudeID.uppercased())
@@ -298,9 +388,14 @@ final class AgentsViewSearchServiceTests: XCTestCase {
     private func descriptor(
         id: String, application: AgentDesktopApplication, engineID: String? = nil
     ) -> AgentSessionDescriptor {
-        AgentSessionDescriptor(sessionID: id, application: application, title: "Same title", workspacePath: nil,
-                               updatedAt: 1, matchTexts: [],
-                               openCapability: application == .codex ? .codexDeepLink : .claudeNativeDeepLink,
-                               engineSessionID: engineID)
+        let capability: AgentSessionOpenCapability = switch application {
+        case .codex: .codexDeepLink
+        case .claudeCode: .claudeNativeDeepLink
+        case .antigravity: .antigravityLocalNavigation
+        case .workBuddy: .workBuddyNativeNavigation
+        }
+        return AgentSessionDescriptor(sessionID: id, application: application, title: "Same title", workspacePath: nil,
+                                      updatedAt: 1, matchTexts: [], openCapability: capability,
+                                      engineSessionID: engineID)
     }
 }

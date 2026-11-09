@@ -7,17 +7,18 @@ enum WorkBuddyNavigationNotice: Error {
     case awaitingReadReceipt
 }
 
-/// Opens an exact existing native conversation and waits for WorkBuddy's own read acknowledgement.
+/// Opens an exact existing native conversation, optionally awaiting WorkBuddy's read acknowledgement.
 enum WorkBuddyDesktopNavigator {
     /// Navigates through the shipped chat deep link after native identity and membership checks.
     ///
     /// Args:
     ///   sessionID: Exact conversation selected in the inbox.
     ///   applicationURL: WorkBuddy installation selected by the existing desktop launcher.
+    ///   waitForReadReceipt: Whether consuming an inbox snapshot needs a fresh native read transition.
     /// Raises:
     ///   Error: Access, identity, conversation membership, native opening or read confirmation fails.
     ///   WorkBuddyNavigationNotice: The route was accepted without a fresh target read transition.
-    static func open(sessionID: String, applicationURL: URL) async throws {
+    static func open(sessionID: String, applicationURL: URL, waitForReadReceipt: Bool = true) async throws {
         try AgentSessionPrivacy.requireAccess()
         try Task.checkCancellation()
         let destination = try destinationURL(sessionID: sessionID)
@@ -44,6 +45,7 @@ enum WorkBuddyDesktopNavigator {
         guard remaining > 0 else { throw AgentDesktopLauncherError.launchTimedOut(.workBuddy) }
         try WorkBuddyLocalState.validateApplication(applicationURL, configuration: configuration)
         try await openApplication(applicationURL, destination: destination, timeout: remaining)
+        guard waitForReadReceipt else { return }
         guard original.unread == true else { throw WorkBuddyNavigationNotice.awaitingReadReceipt }
         var confirmations = 0
         while ProcessInfo.processInfo.systemUptime < deadline {

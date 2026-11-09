@@ -23,6 +23,59 @@ final class AgentSearchQueryTests: XCTestCase {
         }
     }
 
+    /// Recognizes Antigravity only as explicit ownership, preserving topic, ambiguity and negation semantics.
+    func testAntigravityOwnershipAndAmbiguity() throws {
+        for input in ["Antigravity的那个", "the one in Antigravity", "anti gravity 里的那个", "在Antigrappy里的那个", "the one from Antigramity"] {
+            let parsed = try parse(input)
+            XCTAssertEqual(parsed.agent, "antigravity", input)
+            XCTAssertTrue(parsed.isRefinement, input)
+        }
+        XCTAssertEqual(try parse("在Antigravity里昨天聊MyType").text, "MyType")
+        for input in ["讨论Antigravity接口的会话", "讨论antigrappy接口", "AntigravityKit里的文件", "不是Antigravity的那个",
+                      "not in Antigravity", "Antigravity 或 WorkBuddy 里的会话", "in Antigravity or Codex"] {
+            XCTAssertNil(try parse(input).agent, input)
+        }
+        XCTAssertEqual(try parse("在Antigravity里讨论Codex和Claude的区别").agent, "antigravity")
+    }
+
+    /// Recognizes explicit WorkBuddy ownership and voice aliases without treating topic mentions as sources.
+    func testWorkBuddyOwnershipUsesExplicitLocationOrPossession() throws {
+        let cases: [(String, String?, String)] = [
+            ("WorkBuddy 的那个", "workbuddy", ""),
+            ("workbody的那个", "workbuddy", ""),
+            ("在 work buddy 里讨论MyType", "workbuddy", "MyType"),
+            ("WorkBuddy里昨天聊MyType", "workbuddy", "MyType"),
+            ("the one in WorkBuddy", "workbuddy", ""),
+            ("discussed MyType in work buddy", "workbuddy", "MyType"),
+            ("讨论WorkBuddy接口的会话", nil, "讨论WorkBuddy接口的会话"),
+            ("WorkBuddy和Claude对接方案", nil, "WorkBuddy和Claude对接方案"),
+            ("WorkBuddyKit里的文件", nil, "WorkBuddyKit里的文件"),
+            ("myworkbuddy里的文件", nil, "myworkbuddy里的文件"),
+            ("在Claude里讨论WorkBuddy接口", "claude", "WorkBuddy接口"),
+            ("在WorkBuddy里讨论Codex和Claude的区别", "workbuddy", "Codex和Claude的区别"),
+        ]
+        for (input, agent, topic) in cases {
+            let parsed = try parse(input)
+            XCTAssertEqual(parsed.agent, agent, input)
+            XCTAssertEqual(parsed.text, topic, input)
+        }
+        XCTAssertEqual(try parse("在 WorkBuddy 里找MyType").agent, "workbuddy")
+    }
+
+    /// Keeps ambiguous or negated WorkBuddy ownership in the topic instead of imposing a source filter.
+    func testWorkBuddyAmbiguousAndNegatedSourcesStayUnspecified() throws {
+        for input in ["WorkBuddy 或 Claude 里的会话", "Codex 和 work buddy 里的那个",
+                      "在WorkBuddy里和在Claude里聊MyType", "in WorkBuddy or Claude",
+                      "in Codex or workbody", "the one in WorkBuddy or Claude",
+                      "the conversation in work buddy and Codex", "不是 WorkBuddy 的那个", "别在workbody里找",
+                      "不要work buddy里的那个", "not in WorkBuddy", "except in work buddy"] {
+            let parsed = try parse(input)
+            XCTAssertNil(parsed.agent, input)
+            XCTAssertEqual(parsed.text, input, input)
+            XCTAssertFalse(parsed.isRefinement, input)
+        }
+    }
+
     /// Checks metadata-only follow-ups can reuse a previous topic without declaring new work a refinement.
     func testRealVoiceFollowUpsRemainMetadataOnly() throws {
         let original = try parse("My type 的开发是")
@@ -132,6 +185,9 @@ final class AgentSearchQueryTests: XCTestCase {
         invalid = packaged
         invalid.timePatterns = ["["]
         XCTAssertThrowsError(try AgentSearchQuery.parse("昨天的那个", configuration: invalid))
+        invalid = packaged
+        invalid.providerPatterns.removeValue(forKey: "workbuddy")
+        XCTAssertThrowsError(try invalid.validate())
         XCTAssertThrowsError(try parse(String(repeating: "a", count: packaged.maximumInputCharacters + 1)))
     }
 

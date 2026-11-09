@@ -77,8 +77,11 @@ if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
         echo "       Set AGENTSVIEW_BINARY and AGENTSVIEW_LICENSE to the compatible release component."
         exit 1
     fi
-    python3 "$PROJECT_DIR/scripts/validate-agent-index-helper.py" \
-        --binary "$AGENTSVIEW_BINARY" --arch "$ARCH" --deployment-target "$MIN_SYSTEM_VERSION"
+    HELPER_VALIDATION_ARGS=(--binary "$AGENTSVIEW_BINARY" --arch "$ARCH" --deployment-target "$MIN_SYSTEM_VERSION")
+    if [ "$APP_FLAVOR" = "mytype" ]; then
+        HELPER_VALIDATION_ARGS+=(--require-workbuddy-account-scope)
+    fi
+    python3 "$PROJECT_DIR/scripts/validate-agent-index-helper.py" "${HELPER_VALIDATION_ARGS[@]}"
 fi
 ACTIVE_SPEAKER_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/ActiveSpeaker"
 ACTIVE_SPEAKER_MODEL="$ACTIVE_SPEAKER_SOURCE_DIR/ActiveSpeaker.mlpackage"

@@ -305,8 +305,9 @@ final class AgentHandoffViewModel {
             let loader = catalogLoader
             let result = try await Task.detached(priority: .userInitiated) { try loader() }.value
             guard generation == token, !Task.isCancelled else { return }
-            sessions = result.sessions
-            unavailableApplications = result.unavailableApplications
+            // Search also includes WorkBuddy; handoff exposes only its validated history and delivery adapters.
+            sessions = result.sessions.filter { $0.application == .codex || $0.application == .claudeCode }
+            unavailableApplications = result.unavailableApplications.filter { $0 == .codex || $0 == .claudeCode }
             if source == nil { sourceID = nil; sourceWasSuggested = false }
             if target == nil { targetID = nil; targetWasSuggested = false }
             if source != previousSource { discardCurrentPreview(); receipt = nil }

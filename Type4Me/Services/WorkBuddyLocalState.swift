@@ -185,16 +185,70 @@ enum WorkBuddyLocalState {
     ///   home: Owning home containing the product's database and selected account envelope.
     ///   configuration: Busy, execution, row and text bounds.
     ///   sessionID: Optional exact native ID for navigation, independent of the background snapshot limit.
+    ///   maximumSessions: Optional catalog bound independent of the inbox's active-session limit.
     ///   accessCheck: Permission gate, replaceable only by isolated fixtures.
     /// Returns:
     ///   Bounded local conversations belonging to the selected account or the native legacy empty scope.
     /// Raises:
     ///   Error: Account, file identity, SQLite schema, deadline or consent validation fails.
     static func readSessions(home: URL, configuration: AgentNotificationConfiguration, sessionID: String? = nil,
+                             maximumSessions: Int? = nil,
                              accessCheck: @escaping AccessCheck = requireAccess) throws -> [WorkBuddyNativeSession] {
         try accessCheck()
         if let sessionID, !WorkBuddyNativeSession.isValidID(sessionID) { return [] }
+        let rowLimit = maximumSessions ?? configuration.maximumSessions
+        guard rowLimit > 0, rowLimit <= configuration.maximumWorkBuddyCatalogSessions else {
+            throw WorkBuddyLocalStateError.databaseReadFailed
+        }
+        let directory = home.appendingPathComponent(".workbuddy", isDirectory: true)
+        try validateDirectoryTree(home: home, directory: directory)
+        let file = directory.appendingPathComponent("workbuddy.db")
+        try validateDatabaseSiblings(file)
+        if transactionSidecarsAreAbsent(file) {
+            return try withClosedDatabaseSnapshot(file: file, home: home, configuration: configuration,
+                accessCheck: accessCheck) { snapshotURI, expectedUID in
+                try readSessionsSnapshot(home: home, configuration: configuration, sessionID: sessionID,
+                    maximumSessions: maximumSessions, immutableSnapshotURI: snapshotURI,
+                    expectedUserID: expectedUID, accessCheck: accessCheck)
+            }
+        }
+        var journal = stat()
+        var wal = stat()
+        var sharedMemory = stat()
+        guard lstat(file.path + "-journal", &journal) != 0, errno == ENOENT,
+              lstat(file.path + "-wal", &wal) == 0,
+              lstat(file.path + "-shm", &sharedMemory) == 0 else {
+            throw WorkBuddyLocalStateError.snapshotChanged
+        }
+        return try readSessionsSnapshot(home: home, configuration: configuration, sessionID: sessionID,
+            maximumSessions: maximumSessions, immutableSnapshotURI: nil, expectedUserID: nil, accessCheck: accessCheck)
+    }
+
+    /// Queries native metadata using live WAL or an independently frozen, owned database copy.
+    ///
+    /// Args:
+    ///   home: Native owner whose current account is rechecked around the transaction.
+    ///   configuration: SQLite deadlines and bounded text/row policy.
+    ///   sessionID: Optional exact native conversation identity.
+    ///   maximumSessions: Optional larger search-catalog row limit.
+    ///   immutableSnapshotURI: Internal URI for a verified private copy, never the live source.
+    ///   expectedUserID: Exact account used to freeze the private copy, when one exists.
+    ///   accessCheck: Permission and cancellation gate.
+    /// Returns:
+    ///   Native conversations belonging to the same selected account throughout the read.
+    /// Raises:
+    ///   Error: Metadata, file identity, account scope, schema or permission validation fails.
+    private static func readSessionsSnapshot(home: URL, configuration: AgentNotificationConfiguration,
+        sessionID: String?, maximumSessions: Int?, immutableSnapshotURI: String?, expectedUserID: String?,
+        accessCheck: @escaping AccessCheck) throws -> [WorkBuddyNativeSession] {
+        try accessCheck()
+        if let sessionID, !WorkBuddyNativeSession.isValidID(sessionID) { return [] }
+        let rowLimit = maximumSessions ?? configuration.maximumSessions
+        guard rowLimit > 0, rowLimit <= configuration.maximumWorkBuddyCatalogSessions else {
+            throw WorkBuddyLocalStateError.databaseReadFailed
+        }
         let uid = try currentUserID(home: home, configuration: configuration, accessCheck: accessCheck)
+        guard expectedUserID == nil || expectedUserID == uid else { throw WorkBuddyLocalStateError.snapshotChanged }
         let directory = home.appendingPathComponent(".workbuddy", isDirectory: true)
         try validateDirectoryTree(home: home, directory: directory)
         let file = directory.appendingPathComponent("workbuddy.db")
@@ -217,7 +271,9 @@ enum WorkBuddyLocalState {
         }
         var pointer: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
-        guard sqlite3_open_v2(location, &pointer, flags, nil) == SQLITE_OK, let database = pointer else {
+            | (immutableSnapshotURI == nil ? 0 : SQLITE_OPEN_URI)
+        guard sqlite3_open_v2(immutableSnapshotURI ?? location, &pointer, flags, nil) == SQLITE_OK,
+              let database = pointer else {
             if let pointer { sqlite3_close(pointer) }
             throw WorkBuddyLocalStateError.databaseReadFailed
         }
@@ -265,7 +321,7 @@ enum WorkBuddyLocalState {
         if let sessionID {
             _ = sessionID.withCString { sqlite3_bind_text(statement, 5, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
             sqlite3_bind_int(statement, 6, 1)
-        } else { sqlite3_bind_int(statement, 5, Int32(clamping: configuration.maximumSessions)) }
+        } else { sqlite3_bind_int(statement, 5, Int32(clamping: rowLimit)) }
         var result: [WorkBuddyNativeSession] = []
         while true {
             try accessCheck()
@@ -298,6 +354,91 @@ enum WorkBuddyLocalState {
         }
         try accessCheck()
         return result
+    }
+
+    /// Freezes a bounded closed database without creating or deleting native SQLite sidecars.
+    ///
+    /// Args:
+    ///   file: Owned native database with no journal, WAL or shared-memory file.
+    ///   home: Native account owner whose selected identity remains unchanged.
+    ///   configuration: Maximum snapshot bytes and native account read bounds.
+    ///   accessCheck: Permission and cancellation gate before and after every I/O phase.
+    ///   body: Query bound to the same selected account and performed only against the private immutable copy.
+    /// Returns:
+    ///   Query output after verifying that the original database and account stayed unchanged.
+    /// Raises:
+    ///   Error: The native source changes, exceeds the bound, or cannot be copied and queried safely.
+    private static func withClosedDatabaseSnapshot<T>(file: URL, home: URL,
+        configuration: AgentNotificationConfiguration, accessCheck: AccessCheck,
+        body: (String, String) throws -> T) throws -> T {
+        try accessCheck()
+        let uid = try currentUserID(home: home, configuration: configuration, accessCheck: accessCheck)
+        let before = try checkedFileInfo(file)
+        guard before.st_size > 0, before.st_size <= configuration.maximumWorkBuddyDatabaseSnapshotBytes,
+              transactionSidecarsAreAbsent(file) else { throw WorkBuddyLocalStateError.snapshotChanged }
+        let data = try readOwnedFile(file, maximumBytes: Int(before.st_size))
+        try accessCheck()
+        guard data.count == before.st_size, sameMetadataFile(before, try checkedFileInfo(file)),
+              transactionSidecarsAreAbsent(file),
+              uid == (try currentUserID(home: home, configuration: configuration, accessCheck: accessCheck)) else {
+            throw WorkBuddyLocalStateError.snapshotChanged
+        }
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("mytype-workbuddy-metadata-" + UUID().uuidString)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            do { try manager.removeItem(at: directory) }
+            catch { DebugFileLogger.log("agent catalog provider=workbuddy snapshot_cleanup_failed=true") }
+        }
+        let snapshot = directory.appendingPathComponent("metadata.sqlite")
+        try data.write(to: snapshot, options: .withoutOverwriting)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshot.path)
+        let descriptor = open(snapshot.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw WorkBuddyLocalStateError.unsafePath }
+        defer { close(descriptor) }
+        var info = stat()
+        var kernelPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fstat(descriptor, &info) == 0, isSafeRegularFile(info),
+              fcntl(descriptor, F_GETPATH, &kernelPath) == 0 else { throw WorkBuddyLocalStateError.unsafePath }
+        let uri = URL(fileURLWithPath: String(cString: kernelPath)).absoluteString + "?mode=ro&immutable=1"
+        try accessCheck()
+        let result = try body(uri, uid)
+        try accessCheck()
+        guard sameMetadataFile(before, try checkedFileInfo(file)), transactionSidecarsAreAbsent(file),
+              uid == (try currentUserID(home: home, configuration: configuration, accessCheck: accessCheck)) else {
+            throw WorkBuddyLocalStateError.snapshotChanged
+        }
+        return result
+    }
+
+    /// Checks complete native transaction-sidecar absence without following any item or guessing after errors.
+    ///
+    /// Args:
+    ///   database: Native main database.
+    /// Returns:
+    ///   True only when every sidecar lookup explicitly reports ENOENT.
+    private static func transactionSidecarsAreAbsent(_ database: URL) -> Bool {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            var info = stat()
+            if lstat(database.path + suffix, &info) == 0 || errno != ENOENT { return false }
+        }
+        return true
+    }
+
+    /// Matches the stable native identity and revision surrounding an immutable private copy.
+    ///
+    /// Args:
+    ///   before: Original owned database metadata.
+    ///   after: Current metadata obtained without following a link.
+    /// Returns:
+    ///   True when no ownership, size, identity or nanosecond timestamp changed.
+    private static func sameMetadataFile(_ before: stat, _ after: stat) -> Bool {
+        isSafeRegularFile(after) && before.st_dev == after.st_dev && before.st_ino == after.st_ino
+            && before.st_size == after.st_size && before.st_uid == after.st_uid && before.st_mode == after.st_mode
+            && before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec
+            && before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec
+            && before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec
+            && before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec
     }
 
     /// Reads bounded current-turn visible reply evidence, returning nil on an unavailable or changing history.
@@ -650,13 +791,13 @@ enum WorkBuddyLocalState {
     private static func databaseColumns(_ database: OpaquePointer) throws -> Set<String> {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, "PRAGMA table_info(sessions)", -1, &statement, nil) == SQLITE_OK,
-              let statement else { throw WorkBuddyLocalStateError.invalidSchema }
+              let statement else { throw WorkBuddyLocalStateError.databaseReadFailed }
         defer { sqlite3_finalize(statement) }
         var columns: Set<String> = []
         while true {
             let step = sqlite3_step(statement)
             if step == SQLITE_DONE { return columns }
-            guard step == SQLITE_ROW else { throw WorkBuddyLocalStateError.invalidSchema }
+            guard step == SQLITE_ROW else { throw WorkBuddyLocalStateError.databaseReadFailed }
             if let column = textColumn(statement, index: 1) { columns.insert(column) }
         }
     }
