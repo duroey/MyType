@@ -6,6 +6,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
     case codex
     case claudeCode
     case antigravity
+    case workBuddy = "workbuddy"
 
     static let storageKey = "tf_agentLauncherApplication"
     static let defaultValue: AgentDesktopApplication = .codex
@@ -17,6 +18,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
         case .codex: return "Codex"
         case .claudeCode: return "Claude Code"
         case .antigravity: return "Antigravity"
+        case .workBuddy: return "WorkBuddy"
         }
     }
 
@@ -25,6 +27,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
         case .codex: return "com.openai.codex"
         case .claudeCode: return "com.anthropic.claudefordesktop"
         case .antigravity: return "com.google.antigravity"
+        case .workBuddy: return "com.tencent.workbuddy.mac"
         }
     }
 
@@ -33,6 +36,7 @@ enum AgentDesktopApplication: String, CaseIterable, Codable, Sendable {
         case .codex: return ["ChatGPT.app", "Codex.app"]
         case .claudeCode: return ["Claude.app"]
         case .antigravity: return ["Antigravity.app"]
+        case .workBuddy: return ["WorkBuddy.app"]
         }
     }
 }
@@ -268,7 +272,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     /// Args:
     ///   application: Explicit desktop app selected by the user.
     ///   projectURL: Optional existing local directory to open.
-    ///   sessionID: Optional Codex chat ID or Claude native local chat ID.
+    ///   sessionID: Optional native conversation ID validated by its owning app adapter.
     ///
     /// Raises:
     ///   AgentDesktopLauncherError: The app, directory, chat ID, or launch is unavailable.
@@ -281,6 +285,14 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         let installation = detectInstallation(for: application)
         guard let applicationURL = installation.applicationURL else {
             throw AgentDesktopLauncherError.applicationNotInstalled(application)
+        }
+        if application == .workBuddy {
+            guard let sessionID, !sessionID.isEmpty, !sessionID.contains("\0") else {
+                throw AgentDesktopLauncherError.invalidSessionIdentifier
+            }
+            try validateApplication(applicationURL, application: application)
+            try await WorkBuddyDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL)
+            return
         }
         if application == .antigravity {
             guard let sessionID, UUID(uuidString: sessionID) != nil else {
@@ -517,7 +529,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                     components.queryItems = [URLQueryItem(name: "folder", value: projectURL.standardizedFileURL.path)]
                 }
             }
-        case .antigravity:
+        case .antigravity, .workBuddy:
             throw AgentDesktopLauncherError.unsupportedSession(application)
         }
         if let prompt {
@@ -647,7 +659,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                     "Contents/Resources/claude-code/claude",
                     "Contents/Resources/claude",
                 ]
-            case .antigravity:
+            case .antigravity, .workBuddy:
                 return []
             }
             candidates.append(contentsOf: embeddedPaths.map { applicationURL.appendingPathComponent($0) })

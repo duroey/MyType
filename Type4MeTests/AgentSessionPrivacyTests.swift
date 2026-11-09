@@ -50,9 +50,11 @@ final class AgentSessionPrivacyTests: XCTestCase {
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.otherServices, language: .en).contains("confirm a handoff"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.control, language: .zh).contains("记录仍会保留在本机"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.purpose, language: .en).contains("Antigravity"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .zh).contains("三家共用"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .en).contains("all three sources"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.antigravityInboxDetail, language: .zh).contains("不会加入历史搜索"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.purpose, language: .en).contains("WorkBuddy"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .zh).contains("四家共用"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .en).contains("all four sources"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.inboxOnlySourcesDetail, language: .zh).contains("不会加入历史搜索"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.inboxOnlySourcesDetail, language: .en).contains("WorkBuddy"))
     }
 
     /// Creates a disposable preferences domain without touching the installed app's choice.

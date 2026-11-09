@@ -95,7 +95,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         let recorder = Recorder()
         let installations = makeService(recorder: recorder).detectInstallations()
 
-        XCTAssertEqual(installations.map(\.application), [.codex, .claudeCode, .antigravity])
+        XCTAssertEqual(installations.map(\.application), [.codex, .claudeCode, .antigravity, .workBuddy])
         XCTAssertTrue(installations.allSatisfy { !$0.isInstalled })
         XCTAssertTrue(recorder.commands.isEmpty)
         XCTAssertTrue(recorder.opens.isEmpty)
@@ -114,21 +114,58 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         XCTAssertEqual(AgentDesktopApplication.antigravity.bundleIdentifier, "com.google.antigravity")
     }
 
-    /// Verifies inbox navigation cannot be mistaken for a public URL or task-creation capability.
-    func testAntigravityRejectsGuessedDeepLinksAndTaskCreation() async throws {
-        XCTAssertEqual(AgentDesktopApplication.supportedNewTaskApplications, [.codex, .claudeCode])
-        XCTAssertThrowsError(try AgentDesktopLauncherService.destinationURL(
-            for: .antigravity, sessionID: "11111111-1111-4111-8111-111111111111"
-        )) { error in
-            XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(.antigravity))
-        }
+    /// Verifies WorkBuddy discovery uses its native bundle without adopting another provider's helper.
+    ///
+    /// Raises:
+    ///   Error: The isolated application fixture could not be written.
+    func testWorkBuddyDetectionUsesItsBundleIdentityWithoutACommand() throws {
+        let appURL = try makeApplication(named: "WorkBuddy.app", application: .workBuddy)
+        let installation = makeService(executableValidator: { _ in true }).detectInstallation(for: .workBuddy)
+
+        XCTAssertEqual(installation.applicationURL, appURL)
+        XCTAssertNil(installation.commandURL)
+        XCTAssertEqual(AgentDesktopApplication.workBuddy.rawValue, "workbuddy")
+        XCTAssertEqual(AgentDesktopApplication.workBuddy.bundleIdentifier, "com.tencent.workbuddy.mac")
+    }
+
+    /// Rejects missing identities instead of opening a replacement WorkBuddy conversation or project.
+    ///
+    /// Raises:
+    ///   Error: The isolated application fixture could not be written.
+    func testWorkBuddyRequiresAnExistingSessionBeforeOpening() async throws {
+        _ = try makeApplication(named: "WorkBuddy.app", application: .workBuddy)
         let recorder = Recorder()
         let service = makeService(recorder: recorder)
-        do {
-            try await service.openNewTask(application: .antigravity, destination: .nativeNoFolder, prompt: "New task")
-            XCTFail("Inbox-only applications must not create tasks")
-        } catch {
-            XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(.antigravity))
+        let invalidIDs: [String?] = [nil, "", "bad\0id"]
+        for sessionID in invalidIDs {
+            do {
+                try await service.open(application: .workBuddy, projectURL: rootURL, sessionID: sessionID)
+                XCTFail("WorkBuddy navigation requires an exact native session identity")
+            } catch {
+                XCTAssertEqual(error as? AgentDesktopLauncherError, .invalidSessionIdentifier)
+            }
+        }
+        XCTAssertTrue(recorder.opens.isEmpty)
+        XCTAssertTrue(recorder.commands.isEmpty)
+    }
+
+    /// Verifies inbox navigation cannot be mistaken for a public URL or task-creation capability.
+    func testInboxOnlyProvidersRejectGuessedDeepLinksAndTaskCreation() async throws {
+        XCTAssertEqual(AgentDesktopApplication.supportedNewTaskApplications, [.codex, .claudeCode])
+        let recorder = Recorder()
+        let service = makeService(recorder: recorder)
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            XCTAssertThrowsError(try AgentDesktopLauncherService.destinationURL(
+                for: application, sessionID: "11111111-1111-4111-8111-111111111111"
+            )) { error in
+                XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(application))
+            }
+            do {
+                try await service.openNewTask(application: application, destination: .nativeNoFolder, prompt: "New task")
+                XCTFail("Inbox-only applications must not create tasks")
+            } catch {
+                XCTAssertEqual(error as? AgentDesktopLauncherError, .unsupportedSession(application))
+            }
         }
         XCTAssertTrue(recorder.opens.isEmpty)
         XCTAssertTrue(recorder.commands.isEmpty)

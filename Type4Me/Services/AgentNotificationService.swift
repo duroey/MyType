@@ -30,6 +30,7 @@ final class AgentNotificationService {
                 group.addTask { await CodexDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { await AntigravityDesktopNotificationSource(configuration: configuration).run(emit: emit) }
+                group.addTask { await WorkBuddyDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { [weak self] in
                     await ClaudeSessionViewingSource(configuration: configuration).run { [weak self] observation in
                         guard !Task.isCancelled else { return }

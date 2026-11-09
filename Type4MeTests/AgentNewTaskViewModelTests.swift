@@ -60,22 +60,24 @@ final class AgentNewTaskViewModelTests: XCTestCase {
 
     /// Rejects an inbox-only provider even when an injected preparation lists it as installed.
     func testInboxOnlyProviderCannotOpenATaskDraft() async {
-        let calls = NewTaskCallRecorder()
-        let ready = AgentNewTaskPreparation(
-            projects: [], suggestedProjectID: AgentNewTaskService.independentProjectID,
-            suggestedApplication: .antigravity, installedApplications: [.antigravity], needsProjectChoice: false
-        )
-        let model = AgentNewTaskViewModel(prepare: { _, _ in ready }, open: { app, destination, text in
-            await calls.open(app, directory: destination, prompt: text)
-        })
-        _ = model.begin("Create a task")
-        await model.load(context: context)
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            let calls = NewTaskCallRecorder()
+            let ready = AgentNewTaskPreparation(
+                projects: [], suggestedProjectID: AgentNewTaskService.independentProjectID,
+                suggestedApplication: application, installedApplications: [application], needsProjectChoice: false
+            )
+            let model = AgentNewTaskViewModel(prepare: { _, _ in ready }, open: { app, destination, text in
+                await calls.open(app, directory: destination, prompt: text)
+            })
+            _ = model.begin("Create a task")
+            await model.load(context: context)
 
-        XCTAssertFalse(model.canOpen)
-        let opened = await model.openConfirmedDraft()
-        XCTAssertFalse(opened)
-        let result = await calls.snapshot()
-        XCTAssertTrue(result.prompts.isEmpty)
+            XCTAssertFalse(model.canOpen)
+            let opened = await model.openConfirmedDraft()
+            XCTAssertFalse(opened)
+            let result = await calls.snapshot()
+            XCTAssertTrue(result.prompts.isEmpty)
+        }
     }
 
     /// Verifies a failed opening does not allocate a different workspace on an explicit retry.

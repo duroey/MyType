@@ -3,6 +3,19 @@ import XCTest
 @testable import Type4Me
 
 final class AgentInboxUITests: XCTestCase {
+    /// Accepted native routing without a new read receipt keeps the message for its passive owner update.
+    @MainActor
+    func testAcceptedNativeRouteDoesNotAcknowledgeWithoutReadReceipt() async {
+        let item = fixture(application: .workBuddy, status: .completed)
+        var read = false
+        let model = AgentInboxViewModel(opener: { _ in throw WorkBuddyNavigationNotice.awaitingReadReceipt },
+            markRead: { _ in read = true })
+        await model.open(item)
+        XCTAssertFalse(read)
+        XCTAssertNil(model.failure)
+        XCTAssertNil(model.openingID)
+    }
+
     /// Verifies persistent queue copy changes language without translating native titles.
     func testCopyAndAccessibilityFollowCurrentLanguage() {
         let item = fixture(status: .completed, pending: [
@@ -16,7 +29,7 @@ final class AgentInboxUITests: XCTestCase {
             XCTAssertEqual(AgentInboxCopy.text(.entryDetail, language: language),
                            language == .zh ? "查看 Agent 进度、完成消息和待办请求" : "View agent progress, results, and requests")
             let emptyDetail = AgentInboxCopy.text(.emptyDetail, language: language)
-            for provider in ["Codex", "Claude", "Antigravity"] { XCTAssertTrue(emptyDetail.contains(provider)) }
+            for provider in ["Codex", "Claude", "Antigravity", "WorkBuddy"] { XCTAssertTrue(emptyDetail.contains(provider)) }
             XCTAssertTrue(emptyDetail.contains(language == .zh ? "开启本地会话后" : "With local conversations enabled"))
             XCTAssertFalse(emptyDetail.contains(language == .zh ? "另行开启" : "separately enabled"))
             let label = AgentInboxCopy.accessibilityLabel(for: item, language: language)
@@ -411,6 +424,7 @@ final class AgentInboxUITests: XCTestCase {
         case .codex: .codexDeepLink
         case .claudeCode: .claudeNativeDeepLink
         case .antigravity: .antigravityLocalNavigation
+        case .workBuddy: .workBuddyNativeNavigation
         }
         let session = AgentSessionDescriptor(
             sessionID: application == .claudeCode ? "local_" + id : id,

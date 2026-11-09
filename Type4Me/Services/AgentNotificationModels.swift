@@ -85,6 +85,14 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     var maximumAntigravityDescriptors = 4_096
     var maximumAntigravityTranscriptReads = 8
     var antigravitySigningTeamIdentifier = "EQHXZ8M8AV"
+    var workBuddyReconcileIntervalSeconds: Double = 1
+    var workBuddyDatabaseBusyTimeoutMilliseconds: Int32 = 100
+    var workBuddyDatabaseQueryTimeoutSeconds: Double = 1
+    var workBuddyDatabaseProgressInterval: Int32 = 1_000
+    var maximumWorkBuddyTranscriptReads = 8
+    var workBuddyNavigationConfirmationSamples = 2
+    var workBuddyNavigationTimeoutSeconds: Double = 15
+    var workBuddySigningTeamIdentifier = "FN2V63AD2J"
     var codexReadReconcileIntervalSeconds: Double = 2
     var maximumCodexReadRefreshes = 4
     var completionAlertDelaySeconds: Double = 2.5
@@ -144,6 +152,14 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
               (128...16_384).contains(maximumAntigravityDescriptors),
               (1...32).contains(maximumAntigravityTranscriptReads),
               antigravitySigningTeamIdentifier == "EQHXZ8M8AV",
+              workBuddyReconcileIntervalSeconds.isFinite, (0.5...30).contains(workBuddyReconcileIntervalSeconds),
+              (1...1_000).contains(workBuddyDatabaseBusyTimeoutMilliseconds),
+              workBuddyDatabaseQueryTimeoutSeconds.isFinite, (0.1...5).contains(workBuddyDatabaseQueryTimeoutSeconds),
+              (100...10_000).contains(workBuddyDatabaseProgressInterval),
+              (1...32).contains(maximumWorkBuddyTranscriptReads),
+              (2...4).contains(workBuddyNavigationConfirmationSamples),
+              workBuddyNavigationTimeoutSeconds.isFinite, (3...30).contains(workBuddyNavigationTimeoutSeconds),
+              workBuddySigningTeamIdentifier == "FN2V63AD2J",
               discoveryIntervalSeconds >= 5, reconnectDelaySeconds >= 1,
               socketPollSeconds >= 0.05, claudeReconcileIntervalSeconds >= 0.5,
               codexReadReconcileIntervalSeconds.isFinite, (0.5...30).contains(codexReadReconcileIntervalSeconds),

@@ -10,21 +10,23 @@ final class AgentNewTaskServiceTests: XCTestCase {
     func testInboxOnlyApplicationCannotBecomeANewTaskTarget() throws {
         let configuration = AgentNewTaskConfiguration()
         try configuration.validate()
-        let result = AgentNewTaskService.initialPreparation(
-            "Create an agent to research travel", context: .init(application: .antigravity, sessionID: nil),
-            installedApplications: [.antigravity, .codex], preferredApplication: .antigravity,
-            configuration: configuration
-        )
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            let result = AgentNewTaskService.initialPreparation(
+                "Create an agent to research travel", context: .init(application: application, sessionID: nil),
+                installedApplications: [application, .codex], preferredApplication: application,
+                configuration: configuration
+            )
 
-        XCTAssertEqual(result.installedApplications, [.codex])
-        XCTAssertEqual(result.suggestedApplication, .codex)
-        let inboxOnly = AgentNewTaskService.initialPreparation(
-            "Create an agent to research travel", context: .init(application: .antigravity, sessionID: nil),
-            installedApplications: [.antigravity], preferredApplication: .antigravity,
-            configuration: configuration
-        )
-        XCTAssertTrue(inboxOnly.installedApplications.isEmpty)
-        XCTAssertNil(inboxOnly.suggestedApplication)
+            XCTAssertEqual(result.installedApplications, [.codex])
+            XCTAssertEqual(result.suggestedApplication, .codex)
+            let inboxOnly = AgentNewTaskService.initialPreparation(
+                "Create an agent to research travel", context: .init(application: application, sessionID: nil),
+                installedApplications: [application], preferredApplication: application,
+                configuration: configuration
+            )
+            XCTAssertTrue(inboxOnly.installedApplications.isEmpty)
+            XCTAssertNil(inboxOnly.suggestedApplication)
+        }
     }
 
     /// Checks the synchronous draft has usable independent-task defaults before any metadata or model request.

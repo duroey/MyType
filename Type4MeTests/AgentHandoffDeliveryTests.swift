@@ -9,12 +9,16 @@ final class AgentHandoffDeliveryTests: XCTestCase {
     private var temporaryDirectories: [URL] = []
 
     /// Keeps inbox-only navigation from granting permission to send a task to that provider.
-    func testAntigravityIsNotAHandoffDeliveryTarget() {
-        let session = AgentSessionDescriptor(
-            sessionID: codexID, application: .antigravity, title: "Task", workspacePath: nil,
-            updatedAt: 100, matchTexts: [], openCapability: .antigravityLocalNavigation
-        )
-        XCTAssertFalse(AgentHandoffDeliveryService.isValidTarget(session))
+    func testInboxOnlyProvidersAreNotHandoffDeliveryTargets() {
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            let capability: AgentSessionOpenCapability = application == .workBuddy
+                ? .workBuddyNativeNavigation : .antigravityLocalNavigation
+            let session = AgentSessionDescriptor(
+                sessionID: codexID, application: application, title: "Task", workspacePath: nil,
+                updatedAt: 100, matchTexts: [], openCapability: capability
+            )
+            XCTAssertFalse(AgentHandoffDeliveryService.isValidTarget(session))
+        }
     }
 
     /// Removes only fixture directories created by this test instance.

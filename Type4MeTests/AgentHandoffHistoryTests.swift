@@ -6,14 +6,18 @@ final class AgentHandoffHistoryTests: XCTestCase {
     private let codexID = "11111111-1111-4111-8111-111111111111"
     private let claudeID = "22222222-2222-4222-8222-222222222222"
 
-    /// Prevents an Antigravity inbox identity from being interpreted as an indexed conversation archive.
-    func testAntigravityIsNotAnIndexedHandoffSource() {
-        let session = AgentSessionDescriptor(
-            sessionID: codexID, application: .antigravity, title: "Task", workspacePath: nil,
-            updatedAt: 100, matchTexts: [], openCapability: .antigravityLocalNavigation
-        )
-        XCTAssertThrowsError(try AgentHandoffHistoryService.archiveIdentifier(for: session)) { error in
-            XCTAssertEqual(error as? AgentHandoffHistoryError, .invalidSource)
+    /// Prevents inbox-only provider identities from being interpreted as indexed conversation archives.
+    func testInboxOnlyProvidersAreNotIndexedHandoffSources() {
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            let capability: AgentSessionOpenCapability = application == .workBuddy
+                ? .workBuddyNativeNavigation : .antigravityLocalNavigation
+            let session = AgentSessionDescriptor(
+                sessionID: codexID, application: application, title: "Task", workspacePath: nil,
+                updatedAt: 100, matchTexts: [], openCapability: capability
+            )
+            XCTAssertThrowsError(try AgentHandoffHistoryService.archiveIdentifier(for: session)) { error in
+                XCTAssertEqual(error as? AgentHandoffHistoryError, .invalidSource)
+            }
         }
     }
 

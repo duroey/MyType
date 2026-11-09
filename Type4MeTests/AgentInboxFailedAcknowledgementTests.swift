@@ -145,6 +145,7 @@ final class AgentInboxFailedAcknowledgementTests: XCTestCase {
         case .codex: .codexDeepLink
         case .claudeCode: .claudeNativeDeepLink
         case .antigravity: .antigravityLocalNavigation
+        case .workBuddy: .workBuddyNativeNavigation
         }
         return AgentSessionDescriptor(sessionID: id, application: application, title: "Synthetic task",
                                       workspacePath: nil, updatedAt: 1, matchTexts: [], openCapability: capability)

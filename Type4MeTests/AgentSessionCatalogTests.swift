@@ -6,17 +6,21 @@ import XCTest
 final class AgentSessionCatalogTests: XCTestCase {
     private var rootURL: URL!
 
-    /// Restricts Antigravity opening to its verified local navigation capability.
-    func testAntigravityRequiresItsOwnConversationNavigationCapability() {
+    /// Restricts inbox-only providers to their own native conversation navigation capabilities.
+    func testInboxOnlyProvidersRequireTheirOwnConversationNavigationCapabilities() {
         let id = "11111111-1111-4111-8111-111111111111"
-        for capability in [AgentSessionOpenCapability.codexDeepLink, .claudeNativeDeepLink,
-                           .unsupported, .antigravityLocalNavigation] {
-            let session = AgentSessionDescriptor(
-                sessionID: id, application: .antigravity, title: "Task", workspacePath: nil,
-                updatedAt: 100, matchTexts: [], openCapability: capability
-            )
-            XCTAssertEqual(session.id, "antigravity:" + id)
-            XCTAssertEqual(session.canOpenExistingConversation, capability == .antigravityLocalNavigation)
+        for application in [AgentDesktopApplication.antigravity, .workBuddy] {
+            let expected: AgentSessionOpenCapability = application == .workBuddy
+                ? .workBuddyNativeNavigation : .antigravityLocalNavigation
+            for capability in [AgentSessionOpenCapability.codexDeepLink, .claudeNativeDeepLink,
+                               .unsupported, .antigravityLocalNavigation, .workBuddyNativeNavigation] {
+                let session = AgentSessionDescriptor(
+                    sessionID: id, application: application, title: "Task", workspacePath: nil,
+                    updatedAt: 100, matchTexts: [], openCapability: capability
+                )
+                XCTAssertEqual(session.id, application.rawValue + ":" + id)
+                XCTAssertEqual(session.canOpenExistingConversation, capability == expected)
+            }
         }
     }
 

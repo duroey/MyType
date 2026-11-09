@@ -6,6 +6,7 @@ enum AgentSessionOpenCapability: String, Codable, Sendable {
     case codexDeepLink
     case claudeNativeDeepLink
     case antigravityLocalNavigation
+    case workBuddyNativeNavigation
     case unsupported
 }
 
@@ -67,7 +68,7 @@ struct AgentSessionDescriptor: Codable, Equatable, Identifiable, Sendable {
     var canOpenExistingConversation: Bool {
         switch (application, openCapability) {
         case (.codex, .codexDeepLink), (.claudeCode, .claudeNativeDeepLink),
-             (.antigravity, .antigravityLocalNavigation): return true
+             (.antigravity, .antigravityLocalNavigation), (.workBuddy, .workBuddyNativeNavigation): return true
         default: return false
         }
     }
