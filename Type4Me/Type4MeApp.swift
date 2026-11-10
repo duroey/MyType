@@ -765,17 +765,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
-            forName: AVCaptureDevice.wasDisconnectedNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let device = notification.object as? AVCaptureDevice else { return }
-            MainActor.assumeIsolated { [weak self] in
-                self?.handleRememberedMicrophoneDisconnected(device)
-            }
-        }
-
-        NotificationCenter.default.addObserver(
             forName: AVCaptureDevice.wasConnectedNotification,
             object: nil,
             queue: .main
@@ -1047,16 +1036,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var microphoneSelectionGeneration = 0
-    private var autoFocusConnectionOwner: String?
 
-    /// Reconciles microphone preferences without cancelling a sentence already in progress.
+    /// Reconciles microphone preferences and applies the effective input's focus policy.
     ///
     /// Args:
     ///   restartFocusWakeup: Whether to recheck Auto Focus after updating the device cache.
     private func reconcileRememberedMicrophoneProfile(restartFocusWakeup: Bool) {
-        // Manual selection invalidates delayed reconnect work but never changes Auto Focus.
+        // Manual selection invalidates delayed reconnect work before resolving the actual input.
         microphoneSelectionGeneration &+= 1
-        autoFocusConnectionOwner = nil
         let defaults = UserDefaults.standard
         let devices = AudioCaptureEngine.availableAudioInputDevices()
         AudioInputDeviceMonitor.shared.replaceCachedDevices(devices)
@@ -1064,12 +1051,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let resolvedUID = AudioInputDevicePreferenceStore.resolvedDevice(devices: devices)?.uid
         let profile = RememberedMicrophoneProfileStore.load(defaults: defaults)
         let effectiveFocusWakeupEnabled = Self.isFocusWakeupEnabledSetting(defaults: defaults)
-        if !restartFocusWakeup, preferenceMode == .priority,
-           resolvedUID == AudioInputDevicePreferenceStore.priorityEntries().first?.uid,
-           effectiveFocusWakeupEnabled {
-            autoFocusConnectionOwner = resolvedUID
-        }
-
         if let profile {
             defaults.set(profile.deviceUID, forKey: "tf_lastUserSelectedMicrophoneUID")
         }
@@ -1083,24 +1064,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             updateEffectiveInputDevice(notify: false)
             syncFocusWakeupState()
         }
-    }
-
-    /// Handles disconnection of a remembered priority microphone.
-    ///
-    /// Args:
-    ///   device: Audio input device reported by AVFoundation.
-    private func handleRememberedMicrophoneDisconnected(_ device: AVCaptureDevice) {
-        guard autoFocusConnectionOwner == device.uniqueID else { return }
-        autoFocusConnectionOwner = nil
-
-        let defaults = UserDefaults.standard
-        let devices = AudioCaptureEngine.availableAudioInputDevices()
-        AudioInputDeviceMonitor.shared.replaceCachedDevices(devices)
-        defaults.set(false, forKey: "tf_focusWakeupEnabled")
-        DebugFileLogger.log(
-            "preferred microphone disconnected uid=\(device.uniqueID); Auto Focus disabled, fallback retained"
-        )
-        syncFocusWakeupState()
     }
 
     /// Handles reconnection of a remembered priority microphone.
@@ -1121,7 +1084,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard AudioInputDevicePreferenceStore.mode() == .priority,
                       AudioInputDevicePreferenceStore.priorityEntries().first?.uid == device.uniqueID,
                       AudioInputDevicePreferenceStore.resolvedDevice(devices: devices)?.uid == device.uniqueID else { return }
-                self.autoFocusConnectionOwner = device.uniqueID
                 UserDefaults.standard.set(true, forKey: "tf_focusWakeupEnabled")
                 self.updateEffectiveInputDevice(notify: false)
                 self.syncFocusWakeupState()
@@ -1180,7 +1142,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if name == .audioInputDevicePreferenceDidChange {
                         // Menu-bar selection also publishes this event, without a profile notification.
                         self?.microphoneSelectionGeneration &+= 1
-                        self?.autoFocusConnectionOwner = nil
                     }
                     self?.syncMicrophoneKeepAlive()
                     self?.updateEffectiveInputDevice(notify: true)
@@ -1189,6 +1150,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Applies focus policy only when the effective microphone changes after startup.
+    ///
+    /// Args:
+    ///   notify: Whether to show the localized input-device change notification.
     private func updateEffectiveInputDevice(notify: Bool) {
         let current = AudioInputDevicePreferenceStore.activeCachedInputDevice()
         guard hasEstablishedInputDeviceBaseline else {
@@ -1203,7 +1168,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DebugFileLogger.log(
             "audio input changed effective=\(previous?.uid ?? "none") → \(current?.uid ?? "none")"
         )
-        focusWakeupController?.inputDeviceDidChange()
+        if current?.category == .builtIn, isFocusWakeupEnabled() {
+            UserDefaults.standard.set(false, forKey: FocusWakeupSettings.enabledKey)
+            DebugFileLogger.log("Auto Focus disabled after switching to the built-in microphone")
+            syncFocusWakeupState()
+        } else {
+            focusWakeupController?.inputDeviceDidChange()
+        }
         guard notify else { return }
 
         let message: String
