@@ -61,6 +61,11 @@ struct ModeStorage {
                 return migrateDefaultMode(mode, fallback: .smartDirect)
             }
             if mode.id == ProcessingMode.formalWritingId {
+                if mode.prompt == ProcessingMode.previousStructuredFormalWritingPromptTemplate {
+                    var updated = mode
+                    updated.prompt = ProcessingMode.formalWritingPromptTemplate
+                    return updated
+                }
                 let legacyPrompts: Set<String> = [
                     ProcessingMode.legacyFormalWritingPromptTemplate,
                     ProcessingMode.previousFormalWritingPromptTemplate,

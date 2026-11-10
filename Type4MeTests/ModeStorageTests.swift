@@ -41,6 +41,10 @@ final class ModeStorageTests: XCTestCase {
         XCTAssertTrue(ProcessingMode.translation().supportsManualInput)
     }
 
+    /// Persists custom modes and the current default without losing profile fields.
+    ///
+    /// Throws:
+    ///   An error if the mode fixtures cannot be saved or inspected.
     func testSaveAndLoad() throws {
         let storage = ModeStorage(fileURL: testURL)
         let modes = ProcessingMode.builtins + [
@@ -61,6 +65,10 @@ final class ModeStorageTests: XCTestCase {
             "A concise homepage summary"
         )
         XCTAssertTrue(loaded.contains { $0.id == ProcessingMode.direct.id })
+        XCTAssertEqual(
+            loaded.first(where: { $0.id == ProcessingMode.formalWritingId }),
+            modes.first(where: { $0.id == ProcessingMode.formalWritingId })
+        )
 
         let savedJSON = try String(contentsOf: testURL, encoding: .utf8)
         XCTAssertTrue(savedJSON.contains("\"description\""))
@@ -374,25 +382,77 @@ final class ModeStorageTests: XCTestCase {
         XCTAssertEqual(translate?.hotkeyBindings.first?.keyCode, 31)
     }
 
+    /// Updates only the exact previous prompt, preserving mode settings and order.
+    ///
+    /// Throws:
+    ///   An error if isolated preferences or persisted mode fixtures cannot be created.
+    func testPreviousStructuredPromptMigrationPreservesModeConfiguration() throws {
+        let suite = "ModeStorageTests.StructuredPrompt.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "tf_agentModeSeeded")
+        defaults.set(true, forKey: "tf_shortTextExemptionMigrated")
+        let storage = ModeStorage(fileURL: testURL, userDefaults: defaults)
+        var previousMode = ProcessingMode.formalWriting
+        previousMode.name = "我的语音整理"
+        previousMode.description = "保留此说明"
+        previousMode.processingLabel = "整理我的口述"
+        previousMode.prompt = ProcessingMode.previousStructuredFormalWritingPromptTemplate
+        previousMode.hotkeyBindings = [
+            HotkeyBinding(keyCode: 30, modifiers: 0, style: .hold),
+            HotkeyBinding(keyCode: 31, modifiers: 524288, style: .toggle),
+        ]
+        previousMode.manualInputHotkey = HotkeyBinding(keyCode: 32, modifiers: 0, style: .toggle)
+        previousMode.shortTextExemption = 20
+        previousMode.punctuationMode = .questionsAndExclamationsOnly
+        previousMode.isBuiltin = false
+        previousMode.executionKind = .selectionAsk
+        previousMode.translationTargetLanguageCode = "ja"
+        var modes = ProcessingMode.builtins.filter { $0.id != previousMode.id }
+        modes.insert(previousMode, at: 1)
+        try storage.save(modes)
+
+        let loaded = storage.load()
+        var expectedMode = previousMode
+        expectedMode.prompt = ProcessingMode.formalWritingPromptTemplate
+
+        XCTAssertNotEqual(previousMode.prompt, expectedMode.prompt)
+        XCTAssertEqual(loaded.map(\.id), modes.map(\.id))
+        XCTAssertEqual(loaded.first(where: { $0.id == previousMode.id }), expectedMode)
+    }
+
+    /// Preserves custom prompts even when they contain the previous template's rules.
+    ///
+    /// Throws:
+    ///   An error if the mode fixtures cannot be saved.
     func testCustomizedSeededDefaultPromptsArePreserved() throws {
         let storage = ModeStorage(fileURL: testURL)
         var customFormalWriting = ProcessingMode.formalWriting
-        customFormalWriting.prompt = "请把文本整理成更正式的版本：\n{text}"
+        customFormalWriting.name = "自定义润色"
+        customFormalWriting.processingLabel = "按我的规则整理"
 
         var customTranslate = ProcessingMode.translate
         customTranslate.prompt = "Translate this into concise English:\n{text}"
 
-        try storage.save([ProcessingMode.direct, customFormalWriting, customTranslate])
-        let loaded = storage.load()
+        let customPrompts = [
+            "请把文本整理成更正式的版本：\n{text}",
+            ProcessingMode.previousStructuredFormalWritingPromptTemplate
+                + "\n\n# 我的自定义规则\n请保留我指定的分号排版。",
+        ]
+        for prompt in customPrompts {
+            customFormalWriting.prompt = prompt
+            try storage.save([ProcessingMode.direct, customFormalWriting, customTranslate])
+            let loaded = storage.load()
 
-        XCTAssertEqual(
-            loaded.first(where: { $0.id == ProcessingMode.formalWriting.id })?.prompt,
-            customFormalWriting.prompt
-        )
-        XCTAssertEqual(
-            loaded.first(where: { $0.id == ProcessingMode.translate.id })?.prompt,
-            customTranslate.prompt
-        )
+            XCTAssertEqual(
+                loaded.first(where: { $0.id == ProcessingMode.formalWriting.id }),
+                customFormalWriting
+            )
+            XCTAssertEqual(
+                loaded.first(where: { $0.id == ProcessingMode.translate.id })?.prompt,
+                customTranslate.prompt
+            )
+        }
     }
 
     func testTranslateToChinesePromptHasVoiceTranslationBoundaries() {
