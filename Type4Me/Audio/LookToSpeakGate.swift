@@ -1,6 +1,6 @@
 import Foundation
 
-/// Pose and mouth measurements from one frame; no image or identity is retained.
+/// Scalar pose, mouth and owner-match evidence from one frame; no image or template is retained.
 struct LookToSpeakObservation: Equatable, Sendable {
     let timestamp: TimeInterval
     let faceCount: Int
@@ -14,6 +14,20 @@ struct LookToSpeakObservation: Equatable, Sendable {
     var eyeY: Double?
     var mouth: Double?
     var sourceEpoch = 0
+    var ownerMatched = false
+
+    /// Shares enrollment eligibility between camera collection and the main-actor handoff.
+    ///
+    /// Args:
+    ///   configuration: Active face-size and detection-confidence policy.
+    /// Returns:
+    ///   Whether one finite, sufficiently resolved face can continue this enrollment attempt.
+    func isUsableForOwnerEnrollment(configuration: LookToSpeakSettings.Configuration) -> Bool {
+        configuration.isValid && faceCount == 1 && confidence.isFinite && faceHeight.isFinite
+            && (configuration.confidenceFloor...1).contains(confidence)
+            && (configuration.minimumFaceHeight...1).contains(faceHeight)
+            && yaw?.isFinite == true && pitch?.isFinite == true
+    }
 }
 
 /// Original lip-motion timestamps from one bounded burst and camera track.
@@ -64,6 +78,8 @@ struct LookToSpeakGate: Sendable {
     private var sessionStartedAt: TimeInterval?
     private var lastObservationAt: TimeInterval?
     private var attentionSince: TimeInterval?
+    private var eyeAwaySince: TimeInterval?
+    private var rawMouthReadings: [MouthReading] = []
     private var mouthReadings: [MouthReading] = []
     private var lastMouthMotionAt: TimeInterval?
     private var mouthBurstStartedAt: TimeInterval?
@@ -71,6 +87,7 @@ struct LookToSpeakGate: Sendable {
     private var mouthBurstEpoch = 0
     private var sourceEpoch: Int?
     private var active = false
+    private var enrollingOwner = false
     private var attentionAuthorized = false
     private(set) var state: LookToSpeakState = .disabled
     private(set) var authorizationEpoch = 0
@@ -101,8 +118,10 @@ struct LookToSpeakGate: Sendable {
     ///
     /// Args:
     ///   now: Monotonic process uptime at the start of this waiting period.
-    mutating func start(now: TimeInterval) {
+    ///   enrollingOwner: Whether an explicit enrollment may collect a single as-yet-unmatched face.
+    mutating func start(now: TimeInterval, enrollingOwner: Bool = false) {
         clearTransient(incrementEpoch: true)
+        self.enrollingOwner = enrollingOwner
         active = true
         calibrationStartedAt = now
         sessionStartedAt = now
@@ -127,6 +146,7 @@ struct LookToSpeakGate: Sendable {
     mutating func stop(clearReference: Bool = false) {
         clearTransient(incrementEpoch: active)
         active = false
+        enrollingOwner = false
         if clearReference { reference = nil }
         state = .disabled
     }
@@ -174,10 +194,11 @@ struct LookToSpeakGate: Sendable {
         }
         sourceEpoch = observation.sourceEpoch
         lastObservationAt = observation.timestamp
-        guard observation.faceCount == 1 else {
+        guard (enrollingOwner && observation.faceCount == 1)
+            || (observation.ownerMatched && observation.faceCount >= 1) else {
             revokeAttention()
             calibrationReadings.removeAll(keepingCapacity: true)
-            state = .waitingForFace
+            state = enrollingOwner ? .waitingForFace : .waitingForOwner
             return
         }
         guard usablePose(observation) else {
@@ -308,7 +329,7 @@ struct LookToSpeakGate: Sendable {
               (configuration.minimumFaceHeight...1).contains(observation.faceHeight),
               let yaw = observation.yaw, yaw.isFinite,
               let pitch = observation.pitch, pitch.isFinite else { return false }
-        return [observation.eyeX, observation.eyeY].allSatisfy { $0?.isFinite ?? true }
+        return true
     }
 
     /// Builds a neutral direction only from stable, approximately frontal frames.
@@ -339,56 +360,100 @@ struct LookToSpeakGate: Sendable {
         reference = Reference(
             yaw: mean(calibrationReadings.compactMap(\.yaw)) ?? yaw,
             pitch: mean(calibrationReadings.compactMap(\.pitch)) ?? pitch,
-            eyeX: mean(calibrationReadings.compactMap(\.eyeX)),
-            eyeY: mean(calibrationReadings.compactMap(\.eyeY))
+            eyeX: median(calibrationReadings.compactMap { reliableEyeValue($0.eyeX) }),
+            eyeY: median(calibrationReadings.compactMap { reliableEyeValue($0.eyeY) })
         )
         calibrationReadings.removeAll(keepingCapacity: true)
     }
 
-    /// Applies available pupil information without inventing missing eye landmarks.
-    private func facesReference(_ observation: LookToSpeakObservation, reference: Reference) -> Bool {
+    /// Preserves established attention across brief eye noise while rejecting a changed head pose.
+    ///
+    /// Args:
+    ///   observation: Fresh pose and optional quality-filtered pupil coordinates.
+    ///   reference: Calibrated frontal direction for this camera.
+    /// Returns:
+    ///   Whether direction evidence still matches, with a bounded hold only for an established eye signal.
+    private mutating func facesReference(_ observation: LookToSpeakObservation, reference: Reference) -> Bool {
         guard let yaw = observation.yaw, let pitch = observation.pitch,
               abs(yaw - reference.yaw) <= configuration.yawTolerance,
               abs(pitch - reference.pitch) <= configuration.pitchTolerance else { return false }
+        var eyesAway = false
         for (measured, baseline) in [(observation.eyeX, reference.eyeX), (observation.eyeY, reference.eyeY)] {
-            if let measured, let baseline, abs(measured - baseline) > configuration.eyeTolerance { return false }
+            if let measured = reliableEyeValue(measured), let baseline,
+               abs(measured - baseline) > configuration.eyeTolerance { eyesAway = true }
         }
-        return true
+        guard eyesAway else {
+            eyeAwaySince = nil
+            return true
+        }
+        guard attentionAuthorized else { return false }
+        if eyeAwaySince == nil { eyeAwaySince = observation.timestamp }
+        return observation.timestamp - (eyeAwaySince ?? observation.timestamp) < configuration.eyeAwayHold
     }
 
-    /// Records actual changes; a stationary open mouth does not renew speech evidence.
+    /// Confirms mouth changes with a short median filter and retains original measurement times.
+    ///
+    /// Args:
+    ///   observation: Fresh same-track mouth openness, already normalized for head rotation.
     private mutating func updateMouth(_ observation: LookToSpeakObservation) {
         let timestamp = observation.timestamp
         if let lastMouthMotionAt, timestamp - lastMouthMotionAt > configuration.mouthMotionMaximumAge {
             mouthBurstStartedAt = nil
             self.lastMouthMotionAt = nil
         }
-        mouthReadings.removeAll { timestamp - $0.timestamp > configuration.mouthWindow }
         guard let mouth = observation.mouth, mouth.isFinite, mouth >= 0 else {
             clearMouth()
             return
         }
+        rawMouthReadings.append(MouthReading(timestamp: timestamp, openness: mouth))
+        let filterCount = LookToSpeakSettings.Configuration.mouthMedianSampleCount
+        if rawMouthReadings.count > filterCount { rawMouthReadings.removeFirst() }
+        guard rawMouthReadings.count == filterCount,
+              let filteredMouth = median(rawMouthReadings.map(\.openness)) else { return }
+        // A confirming frame cannot move an earlier lip gesture across a later focus boundary.
+        let filtered = MouthReading(timestamp: rawMouthReadings[filterCount / 2].timestamp,
+                                    openness: filteredMouth)
+        mouthReadings.removeAll { filtered.timestamp - $0.timestamp > configuration.mouthWindow }
         let previous = mouthReadings.last
-        mouthReadings.append(MouthReading(timestamp: timestamp, openness: mouth))
+        mouthReadings.append(filtered)
         if mouthReadings.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
             mouthReadings.removeFirst()
         }
         guard let previous,
-              abs(mouth - previous.openness) >= configuration.mouthFrameChangeFloor,
-              let changedFrom = mouthReadings.dropLast().last(where: {
-                  abs(mouth - $0.openness) >= configuration.mouthMotionMinimum
-              }) else { return }
+              abs(filtered.openness - previous.openness) >= configuration.mouthFrameChangeFloor else { return }
+        let changedFrom = mouthReadings.dropLast().last {
+            abs(filtered.openness - $0.openness) >= configuration.mouthMotionMinimum
+        } ?? sustainedMouthOnset()
+        guard let changedFrom else { return }
         if mouthBurstStartedAt == nil {
             mouthBurstEpoch &+= 1
-            mouthBurstStartedAt = max(changedFrom.timestamp, timestamp - configuration.mouthOnsetMaximumLead)
+            mouthBurstStartedAt = max(changedFrom.timestamp, filtered.timestamp - configuration.mouthOnsetMaximumLead)
         }
-        lastMouthMotionAt = timestamp
+        lastMouthMotionAt = filtered.timestamp
         if let mouthBurstStartedAt, let sourceEpoch {
             latestMouthEvidence = LookToSpeakMouthEvidence(
-                startedAt: mouthBurstStartedAt, endedAt: timestamp,
+                startedAt: mouthBurstStartedAt, endedAt: filtered.timestamp,
                 burstEpoch: mouthBurstEpoch, sourceEpoch: sourceEpoch
             )
         }
+    }
+
+    /// Accepts sustained smaller articulations only after several confirmed, nontrivial changes.
+    ///
+    /// Returns:
+    ///   The first participating reading when range and accumulated motion are sufficient, or nil.
+    private func sustainedMouthOnset() -> MouthReading? {
+        guard let first = mouthReadings.first,
+              let minimum = mouthReadings.map(\.openness).min(),
+              let maximum = mouthReadings.map(\.openness).max(),
+              maximum - minimum >= configuration.mouthSustainedMotionMinimum else { return nil }
+        let changes = zip(mouthReadings, mouthReadings.dropFirst()).compactMap { first, second -> Double? in
+            let change = abs(second.openness - first.openness)
+            return change >= configuration.mouthFrameChangeFloor ? change : nil
+        }
+        guard changes.count >= LookToSpeakSettings.Configuration.mouthSustainedChangingFrames,
+              changes.reduce(0, +) >= configuration.mouthMotionMinimum else { return nil }
+        return first
     }
 
     /// Revokes an attention interval once, independently of lip-motion expiry.
@@ -396,6 +461,7 @@ struct LookToSpeakGate: Sendable {
         if attentionAuthorized { authorizationEpoch &+= 1 }
         attentionAuthorized = false
         attentionSince = nil
+        eyeAwaySince = nil
         clearMouth()
     }
 
@@ -404,6 +470,7 @@ struct LookToSpeakGate: Sendable {
         if incrementEpoch { authorizationEpoch &+= 1 }
         attentionAuthorized = false
         attentionSince = nil
+        eyeAwaySince = nil
         lastObservationAt = nil
         sessionStartedAt = nil
         sourceEpoch = nil
@@ -413,6 +480,7 @@ struct LookToSpeakGate: Sendable {
 
     /// Discards all evidence from the prior lip-motion burst.
     private mutating func clearMouth() {
+        rawMouthReadings.removeAll(keepingCapacity: true)
         mouthReadings.removeAll(keepingCapacity: true)
         lastMouthMotionAt = nil
         mouthBurstStartedAt = nil
@@ -429,5 +497,29 @@ struct LookToSpeakGate: Sendable {
     private func mean(_ values: [Double]) -> Double? {
         guard !values.isEmpty else { return nil }
         return values.reduce(0, +) / Double(values.count)
+    }
+
+    /// Removes nonfinite or out-of-eye pupil coordinates before treating them as direction evidence.
+    ///
+    /// Args:
+    ///   value: Optional normalized pupil coordinate from a quality-filtered eye.
+    /// Returns:
+    ///   A value in the measured eye, or nil when the eye cannot provide reliable direction.
+    private func reliableEyeValue(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, (0...1).contains(value) else { return nil }
+        return value
+    }
+
+    /// Returns a bounded sample median so one landmark spike cannot change the baseline or mouth state.
+    ///
+    /// Args:
+    ///   values: Finite scalar measurements from the bounded visual sample buffers.
+    /// Returns:
+    ///   The middle value, or the middle pair's mean, and nil for an empty input.
+    private func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
     }
 }

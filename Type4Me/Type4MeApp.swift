@@ -755,6 +755,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
+            forName: .lookToSpeakForgetOwnerRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.forgetAttentionOwner()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .lookToSpeakOwnerStatusRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.refreshAttentionOwnerStatus()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .rememberedMicrophoneProfileDidChange,
             object: nil,
             queue: .main

@@ -42,6 +42,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage(FocusWakeupSettings.enabledKey) private var focusWakeupEnabled = FocusWakeupSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
+    @State private var isConfirmingForgetOwner = false
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
@@ -862,8 +863,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             settingsToggleRow(
                 L("注视启动（实验）", "Look to Speak (Experimental)"),
                 subtitle: L(
-                    "聚焦文本框后，面向屏幕开口；在本机确认画面中的人正在说话后开始，之后可看文档说完。",
-                    "Focus a text field, face the screen and speak. Local audio/video checks confirm the visible speaker before recording starts; you may then look away."
+                    "先校准并记住你。聚焦文本框后，识别到你面向屏幕说话就开始；旁人可以同时入镜，开始后可看文档说完。",
+                    "Calibrate to remember your face. In a focused text field, face the screen and speak to begin. Others may remain in view; you may look away once recording starts."
                 ),
                 isOn: Binding(
                     get: { lookToSpeakEnabled },
@@ -883,12 +884,20 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     private var lookToSpeakDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L(
-                "相机在等待、录音和校准期间于本机分析，不保存画面。",
-                "The camera analyzes locally while waiting, recording or calibrating. No images are saved."
+                "画面只在本机处理，不保存照片或视频。仅保存你主动录入的面部特征，使用本机钥匙串保护，不上传或同步。",
+                "Camera images are processed locally and are not saved. Only your explicitly enrolled face features are kept in this Mac’s protected keychain, without upload or sync."
             ))
             .font(.system(size: 10))
             .foregroundStyle(TF.settingsTextTertiary)
             .fixedSize(horizontal: false, vertical: true)
+
+            Text(appState.lookToSpeakOwnerProfile.title(english: language == "en"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(TF.settingsTextSecondary)
+                .accessibilityIdentifier("lookToSpeakOwnerProfile")
+                .onAppear {
+                    NotificationCenter.default.post(name: .lookToSpeakOwnerStatusRequested, object: nil)
+                }
 
             if isRequestingCameraPermission {
                 Text(LookToSpeakState.requestingPermission.title(english: language == "en"))
@@ -926,6 +935,28 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 }
             )
             .tint(TF.settingsAccentBlue)
+
+            if appState.lookToSpeakOwnerProfile != .notEnrolled {
+                Button(L("忘记我的面部…", "Forget My Face…")) {
+                    isConfirmingForgetOwner = true
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 10))
+                .padding(.top, 6)
+                .disabled(appState.lookToSpeakCalibration.isRunning
+                          || appState.barPhase == .recording || appState.barPhase == .processing)
+                .confirmationDialog(
+                    L("删除本机保存的面部特征？", "Delete your saved face features from this Mac?"),
+                    isPresented: $isConfirmingForgetOwner
+                ) {
+                    Button(L("删除面部记忆", "Delete Face Memory"), role: .destructive) {
+                        NotificationCenter.default.post(name: .lookToSpeakForgetOwnerRequested, object: nil)
+                    }
+                    Button(L("取消", "Cancel"), role: .cancel) {}
+                } message: {
+                    Text(L("删除后，注视启动会等待你重新录入面部。", "Look to Speak will wait until you enroll your face again."))
+                }
+            }
         }
     }
 

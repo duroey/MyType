@@ -84,7 +84,7 @@ enum InputReadinessReport {
         if environment.lookEnabled {
             switch environment.lookState {
             case .calibrating, .waitingForFace, .speakerUnavailable, .analysisUnavailable, .cameraUnavailable,
-                 .requestingPermission, .permissionDenied:
+                 .requestingPermission, .permissionDenied, .enrollmentRequired, .waitingForOwner, .identityUnavailable:
                 return environment.lookState.title(english: !zh)
             default: break
             }

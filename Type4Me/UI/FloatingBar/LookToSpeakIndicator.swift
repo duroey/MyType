@@ -16,6 +16,8 @@ enum LookToSpeakIndicatorNotice: Hashable {
     case calibration
     case analysisUnavailable
     case speakerUnavailable
+    case enrollmentRequired
+    case identityUnavailable
 
     /// Returns actionable guidance without opening a visible text bubble.
     ///
@@ -38,6 +40,10 @@ enum LookToSpeakIndicatorNotice: Hashable {
         case .speakerUnavailable:
             return language == .zh ? "本地说话者检测不可用，请重启 MyType 或使用录音快捷键"
                 : "Local speaker detection unavailable. Restart MyType or use your recording shortcut."
+        case .enrollmentRequired:
+            return LookToSpeakState.enrollmentRequired.help(english: language == .en)
+        case .identityUnavailable:
+            return LookToSpeakState.identityUnavailable.help(english: language == .en)
         }
     }
 }
@@ -90,7 +96,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         if preparing { return .preparing }
         switch state {
         case .disabled: return .standby
-        case .waitingForFace, .waitingForAttention: return .waiting
+        case .waitingForFace, .waitingForAttention, .waitingForOwner: return .waiting
         case .attentive: return .ready
         case .requestingPermission: return .notice(.cameraPermission)
         case .permissionDenied: return .notice(.permissionDenied)
@@ -98,6 +104,8 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         case .calibrating: return .notice(.calibration)
         case .analysisUnavailable: return .notice(.analysisUnavailable)
         case .speakerUnavailable: return .notice(.speakerUnavailable)
+        case .enrollmentRequired: return .notice(.enrollmentRequired)
+        case .identityUnavailable: return .notice(.identityUnavailable)
         }
     }
 

@@ -35,6 +35,8 @@ enum LookToSpeakCalibrationFailure: Equatable, Sendable {
     case cameraUnavailable
     case recordingInProgress
     case analysisUnavailable
+    case identityModelUnavailable
+    case identityStorageUnavailable
     case timedOut(LookToSpeakCalibrationGuidance)
 
     /// Explains recovery in the current language without storing translated errors.
@@ -56,6 +58,12 @@ enum LookToSpeakCalibrationFailure: Equatable, Sendable {
         case .analysisUnavailable:
             return english ? "The camera image could not be analyzed. Retry calibration."
                 : "暂时无法分析画面，请重试校准。"
+        case .identityModelUnavailable:
+            return english ? "The local face recognition model is unavailable. Restart MyType and retry."
+                : "本机面部识别模型暂不可用，请重启 MyType 后重试。"
+        case .identityStorageUnavailable:
+            return english ? "Face memory could not be saved or removed. Unlock this Mac and retry; the previous saved template is retained if replacement fails."
+                : "无法保存或删除面部记忆。请解锁本机后重试；替换失败时保留原记录。"
         case .timedOut(let guidance):
             switch guidance {
             case .startingCamera:
@@ -102,11 +110,11 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     ///   A short localized calibration title.
     func title(english: Bool) -> String {
         switch self {
-        case .notCalibrated: return english ? "Direction not calibrated" : "尚未校准朝向"
-        case .calibrating: return english ? "Calibrating direction" : "正在校准朝向"
+        case .notCalibrated: return english ? "Ready to calibrate your face" : "等待校准你的面部"
+        case .calibrating: return english ? "Calibrating and remembering you" : "正在校准并记住你"
         case .calibrated: return english ? "Direction calibrated" : "朝向已校准"
-        case .failed: return english ? "Direction calibration failed" : "朝向校准失败"
-        case .cancelled: return english ? "Direction calibration cancelled" : "朝向校准已取消"
+        case .failed: return english ? "Face calibration failed" : "面部校准失败"
+        case .cancelled: return english ? "Face calibration cancelled" : "面部校准已取消"
         }
     }
 
@@ -119,16 +127,16 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     func help(english: Bool) -> String {
         switch self {
         case .notCalibrated:
-            return english ? "Choose Calibrate to set your forward-facing direction. No speech is needed."
-                : "点击下方按钮校准朝向，无需说话。"
+            return english ? "Choose Calibrate and Remember Me. Keep only your face in view; no speech is needed."
+                : "点击“校准并记住我”，录入时让画面中只有你一人，无需说话。"
         case .calibrating(_, let guidance): return guidance.help(english: english)
         case .calibrated:
-            return english ? "Your forward-facing direction is calibrated for this app session."
-                : "已记录正对屏幕的朝向，本次运行内有效。"
+            return english ? "Your forward-facing direction is ready. Saved face memory stays on this Mac across restarts."
+                : "正对方向已就绪。已保存的面部记忆保留在本机，重启后仍有效。"
         case .failed(let failure): return failure.help(english: english)
         case .cancelled:
-            return english ? "Calibration was cancelled before a new direction reference was established. You can start again."
-                : "校准已取消，尚未建立新的朝向参考。可重新开始。"
+            return english ? "Calibration was cancelled. Any previously saved face memory is retained."
+                : "校准已取消，原先保存的面部记忆会保留。"
         }
     }
 
@@ -140,9 +148,9 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     ///   A localized button title; a running attempt's action should remain disabled.
     func buttonTitle(english: Bool) -> String {
         switch self {
-        case .notCalibrated, .cancelled: return english ? "Calibrate" : "开始校准"
+        case .notCalibrated, .cancelled: return english ? "Calibrate and Remember Me" : "校准并记住我"
         case .calibrating: return english ? "Calibrating…" : "校准中…"
-        case .calibrated: return english ? "Recalibrate" : "重新校准"
+        case .calibrated: return english ? "Recalibrate and Replace Face" : "重新校准并录入面部"
         case .failed: return english ? "Retry Calibration" : "重试校准"
         }
     }

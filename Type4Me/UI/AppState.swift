@@ -1674,6 +1674,7 @@ final class AppState {
     var quietCalibrationPauseReason: NoiseFloorCalibrationPauseReason?
     var lookToSpeakState: LookToSpeakState = .disabled
     var lookToSpeakCalibration: LookToSpeakCalibrationState = .notCalibrated
+    var lookToSpeakOwnerProfile: OwnerFaceProfileState = .notEnrolled
     var isLookToSpeakStartPending = false
     private static let stalePartialTranscriptThresholdMs = 500
 

@@ -96,6 +96,16 @@ Source and conversion metadata: ActiveSpeaker/source.json
 
 ---
 
+SFace / MobileFaceNet (native enrolled-face recognition model)
+Copyright (C) 2021, Shenzhen Institute of Artificial Intelligence and Robotics for Society
+License: Apache-2.0 (OpenCV Zoo model directory)
+Source: https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface
+Weights: face_recognition_sface_2021dec.onnx, converted to Core ML.
+Full license: OwnerFace/SFace-LICENSE
+Source and conversion metadata: OwnerFace/source.json
+
+---
+
 Bundled full license texts are in ThirdPartyNotices/ and, when those components
-are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE and Jieba/*_LICENSE. The respective source
+are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE, OwnerFace/SFace-LICENSE and Jieba/*_LICENSE. The respective source
 repositories provide further component license information.

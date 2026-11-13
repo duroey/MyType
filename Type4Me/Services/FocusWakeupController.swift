@@ -553,6 +553,9 @@ final class FocusWakeupController {
         attentionMonitor.onCalibrationChange = { [weak self] state in
             self?.appState?.lookToSpeakCalibration = state
         }
+        attentionMonitor.onOwnerProfileChange = { [weak self] state in
+            self?.appState?.lookToSpeakOwnerProfile = state
+        }
     }
 
     /// Applies the optional attention preference without interrupting claimed audio.
@@ -590,6 +593,24 @@ final class FocusWakeupController {
     /// Cancels the explicit camera lease without affecting an existing recording.
     func cancelAttentionCalibration() {
         attentionMonitor.cancelCalibration()
+    }
+
+    /// Reads saved-template status for Settings without taking ownership of a camera or microphone.
+    func refreshAttentionOwnerStatus() { attentionMonitor.refreshOwnerProfileStatus() }
+
+    /// Forgets the explicitly enrolled owner after the settings confirmation.
+    func forgetAttentionOwner() {
+        guard !isFocusRecording, !isManualRecordingPaused else {
+            appState?.lookToSpeakCalibration = .failed(.recordingInProgress)
+            return
+        }
+        cancelPendingAutomaticStart(reason: "owner template removed")
+        stopAudioMonitoring(hideWaiting: true)
+        currentFocus = nil
+        focusRetentionPolicy.reset()
+        retainingUnavailableFocus = false
+        resetWaitingAudioState()
+        attentionMonitor.forgetOwner()
     }
 
     /// Rechecks focused input and optional visual authorization until the utterance is claimed.

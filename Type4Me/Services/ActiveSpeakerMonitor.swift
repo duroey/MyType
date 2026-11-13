@@ -22,6 +22,7 @@ enum ActiveSpeakerTiming {
     static let diagnosticInterval = 5.0
     static let audioLeadIn = 0.35
     static let minimumInferenceRMS = 60.0
+    static let minimumInferenceEnergyFrames = 3
     static let maximumVideoFrames = 128
     static let maximumAudioSamples = Int(contextDuration * Double(ActiveSpeakerMFCC.sampleRate))
     static let minimumPreRollFrames = Int(ceil(contextDuration / 0.02))
@@ -29,6 +30,18 @@ enum ActiveSpeakerTiming {
     static let faceCropSideFraction = 0.7
     static let faceCropDownwardFraction = 0.2
     static let paddingGray: UInt8 = 110
+    static let videoSelection = ActiveSpeakerInputSelection.VideoConfiguration(
+        frameCount: modelWindow.rawValue,
+        frameInterval: ActiveSpeakerPrediction.frameInterval,
+        maximumDeviation: videoMatchTolerance,
+        maximumBufferedFrames: maximumVideoFrames
+    )
+    static let energySelection = ActiveSpeakerInputSelection.EnergyConfiguration(
+        frameSampleCount: AudioCaptureEngine.samplesPerFrame,
+        minimumConsecutiveFrames: minimumInferenceEnergyFrames,
+        minimumFrameRMS: minimumInferenceRMS,
+        maximumSamples: modelWindow.sampleCount
+    )
 }
 
 /// Owns local, synchronized face/audio inference without creating either capture device.
@@ -56,7 +69,6 @@ final class ActiveSpeakerMonitor {
     private var video: [ActiveSpeakerVideoFrame] = []
     private var cameraEpoch: Int?
     private var missingVideoWindows = 0
-    private var duplicateVideoWindows = 0
     private var sourceResets = 0
     private var sourceResetReasons: [SourceResetReason: Int] = [:]
     private var completedPredictions = 0
@@ -241,32 +253,23 @@ final class ActiveSpeakerMonitor {
               now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
               audio.count >= ActiveSpeakerTiming.modelWindow.sampleCount, let audioEnd else { return }
         let samples = Array(audio.suffix(ActiveSpeakerTiming.modelWindow.sampleCount))
-        let rms = sqrt(samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count))
-        guard rms >= ActiveSpeakerTiming.minimumInferenceRMS else {
+        guard ActiveSpeakerInputSelection.hasSustainedEnergy(
+            samples, configuration: ActiveSpeakerTiming.energySelection
+        ) else {
             quietAudioWindows += 1
             logDiagnosticsIfNeeded(now: now)
             return
         }
         let start = audioEnd - Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
-        var crops: [[UInt8]] = []
-        var previousIndex = -1
-        for frameIndex in 0..<ActiveSpeakerTiming.modelWindow.rawValue {
-            let desired = start + Double(frameIndex) * ActiveSpeakerPrediction.frameInterval
-            guard let index = video.indices.min(by: {
-                abs(video[$0].timestamp - desired) < abs(video[$1].timestamp - desired)
-            }), abs(video[index].timestamp - desired) <= ActiveSpeakerTiming.videoMatchTolerance else {
-                missingVideoWindows += 1
-                logDiagnosticsIfNeeded(now: now)
-                return
-            }
-            guard index > previousIndex else {
-                duplicateVideoWindows += 1
-                logDiagnosticsIfNeeded(now: now)
-                return
-            }
-            crops.append(video[index].grayscale)
-            previousIndex = index
+        guard let indices = ActiveSpeakerInputSelection.videoFrameIndices(
+            timestamps: video.map(\.timestamp), windowStartedAt: start,
+            configuration: ActiveSpeakerTiming.videoSelection
+        ) else {
+            missingVideoWindows += 1
+            logDiagnosticsIfNeeded(now: now)
+            return
         }
+        let crops = indices.map { video[$0].grayscale }
         let generation = sourceGeneration
         predictingGeneration = generation
         lastPredictionRequest = now
@@ -305,7 +308,7 @@ final class ActiveSpeakerMonitor {
             return "\(reason.rawValue):\(count)"
         }.joined(separator: ",")
         DebugFileLogger.log(
-            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) duplicateVideoWindows=\(duplicateVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
+            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
         )
         receivedAudioFrames = 0
         unknownAudioTimes = 0
@@ -314,7 +317,6 @@ final class ActiveSpeakerMonitor {
         receivedVideoFrames = 0
         quietAudioWindows = 0
         missingVideoWindows = 0
-        duplicateVideoWindows = 0
         sourceResets = 0
         sourceResetReasons.removeAll(keepingCapacity: true)
         completedPredictions = 0

@@ -85,12 +85,23 @@ if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
 fi
 ACTIVE_SPEAKER_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/ActiveSpeaker"
 ACTIVE_SPEAKER_MODEL="$ACTIVE_SPEAKER_SOURCE_DIR/ActiveSpeaker.mlpackage"
+OWNER_FACE_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/OwnerFace"
+OWNER_FACE_MODEL="$OWNER_FACE_SOURCE_DIR/OwnerFace.mlpackage"
 for active_speaker_source in \
     "$ACTIVE_SPEAKER_MODEL/Manifest.json" \
     "$ACTIVE_SPEAKER_SOURCE_DIR/LR-ASD-LICENSE" \
     "$ACTIVE_SPEAKER_SOURCE_DIR/source.json"; do
     if [ ! -s "$active_speaker_source" ]; then
         echo "ERROR: Required active-speaker model or notice is missing: $active_speaker_source"
+        exit 1
+    fi
+done
+for owner_face_source in \
+    "$OWNER_FACE_MODEL/Manifest.json" \
+    "$OWNER_FACE_SOURCE_DIR/SFace-LICENSE" \
+    "$OWNER_FACE_SOURCE_DIR/source.json"; do
+    if [ ! -s "$owner_face_source" ]; then
+        echo "ERROR: Required owner-face model or notice is missing: $owner_face_source"
         exit 1
     fi
 done
@@ -196,6 +207,32 @@ compile_active_speaker_model() {
     fi
     cp "$ACTIVE_SPEAKER_SOURCE_DIR/LR-ASD-LICENSE" "$resource_dir/LR-ASD-LICENSE"
     cp "$ACTIVE_SPEAKER_SOURCE_DIR/source.json" "$resource_dir/source.json"
+}
+
+# Compiles the identity model into the candidate app; personal templates are never packaged.
+compile_owner_face_model() {
+    local resource_dir="$APP_PATH/Contents/Resources/OwnerFace"
+    local compiled_model="$resource_dir/OwnerFace.mlmodelc"
+    local minimum_macos
+    local specification_version
+    mkdir -p "$resource_dir"
+    rm -rf "$compiled_model"
+    if ! xcrun coremlcompiler compile "$OWNER_FACE_MODEL" "$resource_dir"; then
+        echo "ERROR: Failed to compile the bundled owner-face model."
+        exit 1
+    fi
+    if [ ! -s "$compiled_model/coremldata.bin" ] || [ ! -s "$compiled_model/metadata.json" ]; then
+        echo "ERROR: OwnerFace.mlmodelc was not generated at the expected resource path."
+        exit 1
+    fi
+    if ! minimum_macos="$(plutil -extract 0.availability.macOS raw -o - "$compiled_model/metadata.json")" \
+        || ! specification_version="$(plutil -extract 0.specificationVersion raw -o - "$compiled_model/metadata.json")" \
+        || [ "$minimum_macos" != "14.0" ] || [ "$specification_version" != "8" ]; then
+        echo "ERROR: Owner-face model must retain macOS 14.0 / specification 8 compatibility."
+        exit 1
+    fi
+    cp "$OWNER_FACE_SOURCE_DIR/SFace-LICENSE" "$resource_dir/SFace-LICENSE"
+    cp "$OWNER_FACE_SOURCE_DIR/source.json" "$resource_dir/source.json"
 }
 
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
@@ -309,6 +346,7 @@ cp "$PROJECT_DIR/Type4Me/Resources/ContextCaptureConfig.json" "$APP_PATH/Content
 cp "$PROJECT_DIR/Type4Me/Resources/ProperNounReferenceConfig.json" "$APP_PATH/Contents/Resources/ProperNounReferenceConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/BoyaButtonConfig.json" "$APP_PATH/Contents/Resources/BoyaButtonConfig.json"
 compile_active_speaker_model
+compile_owner_face_model
 # Embed only the release component verified above, never an unrelated PATH binary.
 if [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     mkdir -p "$APP_PATH/Contents/Helpers"

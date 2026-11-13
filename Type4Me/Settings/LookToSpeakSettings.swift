@@ -27,6 +27,11 @@ enum LookToSpeakSettings {
         var yawTolerance = 0.32
         var pitchTolerance = 0.30
         var eyeTolerance = 0.24
+        var eyeAwayHold: TimeInterval = 0.18
+        var mouthMinimumWidthPixels = 6.0
+        var eyeMinimumWidthPixels = 8.0
+        var eyeMinimumHeightPixels = 5.0
+        var eyeMinimumAspectRatio = 0.12
         var minimumFaceHeight = 0.14
         var confidenceFloor = 0.70
         var calibrationDuration: TimeInterval = 0.80
@@ -38,6 +43,7 @@ enum LookToSpeakSettings {
         var mouthWindow: TimeInterval = 0.40
         var mouthMotionMinimum = 0.028
         var mouthFrameChangeFloor = 0.006
+        var mouthSustainedMotionMinimum = 0.018
         var mouthMotionMaximumAge: TimeInterval = 0.35
         var mouthOnsetMaximumLead: TimeInterval = 0.14
         // Preserve original lip times while a short audiovisual window finishes inference.
@@ -47,15 +53,21 @@ enum LookToSpeakSettings {
         /// Bounds the amount of transient landmark data retained in memory.
         static let maximumBufferedSamples = 256
         static let maximumManualCalibrationDuration: TimeInterval = 12
+        static let mouthMedianSampleCount = 3
+        static let mouthSustainedChangingFrames = 3
+        static let minimumRegionPointCount = 4
 
         /// Validates direct configuration values before they can admit recording.
         var isValid: Bool {
             let positive = [
                 cameraFramesPerSecond, visualMaximumAge, audioMaximumAge, statusPollInterval, attentionHold,
-                yawTolerance, pitchTolerance, eyeTolerance, calibrationDuration,
+                yawTolerance, pitchTolerance, eyeTolerance, eyeAwayHold,
+                mouthMinimumWidthPixels, eyeMinimumWidthPixels, eyeMinimumHeightPixels,
+                eyeMinimumAspectRatio, calibrationDuration,
                 calibrationTimeout, calibrationFrontalYaw, calibrationFrontalPitch,
                 calibrationPoseSpread, mouthWindow, mouthMotionMinimum,
-                mouthFrameChangeFloor, mouthMotionMaximumAge, mouthOnsetMaximumLead, mouthEvidenceMaximumAge,
+                mouthFrameChangeFloor, mouthSustainedMotionMinimum, mouthMotionMaximumAge,
+                mouthOnsetMaximumLead, mouthEvidenceMaximumAge,
             ]
             return positive.allSatisfy { $0.isFinite && $0 > 0 }
                 && (10...12).contains(cameraFramesPerSecond)
@@ -63,6 +75,9 @@ enum LookToSpeakSettings {
                 && calibrationMinimumSamples <= Self.maximumBufferedSamples
                 && calibrationDuration < calibrationTimeout
                 && mouthFrameChangeFloor <= mouthMotionMinimum
+                && mouthSustainedMotionMinimum >= mouthFrameChangeFloor
+                && mouthSustainedMotionMinimum <= mouthMotionMinimum
+                && eyeMinimumAspectRatio < 1
                 && mouthEvidenceMaximumAge >= mouthMotionMaximumAge
                 && minimumFaceHeight.isFinite && (0...1).contains(minimumFaceHeight)
                 && confidenceFloor.isFinite && (0...1).contains(confidenceFloor)
@@ -87,6 +102,11 @@ enum LookToSpeakSettings {
                 ("YawTolerance", \.yawTolerance, 0.05...0.6),
                 ("PitchTolerance", \.pitchTolerance, 0.05...0.6),
                 ("EyeTolerance", \.eyeTolerance, 0.05...0.5),
+                ("EyeAwayHold", \.eyeAwayHold, 0.08...0.30),
+                ("MouthMinimumWidthPixels", \.mouthMinimumWidthPixels, 4...20),
+                ("EyeMinimumWidthPixels", \.eyeMinimumWidthPixels, 4...20),
+                ("EyeMinimumHeightPixels", \.eyeMinimumHeightPixels, 3...12),
+                ("EyeMinimumAspectRatio", \.eyeMinimumAspectRatio, 0.08...0.30),
                 ("MinimumFaceHeight", \.minimumFaceHeight, 0.05...0.8),
                 ("ConfidenceFloor", \.confidenceFloor, 0.5...1),
                 ("CalibrationDuration", \.calibrationDuration, 0.3...3),
@@ -97,6 +117,7 @@ enum LookToSpeakSettings {
                 ("MouthWindow", \.mouthWindow, 0.15...0.75),
                 ("MouthMotionMinimum", \.mouthMotionMinimum, 0.005...0.2),
                 ("MouthFrameChangeFloor", \.mouthFrameChangeFloor, 0.001...0.05),
+                ("MouthSustainedMotionMinimum", \.mouthSustainedMotionMinimum, 0.005...0.1),
                 ("MouthMotionMaximumAge", \.mouthMotionMaximumAge, 0.15...0.6),
                 ("MouthOnsetMaximumLead", \.mouthOnsetMaximumLead, 0.05...0.25),
                 ("MouthEvidenceMaximumAge", \.mouthEvidenceMaximumAge, 0.35...1.2),
@@ -112,12 +133,13 @@ enum LookToSpeakSettings {
                 let count = userDefaults.integer(forKey: countKey)
                 if (2...36).contains(count) { result.calibrationMinimumSamples = count }
             }
+            result.mouthSustainedMotionMinimum = min(result.mouthSustainedMotionMinimum, result.mouthMotionMinimum)
             return result.isValid ? result : Configuration()
         }
     }
 }
 
-/// Visual readiness describes approximate direction, never a person's identity.
+/// Semantic readiness for local owner recognition, approximate direction and speech admission.
 enum LookToSpeakState: Equatable, Sendable {
     case disabled
     case requestingPermission
@@ -129,6 +151,9 @@ enum LookToSpeakState: Equatable, Sendable {
     case attentive
     case analysisUnavailable
     case speakerUnavailable
+    case enrollmentRequired
+    case waitingForOwner
+    case identityUnavailable
 
     var title: String { title(english: AppLanguage.current == .en) }
     var help: String { help(english: AppLanguage.current == .en) }
@@ -151,6 +176,9 @@ enum LookToSpeakState: Equatable, Sendable {
         case .attentive: return english ? "Ready, start speaking" : "已关注，请开口"
         case .analysisUnavailable: return english ? "Visual signal unavailable" : "暂时无法判断朝向"
         case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
+        case .enrollmentRequired: return english ? "Enroll your face in Settings" : "请先在设置中录入你的面部"
+        case .waitingForOwner: return english ? "Waiting to recognize you" : "等待识别到你"
+        case .identityUnavailable: return english ? "Face recognition unavailable" : "面部识别暂不可用"
         }
     }
 
@@ -196,6 +224,18 @@ enum LookToSpeakState: Equatable, Sendable {
             return english
                 ? "Restart MyType to retry. Automatic recording is paused; your recording shortcut remains available."
                 : "请重启 MyType 后重试。自动接话在此期间暂停，仍可使用原录音快捷键。"
+        case .enrollmentRequired:
+            return english
+                ? "Choose Calibrate and Remember Me in Settings. Automatic recording will then follow your face, including when others are visible."
+                : "请在设置中点击“校准并记住我”。录入后会跟踪你的面部，旁人入镜也可以开口唤醒。"
+        case .waitingForOwner:
+            return english
+                ? "Keep your enrolled face visible. Other people may remain in view; only your face and speech are used to start recording."
+                : "请让录入的面部清晰可见。旁人可以同时入镜，开始录音只依据你的面部和说话状态。"
+        case .identityUnavailable:
+            return english
+                ? "Your local face model or protected face memory is unavailable. Retry calibration or restart MyType."
+                : "本机面部模型或受保护的面部记忆暂不可用，请重试校准或重启 MyType。"
         }
     }
 }

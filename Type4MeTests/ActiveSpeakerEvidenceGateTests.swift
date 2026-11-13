@@ -189,7 +189,7 @@ final class ActiveSpeakerEvidenceGateTests: XCTestCase {
             let time = 100 + Double(index) * 0.125
             attention.consume(LookToSpeakObservation(
                 timestamp: time, faceCount: 1, confidence: 0.99, faceHeight: 0.4,
-                yaw: index == 7 ? 0.9 : 0, pitch: 0
+                yaw: index == 7 ? 0.9 : 0, pitch: 0, ownerMatched: true
             ), now: time)
         }
         var speech = ActiveSpeakerEvidenceGate()

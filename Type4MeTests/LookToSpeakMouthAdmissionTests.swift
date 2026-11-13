@@ -87,6 +87,8 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         visual.consume(observation(at: 101.04, mouth: 0.04), now: 101.04)
         let end = 101.04 + 1.0 / 12
         visual.consume(observation(at: end, mouth: 0.12), now: end)
+        let confirmedAt = end + 1.0 / 12
+        visual.consume(observation(at: confirmedAt, mouth: 0.12), now: confirmedAt)
         for milliseconds in 0..<40 {
             let start = 100.84 + Double(milliseconds) / 1_000
             let now = start + 0.43
@@ -101,6 +103,7 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         var visual = readyVisual()
         visual.consume(observation(at: 101.0, mouth: 0.04), now: 101.0)
         visual.consume(observation(at: 101.08, mouth: 0.12), now: 101.08)
+        visual.consume(observation(at: 101.16, mouth: 0.12), now: 101.16)
         visual.consume(observation(at: 101.40, mouth: 0.12), now: 101.40)
         visual.expire(now: 101.50)
         XCTAssertNil(visual.speechEvidenceStart(now: 101.50))
@@ -133,7 +136,8 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         let first = visual.mouthEvidence(now: 101.23)
         visual.consume(observation(at: 101.50, mouth: 0.12), now: 101.50)
         visual.consume(observation(at: 101.60, mouth: 0.04), now: 101.60)
-        let second = visual.mouthEvidence(now: 101.60)
+        visual.consume(observation(at: 101.68, mouth: 0.04), now: 101.68)
+        let second = visual.mouthEvidence(now: 101.68)
         XCTAssertNotNil(first)
         XCTAssertNotNil(second)
         XCTAssertNotEqual(first?.burstEpoch, second?.burstEpoch)
@@ -188,18 +192,20 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         return visual
     }
 
-    /// Adds one genuine measured mouth change to a ready policy.
+    /// Adds a short two-frame opening while keeping the first measured lip-change timestamp.
     private func movingVisual() -> LookToSpeakGate {
         var visual = readyVisual()
         visual.consume(observation(at: 101.04, mouth: 0.04), now: 101.04)
         visual.consume(observation(at: 101.12, mouth: 0.12), now: 101.12)
+        visual.consume(observation(at: 101.20, mouth: 0.12), now: 101.20)
         return visual
     }
 
     /// Supplies a complete scalar observation with a stable camera-track token.
     private func observation(at time: TimeInterval, mouth: Double?, source: Int = 1) -> LookToSpeakObservation {
         LookToSpeakObservation(timestamp: time, faceCount: 1, confidence: 0.99,
-                               faceHeight: 0.4, yaw: 0, pitch: 0, mouth: mouth, sourceEpoch: source)
+                               faceHeight: 0.4, yaw: 0, pitch: 0, mouth: mouth, sourceEpoch: source,
+                               ownerMatched: true)
     }
 
     /// Creates a native responsive-window gate without invoking the inference worker.

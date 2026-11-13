@@ -111,6 +111,8 @@ final class LookToSpeakGateTests: XCTestCase {
         var (gate, now) = readyGate()
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.12), now: now)
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
         XCTAssertTrue(gate.allowsAutomaticStart(now: now))
         let epoch = gate.authorizationEpoch
         let releasedAt = now
@@ -123,6 +125,11 @@ final class LookToSpeakGateTests: XCTestCase {
 
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.04), now: now)
+        XCTAssertFalse(gate.allowsAutomaticStart(now: now))
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.04), now: now)
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
         XCTAssertFalse(gate.allowsAutomaticStart(now: now))
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.12), now: now)
@@ -161,8 +168,10 @@ final class LookToSpeakGateTests: XCTestCase {
 
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.12), now: now)
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
         XCTAssertTrue(gate.allowsAutomaticStart(now: now))
-        XCTAssertEqual(gate.speechEvidenceStart(now: now) ?? -1, now - 0.125, accuracy: 0.0001)
+        XCTAssertEqual(gate.speechEvidenceStart(now: now) ?? -1, now - 0.25, accuracy: 0.0001)
         XCTAssertEqual(gate.authorizationEpoch, epoch)
 
         for _ in 0..<4 {
@@ -180,6 +189,8 @@ final class LookToSpeakGateTests: XCTestCase {
         var (gate, now) = readyGate()
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.12), now: now)
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
         let firstOnset = gate.speechEvidenceStart(now: now)
         XCTAssertNotNil(firstOnset)
 
@@ -190,16 +201,20 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertNil(gate.speechEvidenceStart(now: now))
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.04), now: now)
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.04), now: now)
         guard let onset = gate.speechEvidenceStart(now: now) else {
             return XCTFail("A new measured mouth change should create a new burst.")
         }
         XCTAssertGreaterThan(onset, firstOnset ?? 0)
-        XCTAssertGreaterThanOrEqual(onset, now - LookToSpeakSettings.Configuration().mouthOnsetMaximumLead)
+        XCTAssertGreaterThanOrEqual(onset, now - 0.125 - LookToSpeakSettings.Configuration().mouthOnsetMaximumLead)
     }
 
     /// Revokes one authorization interval once and requires a fresh stable return.
     func testLookingAwayClearsSpeechEvidenceAndAdvancesEpochOnce() {
         var (gate, now) = readyGate()
+        now += 0.125
+        gate.consume(observation(at: now, mouth: 0.12), now: now)
         now += 0.125
         gate.consume(observation(at: now, mouth: 0.12), now: now)
         XCTAssertTrue(gate.allowsAutomaticStart(now: now))
@@ -229,7 +244,7 @@ final class LookToSpeakGateTests: XCTestCase {
             gate.consume(LookToSpeakObservation(timestamp: now, faceCount: faceCount), now: now)
             XCTAssertFalse(gate.isAttentive(now: now))
             XCTAssertFalse(gate.allowsAutomaticStart(now: now))
-            XCTAssertEqual(gate.state, .waitingForFace)
+            XCTAssertEqual(gate.state, .waitingForOwner)
         }
         var (gate, now) = readyGate()
         now += 0.125
@@ -298,10 +313,12 @@ final class LookToSpeakGateTests: XCTestCase {
     /// Uses available eye signals without inventing pupil coordinates when absent.
     func testEyeDirectionIsUsedWhenAvailable() {
         var (gate, now) = readyGate()
-        now += 0.125
-        var turnedEyes = observation(at: now)
-        turnedEyes.eyeX = 0.95
-        gate.consume(turnedEyes, now: now)
+        for _ in 0..<3 {
+            now += 0.125
+            var turnedEyes = observation(at: now)
+            turnedEyes.eyeX = 0.95
+            gate.consume(turnedEyes, now: now)
+        }
         XCTAssertFalse(gate.isAttentive(now: now))
 
         for _ in 0..<3 {
@@ -354,7 +371,7 @@ final class LookToSpeakGateTests: XCTestCase {
     func testAllStatesHaveBothProductLanguages() {
         let states: [LookToSpeakState] = [
             .disabled, .requestingPermission, .permissionDenied, .cameraUnavailable,
-            .calibrating, .waitingForFace, .waitingForAttention, .attentive, .analysisUnavailable,
+            .calibrating, .waitingForFace, .waitingForOwner, .waitingForAttention, .attentive, .analysisUnavailable,
         ]
         for state in states {
             XCTAssertFalse(state.title(english: false).isEmpty)
@@ -392,6 +409,6 @@ final class LookToSpeakGateTests: XCTestCase {
         -> LookToSpeakObservation {
         LookToSpeakObservation(timestamp: timestamp, faceCount: 1, confidence: 0.99,
                                faceHeight: 0.4, yaw: yaw, pitch: 0,
-                               eyeX: 0.5, eyeY: 0.5, mouth: mouth)
+                               eyeX: 0.5, eyeY: 0.5, mouth: mouth, ownerMatched: true)
     }
 }
