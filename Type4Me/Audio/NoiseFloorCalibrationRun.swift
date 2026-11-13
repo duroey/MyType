@@ -48,6 +48,28 @@ final class NoiseFloorCalibrationRun: @unchecked Sendable {
         }
     }
 
+    /// Waits for actual audio rather than counting microphone startup time as samples.
+    ///
+    /// Args:
+    ///   requiredCount: Minimum number of complete ambient frames to collect.
+    ///   timeout: Maximum elapsed wait, including a short allowance for device startup.
+    ///   sampleCount: Thread-safe count from the capture callback; never opens hardware.
+    /// Returns:
+    ///   True only after enough samples arrive, and false on timeout or cancellation.
+    func waitForSamples(
+        requiredCount: Int, timeout: TimeInterval, sampleCount: @Sendable () -> Int
+    ) async -> Bool {
+        guard requiredCount > 0, timeout.isFinite, timeout > 0 else { return false }
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        while isActive, !Task.isCancelled {
+            guard ContinuousClock.now < deadline else { return false }
+            if sampleCount() >= requiredCount { return true }
+            guard await wait(duration: NoiseFloorCalibrationConfiguration.frameDuration) else { return false }
+        }
+        if Task.isCancelled { cancel() }
+        return false
+    }
+
     /// Commits only while this run still owns its result, serialized with cancellation.
     ///
     /// Args:

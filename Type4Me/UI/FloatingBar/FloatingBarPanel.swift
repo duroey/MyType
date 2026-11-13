@@ -288,6 +288,7 @@ final class FloatingBarController {
             _ = state.lookToSpeakState
             _ = state.isLookToSpeakStartPending
             _ = state.quietCalibrationSecondsRemaining
+            _ = state.quietCalibrationPauseReason
             _ = state.currentMode
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -333,7 +334,8 @@ final class FloatingBarController {
                 sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count,
                 agentEngaged: PersonalAgentEngagement.resolve(
                     phase: state.barPhase, modeID: state.currentMode.id
-                )
+                ),
+                calibrationPauseReason: state.quietCalibrationPauseReason
             ),
             interactionFeedback: PersonalAgentFeedback.resolve(
                 phase: state.barPhase,

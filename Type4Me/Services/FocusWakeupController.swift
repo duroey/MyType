@@ -328,6 +328,8 @@ final class FocusWakeupController {
     private var lastSpeakerEnergyDiagnosticAt: TimeInterval = 0
     private var acousticMode = FocusAcousticMode.noisy
     private var quietGate = QuietWakeupGate()
+    private var quietCalibrationLastFrameAt: TimeInterval?
+    private var quietCalibrationSpeechPaused = false
     private var quietDeviceUID: String?
     private var lastRecordingWasQuiet = false
     private var pendingInputDeviceChange = false
@@ -343,6 +345,8 @@ final class FocusWakeupController {
         quietDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
         quietGate = QuietWakeupGate(calibratedThreshold: threshold)
         appState?.quietCalibrationSecondsRemaining = 0
+        appState?.quietCalibrationPauseReason = nil
+        quietCalibrationSpeechPaused = false
     }
 
     /// Returns calibration only for the currently selected microphone and acoustic mode.
@@ -402,7 +406,7 @@ final class FocusWakeupController {
             cancelAttentionCalibration()
             if pendingInputDeviceChange {
                 pendingInputDeviceChange = false
-                quietGate = QuietWakeupGate()
+                resetQuietCalibration()
             }
             stopAudioMonitoring(hideWaiting: true, resetAttention: true)
             rearmBlockedUntil = Date()
@@ -423,6 +427,40 @@ final class FocusWakeupController {
     var rearmDeadlineForTesting: Date { rearmBlockedUntil }
     /// Exposes only whether an explicit recovery is deferred behind capture ownership.
     var hasPendingMonitoringRecoveryForTesting: Bool { monitoringRecovery.isPending }
+
+    /// Exposes ambient collection without opening devices or changing preferences.
+    var quietCalibrationRemainingForTesting: Int { quietGate.calibrationRemaining }
+
+    /// Exercises interruption cleanup without starting or restarting physical capture.
+    func interruptQuietCalibrationForTesting() {
+        stopAudioMonitoring(awaitingAudioRecovery: true)
+    }
+
+    /// Sends synthetic waiting audio through the production admission and calibration ordering.
+    ///
+    /// Args:
+    ///   rms: Constant PCM16 amplitude of one complete audio frame.
+    ///   startedAt: Capture uptime of the synthetic frame.
+    ///   now: Uptime at which the frame reaches the controller.
+    ///   hasAttention: Whether visual attention admits this frame.
+    ///   speechStartedAt: Optional confirmed speech onset for testing ambient exclusion.
+    func consumeQuietWaitingAudioForTesting(
+        rms: Int16, startedAt: TimeInterval, now: TimeInterval, hasAttention: Bool,
+        speechStartedAt: TimeInterval? = nil
+    ) {
+        acousticMode = .quiet
+        let samples = Array(repeating: rms, count: AudioCaptureEngine.samplesPerFrame)
+        let data = samples.withUnsafeBytes { Data($0) }
+        processWaitingMonitorAudio(data, startedAt: startedAt, now: now, requiresAttention: true,
+            admission: { requiringSpeech in
+                guard hasAttention, !requiringSpeech || speechStartedAt != nil else { return nil }
+                return AutomaticAdmission(
+                    focus: FocusSignature(pid: 42, role: "AXTextField", controlIdentity: NSObject()),
+                    attentionEpoch: 1, speechEvidenceStart: requiringSpeech ? speechStartedAt : nil,
+                    speakerSourceGeneration: nil
+                )
+            }, confirmedSpeechStartedAt: { speechStartedAt })
+    }
 
     /// Exercises admission without enabling Look or touching an accessibility source.
     ///
@@ -764,13 +802,47 @@ final class FocusWakeupController {
         if appState?.lookToSpeakState != presentation { appState?.lookToSpeakState = presentation }
     }
 
-    /// Publishes the actual remaining ambient samples, including samples removed by late speech evidence.
-    private func publishQuietCalibrationProgress() {
+    /// Clears samples and interruption state when their microphone generation is no longer valid.
+    private func resetQuietCalibration() {
+        quietGate = QuietWakeupGate()
+        quietCalibrationLastFrameAt = nil
+        quietCalibrationSpeechPaused = false
+    }
+
+    /// Resolves interruptions without pretending missing audio has completed calibration.
+    ///
+    /// Args:
+    ///   remainingFrames: Number of ambient frames still required.
+    ///   lastFrameAt: Delivery uptime of the last valid microphone frame.
+    ///   now: Current monotonic uptime, including polls without an audio callback.
+    ///   speechDetected: Whether confirmed speech is currently excluded from ambient samples.
+    /// Returns:
+    ///   A reason to replace the countdown, or nil while collecting or after completion.
+    nonisolated static func quietCalibrationPauseReason(
+        remainingFrames: Int, lastFrameAt: TimeInterval?, now: TimeInterval, speechDetected: Bool
+    ) -> NoiseFloorCalibrationPauseReason? {
+        guard remainingFrames > 0 else { return nil }
+        guard let lastFrameAt, now - lastFrameAt < NoiseFloorCalibrationConfiguration.audioInterruptionDelay else {
+            return .audioUnavailable
+        }
+        return speechDetected ? .speech : nil
+    }
+
+    /// Publishes remaining ambient audio and any interruption, including late speech exclusions.
+    ///
+    /// Args:
+    ///   now: Current monotonic uptime for identifying a stopped microphone stream.
+    private func publishQuietCalibrationProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         let remaining = FocusWakeupSettings.isEnabled() && acousticMode == .quiet && quietGate.threshold == nil
-            ? Int(ceil(Double(quietGate.calibrationRemaining) / 50)) : 0
+            ? NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: quietGate.calibrationRemaining) : 0
         if appState?.quietCalibrationSecondsRemaining != remaining {
             appState?.quietCalibrationSecondsRemaining = remaining
         }
+        let reason = Self.quietCalibrationPauseReason(
+            remainingFrames: remaining > 0 ? quietGate.calibrationRemaining : 0,
+            lastFrameAt: quietCalibrationLastFrameAt, now: now, speechDetected: quietCalibrationSpeechPaused
+        )
+        if appState?.quietCalibrationPauseReason != reason { appState?.quietCalibrationPauseReason = reason }
         if isAttentionMonitoringRequested { publishAttentionReadiness(attentionMonitor.state) }
     }
 
@@ -925,6 +997,7 @@ final class FocusWakeupController {
         guard !monitoringRecovery.isPending else { return }
         guard !attentionMonitor.isCalibrating else { return }
         guard !isManualRecordingPaused else { return }
+        if isMonitoringAudio, !isFocusRecording { publishQuietCalibrationProgress() }
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                pendingAutomaticStart?.attentionEpoch != nil,
@@ -1019,7 +1092,7 @@ final class FocusWakeupController {
         if requestedMode != acousticMode || deviceUID != quietDeviceUID {
             acousticMode = requestedMode
             quietDeviceUID = deviceUID
-            quietGate = QuietWakeupGate()
+            resetQuietCalibration()
         }
         monitoringDeviceUID = deviceUID
         monitorAudio.start(
@@ -1119,10 +1192,18 @@ final class FocusWakeupController {
     /// Args:
     ///   hideWaiting: Whether the previous waiting UI should also be dismissed.
     ///   resetAttention: Whether an explicit recovery must invalidate all camera request generations.
-    private func stopAudioMonitoring(hideWaiting: Bool = false, resetAttention: Bool = false) {
+    ///   awaitingAudioRecovery: Keeps explicit ambient guidance while a stopped stream is reopening.
+    private func stopAudioMonitoring(
+        hideWaiting: Bool = false, resetAttention: Bool = false, awaitingAudioRecovery: Bool = false
+    ) {
         stopAttentionMonitoring(force: resetAttention)
-        appState?.quietCalibrationSecondsRemaining = 0
-        if quietGate.threshold == nil { quietGate = QuietWakeupGate() }
+        if quietGate.threshold == nil { resetQuietCalibration() }
+        if awaitingAudioRecovery {
+            publishQuietCalibrationProgress()
+        } else {
+            appState?.quietCalibrationSecondsRemaining = 0
+            appState?.quietCalibrationPauseReason = nil
+        }
         let wasActive = monitorAudio.state == .starting || isMonitoringAudio
         monitorAudio.stop()
         resetWaitingAudioState()
@@ -1172,22 +1253,42 @@ final class FocusWakeupController {
         if requestedMode != acousticMode || deviceUID != quietDeviceUID {
             acousticMode = requestedMode
             quietDeviceUID = deviceUID
-            quietGate = QuietWakeupGate()
+            resetQuietCalibration()
             resetWaitingAudioState()
         }
         publishQuietCalibrationProgress()
 
-        let requiresAttention = LookToSpeakSettings.isEnabled()
-        if requiresAttention {
+        processWaitingMonitorAudio(
+            data, startedAt: startedAt, now: now, requiresAttention: LookToSpeakSettings.isEnabled(),
+            admission: { self.automaticAdmission(now: now, requiringSpeech: $0) },
+            confirmedSpeechStartedAt: { self.attentionMonitor.confirmedSpeechStartedAt }
+        )
+    }
+
+    /// Processes waiting audio independently of hardware ownership and focus polling.
+    ///
+    /// Args:
+    ///   data: One complete frame from the current microphone generation.
+    ///   startedAt: Original capture uptime, before main-actor delivery.
+    ///   now: Current monotonic uptime for rejecting delayed audio.
+    ///   requiresAttention: Whether automatic recording needs visual authorization.
+    ///   admission: Live resolver for attention-only or confirmed-speech admission.
+    ///   confirmedSpeechStartedAt: Raw speech onset for removing contaminated ambient samples.
+    private func processWaitingMonitorAudio(
+        _ data: Data, startedAt: TimeInterval, now: TimeInterval, requiresAttention: Bool,
+        admission: (Bool) -> AutomaticAdmission?, confirmedSpeechStartedAt: () -> TimeInterval?
+    ) {
+        if requiresAttention || (acousticMode == .quiet && quietGate.threshold == nil) {
             guard startedAt.isFinite, startedAt >= 0, now >= startedAt,
                   now - startedAt <= maximumAdmissionAudioAge else {
                 resetWaitingAudioState()
+                publishQuietCalibrationProgress(now: now)
                 return
             }
         }
 
-        // Keep original PCM before waiting for visual admission. Only an admitted
-        // interval from this same source and destination can subsequently replay it.
+        // Retain original PCM while calibration or visual evidence is pending.
+        // Retention alone never authorizes replay or automatic recording.
         preRollFrames.append(PreRollFrame(
             data: data, startedAt: startedAt,
             speakerSourceGeneration: requiresAttention ? attentionMonitor.speakerSourceGeneration : nil
@@ -1196,8 +1297,40 @@ final class FocusWakeupController {
             preRollFrames.removeFirst(preRollFrames.count - effectivePreRollFrames)
         }
 
+        let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
+        let rms = stats.rms
+        let attentionAdmission = requiresAttention ? admission(false) : nil
+        let speechAdmission = attentionAdmission == nil ? nil : admission(true)
+        if acousticMode == .quiet {
+            guard data.count == AudioCaptureEngine.samplesPerFrame * MemoryLayout<Int16>.size,
+                  rms.isFinite, rms >= 0 else {
+                publishQuietCalibrationProgress(now: now)
+                return
+            }
+            quietCalibrationLastFrameAt = now
+            quietCalibrationSpeechPaused = false
+            if speechAdmission?.speechEvidenceStart != nil, let speakingStartedAt = confirmedSpeechStartedAt() {
+                quietGate.excludeSpeech(startedAt: speakingStartedAt, endedAt: now)
+                quietCalibrationSpeechPaused = quietGate.threshold == nil
+            }
+            if quietGate.threshold == nil {
+                // Ambient measurement does not authorize dictation. Collect it before
+                // checking gaze, while continuing to remove confirmed speech samples.
+                if !quietCalibrationSpeechPaused {
+                    _ = quietGate.consume(rms, startedAt: startedAt)
+                    if let threshold = quietGate.threshold {
+                        DebugFileLogger.log("quiet wakeup: calibrated threshold=\(threshold)")
+                    }
+                }
+                resetWaitingAudioState(keepingPreRoll: true)
+                publishQuietCalibrationProgress(now: now)
+                return
+            }
+            publishQuietCalibrationProgress(now: now)
+        }
+
         if requiresAttention {
-            guard let admission = automaticAdmission(now: now, requiringSpeech: false) else {
+            guard let admission = attentionAdmission else {
                 resetWaitingAudioState(keepingPreRoll: true)
                 waitingAttentionEpoch = nil
                 return
@@ -1208,15 +1341,9 @@ final class FocusWakeupController {
             }
         }
 
-        let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
-        let rms = stats.rms
         if requiresAttention {
-            if let admission = automaticAdmission(now: now, requiringSpeech: true),
+            if let admission = speechAdmission,
                let evidenceStart = admission.speechEvidenceStart {
-                if acousticMode == .quiet, let speakingStartedAt = attentionMonitor.confirmedSpeechStartedAt {
-                    quietGate.excludeSpeech(startedAt: speakingStartedAt, endedAt: now)
-                    publishQuietCalibrationProgress()
-                }
                 if waitingSpeechEvidenceStart != evidenceStart {
                     resetWaitingAudioState(keepingPreRoll: true)
                     waitingSpeechEvidenceStart = evidenceStart
@@ -1229,18 +1356,11 @@ final class FocusWakeupController {
                 return
             } else {
                 resetWaitingAudioState(keepingPreRoll: true)
-                // Ambient calibration remains available while facing the screen;
-                // speech-onset counters never accumulate before mouth evidence.
-                guard acousticMode == .quiet, quietGate.threshold == nil else { return }
+                return
             }
         }
         if acousticMode == .quiet {
-            let wasCalibrating = quietGate.threshold == nil
             let triggered = quietGate.consume(rms, startedAt: startedAt)
-            publishQuietCalibrationProgress()
-            if wasCalibrating, let threshold = quietGate.threshold {
-                DebugFileLogger.log("quiet wakeup: calibrated threshold=\(threshold)")
-            }
             if triggered, let threshold = quietGate.threshold {
                 DebugFileLogger.log("quiet wakeup: triggered rms=\(rms) threshold=\(threshold)")
                 lastFocusTriggerRMS = rms
@@ -1249,6 +1369,7 @@ final class FocusWakeupController {
             return
         }
         appState?.quietCalibrationSecondsRemaining = 0
+        appState?.quietCalibrationPauseReason = nil
         rmsWindow.append(rms)
         if rmsWindow.count > config.rmsWindowFrames {
             rmsWindow.removeFirst(rmsWindow.count - config.rmsWindowFrames)
@@ -1516,7 +1637,7 @@ final class FocusWakeupController {
         let idle = now.timeIntervalSince(reference)
         let reason = lastFrameAt == nil ? "no first frame" : "stale frames"
         DebugFileLogger.log("focus wakeup: monitor \(reason) for \(String(format: "%.2f", idle))s, reopening")
-        stopAudioMonitoring()
+        stopAudioMonitoring(awaitingAudioRecovery: true)
         startAudioMonitoring()
     }
 

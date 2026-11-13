@@ -1,7 +1,44 @@
 import XCTest
+import os
 @testable import Type4Me
 
 final class NoiseFloorCalibrationRunTests: XCTestCase {
+    /// A device startup delay does not count toward the required ambient audio frames.
+    func testSampleWaitCompletesOnlyAfterAllFramesArrive() async {
+        let run = NoiseFloorCalibrationRun()
+        let samples = OSAllocatedUnfairLock(initialState: 149)
+        let returned = OSAllocatedUnfairLock(initialState: false)
+        let waiting = Task {
+            let result = await run.waitForSamples(requiredCount: 150, timeout: 1, sampleCount: { samples.withLock { $0 } })
+            returned.withLock { $0 = true }
+            return result
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(returned.withLock { $0 }, "149 frames cannot complete a 150-frame measurement")
+        samples.withLock { $0 = 150 }
+        let completed = await waiting.value
+        XCTAssertTrue(completed)
+        XCTAssertTrue(run.isActive)
+    }
+
+    /// Missing frames time out without accepting an incomplete noise floor or cancelling ownership.
+    func testSampleWaitTimesOutWithoutEnoughAudio() async {
+        let run = NoiseFloorCalibrationRun()
+        let completed = await run.waitForSamples(requiredCount: 150, timeout: 0.04, sampleCount: { 149 })
+        XCTAssertFalse(completed)
+        XCTAssertTrue(run.isActive, "A sampling failure must remain distinguishable from user cancellation")
+    }
+
+    /// Switching off calibration promptly wakes a sample wait and prevents a late result.
+    func testSampleWaitCancellationRejectsLaterFrames() async {
+        let run = NoiseFloorCalibrationRun()
+        let waiting = Task { await run.waitForSamples(requiredCount: 150, timeout: 1, sampleCount: { 0 }) }
+        run.cancel()
+        let completed = await waiting.value
+        XCTAssertFalse(completed)
+        XCTAssertFalse(run.commitIfActive { XCTFail("Cancelled calibration must not apply") })
+    }
+
     /// Turning Auto Focus off revokes an old run even after the feature is enabled again.
     func testCancelledRunCannotCommitAfterAnotherRunStarts() {
         let old = NoiseFloorCalibrationRun()

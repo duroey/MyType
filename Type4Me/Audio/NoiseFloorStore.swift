@@ -58,7 +58,6 @@ enum NoiseFloorStore {
 enum NoiseFloorCalibrator {
     /// Optional app-owned barrier for the Focus monitor's asynchronous teardown.
     @MainActor static var waitForFocusAudioRelease: (@MainActor () async -> Bool)?
-    private static let samples = OSAllocatedUnfairLock(initialState: [Float]())
     private struct Runs {
         var active: NoiseFloorCalibrationRun?
         var latest: NoiseFloorCalibrationRun?
@@ -80,8 +79,8 @@ enum NoiseFloorCalibrator {
     ///   Calibration result using the Python MyType response shape.
     @discardableResult
     static func calibrateIfNeeded(
-        duration: TimeInterval = 1.5,
-        minSamples: Int = 10
+        duration: TimeInterval = NoiseFloorCalibrationConfiguration.duration,
+        minSamples: Int = NoiseFloorCalibrationConfiguration.requiredFrames
     ) async -> NoiseFloorCalibrationResult {
         guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
             return cancelledResult(duration: duration)
@@ -231,13 +230,17 @@ enum NoiseFloorCalibrator {
             return cancelledResult(duration: duration)
         }
 
-        samples.withLock { $0.removeAll(keepingCapacity: true) }
+        let requiredSamples = max(minSamples, Int(ceil(duration / NoiseFloorCalibrationConfiguration.frameDuration)))
+        let samples = OSAllocatedUnfairLock(initialState: [Float]())
         let engine = AudioCaptureEngine()
         engine.selectedDeviceUID = AudioInputDevicePreferenceStore.resolvedCachedDeviceUID()
         engine.onAudioFrame = { frame in
-            guard run.isActive else { return }
+            guard run.isActive,
+                  frame.count == AudioCaptureEngine.samplesPerFrame * MemoryLayout<Int16>.size else { return }
             let rms = rms16(frame)
-            samples.withLock { $0.append(rms) }
+            samples.withLock { values in
+                if values.count < requiredSamples { values.append(rms) }
+            }
         }
         var captureStopped = false
         defer { if !captureStopped { engine.stop() } }
@@ -262,15 +265,19 @@ enum NoiseFloorCalibrator {
             )
         }
 
-        let completedWait = await run.wait(duration: duration)
+        let completedWait = await run.waitForSamples(
+            requiredCount: requiredSamples,
+            timeout: duration + NoiseFloorCalibrationConfiguration.audioInterruptionDelay,
+            sampleCount: { samples.withLock { $0.count } }
+        )
         engine.stop()
         captureStopped = true
-        guard completedWait, run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+        guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
             return cancelledResult(duration: duration)
         }
 
         let values = samples.withLock { $0 }
-        guard values.count >= minSamples else {
+        guard completedWait, values.count >= requiredSamples else {
             DebugFileLogger.log("noise floor calibration skipped source=\(source) samples=\(values.count)")
             return NoiseFloorCalibrationResult(
                 success: false,

@@ -13,6 +13,61 @@ final class CameraCompanionControlsTests: XCTestCase {
         XCTAssertEqual(CameraCompanionBadge.quietCalibration(4).text(language: .en), "4s")
     }
 
+    /// Paused sampling explains the wait and completion clears even a stale pause reason.
+    func testPausedCalibrationReplacesCountdownOnlyWhileCalibrationIsPending() {
+        for reason in [NoiseFloorCalibrationPauseReason.speech, .audioUnavailable] {
+            XCTAssertEqual(CameraCompanionBadge.resolve(
+                calibrationSeconds: 2, sessionCount: 3, agentEngaged: true,
+                calibrationPauseReason: reason
+            ), .quietCalibrationPaused(reason))
+            XCTAssertEqual(CameraCompanionBadge.resolve(
+                calibrationSeconds: 0, sessionCount: 3, calibrationPauseReason: reason
+            ), .sessions(3))
+        }
+        XCTAssertEqual(CameraCompanionBadge.resolve(calibrationSeconds: 2, sessionCount: 3),
+                       .quietCalibration(2))
+    }
+
+    /// Both compact words and detailed pause guidance follow live language selection.
+    func testPausedCalibrationBadgeRendersBothLanguages() {
+        let speech = CameraCompanionBadge.quietCalibrationPaused(.speech)
+        XCTAssertEqual(speech.text(language: .zh), "安静")
+        XCTAssertEqual(speech.text(language: .en), "Quiet")
+        XCTAssertEqual(speech.text(language: .zh), "安静")
+        XCTAssertEqual(speech.accessibilityLabel(language: .zh), "检测到说话，请保持安静以完成校准")
+        XCTAssertEqual(speech.accessibilityLabel(language: .en),
+                       "Speech detected. Stay quiet to finish calibration.")
+
+        let unavailable = CameraCompanionBadge.quietCalibrationPaused(.audioUnavailable)
+        XCTAssertEqual(unavailable.text(language: .zh), "等待")
+        XCTAssertEqual(unavailable.text(language: .en), "Wait")
+        XCTAssertEqual(unavailable.accessibilityLabel(language: .zh), "正在等待麦克风音频，收到后继续校准")
+        XCTAssertEqual(unavailable.accessibilityLabel(language: .en),
+                       "Waiting for microphone audio. Calibration will resume when audio arrives.")
+    }
+
+    /// Pause guidance fits both languages while leaving the physical camera companion anchored.
+    func testPausedCalibrationBadgeFitsWithoutMovingTheCompanion() {
+        let puppy = NSRect(x: 719, y: 1076.5, width: 36, height: 28)
+        let font = NSFont.systemFont(ofSize: CameraCompanionSurfaceLayout.badgeFontSize, weight: .bold)
+        let rounded = font.fontDescriptor.withDesign(.rounded).flatMap {
+            NSFont(descriptor: $0, size: font.pointSize)
+        } ?? font
+        for reason in [NoiseFloorCalibrationPauseReason.speech, .audioUnavailable] {
+            let badge = CameraCompanionBadge.quietCalibrationPaused(reason)
+            for language in [AppLanguage.zh, .en] {
+                let text = NSAttributedString(string: badge.text(language: language), attributes: [.font: rounded])
+                XCTAssertLessThanOrEqual(
+                    text.size().width + CameraCompanionSurfaceLayout.badgeHorizontalPadding * 2,
+                    CameraCompanionSurfaceLayout.statusWidth(for: badge)
+                )
+            }
+            let sized = CameraCompanionSurfaceLayout.panelSize(puppySize: puppy.size, badge: badge)
+            let panel = NSRect(x: puppy.maxX - sized.width, y: puppy.minY, width: sized.width, height: sized.height)
+            XCTAssertEqual(CameraCompanionSurfaceLayout.puppyFrame(panelFrame: panel, badge: badge), puppy)
+        }
+    }
+
     /// Refreshes visible semantics for both product languages without restarting the app.
     func testBadgeDescriptionsFollowTheSuppliedLanguage() {
         for badge in [CameraCompanionBadge.quietCalibration(4), .sessions(2)] {

@@ -18,7 +18,7 @@ enum FocusAcousticMode: String, CaseIterable, Sendable {
 
 /// Shared tuning for the verified quiet-room prototype, in 20 ms audio frames.
 enum QuietWakeupConfiguration {
-    static let calibrationFrames = 150
+    static let calibrationFrames = NoiseFloorCalibrationConfiguration.requiredFrames
     static let minimumThreshold: Float = 50
     static let noiseMultiplier: Float = 2.5
     static let noiseMargin: Float = 20

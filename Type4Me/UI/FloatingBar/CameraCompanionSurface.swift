@@ -6,6 +6,7 @@ import SwiftUI
 enum CameraCompanionBadge: Equatable {
     case none
     case quietCalibration(Int)
+    case quietCalibrationPaused(NoiseFloorCalibrationPauseReason)
     case sessions(Int)
     case agent(Int)
 
@@ -15,10 +16,15 @@ enum CameraCompanionBadge: Equatable {
     ///   calibrationSeconds: Remaining seconds of the user's quiet calibration.
     ///   sessionCount: Number of working or actionable Agent conversations.
     ///   agentEngaged: Whether the current captured sentence uses an Agent mode.
+    ///   calibrationPauseReason: Why an unfinished calibration is waiting for usable audio.
     /// Returns:
-    ///   A countdown first, then Agent mode, otherwise a positive session count or no badge.
-    static func resolve(calibrationSeconds: Int, sessionCount: Int, agentEngaged: Bool = false) -> Self {
-        if calibrationSeconds > 0 { return .quietCalibration(calibrationSeconds) }
+    ///   Calibration guidance first, then Agent mode, otherwise a positive session count or no badge.
+    static func resolve(calibrationSeconds: Int, sessionCount: Int, agentEngaged: Bool = false,
+                        calibrationPauseReason: NoiseFloorCalibrationPauseReason? = nil) -> Self {
+        if calibrationSeconds > 0 {
+            if let calibrationPauseReason { return .quietCalibrationPaused(calibrationPauseReason) }
+            return .quietCalibration(calibrationSeconds)
+        }
         if agentEngaged { return .agent(max(0, sessionCount)) }
         if sessionCount > 0 { return .sessions(sessionCount) }
         return .none
@@ -36,6 +42,8 @@ enum CameraCompanionBadge: Equatable {
         switch self {
         case .none: return ""
         case .quietCalibration(let seconds): return language == .zh ? "\(seconds)秒" : "\(seconds)s"
+        case .quietCalibrationPaused(.speech): return language == .zh ? "安静" : "Quiet"
+        case .quietCalibrationPaused(.audioUnavailable): return language == .zh ? "等待" : "Wait"
         case .sessions(let count):
             let maximum = CameraCompanionSurfaceLayout.maximumDisplayedCount
             return count > maximum ? "\(maximum)+" : String(count)
@@ -57,6 +65,8 @@ enum CameraCompanionBadge: Equatable {
         case .quietCalibration(let seconds):
             let unit = seconds == 1 ? "second" : "seconds"
             return language == .zh ? "安静校准，还剩 \(seconds) 秒" : "Quiet calibration: \(seconds) \(unit) remaining"
+        case .quietCalibrationPaused(let reason):
+            return reason.message(english: language == .en)
         case .sessions(let count):
             let noun = count == 1 ? "conversation" : "conversations"
             return language == .zh ? "\(count) 个 Agent 会话正在工作或待处理"
@@ -99,13 +109,14 @@ final class CameraCompanionControlState {
 enum CameraCompanionSurfaceLayout {
     static let maximumDisplayedCount = 99
     static let badgeSlotWidth: CGFloat = 24
+    static let calibrationPauseBadgeSlotWidth: CGFloat = 36
     static let agentBadgeSlotWidth: CGFloat = 52
     static let badgeFontSize: CGFloat = 9
     static let badgeHorizontalPadding: CGFloat = 3
     static let badgeVerticalPadding: CGFloat = 1
     static let badgeMinimumScale = 0.75
 
-    /// Reserves a readable word for Agent mode without changing the character's bounds.
+    /// Reserves readable status words without changing the character's bounds.
     ///
     /// Args:
     ///   badge: Visible mode, count or countdown.
@@ -113,6 +124,7 @@ enum CameraCompanionSurfaceLayout {
     ///   The leading status width, or zero when no status is shown.
     static func statusWidth(for badge: CameraCompanionBadge) -> CGFloat {
         if case .agent = badge { return agentBadgeSlotWidth }
+        if case .quietCalibrationPaused = badge { return calibrationPauseBadgeSlotWidth }
         return badge.isVisible ? badgeSlotWidth : 0
     }
 

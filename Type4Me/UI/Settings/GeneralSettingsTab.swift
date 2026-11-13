@@ -104,7 +104,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             switch self {
             case .idle: return nil
             case .calibrating(let duration):
-                let seconds = String(format: "%.1f", duration)
+                let seconds = String(format: duration.rounded() == duration ? "%.0f" : "%.1f", duration)
                 return english ? "Keep quiet for \(seconds) seconds" : "请保持安静 \(seconds) 秒"
             case .calibrated(let noiseFloor, let threshold):
                 return english ? "Noise \(noiseFloor), trigger threshold \(threshold)" : "底噪 \(noiseFloor)，触发阈值 \(threshold)"
@@ -997,8 +997,12 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 .font(.caption)
                 .foregroundStyle(TF.settingsTextTertiary)
             if appState.quietCalibrationSecondsRemaining > 0 {
-                Text(L("请保持安静，校准剩余 \(appState.quietCalibrationSecondsRemaining) 秒",
-                       "Stay quiet: \(appState.quietCalibrationSecondsRemaining)s of calibration remaining"))
+                if let reason = appState.quietCalibrationPauseReason {
+                    Text(reason.message(english: language == "en"))
+                } else {
+                    Text(L("请保持安静，校准剩余 \(appState.quietCalibrationSecondsRemaining) 秒",
+                           "Stay quiet: \(appState.quietCalibrationSecondsRemaining)s of calibration remaining"))
+                }
             }
         }
         .padding(.vertical, 6)
@@ -1589,7 +1593,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
         let calibrationMode = FocusAcousticMode.resolve(focusAcousticMode)
         let calibrationDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
-        let duration: TimeInterval = 1.5
+        let duration = NoiseFloorCalibrationConfiguration.duration
         let requestID = UUID()
         noiseCalibrationRequestID = requestID
         noiseCalibrationStatus = .calibrating(duration: duration)
@@ -1616,7 +1620,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             ) else { return }
             let result = await NoiseFloorCalibrator.calibrate(
                 duration: duration,
-                minSamples: 10,
+                minSamples: NoiseFloorCalibrationConfiguration.requiredFrames,
                 source: "settings",
                 acousticMode: calibrationMode
             )

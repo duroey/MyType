@@ -3,6 +3,139 @@ import os
 @testable import Type4Me
 
 final class FocusWakeupControllerTests: XCTestCase {
+    /// Reopening a stopped stream retains its wait message until audio returns or the user stops.
+    @MainActor
+    func testQuietCalibrationKeepsRecoveryGuidanceUntilAudioResumes() {
+        let state = AppState()
+        let controller = FocusWakeupController(appState: state, session: RecognitionSession())
+        controller.consumeQuietWaitingAudioForTesting(rms: 20, startedAt: 0, now: 0.02, hasAttention: false)
+        controller.interruptQuietCalibrationForTesting()
+        XCTAssertEqual(state.quietCalibrationSecondsRemaining, 3)
+        XCTAssertEqual(state.quietCalibrationPauseReason, .audioUnavailable)
+        controller.consumeQuietWaitingAudioForTesting(rms: 20, startedAt: 1, now: 1.02, hasAttention: false)
+        XCTAssertNil(state.quietCalibrationPauseReason)
+        controller.interruptQuietCalibrationForTesting()
+        controller.stop()
+        XCTAssertEqual(state.quietCalibrationSecondsRemaining, 0)
+        XCTAssertNil(state.quietCalibrationPauseReason)
+    }
+
+    /// A missing stream or excluded speech replaces the seconds with an explicit wait reason.
+    func testQuietCalibrationInterruptionReasonsClearAfterRecovery() {
+        XCTAssertEqual(FocusWakeupController.quietCalibrationPauseReason(
+            remainingFrames: 100, lastFrameAt: nil, now: 5, speechDetected: false
+        ), .audioUnavailable)
+        XCTAssertEqual(FocusWakeupController.quietCalibrationPauseReason(
+            remainingFrames: 100, lastFrameAt: 3, now: 5, speechDetected: true
+        ), .audioUnavailable)
+        XCTAssertEqual(FocusWakeupController.quietCalibrationPauseReason(
+            remainingFrames: 100, lastFrameAt: 5, now: 5, speechDetected: true
+        ), .speech)
+        XCTAssertNil(FocusWakeupController.quietCalibrationPauseReason(
+            remainingFrames: 100, lastFrameAt: 5, now: 5, speechDetected: false
+        ))
+        XCTAssertNil(FocusWakeupController.quietCalibrationPauseReason(
+            remainingFrames: 0, lastFrameAt: nil, now: 5, speechDetected: true
+        ))
+    }
+
+    /// Losing gaze midway through calibration must not freeze its remaining audio duration.
+    @MainActor
+    func testQuietCalibrationContinuesWhenAttentionDisappears() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+        var recordingRequests = 0
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
+        for index in 0..<150 {
+            let startedAt = Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: 20, startedAt: startedAt, now: startedAt + 0.02, hasAttention: index < 50
+            )
+            if index == 49 { XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100) }
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+        XCTAssertEqual(recordingRequests, 0, "Ambient collection must never authorize recording")
+    }
+
+    /// Normal audio can calibrate without gaze, but loud audio still cannot bypass admission.
+    @MainActor
+    func testQuietCalibrationWithoutAttentionCannotStartRecording() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+        var recordingRequests = 0
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
+        for index in 0..<175 {
+            let startedAt = Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: index < 150 ? 20 : 2_000, startedAt: startedAt,
+                now: startedAt + 0.02, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+        XCTAssertEqual(recordingRequests, 0)
+    }
+
+    /// Delayed or timestamp-less audio cannot fill a calibration merely to finish its countdown.
+    @MainActor
+    func testQuietCalibrationRejectsMissingAndStaleAudio() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+        for index in 0..<150 {
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: 20, startedAt: index.isMultiple(of: 2) ? .nan : 0,
+                now: 30, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 150)
+    }
+
+    /// Late speech evidence still removes contaminated samples before recording can begin.
+    @MainActor
+    func testQuietCalibrationExcludesSpeechBeforeCheckingRecordingAdmission() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+        var recordingRequests = 0
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
+        for index in 0..<150 {
+            let startedAt = Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: index < 140 ? 20 : 800, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+        controller.consumeQuietWaitingAudioForTesting(
+            rms: 800, startedAt: 3, now: 3.02, hasAttention: true, speechStartedAt: 2.8
+        )
+        let missing = controller.quietCalibrationRemainingForTesting
+        XCTAssertGreaterThanOrEqual(missing, 10)
+        for index in 0..<missing {
+            let startedAt = 4 + Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: 20, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+        XCTAssertEqual(recordingRequests, 0)
+    }
+
+    /// A newly selected microphone must collect its own full window of ambient audio.
+    @MainActor
+    func testQuietCalibrationDeviceChangeDiscardsOldSamples() {
+        let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
+        for index in 0..<50 {
+            let startedAt = Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: 800, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100)
+        controller.inputDeviceDidChange()
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 150)
+        for index in 0..<150 {
+            let startedAt = 2 + Double(index) * 0.02
+            controller.consumeQuietWaitingAudioForTesting(
+                rms: 20, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
+            )
+        }
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+    }
+
     /// Unknown focus may retain a warm monitor but cannot start a new utterance without Look enabled.
     @MainActor
     func testUnknownFocusCannotStartWithoutLookToSpeak() {
