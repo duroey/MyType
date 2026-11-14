@@ -37,7 +37,7 @@ struct TextDeliveryConfiguration: Codable, Sendable {
     var maximumMenuDepth = 4
     var maximumMenuSearchSeconds = 0.2
     var unicodeChunkUTF16Length = 20
-    var unicodeChunkIntervalSeconds = 0.005
+    var unicodeChunkIntervalSeconds = 0.001
     var maximumUnicodeDeliverySeconds = 3.0
     var maximumFocusWindowCandidates = 16
     var maximumFocusResolutionSeconds = 0.2

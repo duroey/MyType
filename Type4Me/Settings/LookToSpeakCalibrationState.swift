@@ -6,6 +6,7 @@ enum LookToSpeakCalibrationGuidance: Equatable, Sendable {
     case holdStill
     case oneFace
     case betterLighting
+    case rememberingFace
 
     /// Renders the next useful action without requiring audio or exact eye tracking.
     ///
@@ -16,15 +17,15 @@ enum LookToSpeakCalibrationGuidance: Equatable, Sendable {
     func help(english: Bool) -> String {
         switch self {
         case .startingCamera:
-            return english ? "Starting the camera. Please wait." : "正在启动摄像头，请稍候。"
+            return english ? "Starting camera…" : "正在打开摄像头…"
         case .holdStill:
-            return english ? "Face the screen and hold still briefly. You do not need to speak."
-                : "请正对屏幕并保持片刻，无需说话。"
+            return english ? "Face the screen and hold still briefly." : "正对屏幕，保持片刻。"
         case .oneFace:
-            return english ? "Keep exactly one face clearly visible." : "请让画面中只有一张清晰人脸。"
+            return english ? "Keep only yourself in view." : "请让画面中只有你一人。"
         case .betterLighting:
-            return english ? "Improve the lighting so your face and eyes are clearly visible."
-                : "请改善面部光线，让面部和双眼清晰可见。"
+            return english ? "Make sure your face is well lit." : "请让面部光线更充足。"
+        case .rememberingFace:
+            return english ? "Enrolling your face. Hold still briefly." : "正在录入面部，请保持片刻。"
         }
     }
 }
@@ -48,36 +49,35 @@ enum LookToSpeakCalibrationFailure: Equatable, Sendable {
     func help(english: Bool) -> String {
         switch self {
         case .permissionRequired:
-            return english ? "Allow MyType to access the camera in System Settings, then retry."
-                : "请在系统设置中允许 MyType 访问摄像头，再重试。"
+            return english ? "Allow camera access in System Settings, then retry."
+                : "请在系统设置中允许摄像头访问后重试。"
         case .cameraUnavailable:
             return english ? "Check the camera connection, then retry." : "请检查摄像头连接后重试。"
         case .recordingInProgress:
-            return english ? "Finish the current recording or speech processing, then retry calibration."
-                : "请先结束当前录音或语音处理，再重试校准。"
+            return english ? "Finish the current dictation, then retry." : "请结束当前输入后再校准。"
         case .analysisUnavailable:
-            return english ? "The camera image could not be analyzed. Retry calibration."
-                : "暂时无法分析画面，请重试校准。"
+            return english ? "Couldn't analyze the camera image. Try again." : "暂时无法识别画面，请重试。"
         case .identityModelUnavailable:
-            return english ? "The local face recognition model is unavailable. Restart MyType and retry."
-                : "本机面部识别模型暂不可用，请重启 MyType 后重试。"
+            return english ? "Face recognition is unavailable. Restart MyType and retry."
+                : "面部识别暂不可用，请重启后重试。"
         case .identityStorageUnavailable:
-            return english ? "Face memory could not be saved or removed. Unlock this Mac and retry; the previous saved template is retained if replacement fails."
-                : "无法保存或删除面部记忆。请解锁本机后重试；替换失败时保留原记录。"
+            return english ? "Couldn't update face data. Check Private Information Protection and retry."
+                : "面部信息未能更新，请检查“私密信息保护”后重试。"
         case .timedOut(let guidance):
             switch guidance {
             case .startingCamera:
-                return english ? "Calibration timed out before camera images arrived. Check the camera, then retry."
-                    : "校准超时，摄像头未能及时提供画面。请检查摄像头后重试。"
+                return english ? "No camera image received. Check your camera." : "未收到摄像头画面，请检查摄像头。"
             case .holdStill:
-                return english ? "Calibration timed out without a stable forward-facing pose. Face the screen and hold still, then retry."
-                    : "校准超时，未能采集到稳定的正对朝向。请正对屏幕保持片刻后重试。"
+                return english ? "Face direction wasn't captured. Face the screen and retry."
+                    : "朝向采集超时，请正对屏幕后重试。"
             case .oneFace:
-                return english ? "Calibration timed out without one clear face. Keep exactly one face visible, then retry."
-                    : "校准超时，未能采集到单人清晰画面。请让画面中只有一张清晰人脸后重试。"
+                return english ? "Keep only yourself clearly in view, then retry."
+                    : "请让画面中只有你一人，再重试。"
             case .betterLighting:
-                return english ? "Calibration timed out while face direction could not be determined. Adjust the lighting or camera position, then retry."
-                    : "校准超时，暂时无法清楚判断面部朝向。请调整光线或摄像头位置后重试。"
+                return english ? "Your face wasn't clear. Adjust the lighting and retry."
+                    : "未能看清面部，请调整光线后重试。"
+            case .rememberingFace:
+                return english ? "Face enrollment timed out. Try again." : "面部录入超时，请重试。"
             }
         }
     }
@@ -110,11 +110,11 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     ///   A short localized calibration title.
     func title(english: Bool) -> String {
         switch self {
-        case .notCalibrated: return english ? "Ready to calibrate your face" : "等待校准你的面部"
-        case .calibrating: return english ? "Calibrating and remembering you" : "正在校准并记住你"
-        case .calibrated: return english ? "Direction calibrated" : "朝向已校准"
-        case .failed: return english ? "Face calibration failed" : "面部校准失败"
-        case .cancelled: return english ? "Face calibration cancelled" : "面部校准已取消"
+        case .notCalibrated: return english ? "Set up your face" : "先录入你的面部"
+        case .calibrating: return english ? "Calibrating" : "正在校准"
+        case .calibrated: return english ? "Calibration complete" : "校准完成"
+        case .failed: return english ? "Calibration incomplete" : "校准未完成"
+        case .cancelled: return english ? "Calibration cancelled" : "已取消校准"
         }
     }
 
@@ -127,16 +127,14 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     func help(english: Bool) -> String {
         switch self {
         case .notCalibrated:
-            return english ? "Choose Calibrate and Remember Me. Keep only your face in view; no speech is needed."
-                : "点击“校准并记住我”，录入时让画面中只有你一人，无需说话。"
+            return english ? "Face the screen with only yourself in view."
+                : "请正对屏幕，校准时仅你一人入镜。"
         case .calibrating(_, let guidance): return guidance.help(english: english)
         case .calibrated:
-            return english ? "Your forward-facing direction is ready. Saved face memory stays on this Mac across restarts."
-                : "正对方向已就绪。已保存的面部记忆保留在本机，重启后仍有效。"
+            return english ? "Face the screen and speak to start dictating." : "看向屏幕并开口，即可开始听写。"
         case .failed(let failure): return failure.help(english: english)
         case .cancelled:
-            return english ? "Calibration was cancelled. Any previously saved face memory is retained."
-                : "校准已取消，原先保存的面部记忆会保留。"
+            return english ? "You can calibrate again at any time." : "需要时可重新校准。"
         }
     }
 
@@ -148,10 +146,10 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
     ///   A localized button title; a running attempt's action should remain disabled.
     func buttonTitle(english: Bool) -> String {
         switch self {
-        case .notCalibrated, .cancelled: return english ? "Calibrate and Remember Me" : "校准并记住我"
+        case .notCalibrated, .cancelled: return english ? "Calibrate" : "开始校准"
         case .calibrating: return english ? "Calibrating…" : "校准中…"
-        case .calibrated: return english ? "Recalibrate and Replace Face" : "重新校准并录入面部"
-        case .failed: return english ? "Retry Calibration" : "重试校准"
+        case .calibrated: return english ? "Recalibrate" : "重新校准"
+        case .failed: return english ? "Try Again" : "重试"
         }
     }
 

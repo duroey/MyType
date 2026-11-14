@@ -22,10 +22,12 @@ struct LookToSpeakCalibrationFeedback: View {
                     Text(state.title(english: english))
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text(state.help(english: english))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if state != .calibrated {
+                        Text(state.help(english: english))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             if let progress = state.progress {
@@ -53,10 +55,8 @@ struct LookToSpeakCalibrationFeedback: View {
 /// Uses the same native controls for Settings and hardware-free visual previews.
 struct LookToSpeakCalibrationControl: View {
     let state: LookToSpeakCalibrationState
-    let runtimeState: LookToSpeakState
     let english: Bool
     let calibrationEnabled: Bool
-    let autoDictationEnabled: Bool
     let onCalibrate: () -> Void
     let onCancel: () -> Void
 
@@ -66,26 +66,18 @@ struct LookToSpeakCalibrationControl: View {
             HStack(spacing: 10) {
                 Button(state.buttonTitle(english: english), action: onCalibrate)
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .font(.system(size: 11, weight: .semibold))
+                    .controlSize(.regular)
+                    .font(.system(size: 12, weight: .medium))
                     .disabled(state.isRunning || !calibrationEnabled)
                     .accessibilityIdentifier("lookToSpeakRecalibrate")
 
                 if state.isRunning {
                     Button(english ? "Cancel" : "取消", action: onCancel)
                         .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .font(.system(size: 11))
+                        .controlSize(.regular)
+                        .font(.system(size: 12))
                         .accessibilityIdentifier("lookToSpeakCancelCalibration")
                 }
-            }
-            if autoDictationEnabled, !state.isRunning {
-                Text(runtimeState == .disabled
-                     ? (english ? "Standing by. Focus a text field to prepare for speech." : "当前待机，聚焦文本框后准备接话。")
-                     : (english ? "Current: " : "当前：") + runtimeState.title(english: english))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

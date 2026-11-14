@@ -3,6 +3,56 @@ import CoreVideo
 import Foundation
 import Vision
 
+/// Bounded per-attempt counters; all mutable capture state belongs to the camera queue.
+struct LookToSpeakCalibrationDiagnostics: Equatable, Sendable {
+    struct IdentityFailures: Equatable, Sendable {
+        var alignment = 0
+        var encoding = 0
+        var model = 0
+    }
+
+    let generation: Int?
+    var analyzedFrames = 0
+    var singleUsableFaceFrames = 0
+    var identityRequests = 0
+    var alignmentFailures = 0
+    var encodingFailures = 0
+    var modelFailures = 0
+    var staleIdentityResults = 0
+    var sourceRejections = 0
+    var poseRejectedIdentityResults = 0
+    var associationFailures = 0
+    var identityInFlightAtStop = false
+
+    /// Merges one completed worker batch only into the attempt that dispatched it.
+    ///
+    /// Args:
+    ///   failures: Local counters produced on the identity queue without shared mutation.
+    ///   generation: Camera lifecycle generation attached to that result.
+    mutating func merge(_ failures: IdentityFailures, generation: Int) {
+        guard self.generation == generation else { return }
+        alignmentFailures += failures.alignment
+        encodingFailures += failures.encoding
+        modelFailures += failures.model
+    }
+
+    /// Renders only fixed counter fields, never face measurements, templates or device identifiers.
+    ///
+    /// Args:
+    ///   generation: Attempt whose terminal snapshot owns this log line.
+    /// Returns:
+    ///   A compact counter summary, or an explicit unavailable marker for another generation.
+    func logFields(for generation: Int) -> String {
+        guard self.generation == generation else { return "captureSummaryAvailable=false" }
+        return "captureSummaryAvailable=true frames=\(analyzedFrames) usableSingleFace=\(singleUsableFaceFrames)"
+            + " identityRequests=\(identityRequests) alignmentFailures=\(alignmentFailures)"
+            + " encodingFailures=\(encodingFailures) modelFailures=\(modelFailures)"
+            + " staleIdentityResults=\(staleIdentityResults) sourceRejections=\(sourceRejections)"
+            + " poseRejectedIdentityResults=\(poseRejectedIdentityResults) associationFailures=\(associationFailures)"
+            + " identityInFlight=\(identityInFlightAtStop)"
+    }
+}
+
 /// Owns optional camera attention sensing across waiting and automatic recording.
 @MainActor
 final class LookToSpeakMonitor {
@@ -23,6 +73,13 @@ final class LookToSpeakMonitor {
     private var publishedCalibration: LookToSpeakCalibrationState = .notCalibrated
     private var calibrationDeadlineTask: Task<Void, Never>?
     private var calibrationCameraStarted = false
+    private struct CalibrationAttemptDiagnostics: Sendable {
+        let generation: Int
+        let startedAt: TimeInterval
+        var peakPoseProgress = 0.0
+        var peakIdentityProgress = 0.0
+    }
+    private var calibrationAttemptDiagnostics: CalibrationAttemptDiagnostics?
     private var cameraDeviceID: String?
     private var cameraSourceEpoch: Int?
     private let profileStore: any OwnerFaceProfileStoring
@@ -83,7 +140,23 @@ final class LookToSpeakMonitor {
     deinit {
         timer?.invalidate()
         calibrationDeadlineTask?.cancel()
-        camera?.stop()
+        if let attempt = calibrationAttemptDiagnostics {
+            let prefix = "look calibration: finished success=false attempt=\(attempt.generation)"
+                + " outcome=cancelled ownerReleased=true poseReady=\(gate.hasReference)"
+                + " poseProgress=\(gate.calibrationProgress) peakPoseProgress=\(attempt.peakPoseProgress)"
+                + " identityProgress=\(enrollmentHandoff.progress) peakIdentityProgress=\(attempt.peakIdentityProgress)"
+                + " cameraStopRequested=true"
+            if let camera {
+                camera.stop { counters in
+                    let line = prefix + " " + counters.logFields(for: attempt.generation)
+                    DispatchQueue.main.async { DebugFileLogger.log(line) }
+                }
+            } else {
+                DebugFileLogger.log(prefix + " captureSummaryAvailable=false")
+            }
+        } else {
+            camera?.stop()
+        }
     }
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
@@ -163,13 +236,35 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   clearReference: Whether partial or invalid calibration must also be discarded.
     private func stopCapture(clearReference: Bool) {
+        let diagnosticAttempt = calibrationAttemptDiagnostics
+        calibrationAttemptDiagnostics = nil
+        let diagnosticPrefix = diagnosticAttempt.map { attempt in
+            "look calibration: finished success=\(calibration.state == .calibrated)"
+                + " attempt=\(attempt.generation) outcome=\(calibrationOutcomeToken())"
+                + " elapsedSeconds=\(max(0, ProcessInfo.processInfo.systemUptime - attempt.startedAt))"
+                + " poseReady=\(gate.hasReference)"
+                + " poseProgress=\(gate.calibrationProgress) peakPoseProgress=\(attempt.peakPoseProgress)"
+                + " identityProgress=\(enrollmentHandoff.progress) peakIdentityProgress=\(attempt.peakIdentityProgress)"
+                + " cameraStopRequested=true"
+        }
         requested = false
         generation &+= 1
         calibrationDeadlineTask?.cancel()
         calibrationDeadlineTask = nil
         timer?.invalidate()
         timer = nil
-        camera?.stop()
+        if let diagnosticAttempt, let diagnosticPrefix {
+            if let camera {
+                camera.stop { counters in
+                    let line = diagnosticPrefix + " " + counters.logFields(for: diagnosticAttempt.generation)
+                    DispatchQueue.main.async { DebugFileLogger.log(line) }
+                }
+            } else {
+                DebugFileLogger.log(diagnosticPrefix + " captureSummaryAvailable=false")
+            }
+        } else {
+            camera?.stop()
+        }
         activeSpeaker.stop()
         speechAdmission = nil
         enrollmentHandoff.reset()
@@ -178,6 +273,27 @@ final class LookToSpeakMonitor {
         gate.stop(clearReference: clearReference)
         if clearReference { cameraDeviceID = nil }
         publish(.disabled)
+    }
+
+    /// Classifies a terminal result without serializing errors or user data.
+    ///
+    /// Returns:
+    ///   A fixed diagnostic token; interruption before a terminal state is cancellation.
+    private func calibrationOutcomeToken() -> String {
+        switch calibration.state {
+        case .calibrated: return "calibrated"
+        case .failed(let failure):
+            switch failure {
+            case .permissionRequired: return "permissionRequired"
+            case .cameraUnavailable: return "cameraUnavailable"
+            case .recordingInProgress: return "recordingInProgress"
+            case .analysisUnavailable: return "analysisUnavailable"
+            case .identityModelUnavailable: return "identityModelUnavailable"
+            case .identityStorageUnavailable: return "identityStorageUnavailable"
+            case .timedOut(let guidance): return "timedOut_\(guidance)"
+            }
+        case .notCalibrated, .calibrating, .cancelled: return "cancelled"
+        }
     }
 
     /// Loads only an explicitly saved owner; a missing template never enrolls a passerby.
@@ -279,6 +395,8 @@ final class LookToSpeakMonitor {
         gate.start(now: now, enrollingOwner: true)
         generation &+= 1
         let requestGeneration = generation
+        calibrationAttemptDiagnostics = CalibrationAttemptDiagnostics(generation: requestGeneration, startedAt: now)
+        DebugFileLogger.log("look calibration: started cameraOnly=true attempt=\(requestGeneration)")
         startCamera(generation: requestGeneration)
         calibrationDeadlineTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .seconds(timeout)) }
@@ -289,7 +407,6 @@ final class LookToSpeakMonitor {
             self.advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
         }
         publishCalibration()
-        DebugFileLogger.log("look calibration: started cameraOnly=true")
     }
 
     /// Cancels only an explicit calibration, leaving ordinary attention ownership intact.
@@ -587,7 +704,13 @@ final class LookToSpeakMonitor {
         if !calibrationCameraStarted { guidance = .startingCamera }
         else if gate.state == .waitingForFace { guidance = .oneFace }
         else if gate.state == .analysisUnavailable { guidance = .betterLighting }
-        else { guidance = .holdStill }
+        else if gate.hasReference, enrollmentHandoff.profile(for: cameraSourceEpoch) == nil {
+            guidance = .rememberingFace
+        } else { guidance = .holdStill }
+        if let attempt = calibrationAttemptDiagnostics {
+            calibrationAttemptDiagnostics?.peakPoseProgress = max(attempt.peakPoseProgress, gate.calibrationProgress)
+            calibrationAttemptDiagnostics?.peakIdentityProgress = max(attempt.peakIdentityProgress, enrollmentHandoff.progress)
+        }
         calibration.update(progress: min(gate.calibrationProgress, enrollmentHandoff.progress), guidance: guidance,
                            hasReference: false, now: now)
         if isCalibrating, gate.hasReference, let pendingOwnerProfile = enrollmentHandoff.profile(for: cameraSourceEpoch) {
@@ -609,7 +732,6 @@ final class LookToSpeakMonitor {
         let result = calibration.state
         stopCapture(clearReference: result != .calibrated)
         publishCalibration()
-        DebugFileLogger.log("look calibration: finished success=\(result == .calibrated) cameraStopRequested=true")
     }
 
     /// Publishes semantic results once, retaining them across ordinary standby transitions.
@@ -661,9 +783,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var latestFaces: [VNFaceObservation] = []
     private var latestFacesAt: TimeInterval = 0
     private var identityRequestPending = false
+    private var identityRequestGeneration: Int?
     private var lastIdentityRequestAt: TimeInterval = 0
     private var reportedIdentityAvailability: Bool?
     private var enrollmentFinished = false
+    private var calibrationDiagnostics = LookToSpeakCalibrationDiagnostics(generation: nil)
 
     /// Creates a worker without opening capture resources.
     ///
@@ -697,14 +821,24 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.enrollmentFinished = false
             self.lastIdentityRequestAt = 0
             self.reportedIdentityAvailability = nil
+            self.calibrationDiagnostics = LookToSpeakCalibrationDiagnostics(generation: enrolling ? generation : nil)
             configure(generation: generation)
         }
     }
 
-    /// Cancels pending startup immediately and releases capture on its owning queue.
-    func stop() {
+    /// Cancels startup immediately and returns a final counter snapshot without waiting for inference.
+    ///
+    /// Args:
+    ///   completion: Optional one-shot diagnostic consumer; called after capture teardown on its queue.
+    func stop(completion: (@Sendable (LookToSpeakCalibrationDiagnostics) -> Void)? = nil) {
         requestLock.withLock { requestedGeneration = nil }
-        queue.async { [self] in tearDown() }
+        queue.async { [self] in
+            var snapshot = calibrationDiagnostics
+            snapshot.identityInFlightAtStop = snapshot.generation != nil
+                && identityRequestGeneration == snapshot.generation
+            tearDown()
+            completion?(snapshot)
+        }
     }
 
     /// Configures a video-only graph and keeps blocking capture startup off the UI.
@@ -854,6 +988,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     /// Throws:
     ///   A Vision error when the frame cannot be analyzed.
     private func analyze(_ image: CVPixelBuffer, timestamp: TimeInterval) throws -> LookToSpeakObservation {
+        if enrollingOwner { calibrationDiagnostics.analyzedFrames += 1 }
         let handler = VNImageRequestHandler(cvPixelBuffer: image, orientation: .up)
         let rectangles = VNDetectFaceRectanglesRequest()
         rectangles.revision = VNDetectFaceRectanglesRequestRevision3
@@ -888,9 +1023,13 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         let enrollmentObservation = LookToSpeakObservation(
             timestamp: timestamp, faceCount: faces.count, confidence: Double(face.confidence),
             faceHeight: Double(face.boundingBox.height), yaw: face.yaw?.doubleValue, pitch: face.pitch?.doubleValue)
-        if enrollingOwner, !enrollmentObservation.isUsableForOwnerEnrollment(configuration: configuration) {
-            ownerEnrollment.interrupt()
-            enrollmentFinished = false
+        if enrollingOwner {
+            if enrollmentObservation.isUsableForOwnerEnrollment(configuration: configuration) {
+                calibrationDiagnostics.singleUsableFaceFrames += 1
+            } else {
+                ownerEnrollment.interrupt()
+                enrollmentFinished = false
+            }
         }
         if Double(face.confidence) >= configuration.confidenceFloor,
            Double(face.boundingBox.height) >= configuration.minimumFaceHeight {
@@ -956,12 +1095,15 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
               !enrollingOwner || faces.count == 1,
               timestamp - lastIdentityRequestAt >= OwnerFaceSettings.recognitionInterval else { return }
         identityRequestPending = true
+        identityRequestGeneration = generation
+        if enrollingOwner { calibrationDiagnostics.identityRequests += 1 }
         lastIdentityRequestAt = timestamp
         let sourceEpoch = speakerSourceEpoch
         let configuration = self.configuration
         identityQueue.async { [self] in
             var candidates: [(CGRect, [Float])] = []
             var available = true
+            var failures = LookToSpeakCalibrationDiagnostics.IdentityFailures()
             autoreleasepool {
                 do {
                     guard isCurrent(generation) else { return }
@@ -977,18 +1119,38 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                         // An unusable face is not a model failure and cannot be a matching fallback.
                         do {
                             try handler.perform([request])
-                            guard let landmarks = request.results?.first?.landmarks else { continue }
+                        } catch {
+                            failures.alignment += 1
+                            continue
+                        }
+                        guard let landmarks = request.results?.first?.landmarks else {
+                            failures.alignment += 1
+                            continue
+                        }
+                        do {
                             let vector = try identityEncoder.encode(cvPixelBuffer: image, face: face, landmarks: landmarks)
                             candidates.append((face.boundingBox, vector))
-                        } catch { continue }
+                        } catch OwnerFaceEncoder.Failure.invalidLandmarks {
+                            failures.alignment += 1
+                        } catch {
+                            failures.encoding += 1
+                        }
                     }
-                } catch { available = false }
+                } catch {
+                    available = false
+                    failures.model += 1
+                }
             }
             let result = candidates
             let modelAvailable = available
+            let completedFailures = failures
             queue.async { [self] in
-                identityRequestPending = false
+                if identityRequestGeneration == generation {
+                    identityRequestPending = false
+                    identityRequestGeneration = nil
+                }
                 guard isCurrent(generation), activeGeneration == generation else { return }
+                calibrationDiagnostics.merge(completedFailures, generation: generation)
                 if reportedIdentityAvailability != modelAvailable {
                     reportedIdentityAvailability = modelAvailable
                     receive(.identityAvailability(modelAvailable), generation)
@@ -1016,8 +1178,20 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                                  timestamp: TimeInterval, sourceEpoch: Int, generation: Int) {
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= timestamp, now - timestamp <= OwnerFaceSettings.maximumResultAge,
-              now >= latestFacesAt, now - latestFacesAt <= configuration.visualMaximumAge else { return }
+              now >= latestFacesAt, now - latestFacesAt <= configuration.visualMaximumAge else {
+            if enrollingOwner { calibrationDiagnostics.staleIdentityResults += 1 }
+            return
+        }
         if enrollingOwner {
+            if faceCount != 1 || latestFaces.count != 1 || sourceEpoch != speakerSourceEpoch {
+                calibrationDiagnostics.sourceRejections += 1
+            } else if let face = latestFaces.first,
+                      let yaw = face.yaw?.doubleValue, let pitch = face.pitch?.doubleValue,
+                      yaw.isFinite, pitch.isFinite,
+                      abs(yaw) > configuration.calibrationFrontalYaw
+                        || abs(pitch) > configuration.calibrationFrontalPitch {
+                calibrationDiagnostics.poseRejectedIdentityResults += 1
+            }
             guard !enrollmentFinished, faceCount == 1, latestFaces.count == 1,
                   sourceEpoch == speakerSourceEpoch, let candidate = candidates.first,
                   let face = latestFaces.first,
@@ -1031,7 +1205,10 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             var association = OwnerFaceTracker()
             guard association.confirm(candidate.0, candidates: latestFaces.map(\.boundingBox),
-                                      capturedAt: timestamp, observedAt: latestFacesAt, now: now) != nil else { return }
+                                      capturedAt: timestamp, observedAt: latestFacesAt, now: now) != nil else {
+                calibrationDiagnostics.associationFailures += 1
+                return
+            }
             ownerEnrollment.consume(candidate.1, timestamp: timestamp, faceCount: faceCount)
             receive(.enrollmentProgress(ownerEnrollment.progress, sourceEpoch: speakerSourceEpoch), generation)
             if let profile = ownerEnrollment.profile {

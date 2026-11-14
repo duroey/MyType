@@ -83,6 +83,45 @@ final class OwnerFaceEncoderTests: XCTestCase {
         XCTAssertEqual(rgb[112 * 112 + 20 * 112 + 10], 20.25, accuracy: 1e-6)
     }
 
+    /// Fractional alignment must keep valid saturated pixels inside the model's byte-valued domain.
+    func testFractionalAlignmentKeepsSaturatedPixelsWithinModelInputRange() throws {
+        let buffer = try makeBuffer(width: 128, height: 128)
+        XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+        let address = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+        let byteCount = CVPixelBufferGetBytesPerRow(buffer) * CVPixelBufferGetHeight(buffer)
+        for index in 0..<byteCount { address[index] = UInt8.max }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+
+        let transforms = [
+            CGAffineTransform(translationX: -0.00007, y: -0.25),
+            CGAffineTransform(translationX: -0.25, y: -0.75),
+            CGAffineTransform(rotationAngle: 0.1),
+        ]
+        for transform in transforms {
+            let rgb = try OwnerFaceAlignment.alignedRGB(pixelBuffer: buffer, transform: transform)
+            XCTAssertTrue(rgb.allSatisfy { $0.isFinite && (0...Float(UInt8.max)).contains($0) })
+            let interior = 50 * OwnerFaceEncoder.inputSide + 50
+            for channel in 0..<OwnerFaceEncoder.inputChannels {
+                XCTAssertEqual(rgb[channel * OwnerFaceEncoder.inputSide * OwnerFaceEncoder.inputSide + interior],
+                               Float(UInt8.max), accuracy: 1e-5)
+            }
+        }
+    }
+
+    /// Preprocessing bounds do not permit malformed external model inputs to bypass strict validation.
+    func testModelInputStillRejectsOutOfRangeAndNonfinitePixels() {
+        let encoder = OwnerFaceEncoder(modelURL: URL(fileURLWithPath: "/nonexistent-model.mlmodelc"))
+        for invalid in [-Float.ulpOfOne, Float(UInt8.max).nextUp, Float.nan, Float.infinity] {
+            var pixels = Array(repeating: Float(128), count: 3 * 112 * 112)
+            pixels[0] = invalid
+            XCTAssertThrowsError(try encoder.encode(alignedRGB: pixels)) { error in
+                guard case OwnerFaceEncoder.Failure.unsupportedPixelBuffer = error else {
+                    return XCTFail("Malformed pixels must fail before model loading")
+                }
+            }
+        }
+    }
+
     /// Profile vectors are unit length; invalid model values cannot become identity evidence.
     func testEmbeddingNormalizationRejectsMalformedValues() throws {
         let raw = Array(repeating: Float(2), count: OwnerFaceEncoder.dimension)

@@ -255,7 +255,9 @@ enum OwnerFaceAlignment {
                 for (planeIndex, offset) in [2, 1, 0].enumerated() {
                     let top = channel(x0, y0, offset) * (1 - fx) + channel(x0 + 1, y0, offset) * fx
                     let bottom = channel(x0, y0 + 1, offset) * (1 - fx) + channel(x0 + 1, y0 + 1, offset) * fx
-                    result[planeIndex * plane + y * side + x] = top * (1 - fy) + bottom * fy
+                    // Rounding at saturated pixels can slightly exceed the byte range.
+                    let value = top * (1 - fy) + bottom * fy
+                    result[planeIndex * plane + y * side + x] = min(Float(UInt8.max), max(0, value))
                 }
             }
         }

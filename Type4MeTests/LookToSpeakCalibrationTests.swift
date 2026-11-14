@@ -29,9 +29,9 @@ final class LookToSpeakCalibrationTests: XCTestCase {
         XCTAssertNil(session.startedAt)
     }
 
-    /// Multiple faces, side-facing poses and poor lighting share the same bounded attempt.
+    /// Blocked capture and identity enrollment share the same bounded attempt.
     func testBlockedCaptureStagesStillReachTheDeadline() {
-        for guidance in [LookToSpeakCalibrationGuidance.oneFace, .holdStill, .betterLighting] {
+        for guidance in [LookToSpeakCalibrationGuidance.oneFace, .holdStill, .betterLighting, .rememberingFace] {
             var session = LookToSpeakCalibrationSession()
             session.begin(now: 100, timeout: 12)
             session.update(progress: 0, guidance: guidance, hasReference: false, now: 105)
@@ -189,7 +189,9 @@ final class LookToSpeakCalibrationTests: XCTestCase {
 
     /// Every stage and terminal result renders fresh Chinese and English copy from semantic state.
     func testEveryStateRendersBothLanguagesWithoutMutatingItsMeaning() {
-        let guidances: [LookToSpeakCalibrationGuidance] = [.startingCamera, .holdStill, .oneFace, .betterLighting]
+        let guidances: [LookToSpeakCalibrationGuidance] = [
+            .startingCamera, .holdStill, .oneFace, .betterLighting, .rememberingFace,
+        ]
         let failures: [LookToSpeakCalibrationFailure] = [
             .permissionRequired, .cameraUnavailable, .recordingInProgress, .analysisUnavailable,
         ] + guidances.map { .timedOut($0) }
@@ -219,7 +221,7 @@ final class LookToSpeakCalibrationTests: XCTestCase {
         let chinese = original.title(english: false)
         for english in [false, true, false] {
             let visibleState = appState.lookToSpeakCalibration
-            XCTAssertEqual(visibleState.title(english: english), english ? "Direction calibrated" : chinese)
+            XCTAssertEqual(visibleState.title(english: english), english ? "Calibration complete" : chinese)
             XCTAssertFalse(visibleState.help(english: english).isEmpty)
             XCTAssertEqual(appState.lookToSpeakCalibration, original)
         }

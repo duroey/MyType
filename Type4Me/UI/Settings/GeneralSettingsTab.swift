@@ -866,8 +866,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             settingsToggleRow(
                 L("注视启动（实验）", "Look to Speak (Experimental)"),
                 subtitle: L(
-                    "先校准并记住你。聚焦文本框后，识别到你面向屏幕说话就开始；旁人可以同时入镜，开始后可看文档说完。",
-                    "Calibrate to remember your face. In a focused text field, face the screen and speak to begin. Others may remain in view; you may look away once recording starts."
+                    "聚焦输入框，看向屏幕并开口。",
+                    "Focus a text field, face the screen and speak."
                 ),
                 isOn: Binding(
                     get: { lookToSpeakEnabled },
@@ -885,81 +885,81 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     }
 
     private var lookToSpeakDetails: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L(
-                "画面只在本机处理，不保存照片或视频。你主动录入的面部特征存入统一加密保险库，与供应商凭据共用一把钥匙串主密钥，不上传或同步。",
-                "Camera images are processed locally and are not saved. Explicitly enrolled face features share the encrypted vault and its single Keychain key with provider credentials, without upload or sync."
-            ))
-            .font(.system(size: 10))
-            .foregroundStyle(TF.settingsTextTertiary)
-            .fixedSize(horizontal: false, vertical: true)
-
-            Text(appState.lookToSpeakOwnerProfile.title(english: language == "en"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(TF.settingsTextSecondary)
-                .accessibilityIdentifier("lookToSpeakOwnerProfile")
-                .onAppear {
-                    NotificationCenter.default.post(name: .lookToSpeakOwnerStatusRequested, object: nil)
-                }
-
+        VStack(alignment: .leading, spacing: 10) {
             if isRequestingCameraPermission {
-                Text(LookToSpeakState.requestingPermission.title(english: language == "en"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(TF.settingsTextSecondary)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("正在请求摄像头权限…", "Requesting camera access…"))
+                }
+                .font(.system(size: 12))
             } else if cameraAuthorizationStatus != .authorized {
                 Text(L(
-                    "需要摄像头权限才能自动开始。请在系统设置中允许访问摄像头。",
-                    "Camera permission is required to start automatically. Allow camera access in System Settings."
+                    "请允许摄像头访问，以识别你的面部。",
+                    "Allow camera access to recognize your face."
                 ))
-                .font(.system(size: 10))
+                .font(.system(size: 12))
                 .foregroundStyle(TF.settingsTextSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-                Button(L("打开摄像头权限设置", "Open Camera Settings")) {
+                Button(L("打开摄像头设置", "Open Camera Settings")) {
                     openCameraPrivacySettings()
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(TF.settingsAccentBlue)
-            }
-
-            LookToSpeakCalibrationControl(
-                state: appState.lookToSpeakCalibration, runtimeState: appState.lookToSpeakState,
-                english: language == "en",
-                calibrationEnabled: focusWakeupEnabled && lookToSpeakEnabled
-                    && cameraAuthorizationStatus == .authorized && !isRequestingCameraPermission,
-                autoDictationEnabled: focusWakeupEnabled,
-                onCalibrate: {
-                    guard LookToSpeakSettings.isEnabled() else { return }
-                    NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
-                },
-                onCancel: {
-                    NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
-                }
-            )
-            .tint(TF.settingsAccentBlue)
-
-            if appState.lookToSpeakOwnerProfile != .notEnrolled {
-                Button(L("忘记我的面部…", "Forget My Face…")) {
-                    isConfirmingForgetOwner = true
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 10))
-                .padding(.top, 6)
-                .disabled(appState.lookToSpeakCalibration.isRunning
-                          || appState.barPhase == .recording || appState.barPhase == .processing)
-                .confirmationDialog(
-                    L("删除本机保存的面部特征？", "Delete your saved face features from this Mac?"),
-                    isPresented: $isConfirmingForgetOwner
-                ) {
-                    Button(L("删除面部记忆", "Delete Face Memory"), role: .destructive) {
-                        NotificationCenter.default.post(name: .lookToSpeakForgetOwnerRequested, object: nil)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+            } else {
+                LookToSpeakCalibrationControl(
+                    state: appState.lookToSpeakCalibration,
+                    english: language == "en",
+                    calibrationEnabled: focusWakeupEnabled && lookToSpeakEnabled,
+                    onCalibrate: {
+                        guard LookToSpeakSettings.isEnabled() else { return }
+                        NotificationCenter.default.post(name: .lookToSpeakRecalibrationRequested, object: nil)
+                    },
+                    onCancel: {
+                        NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
                     }
-                    Button(L("取消", "Cancel"), role: .cancel) {}
-                } message: {
-                    Text(L("删除后，注视启动会等待你重新录入面部。", "Look to Speak will wait until you enroll your face again."))
-                }
+                )
+                .tint(TF.settingsAccentBlue)
             }
+
+            DisclosureGroup(L("隐私与面部数据", "Privacy & Face Data")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(L(
+                        "在本机识别，不保存或上传画面。录入的面部信息在本机加密保存，可随时删除。",
+                        "Recognition stays on this Mac. Camera images are never saved or uploaded. Enrolled face data is encrypted locally and can be deleted at any time."
+                    ))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    Text(appState.lookToSpeakOwnerProfile.title(english: language == "en"))
+                        .accessibilityIdentifier("lookToSpeakOwnerProfile")
+
+                    if appState.lookToSpeakOwnerProfile != .notEnrolled {
+                        Button(L("删除面部数据…", "Delete Face Data…")) {
+                            isConfirmingForgetOwner = true
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(appState.lookToSpeakCalibration.isRunning
+                                  || appState.barPhase == .recording || appState.barPhase == .processing)
+                        .confirmationDialog(
+                            L("删除本机保存的面部数据？", "Delete your saved face data from this Mac?"),
+                            isPresented: $isConfirmingForgetOwner
+                        ) {
+                            Button(L("删除面部数据", "Delete Face Data"), role: .destructive) {
+                                NotificationCenter.default.post(name: .lookToSpeakForgetOwnerRequested, object: nil)
+                            }
+                            Button(L("取消", "Cancel"), role: .cancel) {}
+                        } message: {
+                            Text(L("删除后需要重新校准。", "You will need to calibrate again."))
+                        }
+                    }
+                }
+                .padding(.top, 8)
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(TF.settingsTextSecondary)
+        }
+        .onAppear {
+            NotificationCenter.default.post(name: .lookToSpeakOwnerStatusRequested, object: nil)
         }
     }
 

@@ -317,7 +317,9 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
             down.postToPid(application.processIdentifier)
             up.postToPid(application.processIdentifier)
             sentChunks += 1
-            Thread.sleep(forTimeInterval: configuration.unicodeChunkIntervalSeconds)
+            if sentChunks < chunks.count {
+                Thread.sleep(forTimeInterval: configuration.unicodeChunkIntervalSeconds)
+            }
         }
         return sentChunks > 0 ? .dispatched : .unavailable
     }

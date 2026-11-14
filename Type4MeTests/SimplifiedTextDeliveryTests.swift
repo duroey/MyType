@@ -18,7 +18,7 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
             XCTAssertEqual(result, .clipboardOnly)
             let feedback = TextInjectionEngine.deliveryOutcome(result)
             XCTAssertTrue(feedback.requiresAttention)
-            XCTAssertTrue(feedback.completionMessage.contains(L("核对", "Check text")))
+            XCTAssertTrue(feedback.completionMessage.contains(L("复制", "Copied")))
             XCTAssertEqual(board.pasteboard.string(forType: .string), "本次没有完整输入的文字")
             XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
             XCTAssertEqual(target.unicodeCalls, 1)

@@ -8,7 +8,7 @@
   "maximumMenuDepth": 4,
   "maximumMenuSearchSeconds": 0.2,
   "unicodeChunkUTF16Length": 20,
-  "unicodeChunkIntervalSeconds": 0.005,
+  "unicodeChunkIntervalSeconds": 0.001,
   "maximumUnicodeDeliverySeconds": 3.0,
   "maximumFocusWindowCandidates": 16,
   "maximumFocusResolutionSeconds": 0.2,
