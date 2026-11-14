@@ -98,7 +98,8 @@ for active_speaker_source in \
 done
 for owner_face_source in \
     "$OWNER_FACE_MODEL/Manifest.json" \
-    "$OWNER_FACE_SOURCE_DIR/SFace-LICENSE" \
+    "$OWNER_FACE_SOURCE_DIR/EdgeFace-CODE-LICENSE" \
+    "$OWNER_FACE_SOURCE_DIR/EdgeFace-WEIGHTS-LICENSE" \
     "$OWNER_FACE_SOURCE_DIR/source.json"; do
     if [ ! -s "$owner_face_source" ]; then
         echo "ERROR: Required owner-face model or notice is missing: $owner_face_source"
@@ -231,7 +232,8 @@ compile_owner_face_model() {
         echo "ERROR: Owner-face model must retain macOS 14.0 / specification 8 compatibility."
         exit 1
     fi
-    cp "$OWNER_FACE_SOURCE_DIR/SFace-LICENSE" "$resource_dir/SFace-LICENSE"
+    cp "$OWNER_FACE_SOURCE_DIR/EdgeFace-CODE-LICENSE" "$resource_dir/EdgeFace-CODE-LICENSE"
+    cp "$OWNER_FACE_SOURCE_DIR/EdgeFace-WEIGHTS-LICENSE" "$resource_dir/EdgeFace-WEIGHTS-LICENSE"
     cp "$OWNER_FACE_SOURCE_DIR/source.json" "$resource_dir/source.json"
 }
 

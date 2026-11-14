@@ -6,8 +6,8 @@ import Vision
 
 /// Native, caller-serialized identity encoder; never saves camera frames or downloads models.
 final class OwnerFaceEncoder {
-    static let modelVersion = "opencv-sface-2021dec-v1"
-    static let dimension = 128
+    static let modelVersion = OwnerFaceSettings.modelVersion
+    static let dimension = OwnerFaceSettings.dimension
     static let inputSide = 112
     static let inputChannels = 3
 
@@ -79,7 +79,7 @@ final class OwnerFaceEncoder {
     /// Args:
     ///   alignedRGB: Planar RGB values in 0...255, already aligned to 112 by 112 pixels.
     /// Returns:
-    ///   L2-normalized face vector with exactly 128 components.
+    ///   L2-normalized face vector with exactly 512 components.
     /// Throws:
     ///   A malformed input, unavailable model or nonfinite/zero-output error.
     func encode(alignedRGB: [Float]) throws -> [Float] {
@@ -122,9 +122,9 @@ final class OwnerFaceEncoder {
     }
 }
 
-/// Pure alignment geometry matching the orientation-preserving SFace five-point contract.
+/// Pure alignment geometry matching the orientation-preserving ArcFace five-point contract.
 enum OwnerFaceAlignment {
-    /// Model training coordinates in an upright 112-square image, from OpenCV SFace.
+    /// Shared ArcFace training coordinates for an upright 112-square face image.
     static let referencePoints: [CGPoint] = [
         CGPoint(x: 38.2946, y: 51.6963), CGPoint(x: 73.5318, y: 51.5014),
         CGPoint(x: 56.0252, y: 71.7366), CGPoint(x: 41.5493, y: 92.3655),
@@ -139,7 +139,7 @@ enum OwnerFaceAlignment {
     ///   landmarks: The selected face's Vision landmarks from the same image.
     ///   imageSize: Original camera pixel dimensions.
     /// Returns:
-    ///   Five image-space landmarks in SFace order, or nil for missing/degenerate features.
+    ///   Five image-space landmarks in ArcFace order, or nil for missing/degenerate features.
     static func imagePoints(face: CGRect, landmarks: VNFaceLandmarks2D,
                             imageSize: CGSize) -> [CGPoint]? {
         guard face.minX.isFinite, face.minY.isFinite, face.width.isFinite, face.height.isFinite,

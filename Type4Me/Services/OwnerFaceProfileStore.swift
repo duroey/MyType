@@ -9,12 +9,23 @@ protocol OwnerFaceProfileStoring {
 
 /// Stores face memory in the same encrypted application vault as provider and login credentials.
 struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
-    enum Failure: Error { case invalidTemplate, verificationFailed }
+    enum Failure: Error { case invalidTemplate, incompatibleModel, verificationFailed }
 
     /// A null profile records deletion/migration so an old template cannot reappear.
     private struct Record: Codable {
         let version: Int
         let profile: OwnerFaceProfile?
+    }
+
+    /// Reads the model identity before the strict current-version embedding decoder.
+    private struct ProfileHeader: Decodable {
+        let modelVersion: String
+    }
+
+    /// Separates unsupported record schemas from an identity needing explicit reenrollment.
+    private struct RecordHeader: Decodable {
+        let version: Int
+        let profile: ProfileHeader?
     }
 
     struct LegacyAccess {
@@ -62,6 +73,8 @@ struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
             let profile: OwnerFaceProfile?
             if let data = try legacy.read() {
                 guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
+                let header = try JSONDecoder().decode(ProfileHeader.self, from: data)
+                guard header.modelVersion == OwnerFaceSettings.modelVersion else { throw Failure.incompatibleModel }
                 profile = try JSONDecoder().decode(OwnerFaceProfile.self, from: data)
             } else { profile = nil }
             let encoded = try encode(profile)
@@ -124,9 +137,14 @@ struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
     /// Returns:
     ///   Valid features or the explicit empty/deleted state.
     /// Throws:
-    ///   An incompatible or malformed template error.
+    ///   An incompatible-model error without rewriting the saved record, or a malformed-template error.
     private func decode(_ data: Data) throws -> OwnerFaceProfile? {
         guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
+        let header = try JSONDecoder().decode(RecordHeader.self, from: data)
+        guard header.version == 1 else { throw Failure.invalidTemplate }
+        if let profile = header.profile, profile.modelVersion != OwnerFaceSettings.modelVersion {
+            throw Failure.incompatibleModel
+        }
         let record = try JSONDecoder().decode(Record.self, from: data)
         guard record.version == 1, record.profile?.isValid ?? true else { throw Failure.invalidTemplate }
         return record.profile

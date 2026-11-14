@@ -30,6 +30,82 @@ final class PrivateVaultIntegrationTests: XCTestCase {
         return try OwnerFaceProfile(embeddings: [vector])
     }
 
+    /// Builds the former 128-component format without decoding it as the new model.
+    ///
+    /// Args:
+    ///   wrapped: Whether to use the encrypted-vault record envelope rather than the old keychain payload.
+    /// Returns:
+    ///   Synthetic legacy bytes containing no actual face information.
+    private func previousFaceRecord(wrapped: Bool) throws -> Data {
+        var vector = [Float](repeating: 0, count: 128)
+        vector[0] = 1
+        let oldProfile: [String: Any] = [
+            "modelVersion": "opencv-sface-2021dec-v1", "embeddings": [vector],
+        ]
+        let object: [String: Any] = wrapped ? ["version": 1, "profile": oldProfile] : oldProfile
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+
+    /// Eight dense XS samples must fit their encrypted record rather than only sparse test vectors.
+    func testDenseEdgeFaceEnrollmentFitsAndRoundTrips() throws {
+        let samples = (0..<8).map { sample in
+            (0..<512).map { index in
+                Float(sin(Double(index + sample * 17) * 0.1234567))
+            }
+        }
+        let original = try OwnerFaceProfile(embeddings: samples)
+        let store = OwnerFaceProfileStore(vault: vault, legacy: .none)
+        try store.save(original)
+        let bytes = try XCTUnwrap(vault.load(namespace: OwnerFaceSettings.keychainService,
+                                             account: OwnerFaceSettings.keychainAccount))
+        XCTAssertGreaterThan(bytes.count, 32 * 1024)
+        XCTAssertLessThanOrEqual(bytes.count, OwnerFaceSettings.maximumTemplateBytes)
+        let reopened = try XCTUnwrap(store.load())
+        XCTAssertEqual(reopened.embeddings.count, 8)
+        for (actual, expected) in zip(reopened.embeddings, original.embeddings) {
+            XCTAssertEqual(actual.count, 512)
+            XCTAssertEqual(OwnerFaceProfile.similarity(actual, expected), 1, accuracy: 1e-6)
+        }
+    }
+
+    /// Reading or a failed replacement preserves the former identity until explicit enrollment succeeds.
+    func testPreviousFaceNeedsReenrollmentWithoutRewritingEncryptedRecord() throws {
+        let previous = try previousFaceRecord(wrapped: true)
+        try vault.save(previous, namespace: OwnerFaceSettings.keychainService,
+                       account: OwnerFaceSettings.keychainAccount)
+        let store = OwnerFaceProfileStore(vault: vault, legacy: .none)
+        XCTAssertThrowsError(try store.load()) { error in
+            XCTAssertEqual(String(describing: error), "incompatibleModel")
+        }
+        XCTAssertEqual(try vault.load(namespace: OwnerFaceSettings.keychainService,
+                                      account: OwnerFaceSettings.keychainAccount), previous)
+        vault.lock()
+        XCTAssertThrowsError(try store.save(profile()))
+        try vault.unlock(allowInteraction: false)
+        XCTAssertEqual(try vault.load(namespace: OwnerFaceSettings.keychainService,
+                                      account: OwnerFaceSettings.keychainAccount), previous)
+        try store.save(profile())
+        XCTAssertEqual(try store.load(), try profile())
+    }
+
+    /// An incompatible old keychain item is neither imported nor deleted during a metadata refresh.
+    func testPreviousKeychainFaceRemainsUntouchedUntilNewEnrollment() throws {
+        let previous = try previousFaceRecord(wrapped: false)
+        var deletions = 0
+        let store = OwnerFaceProfileStore(vault: vault, legacy: .init(
+            read: { previous }, delete: { deletions += 1 }
+        ))
+        XCTAssertThrowsError(try store.load()) { error in
+            XCTAssertEqual(String(describing: error), "incompatibleModel")
+        }
+        XCTAssertEqual(deletions, 0)
+        XCTAssertNil(try vault.load(namespace: OwnerFaceSettings.keychainService,
+                                    account: OwnerFaceSettings.keychainAccount))
+        try store.save(profile())
+        XCTAssertEqual(try store.load(), try profile())
+        XCTAssertEqual(deletions, 0)
+    }
+
     /// Providers, application login tokens and face memory coexist in one encrypted document.
     func testProvidersTokensAndFaceShareEncryptedStorage() throws {
         try KeychainService.saveASRCredentials(for: .volcano, values: ["apiKey": "volcano-fixture-key"])

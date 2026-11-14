@@ -9,12 +9,14 @@ final class OwnerFaceProfileLifecycleTests: XCTestCase {
         var loadCount = 0
         var deleteCount = 0
         var failReads = false
+        var requiresReenrollment = false
         var failDeletion = false
 
         /// Returns isolated test data and never accesses the system keychain.
         func load() throws -> OwnerFaceProfile? {
             loadCount += 1
             if failReads { throw Failure.unavailable }
+            if requiresReenrollment { throw OwnerFaceProfileStore.Failure.incompatibleModel }
             return profile
         }
 
@@ -86,6 +88,25 @@ final class OwnerFaceProfileLifecycleTests: XCTestCase {
         XCTAssertFalse(monitor.allowsAutomaticStart())
     }
 
+    /// An older model requires explicit calibration without opening capture or deleting its record.
+    func testModelUpgradeRequestsReenrollmentWithoutCaptureOrDeletion() throws {
+        let store = MemoryStore()
+        store.profile = try profile()
+        store.requiresReenrollment = true
+        let monitor = LookToSpeakMonitor(isEnabled: { true }, profileStore: store)
+        var state: OwnerFaceProfileState?
+        monitor.onOwnerProfileChange = { state = $0 }
+        monitor.start()
+        XCTAssertEqual(state, .requiresReenrollment)
+        XCTAssertEqual(monitor.state, .enrollmentRequired)
+        XCTAssertFalse(monitor.isCalibrating)
+        XCTAssertFalse(monitor.allowsAutomaticStart())
+        monitor.refreshOwnerProfileStatus()
+        XCTAssertEqual(state, .requiresReenrollment)
+        XCTAssertNotNil(store.profile)
+        XCTAssertEqual(store.deleteCount, 0)
+    }
+
     /// Deletion succeeds only explicitly; failure preserves the stored record and reports it.
     func testForgetSuccessAndFailureHaveAccurateMetadata() throws {
         let store = MemoryStore()
@@ -113,7 +134,7 @@ final class OwnerFaceProfileLifecycleTests: XCTestCase {
             XCTAssertNotEqual(state.help(english: false), state.help(english: true))
             XCTAssertEqual(chinese, state.title(english: false))
         }
-        for state in [OwnerFaceProfileState.notEnrolled, .enrolled, .unavailable] {
+        for state in [OwnerFaceProfileState.notEnrolled, .requiresReenrollment, .enrolled, .unavailable] {
             XCTAssertNotEqual(state.title(english: false), state.title(english: true))
         }
         for failure in [LookToSpeakCalibrationFailure.identityModelUnavailable, .identityStorageUnavailable] {

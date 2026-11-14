@@ -1,17 +1,29 @@
 {
-  "model": "SFace MobileFaceNet",
-  "model_version": "opencv-sface-2021dec-v1",
-  "upstream_repository": "https://github.com/opencv/opencv_zoo",
-  "upstream_commit": "48b10fa505aeb51fbd127fc60a5c660040e823b7",
-  "upstream_checkpoint": "face_recognition_sface_2021dec.onnx",
-  "license": "Apache-2.0",
+  "model": "EdgeFace-XS gamma 0.6",
+  "model_version": "edgeface-xs-gamma-06-v1",
+  "upstream_repository": "https://github.com/otroshi/edgeface",
+  "upstream_commit": "ba955538e06a03249ce4f6a3217a1031b44b631f",
+  "upstream_checkpoint": "edgeface_xs_gamma_06.pt",
+  "weight_repository": "https://huggingface.co/Idiap/EdgeFace-XS-GAMMA",
+  "weight_revision": "735c1b59bdc798260e56f12533fddfe8a8c4c568",
   "source_sha256": {
-    "face_recognition_sface_2021dec.onnx": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
-    "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-    "README.md": "e090e126f3fb5c0b0b2d84ee644b17e42a70b2e45a90616814970b811e91d063",
-    "face_recognize.cpp": "5d07da1d10ef03378e90aa4969b1bf9671bfdda1b27a0cfb7d5d5bf505e2e3c3"
+    "backbones/__init__.py": "f5b480e7bfa19214cc27b5fa092d2948dda444c9c3ea9edec726c02ea1f7884a",
+    "backbones/timmfr.py": "5f2cec2f38c7f9c320abf12df86d7f46727e08c24e678cf668345473e5a40f12",
+    "EdgeFace-CODE-LICENSE": "4f4e20d9a69d2faf02a3624c6f37546e1f026a391e33097b24368e7d8d7476c4",
+    "edgeface_xs_gamma_06.pt": "5ae7504cd9aee0a5d52c2115fd2eb66b0985dd1730f40134b5854e0cb658ce16",
+    "EdgeFace-MODEL-CARD.md": "2e0dbd37c37d8be452df24b932da993037b866cb1cdce195b7614480ef15c17d",
+    "EdgeFace-WEIGHTS-LICENSE": "e66c269d4819aaab34b49ef5220c4ddab6756f21bb5180761a4eb8561f2b7bbd"
   },
-  "preprocessing_reference": "https://github.com/opencv/opencv/blob/0dd4bf367e491dc036a814559265caae4403208b/modules/objdetect/src/face_recognize.cpp",
+  "licensing": {
+    "inference_code": "BSD-3-Clause",
+    "timm_code": "Apache-2.0",
+    "pretrained_weights": "CC BY-NC-SA 4.0",
+    "weight_license_source": "https://huggingface.co/Idiap/EdgeFace-XS-GAMMA/raw/735c1b59bdc798260e56f12533fddfe8a8c4c568/README.md",
+    "weight_license_declaration": "EdgeFace is released under CC BY-NC-SA 4.0",
+    "copyright": "2024 Anjith George, Christophe Ecabert, Hatef Otroshi Shahreza, Ketan Kotwal, Sebastien Marcel; Idiap Research Institute",
+    "commercial_weight_rights_confirmed": false,
+    "scope": "Personal local noncommercial evaluation; commercial weight rights are not inferred from the code license"
+  },
   "input": {
     "name": "face_rgb",
     "shape": [
@@ -26,8 +38,8 @@
       255
     ],
     "channel_order": "RGB",
-    "normalization_inside_model": "(pixel - 127.5) / 128",
-    "alignment": "orientation-preserving five-landmark least-squares similarity; black border",
+    "normalization_inside_model": "pixel / 127.5 - 1.0",
+    "alignment": "orientation-preserving five-landmark similarity; bilinear; black border",
     "reference_landmarks": [
       [
         38.2946,
@@ -49,79 +61,120 @@
         70.7299,
         92.2041
       ]
-    ]
+    ],
+    "swift_landmark_provider": "Vision; point quality is not validated by synthetic conversion"
   },
   "output": {
     "name": "embedding",
     "shape": [
       1,
-      128
+      512
     ],
+    "dtype": "float32",
     "normalization_in_swift": "L2 unit norm"
   },
   "minimum_macos": "14.0",
+  "specification_version": 8,
   "precision": "float32",
+  "parameter_count": 1770492,
+  "model_package_bytes": 7318648,
   "verification": {
-    "cases": [
-      {
-        "name": "random_rgb",
-        "onnx_to_torch": {
-          "maximum_absolute_error": 1.519918441772461e-06,
-          "cosine_similarity": 0.9999998211860657
+    "cases": {
+      "float32": [
+        {
+          "name": "black_rgb",
+          "maximum_absolute_error": 1.6810372471809387e-07,
+          "maximum_unit_error": 6.838981284409962e-07,
+          "cosine_similarity": 0.9999999999931115,
+          "reference_norm": 0.24435282793488852,
+          "candidate_norm": 0.24435291319396213
         },
-        "onnx_to_coreml": {
-          "maximum_absolute_error": 2.205371856689453e-06,
-          "cosine_similarity": 0.9999998211860657
-        }
-      },
-      {
-        "name": "black_rgb",
-        "onnx_to_torch": {
-          "maximum_absolute_error": 2.4884939193725586e-06,
-          "cosine_similarity": 1.0
+        {
+          "name": "white_rgb",
+          "maximum_absolute_error": 1.434236764907837e-07,
+          "maximum_unit_error": 5.251180432847002e-07,
+          "cosine_similarity": 0.9999999999933759,
+          "reference_norm": 0.2917715063995094,
+          "candidate_norm": 0.29177170012130893
         },
-        "onnx_to_coreml": {
-          "maximum_absolute_error": 2.771615982055664e-06,
-          "cosine_similarity": 1.0
-        }
-      },
-      {
-        "name": "gray_rgb",
-        "onnx_to_torch": {
-          "maximum_absolute_error": 1.5273690223693848e-06,
-          "cosine_similarity": 1.0000001192092896
+        {
+          "name": "gray_rgb",
+          "maximum_absolute_error": 1.4156103134155273e-07,
+          "maximum_unit_error": 2.925890872362835e-07,
+          "cosine_similarity": 0.9999999999984169,
+          "reference_norm": 0.2677592806137866,
+          "candidate_norm": 0.26775903200550544
         },
-        "onnx_to_coreml": {
-          "maximum_absolute_error": 1.9669532775878906e-06,
-          "cosine_similarity": 1.0
-        }
-      },
-      {
-        "name": "channel_gradient",
-        "onnx_to_torch": {
-          "maximum_absolute_error": 1.430511474609375e-06,
-          "cosine_similarity": 0.9999999403953552
+        {
+          "name": "channel_grid",
+          "maximum_absolute_error": 1.4156103134155273e-07,
+          "maximum_unit_error": 2.98693681233253e-07,
+          "cosine_similarity": 0.999999999998054,
+          "reference_norm": 0.29072651918981224,
+          "candidate_norm": 0.2907263015843454
         },
-        "onnx_to_coreml": {
-          "maximum_absolute_error": 2.3096799850463867e-06,
-          "cosine_similarity": 1.0
+        {
+          "name": "random_rgb_0",
+          "maximum_absolute_error": 1.0221265256404877e-07,
+          "maximum_unit_error": 4.4580130758231293e-07,
+          "cosine_similarity": 0.9999999999955786,
+          "reference_norm": 0.22935006391141194,
+          "candidate_norm": 0.22935004424168526
+        },
+        {
+          "name": "random_rgb_1",
+          "maximum_absolute_error": 5.3085386753082275e-08,
+          "maximum_unit_error": 2.081929683164785e-07,
+          "cosine_similarity": 0.9999999999991098,
+          "reference_norm": 0.2617790780958074,
+          "candidate_norm": 0.2617790435493819
+        },
+        {
+          "name": "random_rgb_2",
+          "maximum_absolute_error": 1.1548399925231934e-07,
+          "maximum_unit_error": 4.0665302932646474e-07,
+          "cosine_similarity": 0.999999999996078,
+          "reference_norm": 0.2598079561052144,
+          "candidate_norm": 0.2598077211268907
+        },
+        {
+          "name": "random_rgb_3",
+          "maximum_absolute_error": 1.043081283569336e-07,
+          "maximum_unit_error": 2.6059538036499186e-07,
+          "cosine_similarity": 0.9999999999979832,
+          "reference_norm": 0.22691465571323433,
+          "candidate_norm": 0.22691449031823907
         }
-      }
-    ],
+      ]
+    },
+    "float16_failure": {
+      "type": "ValueError",
+      "reason": "EdgeFace float16 parity failed: cosine=0.9997391651117652, maximum_unit_error=0.0032819282033902664"
+    },
     "latency_ms_cpu_only": {
       "iterations": 20,
-      "median": 5.888375511858612,
-      "minimum": 4.641250008717179,
-      "maximum": 7.8787499805912375
+      "median": 1.3518125051632524,
+      "minimum": 1.3144580880180001,
+      "maximum": 1.6907909885048866
     },
     "real_face_accuracy_tested": false,
-    "vision_landmark_alignment_accuracy_tested": false
+    "vision_landmark_alignment_accuracy_tested": false,
+    "camera_opened": false,
+    "personal_features_read_or_saved": false,
+    "numeric_gates": {
+      "minimum_cosine_fp32": 0.999999,
+      "minimum_cosine_fp16": 0.99999,
+      "maximum_unit_error_fp32": 1e-05,
+      "maximum_unit_error_fp16": 0.001
+    }
   },
   "versions": {
     "torch": "2.4.1",
+    "torchvision": "0.19.1",
+    "timm": "0.6.13",
     "coremltools": "8.3.0",
-    "onnx": "1.17.0",
-    "onnxruntime": "1.20.1",
-    "numpy": "1.26.4"
+    "numpy": "1.26.4",
+    "pillow": "11.3.0",
+    "huggingface-hub": "0.25.2"
   }
 }

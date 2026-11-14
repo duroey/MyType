@@ -96,16 +96,19 @@ Source and conversion metadata: ActiveSpeaker/source.json
 
 ---
 
-SFace / MobileFaceNet (native enrolled-face recognition model)
-Copyright (C) 2021, Shenzhen Institute of Artificial Intelligence and Robotics for Society
-License: Apache-2.0 (OpenCV Zoo model directory)
-Source: https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_recognition_sface
-Weights: face_recognition_sface_2021dec.onnx, converted to Core ML.
-Full license: OwnerFace/SFace-LICENSE
+EdgeFace-XS (native enrolled-face recognition model, gamma=0.6)
+Authors: Anjith George, Christophe Ecabert, Hatef Otroshi Shahreza, Ketan Kotwal, Sebastien Marcel
+Code license: BSD-3-Clause
+Pretrained weights license: CC BY-NC-SA 4.0
+Code: https://github.com/otroshi/edgeface/tree/ba955538e06a03249ce4f6a3217a1031b44b631f
+Pretrained weights: https://huggingface.co/Idiap/EdgeFace-XS-GAMMA
+Weights: edgeface_xs_gamma_06.pt, converted to Core ML; normalization is included in the converted model.
+Full licenses: OwnerFace/EdgeFace-CODE-LICENSE and OwnerFace/EdgeFace-WEIGHTS-LICENSE
 Source and conversion metadata: OwnerFace/source.json
 
 ---
 
 Bundled full license texts are in ThirdPartyNotices/ and, when those components
-are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE, OwnerFace/SFace-LICENSE and Jieba/*_LICENSE. The respective source
+are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE,
+OwnerFace/EdgeFace-CODE-LICENSE, OwnerFace/EdgeFace-WEIGHTS-LICENSE and Jieba/*_LICENSE. The respective source
 repositories provide further component license information.

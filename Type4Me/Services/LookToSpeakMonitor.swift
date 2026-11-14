@@ -306,6 +306,11 @@ final class LookToSpeakMonitor {
             onOwnerProfileChange?(ownerProfile == nil ? .notEnrolled : .enrolled)
             guard ownerProfile != nil else { publish(.enrollmentRequired); return false }
             return true
+        } catch OwnerFaceProfileStore.Failure.incompatibleModel {
+            ownerProfile = nil
+            onOwnerProfileChange?(.requiresReenrollment)
+            publish(.enrollmentRequired)
+            return false
         } catch {
             ownerProfile = nil
             onOwnerProfileChange?(.unavailable)
@@ -318,6 +323,8 @@ final class LookToSpeakMonitor {
     func refreshOwnerProfileStatus() {
         do {
             onOwnerProfileChange?(try profileStore.load() == nil ? .notEnrolled : .enrolled)
+        } catch OwnerFaceProfileStore.Failure.incompatibleModel {
+            onOwnerProfileChange?(.requiresReenrollment)
         } catch { onOwnerProfileChange?(.unavailable) }
     }
 
