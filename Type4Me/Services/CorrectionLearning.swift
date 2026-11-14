@@ -1427,7 +1427,7 @@ final class PostInjectionLearningCoordinator: NSObject {
     ) {
         pendingBeginID = nil
         guard var observation = active else {
-            if hidePanel { panelController?.hide() }
+            if hidePanel { panelController?.hideAfterObservationEnds(reason: reason) }
             return
         }
         timeoutTask?.cancel()
@@ -1503,7 +1503,7 @@ final class PostInjectionLearningCoordinator: NSObject {
                 reason: effectiveReason.rawValue
             )
         }
-        if hidePanel { panelController?.hide() }
+        if hidePanel { panelController?.hideAfterObservationEnds(reason: reason) }
     }
 
     fileprivate func accessibilityValueDidChange(element: AXUIElement) {

@@ -297,6 +297,20 @@ final class CorrectionLearningPanelController {
         scheduleDismissal()
     }
 
+    /// Keeps completed notices on their existing timer when the observed field is left or submitted.
+    ///
+    /// Args:
+    ///   reason: Original observation boundary; recording and policy changes still dismiss immediately.
+    func hideAfterObservationEnds(reason: UserEditObservationEndReason) {
+        switch reason {
+        case .timeout, .valueCleared, .structureChanged, .elementDestroyed, .readFailure, .appTerminated:
+            if state.status.allowsUndo || state.status.isConfirmation { return }
+        case .nextRecording, .settingsDisabled, .appBlacklisted, .cancelled, .reviseStarted, .reviseApplied:
+            break
+        }
+        hide()
+    }
+
     /// Dismisses the current notice without changing the saved dictionary.
     func hide() {
         generation &+= 1
