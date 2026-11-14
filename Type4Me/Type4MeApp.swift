@@ -230,6 +230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// so the first-run setup wizard is not force-presented over a background
     /// recording the user triggered via Stream Deck / Shortcuts / etc.
     private var suppressSetupWizardForHeadlessLaunch = false
+    private var privateVaultSetupObserver: NSObjectProtocol?
     private var recognitionEventTask: Task<Void, Never>?
     private var backupSchedulerTask: Task<Void, Never>?
     private var doubaoPreparationTask: Task<Void, Never>?
@@ -270,24 +271,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Show or hide Dock icon based on user preference
         let showDock = UserDefaults.standard.object(forKey: "tf_showDockIcon") as? Bool ?? true
         NSApp.setActivationPolicy(showDock ? .regular : .accessory)
-        // Settings were migrated before AppState initialization. Secure credentials
-        // migrate only when their provider is explicitly used or edited.
-        do {
-            let outcome = try BundledCredentialBootstrap.importIfAvailable()
-            if case .completed(let asrImported, let llmImported, let typesafeImported) = outcome {
-                NSLog(
-                    "[BundledCredentialBootstrap] Import completed ASR=%@ LLM=%@ TypeSafe=%@",
-                    asrImported.description,
-                    llmImported.description,
-                    typesafeImported.description
-                )
-            }
-        } catch {
-            NSLog(
-                "[BundledCredentialBootstrap] Import failed: %@",
-                error.localizedDescription
-            )
-        }
+        // Private migration and optional bundled imports run only after the one vault
+        // has been opened. This first check never creates a key or shows system UI.
+        PrivateVaultController.shared.prepareAfterLaunch(presentSetupIfNeeded: false)
         HotwordStorage.migrateIfNeeded()
         SnippetStorage.migrateIfNeeded()
         AudioInputDevicePreferenceStore.migrateIfNeeded()
@@ -735,6 +721,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
+            forName: .privateVaultDidUnlock, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.focusWakeupController?.lookToSpeakSettingDidChange()
+                self?.focusWakeupController?.refreshAttentionOwnerStatus()
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: .privateVaultDidLock, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                KeychainService.invalidatePrivateVaultCaches()
+                self?.focusWakeupController?.lookToSpeakSettingDidChange()
+                self?.appState.lookToSpeakOwnerProfile = .unavailable
+            }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .lookToSpeakRecalibrationRequested,
             object: nil,
             queue: .main
@@ -874,6 +879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #else
         let needsSetup = !appState.hasCompletedSetup
         #endif
+        preparePrivateVaultSetupPrompt(afterPermissionSetup: needsSetup)
         // Only auto-present the first-run setup wizard on a normal, foreground
         // launch. A `type4me://` URL command may cold-launch the app; in that case
         // `application(open:)` sets `suppressSetupWizardForHeadlessLaunch` so the
@@ -930,6 +936,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: UserDefaults.didChangeNotification,
             object: nil
         )
+    }
+
+    /// Offers shared vault setup after the existing permission wizard and outside headless recording.
+    ///
+    /// Args:
+    ///   afterPermissionSetup: Whether first-run permissions must finish before the private-data prompt.
+    private func preparePrivateVaultSetupPrompt(afterPermissionSetup: Bool) {
+        if afterPermissionSetup {
+            privateVaultSetupObserver = NotificationCenter.default.addObserver(
+                forName: UserDefaults.didChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.appState.hasCompletedSetup else { return }
+                    if let observer = self.privateVaultSetupObserver {
+                        NotificationCenter.default.removeObserver(observer)
+                    }
+                    self.privateVaultSetupObserver = nil
+                    self.schedulePrivateVaultSetupPrompt()
+                }
+            }
+        } else {
+            schedulePrivateVaultSetupPrompt()
+        }
+    }
+
+    /// Defers the optional explanation until URL-launch metadata and visible windows are established.
+    private func schedulePrivateVaultSetupPrompt() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + PrivateVaultSettings.initialPromptDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.suppressSetupWizardForHeadlessLaunch else { return }
+                PrivateVaultController.shared.prepareAfterLaunch(shouldPresentSetup: { [weak self] in
+                    guard let self else { return false }
+                    return !self.suppressSetupWizardForHeadlessLaunch
+                        && self.appState.barPhase != .recording && self.appState.barPhase != .preparing
+                        && self.appState.barPhase != .processing
+                })
+            }
+        }
     }
 
     private func refreshModeAvailability() {
@@ -3031,6 +3075,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         agentActivityResultObserver = nil
         backupSchedulerTask?.cancel()
+        if let privateVaultSetupObserver {
+            NotificationCenter.default.removeObserver(privateVaultSetupObserver)
+        }
+        privateVaultSetupObserver = nil
+        PrivateVaultController.shared.releaseForTermination()
         SystemVolumeManager.restore()
         // Synchronous kill: don't rely on async Task, app exits immediately after this returns
         SenseVoiceServerManager.killAllServerProcesses()

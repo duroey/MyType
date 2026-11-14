@@ -73,7 +73,23 @@ struct LocalCredentialFileStore: Sendable {
     ///   Unsafe-path and I/O errors, which must not be represented as absence.
     func contains(namespace: String, account: String) throws -> Bool {
         let name = try itemFileName(namespace: namespace, account: account)
-        guard let directoryFD = try openDirectory(create: false) else { return false }
+        return try containsFile(named: name)
+    }
+
+    /// Checks a fixed managed file without reading bytes or following its destination.
+    ///
+    /// Args:
+    ///   name: One filename component inside the private directory.
+    ///   restrictDirectoryPermissions: Whether an existing directory's permissions may be repaired.
+    /// Returns:
+    ///   Whether an owned regular file exists.
+    /// Throws:
+    ///   Unsafe-path and I/O errors instead of representing them as absence.
+    func containsFile(named name: String, restrictDirectoryPermissions: Bool = true) throws -> Bool {
+        try validateName(name)
+        guard let directoryFD = try openDirectory(create: false, restrictPermissions: restrictDirectoryPermissions) else {
+            return false
+        }
         defer { Darwin.close(directoryFD) }
         var info = stat()
         guard fstatat(directoryFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -82,6 +98,146 @@ struct LocalCredentialFileStore: Sendable {
         }
         try validateFile(info)
         return true
+    }
+
+    struct ItemIdentity: Hashable, Sendable {
+        let namespace: String
+        let account: String
+    }
+
+    /// Non-content metadata used only to invalidate already authenticated presence information.
+    struct FileIdentity: Equatable, Sendable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let modificationSeconds: Int64
+        let modificationNanoseconds: Int64
+        let changeSeconds: Int64
+        let changeNanoseconds: Int64
+        let permissions: UInt16
+    }
+
+    /// Inspects an owned regular file without reading its bytes or changing permissions.
+    ///
+    /// Args:
+    ///   name: One bounded filename component in the managed directory.
+    /// Returns:
+    ///   Kernel metadata identity, or nil for a genuinely absent file or directory.
+    /// Throws:
+    ///   Unsafe-file and metadata-access failures.
+    func fileIdentity(named name: String) throws -> FileIdentity? {
+        try validateName(name)
+        guard let directoryFD = try openDirectory(create: false, restrictPermissions: false) else { return nil }
+        defer { Darwin.close(directoryFD) }
+        var info = stat()
+        guard fstatat(directoryFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw posixError()
+        }
+        try validateFile(info)
+        return FileIdentity(device: info.st_dev, inode: info.st_ino, size: info.st_size,
+                            modificationSeconds: Int64(info.st_mtimespec.tv_sec),
+                            modificationNanoseconds: Int64(info.st_mtimespec.tv_nsec),
+                            changeSeconds: Int64(info.st_ctimespec.tv_sec),
+                            changeNanoseconds: Int64(info.st_ctimespec.tv_nsec), permissions: info.st_mode)
+    }
+
+    /// Enumerates only canonical legacy items in explicitly allowed namespaces.
+    ///
+    /// Args:
+    ///   namespaces: Application-owned legacy namespaces eligible for migration.
+    ///   maximumEntries: Maximum directory entries to inspect, including unrelated names.
+    /// Returns:
+    ///   Bounded identities without reading their secret contents.
+    /// Throws:
+    ///   Unsafe-file, enumeration-limit and I/O errors.
+    func legacyItems(namespaces: Set<String>, maximumEntries: Int) throws -> [ItemIdentity] {
+        guard maximumEntries > 0 else { throw StoreError.itemTooLarge }
+        guard !namespaces.isEmpty, let directoryFD = try openDirectory(create: false) else { return [] }
+        defer { Darwin.close(directoryFD) }
+        let copiedFD = dup(directoryFD)
+        guard copiedFD >= 0 else { throw posixError() }
+        guard let stream = fdopendir(copiedFD) else {
+            Darwin.close(copiedFD)
+            throw posixError()
+        }
+        defer { closedir(stream) }
+        var inspected = 0
+        var result: [ItemIdentity] = []
+        errno = 0
+        while let entry = readdir(stream) {
+            inspected += 1
+            guard inspected <= maximumEntries else { throw StoreError.itemTooLarge }
+            let name = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            guard name.hasPrefix("credential-") else { errno = 0; continue }
+            var encoded = String(name.dropFirst("credential-".count))
+                .replacingOccurrences(of: "_", with: "/").replacingOccurrences(of: "-", with: "+")
+            while !encoded.count.isMultiple(of: 4) { encoded.append("=") }
+            guard let bytes = Data(base64Encoded: encoded),
+                  let fields = try? JSONDecoder().decode([String].self, from: bytes), fields.count == 2,
+                  namespaces.contains(fields[0]),
+                  try itemFileName(namespace: fields[0], account: fields[1]) == name else { errno = 0; continue }
+            try validateExistingFile(named: name, directoryFD: directoryFD)
+            result.append(ItemIdentity(namespace: fields[0], account: fields[1]))
+            errno = 0
+        }
+        guard errno == 0 else { throw posixError() }
+        return result.sorted { ($0.namespace, $0.account) < ($1.namespace, $1.account) }
+    }
+
+    /// Runs one transaction under a stable, owned advisory lock shared across app processes.
+    ///
+    /// Args:
+    ///   name: Dedicated lock-file component that is never unlinked on release.
+    ///   timeout: Positive bounded time to wait for another process.
+    ///   pollInterval: Positive interval between nonblocking acquisition attempts.
+    ///   body: Synchronous operation after the exclusive lock is acquired.
+    /// Returns:
+    ///   The operation's result.
+    /// Throws:
+    ///   File safety, timeout and operation errors.
+    func withExclusiveFileLock<T>(named name: String, timeout: TimeInterval,
+                                  pollInterval: TimeInterval, _ body: () throws -> T) throws -> T {
+        try validateName(name)
+        guard timeout.isFinite, timeout > 0, pollInterval.isFinite, pollInterval > 0,
+              pollInterval <= timeout else { throw StoreError.invalidName }
+        guard let directoryFD = try openDirectory(create: true) else { throw POSIXError(.ENOENT) }
+        defer { Darwin.close(directoryFD) }
+        try validateExistingFile(named: name, directoryFD: directoryFD)
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var descriptor: Int32 = -1
+        repeat {
+            descriptor = openat(directoryFD, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            if descriptor >= 0 { break }
+            guard errno == ENOENT else { throw posixError() }
+            descriptor = openat(directoryFD, name,
+                                O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+            if descriptor >= 0 { break }
+            // A concurrent first launch may win creation between the lookup and exclusive add.
+            guard errno == EEXIST || errno == ENOENT else { throw posixError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw POSIXError(.ETIMEDOUT) }
+            Thread.sleep(forTimeInterval: min(pollInterval, max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+        } while descriptor < 0
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw posixError() }
+        try validateFile(info)
+        guard fchmod(descriptor, mode_t(0o600)) == 0 else { throw posixError() }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else { throw posixError() }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw POSIXError(.ETIMEDOUT) }
+            Thread.sleep(forTimeInterval: min(pollInterval, max(0, deadline - ProcessInfo.processInfo.systemUptime)))
+        }
+        defer { _ = flock(descriptor, LOCK_UN) }
+        var current = stat()
+        guard fstatat(directoryFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw posixError() }
+        try validateFile(current)
+        guard current.st_dev == info.st_dev, current.st_ino == info.st_ino else { throw StoreError.unsafeFile }
+        return try body()
     }
 
     /// Resolves the encoded item filename without reading or creating credential storage.
@@ -198,11 +354,12 @@ struct LocalCredentialFileStore: Sendable {
     ///
     /// Args:
     ///   create: Whether an absent final directory component may be created.
+    ///   restrictPermissions: Whether this operation may tighten an existing directory to mode 0700.
     /// Returns:
     ///   An owned directory descriptor, or nil for an absent directory during a read.
     /// Throws:
     ///   Unsafe-directory and I/O errors.
-    private func openDirectory(create: Bool) throws -> Int32? {
+    private func openDirectory(create: Bool, restrictPermissions: Bool = true) throws -> Int32? {
         var descriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if descriptor < 0, errno == ENOENT, create {
             guard mkdir(directory.path, mode_t(0o700)) == 0 || errno == EEXIST else { throw posixError() }
@@ -222,7 +379,7 @@ struct LocalCredentialFileStore: Sendable {
             Darwin.close(descriptor)
             throw StoreError.unsafeDirectory
         }
-        if info.st_mode & mode_t(0o777) != mode_t(0o700), fchmod(descriptor, mode_t(0o700)) != 0 {
+        if restrictPermissions, info.st_mode & mode_t(0o777) != mode_t(0o700), fchmod(descriptor, mode_t(0o700)) != 0 {
             let error = posixError()
             Darwin.close(descriptor)
             throw error

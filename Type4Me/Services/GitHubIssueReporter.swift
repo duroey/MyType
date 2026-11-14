@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 struct GitHubDeviceAuthorization: Equatable, Sendable {
     let deviceCode: String
@@ -23,8 +24,8 @@ actor GitHubIssueReporter {
         self.session = session
     }
 
-    func isConnected() -> Bool {
-        guard let credential = GitHubTokenStore.load() else { return false }
+    func isConnected() throws -> Bool {
+        guard let credential = try GitHubTokenStore.load() else { return false }
         guard Self.hasIssueWriteScope(credential.scopes ?? []) else {
             GitHubTokenStore.delete()
             return false
@@ -39,6 +40,9 @@ actor GitHubIssueReporter {
     }
 
     func beginAuthorization() async throws -> GitHubDeviceAuthorization {
+        guard KeychainService.privateVaultIsUnlocked else {
+            throw KeychainReadError.locked(errSecInteractionNotAllowed)
+        }
         var request = URLRequest(url: URL(string: "https://github.com/login/device/code")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -152,7 +156,7 @@ actor GitHubIssueReporter {
     }
 
     private func validAccessToken() async throws -> String {
-        guard let credential = GitHubTokenStore.load() else {
+        guard let credential = try GitHubTokenStore.load() else {
             throw GitHubReporterError.notConnected
         }
         guard Self.hasIssueWriteScope(credential.scopes ?? []) else {
@@ -201,6 +205,8 @@ actor GitHubIssueReporter {
             GitHubTokenStore.delete()
             throw GitHubReporterError.insufficientScope
         } catch {
+            // Storage interruption is not a revoked GitHub login; retain the existing refresh token.
+            guard error is GitHubReporterError else { throw error }
             GitHubTokenStore.delete()
             throw GitHubReporterError.authorizationRevoked
         }
@@ -261,9 +267,9 @@ private struct StoredGitHubCredential: Codable {
 private enum GitHubTokenStore {
     static let account = "tf_githubIssueReporterCredential"
 
-    /// Loads the application's private-file credential without inspecting the system keychain.
-    static func load() -> StoredGitHubCredential? {
-        guard let encoded = try? KeychainService.loadCurrentScalarCheckingKeychain(key: account),
+    /// Distinguishes an unavailable encrypted vault from a genuinely absent saved login.
+    static func load() throws -> StoredGitHubCredential? {
+        guard let encoded = try KeychainService.loadCurrentScalarCheckingKeychain(key: account),
               let data = Data(base64Encoded: encoded) else { return nil }
         return try? JSONDecoder().decode(StoredGitHubCredential.self, from: data)
     }

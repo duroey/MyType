@@ -158,8 +158,12 @@ struct IssueReportSheet: View {
         .padding(24)
         .frame(width: 640, height: githubAuthorization == nil ? 475 : 550)
         .background(TF.settingsBg)
-        .task {
-            isGitHubConnected = await githubReporter.isConnected()
+        .task(id: PrivateVaultController.shared.state) {
+            do {
+                isGitHubConnected = try await githubReporter.isConnected()
+            } catch {
+                reportStatus = ReportStatus(message: error.localizedDescription, isError: true)
+            }
         }
         .onDisappear {
             authorizationTask?.cancel()
@@ -242,6 +246,7 @@ struct IssueReportSheet: View {
             }
 
             do {
+                isGitHubConnected = try await githubReporter.isConnected()
                 if !isGitHubConnected {
                     let authorization = try await githubReporter.beginAuthorization()
                     githubAuthorization = authorization

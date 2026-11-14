@@ -285,6 +285,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             // CARD 4: 系统权限
             // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+            PrivateVaultSettingsSection()
+            Spacer().frame(height: 16)
+
             settingsGroupCard(
                 L("系统权限", "Permissions"),
                 icon: "lock.shield.fill",
@@ -884,8 +887,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     private var lookToSpeakDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L(
-                "画面只在本机处理，不保存照片或视频。仅保存你主动录入的面部特征，使用本机钥匙串保护，不上传或同步。",
-                "Camera images are processed locally and are not saved. Only your explicitly enrolled face features are kept in this Mac’s protected keychain, without upload or sync."
+                "画面只在本机处理，不保存照片或视频。你主动录入的面部特征存入统一加密保险库，与供应商凭据共用一把钥匙串主密钥，不上传或同步。",
+                "Camera images are processed locally and are not saved. Explicitly enrolled face features share the encrypted vault and its single Keychain key with provider credentials, without upload or sync."
             ))
             .font(.system(size: 10))
             .foregroundStyle(TF.settingsTextTertiary)
@@ -1832,8 +1835,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             .font(.system(size: 10))
             .foregroundStyle(TF.settingsTextTertiary)
             Text(L(
-                "API 密钥保存在仅当前账户可读的本地文件中，不再通过系统钥匙串读取。",
-                "API keys are stored in a local file readable only by this account, without accessing the system keychain."
+                "API 密钥、登录令牌和面部特征由同一本机加密保险库保护，钥匙串只保管一把共用主密钥。",
+                "API keys, sign-in tokens and face features share one encrypted vault on this Mac. Keychain holds only its shared master key."
             ))
             .font(.system(size: 10))
             .foregroundStyle(TF.settingsTextTertiary)

@@ -324,7 +324,8 @@ final class LocalCredentialMigrationTests: XCTestCase {
     /// Returns:
     ///   The exact stored bytes, or nil for an absent item.
     private func privateBytes(service: String, account: String) throws -> Data? {
-        try LocalCredentialFileStore(directory: directory).load(namespace: namespace + "." + service, account: account)
+        try PrivateVaultRegistry.vault(directory: directory, testing: true)
+            .load(namespace: namespace + "." + service, account: account)
     }
 
     /// Reads isolated metadata while preserving the difference between absence and an empty document.

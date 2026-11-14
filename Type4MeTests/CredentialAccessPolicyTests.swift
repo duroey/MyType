@@ -305,14 +305,14 @@ final class CredentialAccessPolicyTests: XCTestCase {
                        ["apiKey": "new-standard", "stepPlanApiKey": "unseen-plan"])
     }
 
-    /// Already authorized alternate keys can be preserved without another secure read.
-    func testPartialSecureEditReusesAuthorizedStepFunKeys() throws {
+    /// An unlocked vault preserves the latest alternate key instead of trusting an old process cache.
+    func testPartialSecureEditPreservesLatestStepFunKeysFromTheUnlockedVault() throws {
         try KeychainService.saveASRCredentials(for: .stepfun,
             values: ["apiKey": "standard-fixture", "stepPlanApiKey": "plan-fixture"])
         resetSecureAccessCounters()
         try KeychainService.saveASRCredentialEdits(
             for: .stepfun, values: ["apiKey": "replacement"], editedSecureFields: ["apiKey"])
-        XCTAssertEqual(KeychainService.secureReadAccountsForTesting, [])
+        XCTAssertEqual(KeychainService.secureReadAccountsForTesting, ["tf_asr_stepfun"])
         XCTAssertEqual(KeychainService.cachedASRCredentials(for: .stepfun)?["stepPlanApiKey"], "plan-fixture")
     }
 

@@ -200,7 +200,13 @@ enum AppIdentity {
             return
         }
 
+        // An unsafe or dangling destination must not trigger a plaintext fallback from an old profile.
+        let hasVault = (try? LocalCredentialFileStore(directory: target).containsFile(
+            named: PrivateVaultSettings.vaultFileName, restrictDirectoryPermissions: false)) ?? true
         for item in items {
+            if hasVault, item.lastPathComponent.hasPrefix("credential-") || item.lastPathComponent == "credentials.json" {
+                continue
+            }
             let destination = target.appendingPathComponent(item.lastPathComponent)
             var isDirectory: ObjCBool = false
             let exists = fileManager.fileExists(atPath: item.path, isDirectory: &isDirectory)

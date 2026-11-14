@@ -1,6 +1,4 @@
 import Foundation
-import LocalAuthentication
-import Security
 
 /// Storage seam keeps tests and calibration cancellation away from the real keychain.
 protocol OwnerFaceProfileStoring {
@@ -9,18 +7,44 @@ protocol OwnerFaceProfileStoring {
     func delete() throws
 }
 
-/// Stores only the enrolled person's bounded template in the local, nonsynchronizing keychain.
+/// Stores face memory in the same encrypted application vault as provider and login credentials.
 struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
-    enum Failure: Error { case keychain(OSStatus), invalidTemplate }
+    enum Failure: Error { case invalidTemplate, verificationFailed }
 
-    private var query: [String: Any] {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: OwnerFaceSettings.keychainService,
-         kSecAttrAccount as String: OwnerFaceSettings.keychainAccount,
-         kSecAttrSynchronizable as String: false,
-         kSecUseAuthenticationContext as String: context]
+    /// A null profile records deletion/migration so an old template cannot reappear.
+    private struct Record: Codable {
+        let version: Int
+        let profile: OwnerFaceProfile?
+    }
+
+    struct LegacyAccess {
+        var read: () throws -> Data?
+        var delete: () throws -> Void
+
+        static var system: LegacyAccess {
+            LegacyAccess(read: {
+                try PrivateVaultKeyStore.shared.readLegacyItemWithoutInteraction(
+                    service: OwnerFaceSettings.keychainService, account: OwnerFaceSettings.keychainAccount)
+            }, delete: {
+                try PrivateVaultKeyStore.shared.deleteLegacyItemWithoutInteraction(
+                    service: OwnerFaceSettings.keychainService, account: OwnerFaceSettings.keychainAccount)
+            })
+        }
+
+        static var none: LegacyAccess { LegacyAccess(read: { nil }, delete: {}) }
+    }
+
+    private let vault: PrivateDataVault
+    private let legacy: LegacyAccess
+
+    /// Creates a shared-vault adapter without opening the keychain or capturing a face.
+    ///
+    /// Args:
+    ///   vault: Application-wide encrypted container, injectable for isolated tests.
+    ///   legacy: One known old face item; migration never grants it interactive authorization.
+    init(vault: PrivateDataVault = PrivateVaultRegistry.sharedVault, legacy: LegacyAccess? = nil) {
+        self.vault = vault
+        self.legacy = legacy ?? (PrivateVaultRegistry.usesEphemeralKeys ? .none : .system)
     }
 
     /// Reads a protected template without opening a system authorization prompt.
@@ -30,17 +54,29 @@ struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
     /// Throws:
     ///   A keychain or template-validation failure; failures never enable fallback faces.
     func load() throws -> OwnerFaceProfile? {
-        var request = query
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess else { throw Failure.keychain(status) }
-        guard let data = result as? Data, data.count <= OwnerFaceSettings.maximumTemplateBytes else {
-            throw Failure.invalidTemplate
+        try vault.withExclusiveAccess {
+            if let data = try vault.load(namespace: OwnerFaceSettings.keychainService,
+                                         account: OwnerFaceSettings.keychainAccount) {
+                return try decode(data)
+            }
+            let profile: OwnerFaceProfile?
+            if let data = try legacy.read() {
+                guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
+                profile = try JSONDecoder().decode(OwnerFaceProfile.self, from: data)
+            } else { profile = nil }
+            let encoded = try encode(profile)
+            try vault.save(encoded, namespace: OwnerFaceSettings.keychainService,
+                           account: OwnerFaceSettings.keychainAccount)
+            guard try vault.load(namespace: OwnerFaceSettings.keychainService,
+                                 account: OwnerFaceSettings.keychainAccount) == encoded else {
+                throw Failure.verificationFailed
+            }
+            if profile != nil {
+                do { try legacy.delete() }
+                catch { DebugFileLogger.log("private-vault: legacy face cleanup deferred; encrypted record is authoritative") }
+            }
+            return profile
         }
-        return try JSONDecoder().decode(OwnerFaceProfile.self, from: data)
     }
 
     /// Atomically replaces a template only after a complete explicit enrollment.
@@ -51,15 +87,8 @@ struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
     ///   A keychain or validation failure, leaving an existing item intact on failure.
     func save(_ profile: OwnerFaceProfile) throws {
         guard profile.isValid else { throw Failure.invalidTemplate }
-        let data = try JSONEncoder().encode(profile)
-        guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
-        let attributes = [kSecValueData as String: data,
-                          kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly] as [String: Any]
-        let update = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if update == errSecSuccess { return }
-        guard update == errSecItemNotFound else { throw Failure.keychain(update) }
-        let status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
-        guard status == errSecSuccess else { throw Failure.keychain(status) }
+        try vault.save(encode(profile), namespace: OwnerFaceSettings.keychainService,
+                       account: OwnerFaceSettings.keychainAccount)
     }
 
     /// Deletes the enrolled template only for an explicit confirmed UI action.
@@ -67,7 +96,39 @@ struct OwnerFaceProfileStore: OwnerFaceProfileStoring {
     /// Throws:
     ///   A keychain failure when deletion could not be completed.
     func delete() throws {
-        let status = SecItemDelete(query as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure.keychain(status) }
+        try vault.withExclusiveAccess {
+            try vault.save(encode(nil), namespace: OwnerFaceSettings.keychainService,
+                           account: OwnerFaceSettings.keychainAccount)
+            try legacy.delete()
+        }
+    }
+
+    /// Encodes one bounded record, including an explicit empty/deleted state.
+    ///
+    /// Args:
+    ///   profile: Complete template or nil for an explicit empty record.
+    /// Returns:
+    ///   Versioned bytes to authenticate and encrypt in the shared vault.
+    /// Throws:
+    ///   Encoding or template-size failures.
+    private func encode(_ profile: OwnerFaceProfile?) throws -> Data {
+        let data = try JSONEncoder().encode(Record(version: 1, profile: profile))
+        guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
+        return data
+    }
+
+    /// Validates the face-specific contract after vault authentication has succeeded.
+    ///
+    /// Args:
+    ///   data: Authenticated, decrypted face record bytes.
+    /// Returns:
+    ///   Valid features or the explicit empty/deleted state.
+    /// Throws:
+    ///   An incompatible or malformed template error.
+    private func decode(_ data: Data) throws -> OwnerFaceProfile? {
+        guard data.count <= OwnerFaceSettings.maximumTemplateBytes else { throw Failure.invalidTemplate }
+        let record = try JSONDecoder().decode(Record.self, from: data)
+        guard record.version == 1, record.profile?.isValid ?? true else { throw Failure.invalidTemplate }
+        return record.profile
     }
 }

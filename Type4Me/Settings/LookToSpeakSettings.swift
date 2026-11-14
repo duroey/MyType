@@ -234,8 +234,8 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "请让录入的面部清晰可见。旁人可以同时入镜，开始录音只依据你的面部和说话状态。"
         case .identityUnavailable:
             return english
-                ? "Your local face model or protected face memory is unavailable. Retry calibration or restart MyType."
-                : "本机面部模型或受保护的面部记忆暂不可用，请重试校准或重启 MyType。"
+                ? "Unlock private information in General Settings. If it is already unlocked, retry face enrollment or restart MyType."
+                : "请先在通用设置中解锁私密信息。若已解锁，可重新录入面部或重启 MyType。"
         }
     }
 }

@@ -173,6 +173,7 @@ final class LookToSpeakMonitor {
         activeSpeaker.stop()
         speechAdmission = nil
         enrollmentHandoff.reset()
+        ownerProfile = nil
         cameraSourceEpoch = nil
         gate.stop(clearReference: clearReference)
         if clearReference { cameraDeviceID = nil }
