@@ -154,24 +154,101 @@ final class BufferedRecordingTests: XCTestCase {
 
     /// Verifies input requires the same process, control and window while optional documents are compared when known.
     func testTargetGuardRejectsChangedOrMissingKnownIdentity() {
+        let unknownDocument = targetIdentity()
         XCTAssertTrue(ConcurrentRecordingTarget.permitsDelivery(
             ownerMatches: true, elementMatches: true, windowMatches: true,
-            originalDocument: nil, currentDocument: nil
+            originalIdentity: unknownDocument, currentIdentity: unknownDocument
         ))
         for evidence in [(false, true, true), (true, false, true), (true, true, false)] {
             XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
                 ownerMatches: evidence.0, elementMatches: evidence.1, windowMatches: evidence.2,
-                originalDocument: nil, currentDocument: nil
+                originalIdentity: unknownDocument, currentIdentity: unknownDocument
             ))
         }
         XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
             ownerMatches: true, elementMatches: true, windowMatches: true,
-            originalDocument: "document-a", currentDocument: "document-b"
+            originalIdentity: targetIdentity(controlDocument: "document-a"),
+            currentIdentity: targetIdentity(controlDocument: "document-b")
         ))
         XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
             ownerMatches: true, elementMatches: true, windowMatches: true,
-            originalDocument: "document-a", currentDocument: nil
+            originalIdentity: targetIdentity(controlDocument: "document-a"), currentIdentity: unknownDocument
         ))
+    }
+
+    /// A confirmed exact control remains a valid destination when neither read exposes a window.
+    func testExactTargetWithoutWindowMetadataRemainsEligible() {
+        for identity in [targetIdentity(), targetIdentity(identifier: "input", controlDocument: "document")] {
+            XCTAssertTrue(ConcurrentRecordingTarget.permitsDelivery(
+                ownerMatches: true, elementMatches: true, windowMatches: nil,
+                originalIdentity: identity, currentIdentity: identity
+            ))
+        }
+    }
+
+    /// Missing window metadata must never substitute for the process or exact-control proof.
+    func testMissingWindowDoesNotPermitChangedOwnerOrControl() {
+        let identity = targetIdentity()
+        for evidence in [(false, true), (true, false), (false, false)] {
+            XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
+                ownerMatches: evidence.0, elementMatches: evidence.1, windowMatches: nil,
+                originalIdentity: identity, currentIdentity: identity
+            ))
+        }
+    }
+
+    /// A lost or replaced known window still fails even when the exact control appears unchanged.
+    func testChangedOrLostKnownWindowStillRejectsDelivery() {
+        let identity = targetIdentity()
+        XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
+            ownerMatches: true, elementMatches: true, windowMatches: false,
+            originalIdentity: identity, currentIdentity: identity
+        ))
+    }
+
+    /// Identifier and both document sources remain separate strict optional identities.
+    func testTargetMetadataChangesOrDisappearsRejectDelivery() {
+        let original = targetIdentity(identifier: "input", controlDocument: "control-document",
+                                      windowDocument: "window-document", windowTitle: "window-title")
+        let changed = [
+            targetIdentity(identifier: "another-input", controlDocument: "control-document", windowDocument: "window-document", windowTitle: "window-title"),
+            targetIdentity(controlDocument: "control-document", windowDocument: "window-document", windowTitle: "window-title"),
+            targetIdentity(identifier: "input", controlDocument: "another-document", windowDocument: "window-document", windowTitle: "window-title"),
+            targetIdentity(identifier: "input", windowDocument: "window-document", windowTitle: "window-title"),
+            targetIdentity(identifier: "input", controlDocument: "control-document", windowDocument: "another-document", windowTitle: "window-title"),
+            targetIdentity(identifier: "input", controlDocument: "control-document", windowTitle: "window-title"),
+            targetIdentity(identifier: "input", controlDocument: "control-document", windowDocument: "window-document", windowTitle: "another-title"),
+            targetIdentity(identifier: "input", controlDocument: "control-document", windowDocument: "window-document"),
+        ]
+        for current in changed {
+            XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
+                ownerMatches: true, elementMatches: true, windowMatches: true,
+                originalIdentity: original, currentIdentity: current
+            ))
+            XCTAssertFalse(ConcurrentRecordingTarget.permitsDelivery(
+                ownerMatches: true, elementMatches: true, windowMatches: true,
+                originalIdentity: current, currentIdentity: original
+            ))
+        }
+        XCTAssertTrue(ConcurrentRecordingTarget.permitsDelivery(
+            ownerMatches: true, elementMatches: true, windowMatches: true,
+            originalIdentity: original, currentIdentity: original
+        ))
+    }
+
+    /// Creates synthetic optional metadata without constructing or querying any Accessibility element.
+    ///
+    /// Args:
+    ///   identifier: Simulated stable control identifier.
+    ///   controlDocument: Simulated document metadata on the focused control.
+    ///   windowDocument: Simulated document metadata on its window.
+    ///   windowTitle: Simulated window title, retained only within this fixture.
+    /// Returns:
+    ///   A content-free identity whose window is deliberately unavailable.
+    private func targetIdentity(identifier: String? = nil, controlDocument: String? = nil,
+                                windowDocument: String? = nil, windowTitle: String? = nil) -> ContextInputIdentity {
+        ContextInputIdentity(window: nil, controlIdentifier: identifier, controlDocument: controlDocument,
+                             windowDocument: windowDocument, windowTitle: windowTitle)
     }
 
     /// Verifies invalid wall-clock values cannot create an unbounded active segment.

@@ -5,6 +5,221 @@ import os
 @testable import Type4MeIntelliSenseCore
 
 final class OverlappingRecordingTests: XCTestCase {
+    /// Missing original target evidence must reach the same rejection used by real concurrent output.
+    func testOverlappingOutputWithoutCapturedTargetCannotClaimDelivery() async throws {
+        try await assertFirstRecordingDelivery(capturedTargetMatches: nil)
+    }
+
+    /// Starting and cancelling a newer recording must leave a confirmed original input usable.
+    func testSameCapturedInputRemainsEligibleAfterCancellingNextRecording() async throws {
+        try await assertFirstRecordingDelivery(capturedTargetMatches: true)
+    }
+
+    /// A different control in the same application cannot receive an older recording's output.
+    func testChangedControlInSameAppStillRejectsOlderOutput() async throws {
+        try await assertFirstRecordingDelivery(capturedTargetMatches: false)
+    }
+
+    /// A missing pre-authorization target cannot be replaced with a later recording's focus.
+    func testMissingAuthorizationTargetStaysBlockedDuringOverlap() async throws {
+        try await assertFirstRecordingDelivery(capturedTargetMatches: nil, authorizesBeforeProcessing: true)
+    }
+
+    /// Both successful queued results reach the real target gate once, in their capture order.
+    func testQueuedResultsForSameInputReachFinalGateOnceInOrder() async throws {
+        try await assertQueuedTargetDelivery(secondTargetMatches: true)
+    }
+
+    /// Changing the later recording's control rejects only its own output after the first completes.
+    func testChangedQueuedInputDoesNotInvalidateEarlierResult() async throws {
+        try await assertQueuedTargetDelivery(secondTargetMatches: false)
+    }
+
+    /// Matches a primary recording completing while its normally stopped successor remains live.
+    func testPrimaryAndBufferedOutputsReachFinalGateOnceInOrder() async throws {
+        try await assertPrimaryThenBufferedDelivery(secondTargetMatches: true)
+    }
+
+    /// A control change after the primary output blocks only the later recording's result.
+    func testChangingInputBeforeSecondOutputDoesNotInvalidatePrimaryOutput() async throws {
+        try await assertPrimaryThenBufferedDelivery(secondTargetMatches: false)
+    }
+
+    /// Keeps the newer capture alive until the real primary processing task reaches its output boundary.
+    ///
+    /// Args:
+    ///   secondTargetMatches: Exact-control proof for the successor after primary output has finished.
+    private func assertPrimaryThenBufferedDelivery(secondTargetMatches: Bool) async throws {
+        let entered = expectation(description: "primary polishing held")
+        let sealed = expectation(description: "successor ends normally")
+        let completed = expectation(description: "both final decisions observed")
+        completed.expectedFulfillmentCount = 2
+        let client = HeldPolishingClient { entered.fulfill() }
+        let recognizer = OverlapStreamingASR(onEnd: { sealed.fulfill() })
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
+        let targets = OSAllocatedUnfairLock(initialState: [1: true])
+        let outputs = OSAllocatedUnfairLock(initialState: [(Int, String, Bool)]())
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting()
+        await session.setBufferedRecognizerForTesting { (recognizer, config) }
+        await session.setInjectedLLMClientForTesting(client)
+        await session.setCapturedTargetValidationForTesting { id in targets.withLock { $0[id] } }
+        await session.setCapturedOutputObserverForTesting { id, text, allowed in
+            outputs.withLock { $0.append((id, text, allowed)) }
+            completed.fulfill()
+        }
+        let target = TargetApplicationContext(
+            processIdentifier: 123, bundleIdentifier: "test.input", displayName: "Input"
+        )
+        let snapshot = IntelliSenseContextSnapshot.appOnly(target)
+        let primary = Task {
+            await session.processIntelliSenseForTesting(
+                text: "第一条仍在润色时开始下一条",
+                startingSnapshot: snapshot,
+                settings: IntelliSenseSettings(expressionLearningEnabled: false),
+                currentTarget: { target }, capture: { _, _ in snapshot }
+            )
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        let started = await session.startBufferedRecording(mode: .direct, initialAudioChunks: [Data([1, 0])])
+        XCTAssertTrue(started)
+        let activeID = await session.bufferedSnapshotForTesting().activeID
+        let successorID = try XCTUnwrap(activeID)
+        targets.withLock { $0[successorID] = true }
+        await client.release()
+        let primaryOutput = await primary.value
+        XCTAssertEqual(primaryOutput?.deliveryAllowed, true)
+        XCTAssertEqual(outputs.withLock { $0.count }, 1)
+        let stillActive = await session.bufferedSnapshotForTesting().activeID
+        let successorIsVisible = await session.isCurrentPresentation(successorID)
+        let primaryIsVisible = await session.isCurrentPresentation(1)
+        XCTAssertEqual(stillActive, successorID)
+        XCTAssertTrue(successorIsVisible)
+        XCTAssertFalse(primaryIsVisible)
+        targets.withLock { $0[successorID] = secondTargetMatches }
+        // The simulated output boundary skips physical dispatch and history cleanup.
+        await session.setState(.idle)
+        await session.stopRecording()
+        await fulfillment(of: [sealed], timeout: 1)
+        await recognizer.finish("第二条保留到正常结束")
+        await fulfillment(of: [completed], timeout: 3)
+        let decisions = outputs.withLock { $0 }
+        XCTAssertEqual(decisions.map { $0.0 }, [1, successorID])
+        XCTAssertEqual(decisions.map { $0.1 }, ["第一条仍在润色时开始下一条", "第二条保留到正常结束"])
+        XCTAssertEqual(decisions.map { $0.2 }, [true, secondTargetMatches])
+        let llmCalls = await client.callCount
+        let recognitionConnections = await recognizer.connectCount
+        XCTAssertEqual(llmCalls, 1)
+        XCTAssertEqual(recognitionConnections, 1)
+    }
+
+    /// Holds the actual processing call while a separate capture exercises the worker's target gate.
+    ///
+    /// Args:
+    ///   capturedTargetMatches: Synthetic exact-target evidence; nil represents capture failure.
+    ///   authorizesBeforeProcessing: Whether a mocked unlock first freezes an unavailable target.
+    private func assertFirstRecordingDelivery(capturedTargetMatches: Bool?,
+                                              authorizesBeforeProcessing: Bool = false) async throws {
+        let entered = expectation(description: "first recording is polishing")
+        let client = HeldPolishingClient { entered.fulfill() }
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting { _ in }
+        if authorizesBeforeProcessing {
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            await session.setCredentialAuthorizationForTesting { .unlocked }
+            _ = try await session.readPrivateConfigurationForTesting {
+                try reads.withLock { count in
+                    count += 1
+                    if count == 1 { throw PrivateDataVault.Failure.locked }
+                    return "fixture-configuration"
+                }
+            }
+            XCTAssertEqual(reads.withLock { $0 }, 2)
+        }
+        await session.setCapturedTargetValidationForTesting { _ in capturedTargetMatches }
+        let outputs = OSAllocatedUnfairLock(initialState: [(Int, String, Bool)]())
+        await session.setCapturedOutputObserverForTesting { id, text, allowed in
+            outputs.withLock { $0.append((id, text, allowed)) }
+        }
+        let recognizer = OverlapStreamingASR()
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
+        await session.setBufferedRecognizerForTesting { (recognizer, config) }
+        await session.setInjectedLLMClientForTesting(client)
+        let target = TargetApplicationContext(
+            processIdentifier: 123, bundleIdentifier: "test.input", displayName: "Input"
+        )
+        let snapshot = IntelliSenseContextSnapshot.appOnly(target)
+        let first = Task {
+            await session.processIntelliSenseForTesting(
+                text: "第一条仍在处理的模拟文字",
+                startingSnapshot: snapshot,
+                settings: IntelliSenseSettings(expressionLearningEnabled: false),
+                currentTarget: { target },
+                capture: { _, _ in snapshot }
+            )
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        let started = await session.startBufferedRecording(mode: .direct)
+        XCTAssertTrue(started)
+        await session.cancelRecording()
+        await client.release()
+        let output = await first.value
+        XCTAssertEqual(output?.text, "第一条仍在处理的模拟文字")
+        XCTAssertEqual(output?.deliveryAllowed, capturedTargetMatches == true,
+                       "The output fixture must use the production frozen-target gate")
+        XCTAssertEqual(outputs.withLock { $0.count }, 1)
+        XCTAssertEqual(outputs.withLock { $0.first?.0 }, 1)
+        let calls = await client.callCount
+        XCTAssertEqual(calls, 1)
+    }
+
+    /// Reuses both independently recognized recordings through the real ordered output consumer.
+    ///
+    /// Args:
+    ///   secondTargetMatches: Whether the later capture's exact control still owns input at delivery.
+    private func assertQueuedTargetDelivery(secondTargetMatches: Bool) async throws {
+        let firstEnded = expectation(description: "first queued capture sealed")
+        let secondEnded = expectation(description: "second queued capture sealed")
+        let processed = expectation(description: "both final target decisions observed")
+        processed.expectedFulfillmentCount = 2
+        let first = OverlapStreamingASR(onEnd: { firstEnded.fulfill() })
+        let second = OverlapStreamingASR(onEnd: { secondEnded.fulfill() })
+        let clients = OSAllocatedUnfairLock(initialState: [first, second])
+        let targets = OSAllocatedUnfairLock(initialState: [Int: Bool]())
+        let outputs = OSAllocatedUnfairLock(initialState: [(Int, String, Bool)]())
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "test-only"]))
+        let session = RecognitionSession()
+        await session.prepareBufferedPipelineForTesting()
+        await session.setBufferedRecognizerForTesting { (clients.withLock { $0.removeFirst() }, config) }
+        await session.setCapturedTargetValidationForTesting { id in targets.withLock { $0[id] } }
+        await session.setCapturedOutputObserverForTesting { id, text, allowed in
+            outputs.withLock { $0.append((id, text, allowed)) }
+            processed.fulfill()
+        }
+        var ids: [Int] = []
+        for matches in [true, secondTargetMatches] {
+            let started = await session.startBufferedRecording(mode: .direct, initialAudioChunks: [Data([1, 0])])
+            XCTAssertTrue(started)
+            let activeID = await session.bufferedSnapshotForTesting().activeID
+            let id = try XCTUnwrap(activeID)
+            ids.append(id)
+            targets.withLock { $0[id] = matches }
+            await session.stopRecording()
+        }
+        await fulfillment(of: [firstEnded, secondEnded], timeout: 1)
+        await second.finish("第二条模拟结果")
+        await first.finish("第一条模拟结果")
+        await session.setState(.idle)
+        await fulfillment(of: [processed], timeout: 3)
+        let decisions = outputs.withLock { $0 }
+        XCTAssertEqual(decisions.map { $0.0 }, ids)
+        XCTAssertEqual(decisions.map { $0.1 }, ["第一条模拟结果", "第二条模拟结果"])
+        XCTAssertEqual(decisions.map { $0.2 }, [true, secondTargetMatches])
+        let counts = await (first.connectCount, second.connectCount)
+        XCTAssertEqual(counts.0, 1)
+        XCTAssertEqual(counts.1, 1)
+    }
+
     /// Exercises prepared speech through the real output formatter without network, AX writes or paste.
     func testPreparedSpeechReachesRealOutputWithoutSecondRecognition() async throws {
         let ended = expectation(description: "recognition ended")
@@ -604,6 +819,7 @@ final class OverlappingRecordingTests: XCTestCase {
         let client = HeldPolishingClient { entered.fulfill() }
         let session = RecognitionSession()
         await session.prepareBufferedPipelineForTesting { _ in }
+        await session.setCapturedTargetValidationForTesting { _ in true }
         let caption = expectation(description: "caption during real LLM call")
         let asr = OverlapStreamingASR()
         await session.setBufferedRecognizerForTesting { (asr, config) }
@@ -637,6 +853,7 @@ final class OverlappingRecordingTests: XCTestCase {
         await client.release()
         let result = await task.value
         XCTAssertEqual(result?.text, "这是上一段还没有完成润色的内容")
+        XCTAssertEqual(result?.deliveryAllowed, true)
         let calls = await client.callCount
         XCTAssertEqual(calls, 1)
     }

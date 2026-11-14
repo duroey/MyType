@@ -10,31 +10,33 @@ import Foundation
 struct ConcurrentRecordingTarget: @unchecked Sendable {
     let application: NSRunningApplication
     private let focus: FocusedInputResolver.Snapshot
-    private let window: AXUIElement
-    private let document: String?
+    private let identity: ContextInputIdentity
     private let configuration: TextDeliveryConfiguration
 
     /// Captures a positively identified input without reading its value or activating it.
     ///
     /// Returns:
-    ///   The exact control and window, or nil when ownership cannot be established.
+    ///   The exact control and its available metadata, or nil without positive focus evidence.
     static func capture() -> Self? {
         guard let configuration = try? TextDeliveryConfiguration.bundled(),
               let focus = FocusedInputResolver.resolve(configuration: configuration),
               let element = focus.element,
               !focus.application.isTerminated,
-              focus.application.bundleIdentifier != Bundle.main.bundleIdentifier,
-              let window = window(for: focus, configuration: configuration) else { return nil }
+              focus.application.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            DebugFileLogger.log("buffered target capture failed reason=missingTarget")
+            return nil
+        }
         let role = attribute(kAXRoleAttribute, of: element, configuration: configuration) as? String ?? ""
         let subrole = attribute(kAXSubroleAttribute, of: element, configuration: configuration) as? String ?? ""
         guard ![role, subrole].contains(where: {
             $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
         }), attribute(kAXEnabledAttribute, of: element, configuration: configuration) as? Bool != false else {
+            DebugFileLogger.log("buffered target capture failed reason=protectedOrDisabled")
             return nil
         }
         return Self(
-            application: focus.application, focus: focus, window: window,
-            document: document(for: focus, window: window, configuration: configuration),
+            application: focus.application, focus: focus,
+            identity: identity(for: focus, element: element, configuration: configuration),
             configuration: configuration
         )
     }
@@ -45,34 +47,42 @@ struct ConcurrentRecordingTarget: @unchecked Sendable {
     ///   True only when the available process, element, window, and document evidence agree.
     func isCurrent() -> Bool {
         guard !application.isTerminated,
-              FocusedInputResolver.isCurrent(focus, configuration: configuration),
-              let current = FocusedInputResolver.resolve(configuration: configuration),
-              let originalElement = focus.element, let currentElement = current.element,
-              let currentWindow = Self.window(for: current, configuration: configuration) else { return false }
-        return Self.permitsDelivery(
-            ownerMatches: application.processIdentifier == current.application.processIdentifier,
-            elementMatches: CFEqual(originalElement, currentElement),
-            windowMatches: CFEqual(window, currentWindow),
-            originalDocument: document,
-            currentDocument: Self.document(for: current, window: currentWindow, configuration: configuration)
+              let element = focus.element,
+              FocusedInputResolver.isCurrent(focus, configuration: configuration) else {
+            DebugFileLogger.log("buffered target validation failed reason=focusMismatch")
+            return false
+        }
+        // The resolver has already proved this exact process and control, including panel hit tests.
+        let currentIdentity = Self.identity(for: focus, element: element, configuration: configuration)
+        let windowMatches: Bool?
+        switch (identity.window, currentIdentity.window) {
+        case (nil, nil): windowMatches = nil
+        case (let original?, let current?): windowMatches = CFEqual(original, current)
+        default: windowMatches = false
+        }
+        let matches = Self.permitsDelivery(
+            ownerMatches: true, elementMatches: true, windowMatches: windowMatches,
+            originalIdentity: identity, currentIdentity: currentIdentity
         )
+        if !matches { DebugFileLogger.log("buffered target validation failed reason=metadataMismatch") }
+        return matches
     }
 
-    /// Evaluates identity evidence independently of Accessibility for deterministic tests.
+    /// Evaluates exact-control proof and optional metadata without issuing Accessibility requests.
     ///
     /// Args:
-    ///   ownerMatches: Whether the same process still owns keyboard input.
-    ///   elementMatches: Whether the exact input controls match.
-    ///   windowMatches: Whether both controls belong to the same window.
-    ///   originalDocument: Optional document identity captured at recording start.
-    ///   currentDocument: Optional document identity exposed now.
+    ///   ownerMatches: Whether the same process owns the exact focused control.
+    ///   elementMatches: Whether the focused Accessibility controls are identical.
+    ///   windowMatches: True for equal windows, false for changed evidence, nil when both are absent.
+    ///   originalIdentity: Metadata captured before processing, without input contents.
+    ///   currentIdentity: Metadata exposed by the same focused control now.
     /// Returns:
-    ///   True when all known identities agree; missing documents alone do not reject input.
+    ///   True when exact ownership and all known metadata agree; two absent windows are permitted.
     static func permitsDelivery(
-        ownerMatches: Bool, elementMatches: Bool, windowMatches: Bool,
-        originalDocument: String?, currentDocument: String?
+        ownerMatches: Bool, elementMatches: Bool, windowMatches: Bool?,
+        originalIdentity: ContextInputIdentity, currentIdentity: ContextInputIdentity
     ) -> Bool {
-        ownerMatches && elementMatches && windowMatches && originalDocument == currentDocument
+        ownerMatches && elementMatches && windowMatches != false && originalIdentity.matches(currentIdentity)
     }
 
     /// Reads one bounded metadata attribute, never AXValue or selected text.
@@ -96,16 +106,26 @@ struct ConcurrentRecordingTarget: @unchecked Sendable {
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    /// Reads optional document identity from the focused control or its window.
-    private static func document(
-        for focus: FocusedInputResolver.Snapshot, window: AXUIElement,
+    /// Reads only optional identity metadata from the already proven control.
+    ///
+    /// Args:
+    ///   focus: Captured keyboard ownership, including any independently proven floating window.
+    ///   element: Exact control whose focus was established by the resolver.
+    ///   configuration: Finite timeout shared by each metadata request.
+    /// Returns:
+    ///   Separate metadata sources whose previously available values must stay unchanged.
+    private static func identity(
+        for focus: FocusedInputResolver.Snapshot, element: AXUIElement,
         configuration: TextDeliveryConfiguration
-    ) -> String? {
-        if let element = focus.element,
-           let value = attribute(kAXDocumentAttribute, of: element, configuration: configuration) as? String {
-            return value
-        }
-        return attribute(kAXDocumentAttribute, of: window, configuration: configuration) as? String
+    ) -> ContextInputIdentity {
+        let window = window(for: focus, configuration: configuration)
+        return ContextInputIdentity(
+            window: window,
+            controlIdentifier: attribute(kAXIdentifierAttribute, of: element, configuration: configuration) as? String,
+            controlDocument: attribute(kAXDocumentAttribute, of: element, configuration: configuration) as? String,
+            windowDocument: window.flatMap { attribute(kAXDocumentAttribute, of: $0, configuration: configuration) as? String },
+            windowTitle: window.flatMap { attribute(kAXTitleAttribute, of: $0, configuration: configuration) as? String }
+        )
     }
 }
 

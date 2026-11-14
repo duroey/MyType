@@ -87,6 +87,17 @@ actor RecognitionSession {
     private var bufferedAwaitingRecognitionID: Int?
     private var deliveryTarget: ConcurrentRecordingTarget?
     private var requiresCapturedDeliveryTarget = false
+    private enum CapturedTargetValidation: String {
+        case notRequired, matched, missing, changed
+
+        var permitsDelivery: Bool { self == .notRequired || self == .matched }
+    }
+    private struct DeliveryTargetValidation {
+        let capturedTarget: CapturedTargetValidation
+        let processingContextMatches: Bool
+
+        var permitsDelivery: Bool { capturedTarget.permitsDelivery && processingContextMatches }
+    }
     private var workerPresentationID = 0
     private var visiblePresentationID = 0
     private var recordingEndTime: Date?
@@ -117,6 +128,37 @@ actor RecognitionSession {
 
     /// Returns whether a start should use the independent capture buffer.
     func shouldBufferNextRecording() -> Bool { state != .idle || hasBufferedWork }
+
+    /// Revalidates the processing worker's original destination without following the newer capture.
+    ///
+    /// Returns:
+    ///   Content-free evidence shared by context capture, real delivery, and simulated output.
+    private func validateCapturedTarget() -> CapturedTargetValidation {
+        guard requiresCapturedDeliveryTarget else { return .notRequired }
+        #if DEBUG
+        if let validation = capturedTargetValidationForTesting {
+            guard let matches = validation(workerPresentationID) else { return .missing }
+            return matches ? .matched : .changed
+        }
+        #endif
+        guard let deliveryTarget else { return .missing }
+        return deliveryTarget.isCurrent() ? .matched : .changed
+    }
+
+    /// Applies the same frozen-target and processing-context checks at every final output boundary.
+    ///
+    /// Args:
+    ///   generation: Processing worker that owns the generated result.
+    /// Returns:
+    ///   Target evidence without retargeting, reading field contents, or dispatching input.
+    private func validateDeliveryTarget(generation: Int) -> DeliveryTargetValidation {
+        let capturedTarget = validateCapturedTarget()
+        return DeliveryTargetValidation(
+            capturedTarget: capturedTarget,
+            processingContextMatches: capturedTarget.permitsDelivery
+                && inputContextDeliveryTargetMatches(generation: generation)
+        )
+    }
 
     /// Limits overlap to ordinary text input, preserving exclusive action and revise workflows.
     ///
@@ -727,7 +769,25 @@ actor RecognitionSession {
     private var bufferedProcessorForTesting: (@Sendable (BufferedRecording) async -> Void)?
     private var bufferedResultObserverForTesting: (@Sendable (Int, BufferedASRResult?) -> Void)?
     private var bufferedRecognizerForTesting: (@Sendable () -> (any SpeechRecognizer, any ASRProviderConfig))?
+    private var capturedTargetValidationForTesting: (@Sendable (Int) -> Bool?)?
+    private var capturedOutputObserverForTesting: (@Sendable (Int, String, Bool) -> Void)?
     private var asrResourcesForTesting: ASRSessionResources?
+
+    /// Supplies exact-target evidence for one worker without querying the real Accessibility tree.
+    ///
+    /// Args:
+    ///   validation: Worker-keyed evidence; nil means no original target was captured.
+    func setCapturedTargetValidationForTesting(_ validation: @escaping @Sendable (Int) -> Bool?) {
+        capturedTargetValidationForTesting = validation
+    }
+
+    /// Observes the shared final delivery decision without accessing the clipboard or dispatching input.
+    ///
+    /// Args:
+    ///   observer: Recording identity, formatted output and actual target-gate result.
+    func setCapturedOutputObserverForTesting(_ observer: @escaping @Sendable (Int, String, Bool) -> Void) {
+        capturedOutputObserverForTesting = observer
+    }
 
     /// Shares an isolated ownership coordinator with scripted primary and buffered recognizers.
     ///
@@ -877,6 +937,11 @@ actor RecognitionSession {
     private var applySnippetsForTesting: (@Sendable (String, String?) -> SnippetApplication)?
     private var properNounReferencesForTesting: (@Sendable () async throws -> ProperNounPromptReferences.Snapshot)?
     private var capturesTextOutputForTesting = false
+
+    /// An output observer always retains isolation, including a queued segment after its first fixture returns.
+    private var isolatesTextOutputForTesting: Bool {
+        capturesTextOutputForTesting || capturedOutputObserverForTesting != nil
+    }
 
     typealias IntelliSenseOutputForTesting = (
         text: String,
@@ -3817,9 +3882,10 @@ actor RecognitionSession {
             )
 
             #if DEBUG
-            if capturesTextOutputForTesting {
+            if isolatesTextOutputForTesting {
                 // Exercise the actual pre-injection decision without touching AX,
                 // the clipboard, or the shared history/learning stores.
+                let targetValidation = validateDeliveryTarget(generation: myGeneration)
                 capturedTextOutputForTesting = (
                     finalText,
                     await makeIntelliSenseHistoryTraceJSON(input: rawText, finalText: finalText, processingFailed: llmFailed),
@@ -3827,8 +3893,11 @@ actor RecognitionSession {
                     effectiveContextAvailability,
                     learningPlan,
                     shouldTrackLearning,
-                    !wasCancelled && inputContextDeliveryTargetMatches(generation: myGeneration)
+                    !wasCancelled && targetValidation.permitsDelivery
                         && (intelliSenseRequestContext == nil || contextBindingIsCurrentForTesting?() != false)
+                )
+                capturedOutputObserverForTesting?(
+                    workerPresentationID, finalText, capturedTextOutputForTesting?.deliveryAllowed == true
                 )
                 return
             }
@@ -3865,15 +3934,13 @@ actor RecognitionSession {
                     allowInjection = true
                 case .activateAndConfirm:
                     allowInjection = requiresCapturedDeliveryTarget
-                        ? deliveryTarget?.isCurrent() == true
+                        ? validateCapturedTarget().permitsDelivery
                         : targetApp.map(RecognitionSession.activateAndConfirmFrontmost) ?? false
                 case .failSafeClipboard:
                     allowInjection = false
                 }
-                let capturedTargetStillFocused = !requiresCapturedDeliveryTarget
-                    || deliveryTarget?.isCurrent() == true
-                let contextStillCurrent = allowInjection && capturedTargetStillFocused
-                    && inputContextDeliveryTargetMatches(generation: myGeneration)
+                let targetValidation = validateDeliveryTarget(generation: myGeneration)
+                let contextStillCurrent = allowInjection && targetValidation.permitsDelivery
                 let expectedContextTarget = intelliSenseRequestContext?.generation == myGeneration
                     ? intelliSenseTarget : nil
                 if contextStillCurrent {
@@ -3899,11 +3966,14 @@ actor RecognitionSession {
                 } else {
                     // A failed input keeps the complete result ready for the user's manual paste.
                     let reason = plan == .failSafeClipboard ? "target terminated" : "target or context changed"
-                    DebugFileLogger.log("stop: \(reason); input skipped, preparing manual-paste fallback")
+                    DebugFileLogger.log(
+                        "stop: \(reason); input skipped, preparing manual-paste fallback "
+                            + "capturedTarget=\(targetValidation.capturedTarget.rawValue) contextMatches=\(targetValidation.processingContextMatches)"
+                    )
                     let deliveryReason: InputDeliveryDiagnostics.DeliveryReason
                     if plan == .failSafeClipboard, targetApp == nil {
                         deliveryReason = .noFocus
-                    } else if !allowInjection || !capturedTargetStillFocused {
+                    } else if !allowInjection || !targetValidation.capturedTarget.permitsDelivery {
                         deliveryReason = .targetChanged
                     } else {
                         deliveryReason = .contextChanged
@@ -4311,7 +4381,7 @@ actor RecognitionSession {
             )
             return
         }
-        guard !requiresCapturedDeliveryTarget || deliveryTarget?.isCurrent() == true else { return }
+        guard validateCapturedTarget().permitsDelivery else { return }
         let engine = injectionEngine
         let retainsClipboardResult = clipboardOutputPolicy.retainsNormalResult
         engine.clipboardRetention = retainsClipboardResult
@@ -4942,7 +5012,7 @@ actor RecognitionSession {
         var target = currentInputContextTarget()
         var captured: CapturedIntelliSenseContext
         intelliSenseInputBinding = nil
-        if requiresCapturedDeliveryTarget, deliveryTarget?.isCurrent() != true {
+        if !validateCapturedTarget().permitsDelivery {
             // Never inspect the new foreground field on behalf of an older queued segment.
             var snapshot = IntelliSenseContextSnapshot.appOnly(target)
             snapshot.captureReason = .targetChanged
@@ -4978,7 +5048,7 @@ actor RecognitionSession {
                 snapshot.captureReason = .blacklisted
             }
             captured = CapturedIntelliSenseContext(snapshot: snapshot, binding: nil)
-        } else if requiresCapturedDeliveryTarget, deliveryTarget?.isCurrent() != true {
+        } else if !validateCapturedTarget().permitsDelivery {
             var snapshot = IntelliSenseContextSnapshot.appOnly(target)
             snapshot.captureReason = .targetChanged
             captured = CapturedIntelliSenseContext(snapshot: snapshot, binding: nil)
@@ -6580,7 +6650,7 @@ extension RecognitionSession {
                 await stopRecording(expectedGeneration: sessionGeneration)
             }
             #if DEBUG
-            if capturesTextOutputForTesting, capturedTextOutputForTesting != nil { state = .idle }
+            if isolatesTextOutputForTesting, capturedTextOutputForTesting != nil { state = .idle }
             #endif
             // Errors use the existing failure/history path. A later segment remains independent.
         }
