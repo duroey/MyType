@@ -528,8 +528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         self.hotkeyManager.isProcessing = false
                         self.hotkeyManager.resetActiveState()
-                    case .finalized(let text, let injection, let llmFailed):
-                        appState.finalize(text: text, outcome: injection, llmFailed: llmFailed)
+                    case .finalized(let text, let injection, let llmFailed, let failureReason):
+                        appState.finalize(text: text, outcome: injection, llmFailed: llmFailed, failureReason: failureReason)
                         if injection == .inserted,
                            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             self.cmuxDefaultReplyController.markFocusedSurfaceUserInput()
@@ -1406,7 +1406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recordSelectionAskRecordingDidEnd(.finish)
                 hotkeyManager.isProcessing = false
             }
-        case .finalized(let text, let injection, _):
+        case .finalized(let text, let injection, _, _):
             if injection == .inserted,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cmuxDefaultReplyController.markFocusedSurfaceUserInput()

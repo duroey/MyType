@@ -1,18 +1,21 @@
 import Foundation
+import Security
 import XCTest
 @testable import Type4Me
 
 @MainActor
 final class PrivateVaultControllerTests: XCTestCase {
     private final class Harness: @unchecked Sendable {
-        enum Failure: Error { case missing, cancelled, unavailable }
+        enum Failure: Error { case missing, authorizationRequired, cancelled, unavailable }
         private let lock = NSLock()
         var existing = false
+        var requiresInteractionOnSilent = false
         var cancelInteractive = false
         var forceMissingKey = false
         var failMigration = false
         var delay: TimeInterval = 0
         var onUnlockStarted: (@Sendable () -> Void)?
+        var onLock: (@Sendable () -> Void)?
         private(set) var unlockPolicies: [Bool] = []
         private(set) var migrationCount = 0
         private(set) var importCount = 0
@@ -33,6 +36,7 @@ final class PrivateVaultControllerTests: XCTestCase {
                         if interactive && self.cancelInteractive { throw Failure.cancelled }
                         if self.forceMissingKey { throw Failure.missing }
                         if !interactive && !self.existing { throw Failure.missing }
+                        if !interactive && self.requiresInteractionOnSilent { throw Failure.authorizationRequired }
                         self.existing = true
                     }
                 },
@@ -43,11 +47,18 @@ final class PrivateVaultControllerTests: XCTestCase {
                     }
                 },
                 importBundledCredentials: { self.lock.withLock { self.importCount += 1 } },
-                lock: { self.lock.withLock { self.lockCount += 1 } },
+                lock: {
+                    let onLock = self.lock.withLock {
+                        self.lockCount += 1
+                        return self.onLock
+                    }
+                    onLock?()
+                },
                 invalidateCaches: { self.lock.withLock { self.invalidationCount += 1 } },
                 classifyError: { error in
                     switch error as? Failure {
                     case .missing: return .missingKey
+                    case .authorizationRequired: return .authorizationRequired
                     case .cancelled: return .cancelled
                     default: return .unavailable
                     }
@@ -80,6 +91,102 @@ final class PrivateVaultControllerTests: XCTestCase {
         XCTAssertEqual(result.migrations, 0)
         XCTAssertEqual(result.imports, 0)
         XCTAssertFalse(result.existing)
+    }
+
+    /// An existing protected store automatically requests shared authorization after a safe launch.
+    func testExistingVaultRequiringAuthorizationUnlocksAfterLaunch() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        let controller = PrivateVaultController(operations: harness.operations(), presentSetup: {
+            XCTFail("Existing private data must not be presented as a new installation")
+            return false
+        })
+
+        await controller.prepareAfterLaunch().value
+
+        XCTAssertEqual(controller.state, .unlocked)
+        XCTAssertEqual(harness.snapshot().policies, [false, true])
+        XCTAssertEqual(harness.snapshot().migrations, 2)
+        XCTAssertEqual(harness.snapshot().imports, 1)
+        XCTAssertTrue(harness.snapshot().existing)
+    }
+
+    /// Cancellation suppresses later automatic prompts while an explicit retry remains available.
+    func testCancelledStartupUnlockDoesNotRepeatAutomatically() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        harness.cancelInteractive = true
+        let controller = PrivateVaultController(operations: harness.operations(), presentSetup: {
+            XCTFail("Existing private data must not request first-run setup")
+            return false
+        })
+
+        await controller.prepareAfterLaunch().value
+        await controller.prepareAfterLaunch().value
+        XCTAssertEqual(controller.state, .locked)
+        XCTAssertEqual(harness.snapshot().policies, [false, true, false])
+        XCTAssertTrue(harness.snapshot().existing)
+
+        harness.cancelInteractive = false
+        let retry = await controller.authorizeForUse()
+        XCTAssertEqual(retry, .unlocked)
+        XCTAssertEqual(harness.snapshot().policies, [false, true, false, true])
+    }
+
+    /// Headless and busy startup probes defer authorization without consuming a later safe chance.
+    func testExistingVaultDefersAuthorizationUntilStartupIsSafe() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        let controller = PrivateVaultController(operations: harness.operations(), presentSetup: {
+            XCTFail("Existing private data must not request first-run setup")
+            return false
+        })
+
+        await controller.prepareAfterLaunch(presentSetupIfNeeded: false).value
+        await controller.prepareAfterLaunch(shouldPresentSetup: { false }).value
+        XCTAssertEqual(harness.snapshot().policies, [false, false])
+        XCTAssertEqual(controller.state, .locked)
+
+        await controller.prepareAfterLaunch().value
+        XCTAssertEqual(harness.snapshot().policies, [false, false, false, true])
+        XCTAssertEqual(controller.state, .unlocked)
+    }
+
+    /// A cancelled startup waiter cannot promote a delayed silent check into a system prompt.
+    func testCancelledStartupTaskDoesNotAuthorizeAfterSilentCheck() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        harness.delay = 0.1
+        let started = expectation(description: "Silent check started")
+        harness.onUnlockStarted = { started.fulfill() }
+        let controller = PrivateVaultController(operations: harness.operations())
+
+        let startup = controller.prepareAfterLaunch()
+        await fulfillment(of: [started], timeout: 2)
+        startup.cancel()
+        await startup.value
+
+        XCTAssertEqual(harness.snapshot().policies, [false])
+        XCTAssertEqual(controller.state, .locked)
+    }
+
+    /// Concurrent startup callers share their silent check and perform one interactive recovery.
+    func testConcurrentStartupRequestsShareOneInteractiveRecovery() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        harness.delay = 0.1
+        let controller = PrivateVaultController(operations: harness.operations())
+        let startups = (0..<12).map { _ in controller.prepareAfterLaunch() }
+
+        for startup in startups { await startup.value }
+
+        XCTAssertEqual(harness.snapshot().policies, [false, true])
+        XCTAssertEqual(controller.state, .unlocked)
     }
 
     /// Skipping first-run setup suppresses repeated explanations for the rest of this launch.
@@ -174,6 +281,139 @@ final class PrivateVaultControllerTests: XCTestCase {
         XCTAssertEqual(controller.state, .unlocked)
     }
 
+    /// Business recovery checks the actual vault even when the last displayed state was unlocked.
+    func testAuthorizeForUseDoesNotTrustPreviouslyUnlockedState() async {
+        let harness = Harness()
+        harness.existing = true
+        let controller = PrivateVaultController(operations: harness.operations())
+        await controller.prepareSilently()
+        XCTAssertEqual(controller.state, .unlocked)
+
+        harness.cancelInteractive = true
+        let result = await controller.authorizeForUse()
+
+        XCTAssertEqual(result, .cancelled)
+        XCTAssertEqual(harness.snapshot().policies, [false, true])
+        XCTAssertEqual(controller.state, .locked)
+    }
+
+    /// All business waiters receive the same cancellation instead of observing mutable UI status.
+    func testConcurrentBusinessAuthorizationsShareCancellationResult() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.cancelInteractive = true
+        harness.delay = 0.1
+        let controller = PrivateVaultController(operations: harness.operations())
+        let requests = (0..<12).map { _ in Task { @MainActor in await controller.authorizeForUse() } }
+
+        for request in requests {
+            let result = await request.value
+            XCTAssertEqual(result, .cancelled)
+        }
+
+        XCTAssertEqual(harness.snapshot().policies, [true])
+        XCTAssertEqual(controller.state, .locked)
+    }
+
+    /// Business requests waiting on one silent failure share exactly one interactive upgrade.
+    func testBusinessRequestsDuringSilentCheckShareOneUpgrade() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        harness.delay = 0.1
+        let started = expectation(description: "Silent check started")
+        harness.onUnlockStarted = { started.fulfill() }
+        let controller = PrivateVaultController(operations: harness.operations())
+        let checking = Task { @MainActor in await controller.prepareSilently() }
+        await fulfillment(of: [started], timeout: 2)
+        harness.onUnlockStarted = nil
+        let requests = (0..<12).map { _ in Task { @MainActor in await controller.authorizeForUse() } }
+
+        await checking.value
+        for request in requests {
+            let result = await request.value
+            XCTAssertEqual(result, .unlocked)
+        }
+
+        XCTAssertEqual(harness.snapshot().policies, [false, true])
+        XCTAssertEqual(harness.snapshot().migrations, 2)
+    }
+
+    /// Cancelling one silent-check waiter does not cancel another feature's shared recovery.
+    func testCancelledBusinessWaiterDoesNotCancelSharedAuthorization() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.requiresInteractionOnSilent = true
+        harness.delay = 0.1
+        let started = expectation(description: "Silent check started")
+        harness.onUnlockStarted = { started.fulfill() }
+        let controller = PrivateVaultController(operations: harness.operations())
+        let checking = Task { @MainActor in await controller.prepareSilently() }
+        await fulfillment(of: [started], timeout: 2)
+        harness.onUnlockStarted = nil
+        let cancelled = Task { @MainActor in await controller.authorizeForUse() }
+        let continuing = Task { @MainActor in await controller.authorizeForUse() }
+        await Task.yield()
+        cancelled.cancel()
+
+        let cancelledResult = await cancelled.value
+        let continuingResult = await continuing.value
+        await checking.value
+
+        XCTAssertEqual(cancelledResult, .cancelled)
+        XCTAssertEqual(continuingResult, .unlocked)
+        XCTAssertEqual(harness.snapshot().policies, [false, true])
+    }
+
+    /// A migration failure during a shared silent check cannot turn into another authorization.
+    func testBusinessRecoveryDoesNotUpgradeMigrationFailure() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.failMigration = true
+        harness.delay = 0.1
+        let started = expectation(description: "Silent check started")
+        harness.onUnlockStarted = { started.fulfill() }
+        let controller = PrivateVaultController(operations: harness.operations())
+        let checking = Task { @MainActor in await controller.prepareSilently() }
+        await fulfillment(of: [started], timeout: 2)
+        let result = await controller.authorizeForUse()
+        await checking.value
+
+        XCTAssertEqual(result, .unavailable)
+        XCTAssertEqual(harness.snapshot().policies, [false])
+        XCTAssertEqual(controller.state, .failed)
+    }
+
+    /// Termination invalidates late authorization results and drains the final cache lock afterward.
+    func testTerminationSuppressesLateUnlockResultAndNotification() async {
+        let harness = Harness()
+        harness.existing = true
+        harness.delay = 0.1
+        let started = expectation(description: "Interactive unlock started")
+        let locked = expectation(description: "Termination cleanup locked the vault")
+        harness.onUnlockStarted = { started.fulfill() }
+        harness.onLock = { locked.fulfill() }
+        let observer = NotificationCenter.default.addObserver(forName: .privateVaultDidUnlock, object: nil, queue: nil) { _ in
+            harness.recordUnlockNotification()
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let controller = PrivateVaultController(operations: harness.operations())
+        let request = Task { @MainActor in await controller.authorizeForUse() }
+        await fulfillment(of: [started], timeout: 2)
+
+        controller.releaseForTermination()
+        let result = await request.value
+        await fulfillment(of: [locked], timeout: 2)
+        let afterTermination = await controller.authorizeForUse()
+
+        XCTAssertEqual(result, .unavailable)
+        XCTAssertEqual(afterTermination, .unavailable)
+        XCTAssertNotEqual(controller.state, .unlocked)
+        XCTAssertEqual(harness.notificationCount(), 0)
+        XCTAssertEqual(harness.snapshot().policies, [true])
+        XCTAssertEqual(harness.snapshot().locks, 1)
+    }
+
     /// A failed migration re-locks cached secrets and preserves existing-store identity.
     func testMigrationFailureLocksCachesWithoutReinitialization() async {
         let harness = Harness()
@@ -217,6 +457,36 @@ final class PrivateVaultControllerTests: XCTestCase {
         XCTAssertEqual(controller.state, .unlocked)
         XCTAssertEqual(harness.notificationCount(), 1)
         XCTAssertEqual(harness.snapshot().policies, [false, false])
+    }
+
+    /// Only local authorization failures are recoverable; missing, damaged and migrated data stay distinct.
+    func testFailureClassificationPreservesAuthorizationBoundaries() {
+        let cases: [(Error, PrivateVaultController.FailureKind)] = [
+            (KeychainReadError.locked(errSecInteractionNotAllowed), .authorizationRequired),
+            (KeychainReadError.locked(errSecAuthFailed), .authorizationRequired),
+            (PrivateDataVault.Failure.locked, .authorizationRequired),
+            (PrivateVaultKeyStoreError.interactionRequired, .authorizationRequired),
+            (PrivateVaultKeyStoreError.keychain(errSecInteractionRequired), .authorizationRequired),
+            (PrivateVaultKeyStoreError.keychain(errSecAuthFailed), .authorizationRequired),
+            (PrivateVaultKeyStoreError.cancelled, .cancelled),
+            (PrivateVaultKeyStoreError.keychain(errSecUserCanceled), .cancelled),
+            (KeychainReadError.unavailable(errSecUserCanceled), .cancelled),
+            (PrivateVaultKeyStoreError.keyMissing, .missingKey),
+            (PrivateVaultKeyStoreError.keychain(errSecItemNotFound), .unavailable),
+            (KeychainReadError.invalidData, .unavailable),
+            (KeychainReadError.migrationIncomplete, .unavailable),
+            (KeychainReadError.unavailable(errSecNotAvailable), .unavailable),
+            (PrivateDataVault.Failure.invalidEnvelope, .unavailable),
+            (PrivateDataVault.Failure.invalidContents, .unavailable),
+            (PrivateVaultKeyStoreError.invalidKey, .unavailable),
+            (PrivateVaultKeyStoreError.verificationFailed, .unavailable),
+            (PrivateVaultKeyStoreError.interactionPolicy(errSecInteractionRequired), .unavailable),
+            (NSError(domain: "HTTP", code: 401, userInfo: [NSLocalizedDescriptionKey: "locked"]), .unavailable),
+        ]
+
+        for (error, expected) in cases {
+            XCTAssertEqual(PrivateVaultController.failureKind(for: error), expected)
+        }
     }
 
     /// Every status renders Chinese, English and Chinese again without replacing semantic state.

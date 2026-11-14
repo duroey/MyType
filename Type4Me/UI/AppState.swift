@@ -1704,8 +1704,12 @@ final class AppState {
     var recordingStartDate: Date?
     var availableModes: [ProcessingMode]
     var feedbackMessage: String = L("已完成", "Done") {
-        didSet { agentRoutingResult = nil }
+        didSet {
+            agentRoutingResult = nil
+            processingFailureFeedback = nil
+        }
     }
+    private(set) var processingFailureFeedback: ProcessingFailureFeedback?
     /// Keeps navigation feedback semantic while the done/error surface is visible.
     private(set) var agentRoutingResult: AgentRouterResult?
     var feedbackKind: FeedbackKind = .standard
@@ -1957,7 +1961,8 @@ final class AppState {
         showDone(message: message, delay: .seconds(2.5))
     }
 
-    func finalize(text: String, outcome: InjectionOutcome, llmFailed: Bool = false) {
+    func finalize(text: String, outcome: InjectionOutcome, llmFailed: Bool = false,
+                  failureReason: ProcessingFailureReason? = nil) {
         // Cancellation is acknowledged before ASR/history cleanup finishes.
         // Its late result must neither restart feedback nor reopen the panel.
         guard barPhase == .processing else {
@@ -1971,6 +1976,12 @@ final class AppState {
         segments = [TranscriptionSegment(text: text, isConfirmed: true)]
         if llmFailed {
             feedbackKind = .warning
+            if let failureReason {
+                let feedback = ProcessingFailureFeedback(reason: failureReason, outcome: outcome)
+                showDone(message: feedback.message(english: AppLanguage.current == .en), delay: .seconds(2.0))
+                processingFailureFeedback = feedback
+                return
+            }
             let message: String
             switch outcome {
             case .copiedToClipboard:
@@ -2218,7 +2229,8 @@ final class AppState {
     /// Returns:
     ///   Localized routing feedback, or the existing message for other feedback.
     func feedbackMessage(for language: AppLanguage) -> String {
-        agentRoutingResult?.message(language: language) ?? feedbackMessage
+        processingFailureFeedback?.message(english: language == .en)
+            ?? agentRoutingResult?.message(language: language) ?? feedbackMessage
     }
 
     // MARK: Computed

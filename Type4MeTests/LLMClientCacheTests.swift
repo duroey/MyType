@@ -2,6 +2,30 @@ import XCTest
 @testable import Type4Me
 
 final class LLMClientCacheTests: XCTestCase {
+    /// A locked vault must remain a typed read failure rather than appearing unconfigured.
+    func testRuntimeResolutionPreservesLockedCredentialError() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("llm-runtime-vault-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        KeychainService.useIsolatedStorageForTesting(
+            directory: directory, namespace: UUID().uuidString, isolateDefaults: true
+        )
+        defer {
+            KeychainService.resetStorageAfterTesting()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        KeychainService.selectedLLMProvider = .deepseek
+        try KeychainService.saveLLMCredentials(for: .deepseek,
+            values: ["apiKey": "isolated-fixture-key", "model": "deepseek-chat"])
+        PrivateVaultRegistry.vault(directory: directory, testing: true).lock()
+        var cache = LLMClientCache()
+        XCTAssertThrowsError(try LLMRuntime.resolve(cache: &cache)) { error in
+            guard let readError = error as? KeychainReadError, case .locked = readError else {
+                return XCTFail("The original locked-vault error must reach the foreground recovery boundary")
+            }
+        }
+    }
+
     func testReusesClientForMatchingConfiguration() {
         var cache = LLMClientCache()
         let key = makeKey()

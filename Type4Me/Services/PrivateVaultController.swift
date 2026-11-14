@@ -75,11 +75,18 @@ extension Notification.Name {
     static let privateVaultDidLock = Notification.Name("MyTypePrivateVaultDidLock")
 }
 
+/// Describes one shared authorization attempt without exposing credentials or storage errors.
+enum PrivateVaultAuthorizationResult: Equatable, Sendable {
+    case unlocked
+    case cancelled
+    case unavailable
+}
+
 /// Owns the only user-facing authorization flow; business operations never enable Keychain UI.
 @MainActor
 @Observable
 final class PrivateVaultController {
-    enum FailureKind: Sendable { case missingKey, authorizationRequired, cancelled, unavailable }
+    enum FailureKind: Equatable, Sendable { case missingKey, authorizationRequired, cancelled, unavailable }
 
     /// Injectable synchronous operations execute only on the controller's serial worker.
     struct Operations: Sendable {
@@ -93,16 +100,41 @@ final class PrivateVaultController {
     }
 
     private enum Intent: Sendable { case silent, interactive }
+
+    /// Keeps each caller's outcome independent of later observable state changes.
+    private struct OperationResult: Sendable {
+        let state: PrivateVaultState
+        let failure: FailureKind?
+
+        static let cancelled = Self(state: .locked, failure: .cancelled)
+        static let unavailable = Self(state: .failed, failure: .unavailable)
+
+        var authorization: PrivateVaultAuthorizationResult {
+            if state == .unlocked { return .unlocked }
+            return failure == .cancelled ? .cancelled : .unavailable
+        }
+
+        var permitsInteractiveUpgrade: Bool {
+            failure == .authorizationRequired || (state == .needsSetup && failure == .missingKey)
+        }
+    }
+
+    /// Shares one upgrade even when a silent check's waiters resume at different times.
+    private final class SilentUpgrade {
+        var task: Task<OperationResult, Never>?
+    }
+
     static let shared = PrivateVaultController()
 
     private(set) var state: PrivateVaultState = .checking
     private let operations: Operations
     private let presentSetup: @MainActor () -> Bool
     private let queue = DispatchQueue(label: "com.mytype.private-vault.authorization", qos: .userInitiated)
-    private var inFlight: Task<Void, Never>?
+    private var inFlight: Task<OperationResult, Never>?
     private var inFlightIntent: Intent?
+    private var inFlightUpgrade: SilentUpgrade?
     private var requestID: UUID?
-    private var setupPromptShown = false
+    private var startupInteractionAttempted = false
     private var announcedUnlocked = false
     private var terminating = false
 
@@ -116,7 +148,7 @@ final class PrivateVaultController {
         self.presentSetup = presentSetup ?? Self.presentInitialSetup
     }
 
-    /// Checks existing access, then offers setup at most once during this normal foreground launch.
+    /// Checks access, then initializes or unlocks shared protection once during a safe normal launch.
     ///
     /// Args:
     ///   presentSetupIfNeeded: False for headless launches or while the system-permission wizard is active.
@@ -129,20 +161,39 @@ final class PrivateVaultController {
         shouldPresentSetup: @escaping @MainActor () -> Bool = { true }
     ) -> Task<Void, Never> {
         Task { @MainActor [weak self] in
-            guard let self, !self.terminating else { return }
-            await self.prepareSilently()
-            guard presentSetupIfNeeded, self.state == .needsSetup,
-                  !self.setupPromptShown, !self.terminating, shouldPresentSetup() else { return }
-            self.setupPromptShown = true
-            if self.presentSetup() { await self.unlock() }
+            guard let self, !Task.isCancelled, !self.terminating else { return }
+            let result = await self.perform(.silent)
+            guard !Task.isCancelled, presentSetupIfNeeded, !self.startupInteractionAttempted,
+                  !self.terminating, shouldPresentSetup() else { return }
+            switch result.state {
+            case .needsSetup where result.failure != .cancelled:
+                self.startupInteractionAttempted = true
+                if self.presentSetup() { await self.unlock() }
+            case .locked where result.failure == .authorizationRequired:
+                self.startupInteractionAttempted = true
+                _ = await self.authorizeForUse()
+            default:
+                break
+            }
         }
     }
 
     /// Attempts existing shared access without creating a key or allowing authorization UI.
-    func prepareSilently() async { await perform(.silent) }
+    func prepareSilently() async { _ = await perform(.silent) }
 
     /// Allows one deliberate shared authorization, never an individual provider prompt.
-    func unlock() async { await perform(.interactive) }
+    func unlock() async { _ = await authorizeForUse() }
+
+    /// Recovers a foreground business operation through the single shared authorization owner.
+    ///
+    /// Returns:
+    ///   This request's outcome, independent of later controller status changes.
+    func authorizeForUse() async -> PrivateVaultAuthorizationResult {
+        guard !terminating else { return .unavailable }
+        guard !Task.isCancelled else { return .cancelled }
+        startupInteractionAttempted = true
+        return await perform(.interactive).authorization
+    }
 
     /// Releases cached secrets after any in-flight worker operation and suppresses late UI results.
     func releaseForTermination() {
@@ -161,32 +212,58 @@ final class PrivateVaultController {
     ///
     /// Args:
     ///   intent: Whether this request may ask the system for authorization.
-    private func perform(_ intent: Intent) async {
-        guard !terminating else { return }
+    ///   mayUpgradeSilent: Whether a pending silent result may become one interactive request.
+    /// Returns:
+    ///   The exact shared attempt outcome, or the caller's cancellation/termination boundary.
+    private func perform(_ intent: Intent, mayUpgradeSilent: Bool = true) async -> OperationResult {
+        guard !terminating else { return .unavailable }
+        guard !Task.isCancelled else { return .cancelled }
         if let inFlight {
             let existingIntent = inFlightIntent
-            await inFlight.value
-            if intent == .interactive, existingIntent == .silent, state != .unlocked, !terminating {
-                await perform(.interactive)
+            let upgrade = inFlightUpgrade
+            let result = await inFlight.value
+            guard !terminating else { return .unavailable }
+            guard !Task.isCancelled else { return .cancelled }
+            if intent == .interactive, existingIntent == .silent, mayUpgradeSilent,
+               result.permitsInteractiveUpgrade, let upgrade {
+                let promoted: Task<OperationResult, Never>
+                if let shared = upgrade.task {
+                    promoted = shared
+                } else {
+                    let shared = Task { @MainActor [weak self] in
+                        guard let self else { return OperationResult.unavailable }
+                        return await self.perform(.interactive, mayUpgradeSilent: false)
+                    }
+                    upgrade.task = shared
+                    promoted = shared
+                }
+                let promotedResult = await promoted.value
+                guard !terminating else { return .unavailable }
+                return Task.isCancelled ? .cancelled : promotedResult
             }
-            return
+            return result
         }
         let id = UUID()
         requestID = id
         inFlightIntent = intent
+        inFlightUpgrade = intent == .silent ? SilentUpgrade() : nil
         state = .checking
         let operations = self.operations
         let queue = self.queue
-        let task = Task<Void, Never> { @MainActor [weak self] in
-            let result: PrivateVaultState = await withCheckedContinuation { continuation in
+        let task = Task<OperationResult, Never> { @MainActor [weak self] in
+            guard !Task.isCancelled, self?.terminating == false else { return .unavailable }
+            let result: OperationResult = await withCheckedContinuation { continuation in
                 queue.async {
                     continuation.resume(returning: Self.run(intent, operations: operations))
                 }
             }
             self?.finish(result, request: id)
+            return result
         }
         inFlight = task
-        await task.value
+        let result = await task.value
+        guard !terminating else { return .unavailable }
+        return Task.isCancelled ? .cancelled : result
     }
 
     /// Runs key access and all authorized migration work without blocking the main actor.
@@ -196,22 +273,25 @@ final class PrivateVaultController {
     ///   operations: Testable storage boundary with no UI objects.
     /// Returns:
     ///   A semantic result containing no credential bytes or raw error messages.
-    nonisolated private static func run(_ intent: Intent, operations: Operations) -> PrivateVaultState {
+    nonisolated private static func run(_ intent: Intent, operations: Operations) -> OperationResult {
         let existed = operations.hasEncryptedStore()
         do {
             try operations.unlock(intent == .interactive)
             try operations.migrate()
             try operations.importBundledCredentials()
             try operations.migrate()
-            return .unlocked
+            return OperationResult(state: .unlocked, failure: nil)
         } catch {
             operations.lock()
             operations.invalidateCaches()
-            switch operations.classifyError(error) {
-            case .missingKey: return existed ? .failed : .needsSetup
-            case .authorizationRequired, .cancelled: return existed ? .locked : .needsSetup
-            case .unavailable: return .failed
+            let failure = operations.classifyError(error)
+            let state: PrivateVaultState
+            switch failure {
+            case .missingKey: state = existed ? .failed : .needsSetup
+            case .authorizationRequired, .cancelled: state = existed ? .locked : .needsSetup
+            case .unavailable: state = .failed
             }
+            return OperationResult(state: state, failure: failure)
         }
     }
 
@@ -220,13 +300,14 @@ final class PrivateVaultController {
     /// Args:
     ///   result: Completed worker status.
     ///   request: Token still owning this operation.
-    private func finish(_ result: PrivateVaultState, request: UUID) {
+    private func finish(_ result: OperationResult, request: UUID) {
         guard !terminating, requestID == request else { return }
         inFlight = nil
         inFlightIntent = nil
+        inFlightUpgrade = nil
         requestID = nil
-        state = result
-        if result == .unlocked {
+        state = result.state
+        if result.state == .unlocked {
             if !announcedUnlocked {
                 announcedUnlocked = true
                 NotificationCenter.default.post(name: .privateVaultDidUnlock, object: nil)
@@ -245,23 +326,45 @@ final class PrivateVaultController {
             importBundledCredentials: { _ = try BundledCredentialBootstrap.importIfAvailable() },
             lock: { PrivateVaultRegistry.sharedVault.lock() },
             invalidateCaches: { KeychainService.invalidatePrivateVaultCaches() },
-            classifyError: { error in
-                if let error = error as? PrivateDataVault.Failure, error == .locked { return .authorizationRequired }
-                guard let error = error as? PrivateVaultKeyStoreError else { return .unavailable }
-                switch error {
-                case .keyMissing: return .missingKey
-                case .interactionRequired: return .authorizationRequired
-                case .cancelled: return .cancelled
-                case .keychain(let status):
-                    if status == errSecUserCanceled { return .cancelled }
-                    if status == errSecInteractionNotAllowed || status == errSecInteractionRequired || status == errSecAuthFailed {
-                        return .authorizationRequired
-                    }
-                    return .unavailable
-                case .invalidKey, .interactionPolicy, .verificationFailed: return .unavailable
-                }
-            }
+            classifyError: { Self.failureKind(for: $0) }
         )
+    }
+
+    /// Classifies only typed local storage failures, without guessing from messages or HTTP errors.
+    ///
+    /// Args:
+    ///   error: Error returned by a credential, vault or master-key operation.
+    /// Returns:
+    ///   The safe recovery category; cancellation, corruption and migration failures never request unlock.
+    nonisolated static func failureKind(for error: Error) -> FailureKind {
+        if let error = error as? KeychainReadError {
+            switch error {
+            case .locked(let status):
+                return status == errSecUserCanceled ? .cancelled : .authorizationRequired
+            case .unavailable(let status):
+                return status == errSecUserCanceled ? .cancelled : .unavailable
+            case .invalidData, .migrationIncomplete:
+                return .unavailable
+            }
+        }
+        if let error = error as? PrivateDataVault.Failure {
+            return error == .locked ? .authorizationRequired : .unavailable
+        }
+        guard let error = error as? PrivateVaultKeyStoreError else { return .unavailable }
+        switch error {
+        case .keyMissing: return .missingKey
+        case .interactionRequired: return .authorizationRequired
+        case .cancelled: return .cancelled
+        case .keychain(let status):
+            switch status {
+            case errSecUserCanceled: return .cancelled
+            case errSecInteractionNotAllowed, errSecInteractionRequired, errSecAuthFailed:
+                return .authorizationRequired
+            default: return .unavailable
+            }
+        case .invalidKey, .interactionPolicy, .verificationFailed:
+            return .unavailable
+        }
     }
 
     /// Presents one application-level explanation before any optional system authentication.

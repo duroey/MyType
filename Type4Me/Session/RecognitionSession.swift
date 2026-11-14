@@ -306,6 +306,14 @@ actor RecognitionSession {
         return .shared
     }
     private var llmClientCache = LLMClientCache()
+    private var credentialAuthorizationGeneration: Int?
+    private var credentialAuthorizationFailure: PrivateCredentialAccessError?
+    private var credentialAuthorizationWaitingGeneration: Int?
+    private var credentialAuthorizationAudioOverflow = false
+    private var pendingCredentialFailure: ProcessingFailureReason?
+    #if DEBUG
+    private var credentialAuthorizationForTesting: (@Sendable () async -> PrivateVaultAuthorizationResult)?
+    #endif
     private(set) var recordingPurpose: RecordingPurpose = .input(.direct)
 
     private let logger = Logger(
@@ -317,17 +325,137 @@ actor RecognitionSession {
     private var isCloudMode: Bool { activeProvider == .cloud }
     #endif
 
-    private func resolveLLMRuntime() async -> ResolvedLLMRuntime? {
+    /// Reads configuration on this actor and requests at most one shared authorization per session.
+    ///
+    /// Args:
+    ///   generation: Session that still owns this read after a system prompt completes.
+    ///   allowsAuthorization: False for passive connection warmup.
+    ///   read: Synchronous, typed configuration read; never a network request or text delivery.
+    /// Returns:
+    ///   The first successful read, with one retry after successful authorization.
+    /// Throws:
+    ///   Original nonauthorization errors, explicit cancellation, or an exhausted recovery.
+    private func readPrivateConfiguration<Value>(generation: Int, allowsAuthorization: Bool = true,
+                                                read: () throws -> Value) async throws -> Value {
+        guard !Task.isCancelled, generation == sessionGeneration, state != .idle else {
+            throw CancellationError()
+        }
+        do { return try read() }
+        catch {
+            guard PrivateVaultController.failureKind(for: error) == .authorizationRequired,
+                  allowsAuthorization else { throw error }
+            if let staleClient = llmClientCache.remove() {
+                await staleClient.invalidate()
+                guard !Task.isCancelled, generation == sessionGeneration, state != .idle else {
+                    throw CancellationError()
+                }
+            }
+            guard credentialAuthorizationGeneration != generation else {
+                throw credentialAuthorizationFailure ?? .authorizationUnavailable
+            }
+            credentialAuthorizationGeneration = generation
+            credentialAuthorizationFailure = .authorizationUnavailable
+            credentialAuthorizationWaitingGeneration = generation
+            credentialAuthorizationAudioOverflow = false
+            if !requiresCapturedDeliveryTarget {
+                #if DEBUG
+                // Configuration-only fixtures must never inspect the user's real Accessibility tree.
+                deliveryTarget = credentialAuthorizationForTesting == nil ? ConcurrentRecordingTarget.capture() : nil
+                #else
+                deliveryTarget = ConcurrentRecordingTarget.capture()
+                #endif
+                // Missing evidence also closes automatic delivery; never replace it with post-prompt focus.
+                requiresCapturedDeliveryTarget = true
+            }
+            let outcome: PrivateVaultAuthorizationResult
+            #if DEBUG
+            if let authorize = credentialAuthorizationForTesting { outcome = await authorize() }
+            else { outcome = await PrivateVaultController.shared.authorizeForUse() }
+            #else
+            outcome = await PrivateVaultController.shared.authorizeForUse()
+            #endif
+            guard !Task.isCancelled, generation == sessionGeneration, state != .idle else {
+                throw CancellationError()
+            }
+            credentialAuthorizationWaitingGeneration = nil
+            guard !credentialAuthorizationAudioOverflow else { throw PrivateCredentialAccessError.recordingBufferLimit }
+            switch outcome {
+            case .cancelled:
+                credentialAuthorizationFailure = .authorizationCancelled
+                throw PrivateCredentialAccessError.authorizationCancelled
+            case .unavailable:
+                throw PrivateCredentialAccessError.authorizationUnavailable
+            case .unlocked:
+                let value = try read()
+                credentialAuthorizationFailure = nil
+                return value
+            }
+        }
+    }
+
+    #if DEBUG
+    /// Replaces only system authorization; fixtures still exercise the production read/retry boundary.
+    func setCredentialAuthorizationForTesting(_ operation: @escaping @Sendable () async -> PrivateVaultAuthorizationResult) {
+        credentialAuthorizationForTesting = operation
+    }
+
+    /// Exercises typed recovery without creating clients, capturing audio or accessing real credentials.
+    func readPrivateConfigurationForTesting(allowsAuthorization: Bool = true,
+                                           read: @Sendable () throws -> String) async throws -> String {
+        try await readPrivateConfiguration(generation: sessionGeneration,
+                                           allowsAuthorization: allowsAuthorization, read: read)
+    }
+
+    /// Reports the authorization delivery barrier without reading Accessibility or any field contents.
+    func requiresAuthorizationDeliveryTargetForTesting() -> Bool { requiresCapturedDeliveryTarget }
+    #endif
+
+    /// Resolves one provider without retaining an inout client cache across an authorization prompt.
+    ///
+    /// Args:
+    ///   allowsAuthorization: Whether this is foreground work rather than passive warmup.
+    /// Returns:
+    ///   An authorized runtime, or nil with semantic failure metadata for the current session.
+    private func resolveLLMRuntime(allowsAuthorization: Bool = true) async -> ResolvedLLMRuntime? {
         #if DEBUG
         if let client = injectedLLMClient {
             let dummyConfig = LLMConfig(apiKey: "test", model: "test-model", baseURL: "https://example.com")
             return ResolvedLLMRuntime(providerID: "mock", client: client, config: dummyConfig)
         }
         #endif
-        guard let resolution = LLMRuntime.resolve(
-            isCloudMode: isCloudModeForLLM,
-            cache: &llmClientCache
-        ) else {
+        let generation = sessionGeneration
+        let resolution: ResolvedLLMRuntimeCacheEntry?
+        do {
+            if isCloudModeForLLM {
+                resolution = try LLMRuntime.resolve(isCloudMode: true, cache: &llmClientCache)
+            } else {
+                let provider = KeychainService.selectedLLMProvider
+                let bypassProxy = ProxyBypassMode.current.bypassLLM
+                let config = try await readPrivateConfiguration(generation: generation,
+                    allowsAuthorization: allowsAuthorization) {
+                    try KeychainService.loadLLMProviderConfigForUse(for: provider)?.toLLMConfig()
+                }
+                guard !Task.isCancelled, generation == sessionGeneration, state != .idle,
+                      !cancellationSkipsLLM else { return nil }
+                resolution = config.map {
+                    LLMRuntime.resolveConfigured(provider: provider, config: $0, bypassProxy: bypassProxy,
+                                                 cache: &llmClientCache)
+                }
+            }
+            if allowsAuthorization { pendingCredentialFailure = resolution == nil ? .credentialsMissing : nil }
+        } catch {
+            guard !Task.isCancelled, generation == sessionGeneration, state != .idle else { return nil }
+            if allowsAuthorization {
+                if error as? PrivateCredentialAccessError == .authorizationCancelled {
+                    pendingCredentialFailure = .authorizationCancelled
+                } else if PrivateVaultController.failureKind(for: error) == .authorizationRequired {
+                    pendingCredentialFailure = .privateDataLocked
+                } else { pendingCredentialFailure = .privateDataUnavailable }
+            }
+            if let staleClient = llmClientCache.remove() { await staleClient.invalidate() }
+            return nil
+        }
+        guard let resolution else {
             if let staleClient = llmClientCache.remove() {
                 await staleClient.invalidate()
                 DebugFileLogger.log("llm client cache cleared reason=configurationUnavailable")
@@ -1517,6 +1645,11 @@ actor RecognitionSession {
         // reliably observe `.starting` and tear this attempt down.
         sessionGeneration &+= 1
         let myGeneration = sessionGeneration
+        credentialAuthorizationGeneration = nil
+        credentialAuthorizationFailure = nil
+        credentialAuthorizationWaitingGeneration = nil
+        credentialAuthorizationAudioOverflow = false
+        pendingCredentialFailure = nil
         workerPresentationID = replayingRecording?.id ?? myGeneration
         if replayingRecording == nil { visiblePresentationID = workerPresentationID }
         deliveryTarget = replayingRecording?.target
@@ -1845,7 +1978,11 @@ actor RecognitionSession {
             }
         } else {
             do {
-                if let savedConfig = try KeychainService.loadASRConfigForUse(for: provider) {
+                let savedConfig = try await readPrivateConfiguration(generation: myGeneration) {
+                    try KeychainService.loadASRConfigForUse(for: provider)
+                }
+                guard !Task.isCancelled, sessionGeneration == myGeneration, state == .starting else { return }
+                if let savedConfig {
                     config = savedConfig
                     NSLog("[Session] Loaded %@ credentials from secure store", provider.rawValue)
                 } else if provider == .volcano,
@@ -1882,6 +2019,7 @@ actor RecognitionSession {
                     return
                 }
             } catch let error as KeychainReadError {
+                guard !Task.isCancelled, sessionGeneration == myGeneration, state == .starting else { return }
                 NSLog(
                     "[Session] ASR credentials unavailable provider=%@: %@",
                     provider.rawValue,
@@ -1903,6 +2041,7 @@ actor RecognitionSession {
                 )
                 return
             } catch {
+                guard !Task.isCancelled, sessionGeneration == myGeneration, state == .starting else { return }
                 NSLog(
                     "[Session] Unexpected credential read failure provider=%@: %@",
                     provider.rawValue,
@@ -1913,7 +2052,8 @@ actor RecognitionSession {
                     domain: "mytype",
                     code: -5,
                     userInfo: [
-                        NSLocalizedDescriptionKey: L("无法读取 API 凭证", "Unable to read API credentials"),
+                        NSLocalizedDescriptionKey: (error as? PrivateCredentialAccessError)?.errorDescription
+                            ?? L("无法读取 API 凭证", "Unable to read API credentials"),
                     ]
                 )), ownerGeneration: myGeneration)
                 emitRecognitionEvent(.completed, ownerGeneration: myGeneration)
@@ -1925,6 +2065,7 @@ actor RecognitionSession {
             }
         }
 
+        guard !Task.isCancelled, sessionGeneration == myGeneration, state == .starting else { return }
         self.currentConfig = config
         sessionASRModelLabel = Self.asrModelLabel(for: provider, config: config)
 
@@ -2174,7 +2315,7 @@ actor RecognitionSession {
 
         // Pre-warm LLM connection for modes with post-processing
         if !currentMode.prompt.isEmpty {
-            let runtime = await resolveLLMRuntime()
+            let runtime = await resolveLLMRuntime(allowsAuthorization: false)
             guard !Task.isCancelled,
                   sessionGeneration == myGeneration,
                   state == .recording else {
@@ -2364,6 +2505,14 @@ actor RecognitionSession {
             return
         }
 
+        if credentialAuthorizationWaitingGeneration == expectedGeneration {
+            let maximum = bufferedRecordings.configuration.maximumSegmentBytes
+            let buffered = frameBuffer.recordedAudio().count
+            guard buffered <= maximum, data.count <= maximum - buffered else {
+                credentialAuthorizationAudioOverflow = true
+                return
+            }
+        }
         let chunks = frameBuffer.appendFrame(data)
         if Self.rms16(data) >= max(autoStopEffectiveThreshold, Self.autoStopMinRMSThreshold) {
             markSpeechDetected()
@@ -2797,7 +2946,7 @@ actor RecognitionSession {
             audioEngine.stop()
             audioEngine.onAudioChunk = nil
         }
-        if replayingRecording == nil {
+        if replayingRecording == nil, !requiresCapturedDeliveryTarget {
             #if DEBUG
             if recordedAudioForTesting == nil && !bypassBufferedHardwareForTesting {
                 deliveryTarget = ConcurrentRecordingTarget.capture()
@@ -3104,7 +3253,7 @@ actor RecognitionSession {
             )
             let runtime = needsLLM && !finalASRText.isEmpty ? await resolveLLMRuntime() : nil
             guard ownsSession(myGeneration) else { return }
-            if let runtime {
+            if let runtime, !cancellationSkipsLLM {
                 rememberHistoryLLM(runtime)
                 let llmConfig = runtime.config
                 guard let request = await prepareModeLLMRequest(
@@ -3119,6 +3268,9 @@ actor RecognitionSession {
                 DebugFileLogger.log("stop: final LLM firing mode=\(currentMode.name) model=\(llmConfig.model) with \(finalASRText.count) chars +\(ContinuousClock.now - stopT0)")
                 finalLLMTask = Task {
                     let requestStartedAt = Date()
+                    guard !Task.isCancelled, !self.cancellationSkipsLLM, self.ownsSession(myGeneration) else {
+                        return TimedLLMResult(text: nil, durationSeconds: 0)
+                    }
                     do {
                         let result = try await client.process(
                             text: finalASRText,
@@ -3428,7 +3580,10 @@ actor RecognitionSession {
                     let llmOutcome: TimedLLMResult = await withCheckedContinuation { continuation in
                         let finished = OSAllocatedUnfairLock(initialState: false)
                         let llmTask = Task {
-                            if skipsCancelledRequest { return TimedLLMResult(text: nil, durationSeconds: 0) }
+                            if skipsCancelledRequest || Task.isCancelled || self.cancellationSkipsLLM
+                                || !self.ownsSession(myGeneration) {
+                                return TimedLLMResult(text: nil, durationSeconds: 0)
+                            }
                             do {
                                 let result = try await client.process(
                                     text: textForLLM,
@@ -3765,7 +3920,8 @@ actor RecognitionSession {
                 return
             }
             emitRecognitionEvent(
-                .finalized(text: finalText, injection: injectionResult.outcome, llmFailed: llmFailed),
+                .finalized(text: finalText, injection: injectionResult.outcome, llmFailed: llmFailed,
+                           failureReason: llmFailed ? pendingCredentialFailure : nil),
                 ownerGeneration: myGeneration
             )
             DebugFileLogger.log("stop: finalized emitted after generation check (llmFailed=\(llmFailed))")

@@ -1131,8 +1131,24 @@ enum KeychainService {
     }
 
     static func loadLLMProviderConfig(for provider: LLMProvider) -> (any LLMProviderConfig)? {
+        do { return try loadLLMProviderConfigForUse(for: provider) }
+        catch {
+            NSLog("[KeychainService] LLM configuration unavailable provider=%@", provider.rawValue)
+            return nil
+        }
+    }
+
+    /// Reads foreground model configuration without hiding locked-vault or storage failures.
+    ///
+    /// Args:
+    ///   provider: Provider captured by the requesting operation.
+    /// Returns:
+    ///   Authorized configuration, or nil for genuinely missing or incomplete credentials.
+    /// Throws:
+    ///   The original credential read failure, for centralized authorization recovery.
+    static func loadLLMProviderConfigForUse(for provider: LLMProvider) throws -> (any LLMProviderConfig)? {
         guard let configType = LLMProviderRegistry.configType(for: provider) else { return nil }
-        if let values = loadLLMCredentials(for: provider) {
+        if let values = try loadLLMCredentialsForUse(for: provider) {
             return configType.init(credentials: values)
         }
         if provider == .codexCLI {

@@ -898,6 +898,20 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.transcriptionText, "原始识别文本")
     }
 
+    /// Known credential failures stay semantic while the persistent floating bar changes language.
+    func testCredentialFailureReceiptExplainsCancellationAndFollowsLanguage() {
+        let appState = AppState()
+        appState.barPhase = .processing
+        appState.finalize(text: "fixture text", outcome: .inputDispatched, llmFailed: true,
+                          failureReason: .authorizationCancelled)
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已取消解锁，已发送原文")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "Unlock cancelled; raw text sent")
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已取消解锁，已发送原文")
+        XCTAssertEqual(appState.transcriptionText, "fixture text")
+        appState.feedbackMessage = "later unrelated receipt"
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "later unrelated receipt")
+    }
+
     func testFinalizeWithLLMFailureAndClipboardRetentionShowsClipboardWarning() {
         let appState = AppState()
         appState.barPhase = .processing

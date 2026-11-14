@@ -157,7 +157,8 @@ enum RecognitionEvent: Sendable {
     case recoverySucceeded(text: String, message: String)
     case recoveryFailed(text: String, message: String)
     case recoveryInterrupted(text: String, message: String)
-    case finalized(text: String, injection: InjectionOutcome, llmFailed: Bool)
+    case finalized(text: String, injection: InjectionOutcome, llmFailed: Bool,
+                   failureReason: ProcessingFailureReason? = nil)
     /// Mac Action mode: action result to surface in the floating bar with
     /// status-specific icon and color, holding for ~3 seconds.
     case macActionResult(message: String, status: MacActionResultStatus)
