@@ -6,6 +6,302 @@ final class CodexDesktopNotificationTests: XCTestCase {
     private let sessionID = "11111111-1111-4111-8111-111111111111"
     private let ownerID = "22222222-2222-4222-8222-222222222222"
 
+    /// Compatible future envelopes preserve running, request, completion, and read semantics.
+    @MainActor
+    func testCompatibleFutureVersionsFollowTheWholeConversation() throws {
+        for version in [11, 13, 99] {
+            var reducer = CodexInboxStateReducer()
+            let inbox = AgentInboxStore()
+            var initial = snapshot(turns: [turn(status: "inProgress")], active: true)
+            initial["version"] = version
+            initial["futureEnvelopeMetadata"] = ["enabled": true]
+            inbox.apply(try reducer.accept(packet: initial, ownerID: ownerID, session: session()))
+            XCTAssertEqual(inbox.items.first?.status, .running)
+            let request: [String: Any] = ["id": 17, "method": "item/tool/requestUserInput",
+                "params": ["threadId": sessionID, "questions": [["question": "Fixture question"]]]]
+            var pending = patches(base: 1, next: 2, values: [
+                ["op": "add", "path": ["futureMetadata"], "value": ["counter": 1]],
+                ["op": "add", "path": ["requests", 0], "value": request],
+            ])
+            pending["version"] = version
+            inbox.apply(try reducer.accept(packet: pending, ownerID: ownerID, session: session()))
+            XCTAssertEqual(inbox.items.first?.pendingRequests.first?.kind, .input)
+            var done = patches(base: 2, next: 3, values: [
+                ["op": "replace", "path": ["futureMetadata", "counter"], "value": 2],
+                ["op": "remove", "path": ["requests", 0]],
+                ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+                ["op": "replace", "path": ["threadRuntimeStatus"], "value": ["type": "idle"]],
+                ["op": "add", "path": ["hasUnreadTurn"], "value": true],
+            ])
+            done["version"] = version
+            let completed = try reducer.accept(packet: done, ownerID: ownerID, session: session())
+            XCTAssertEqual(completed.completionID, "turn-1")
+            inbox.apply(completed)
+            XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
+            var read = patches(base: 3, next: 4, values: [
+                ["op": "replace", "path": ["hasUnreadTurn"], "value": false],
+            ])
+            read["version"] = version
+            inbox.apply(try reducer.accept(packet: read, ownerID: ownerID, session: session()))
+            XCTAssertTrue(inbox.items.isEmpty)
+            reducer.invalidateRevision()
+            var reconnect = snapshot(turns: [turn(status: "completed")], revision: 4, unread: false)
+            reconnect["version"] = version
+            let baseline = try reducer.accept(packet: reconnect, ownerID: ownerID, session: session())
+            XCTAssertNil(baseline.completionID, "Reconnect must not replay a historical completion")
+            inbox.apply(baseline)
+            XCTAssertTrue(inbox.items.isEmpty)
+            inbox.cancelCompletionAlerts()
+        }
+    }
+
+    /// New protocol numbers are hints, while malformed envelopes remain rejected atomically.
+    func testVersionMetadataMustBeAnIntegerRatherThanABoolean() throws {
+        for value in [true, -1, "13", 13.5, NSNull()] as [Any] {
+            var reducer = CodexInboxStateReducer()
+            var packet = snapshot(turns: [turn(status: "inProgress")])
+            packet["version"] = value
+            XCTAssertThrowsError(try reducer.accept(packet: packet, ownerID: ownerID, session: session()))
+            XCTAssertNil(reducer.state)
+        }
+    }
+
+    /// Unknown critical states and broken collection shapes cannot fabricate completion or reading.
+    func testIncompatibleCriticalFieldsPreserveTheLastAcceptedRevision() throws {
+        let changes: [[String: Any]] = [
+            ["op": "replace", "path": ["threadRuntimeStatus"], "value": ["type": "futureRuntime"]],
+            ["op": "replace", "path": ["threadRuntimeStatus"], "value": [:]],
+            ["op": "replace", "path": ["turns", 0, "status"], "value": "futureTurnStatus"],
+            ["op": "replace", "path": ["turns"], "value": "new format"],
+            ["op": "replace", "path": ["requests"], "value": ["new format"]],
+            ["op": "add", "path": ["requests", 0], "value": ["id": 18, "method": "future/request",
+                                                                  "params": ["threadId": sessionID]]],
+        ]
+        for change in changes {
+            var reducer = CodexInboxStateReducer()
+            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion()])]),
+                                   ownerID: ownerID, session: session())
+            let packet = patches(base: 1, next: 2, values: [change,
+                ["op": "add", "path": ["hasUnreadTurn"], "value": false],
+            ])
+            XCTAssertThrowsError(try reducer.accept(packet: packet, ownerID: ownerID, session: session()))
+            XCTAssertEqual(reducer.revision, 1)
+            XCTAssertNil(reducer.state?["hasUnreadTurn"])
+        }
+    }
+
+    /// Future read-hint envelopes trigger owner refresh without proving that anything was read.
+    func testCompatibleFutureReadHintsRemainUsable() {
+        for version in [3, 4, 99] {
+            let packet: [String: Any] = ["type": "broadcast", "method": "thread-read-state-changed",
+                "version": version, "futureMetadata": true,
+                "params": ["hostId": "local", "conversationId": sessionID, "hasUnreadTurn": false]]
+            XCTAssertEqual(CodexInboxStateReducer.readStateRefreshSessionID(packet: packet), sessionID)
+        }
+    }
+
+    /// Current desktop terminal receipts and auxiliary text deltas cannot suppress or duplicate completion.
+    func testCurrentDesktopTerminalSubmissionsAndTextChanges() throws {
+        for submission in [["terminal": true], ["terminal": false], [:], ["terminal": 1]] as [[String: Any]] {
+            var reducer = CodexInboxStateReducer()
+            var initial = snapshot(turns: [turn(status: "inProgress", items: [
+                ["type": "agentMessage", "id": "answer", "text": "Before"],
+            ])], active: true)
+            initial["version"] = 13
+            _ = try reducer.accept(packet: initial, ownerID: ownerID, session: session())
+            var change: [String: Any] = ["type": "patches", "baseRevision": 1, "revision": 2,
+                "patches": [
+                    ["op": "replace", "path": ["turns", 0, "items", 0, "text"], "value": "Before after"],
+                    ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+                    ["op": "add", "path": ["unconfirmedTurnSubmissions"], "value": [submission]],
+                ], "acceptedTextChanges": [["itemId": "answer", "delta": " after"]]]
+            var packet = envelope(change); packet["version"] = 13
+            let update = try reducer.accept(packet: packet, ownerID: ownerID, session: session())
+            XCTAssertEqual(update.preview, "Before after")
+            let terminal = submission["terminal"] as? NSNumber
+            let isTerminal = terminal.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            XCTAssertEqual(update.completionID, isTerminal ? "turn-1" : nil)
+            XCTAssertEqual(update.status, isTerminal ? .completed : .running)
+            change["baseRevision"] = 2; change["revision"] = 3; change["patches"] = []
+            packet = envelope(change); packet["version"] = 13
+            XCTAssertNil(try reducer.accept(packet: packet, ownerID: ownerID, session: session()).completionID)
+        }
+    }
+
+    /// Nullable loading fields and extra item/flag data remain compatible without claiming completion.
+    func testNativeNullableAndAdditiveFieldsRemainCompatible() throws {
+        for runtime in [NSNull(), ["type": "notLoaded"], ["type": "systemError"]] as [Any] {
+            var reducer = CodexInboxStateReducer()
+            var packet = snapshot(turns: [turn(status: "completed")], unread: false)
+            var params = packet["params"] as! [String: Any]
+            var change = params["change"] as! [String: Any]
+            var state = change["conversationState"] as! [String: Any]
+            state["threadRuntimeStatus"] = runtime
+            state["turnHistory"] = ["history": ["entitiesByKey": ["tail:0": ["turnId": NSNull(),
+                "status": NSNull(), "items": [["type": "agentMessage", "questions": NSNull()]]]]]]
+            change["conversationState"] = state; params["change"] = change; packet["params"] = params
+            packet["version"] = 99
+            let update = try reducer.accept(packet: packet, ownerID: ownerID, session: session())
+            XCTAssertEqual(update.status, .unknown)
+            XCTAssertNil(update.completionID)
+            XCTAssertNil(update.nativeHasUnreadTurn)
+        }
+        var reducer = CodexInboxStateReducer()
+        _ = try reducer.accept(packet: snapshot(turns: [], active: true), ownerID: ownerID, session: session())
+        let update = try reducer.accept(packet: patches(base: 1, next: 2, values: [
+            ["op": "replace", "path": ["turns"], "value": NSNull()],
+            ["op": "add", "path": ["threadRuntimeStatus", "activeFlags"], "value": ["futureInformationalFlag"]],
+        ]), ownerID: ownerID, session: session())
+        XCTAssertEqual(update.status, .running)
+        XCTAssertNil(update.completionID)
+    }
+
+    /// One recovered owner cannot hide another incompatible owner, including across a connection reset.
+    func testCompatibilityHealthRetainsFailuresUntilTheirOwnRecovery() {
+        var health = CodexInboxCompatibilityHealth()
+        XCTAssertFalse(health.recordFailure(.disconnected, sessionID: "a"))
+        XCTAssertNil(health.issue)
+        XCTAssertTrue(health.recordFailure(.unsupportedState, sessionID: "a"))
+        XCTAssertFalse(health.recordFailure(.unsupportedState, sessionID: "a"))
+        XCTAssertTrue(health.recordFailure(.protocolMismatch, sessionID: "b"))
+        health.recordSuccess(sessionID: "a")
+        health.recordSuccess()
+        XCTAssertEqual(health.issue, .incompatibleFormat)
+        health.recordSuccess(sessionID: "b")
+        XCTAssertNil(health.issue)
+        XCTAssertTrue(health.recordFailure(.invalidPatch, sessionID: "a"))
+        health.retainSessions(["b"])
+        XCTAssertNil(health.issue)
+        XCTAssertTrue(health.recordFailure(.protocolMismatch))
+        health.reset()
+        XCTAssertNil(health.issue)
+    }
+
+    /// Broken update shapes are visible format errors, while a valid revision gap only requests recovery.
+    func testFutureChangeShapesAreNotHiddenAsRevisionGaps() throws {
+        for change in [
+            ["type": "futureDelta", "revision": 2],
+            ["type": "patches", "revision": 2, "baseRevision": 1, "patches": "new format"],
+            ["type": "patches", "revision": 2, "baseRevision": true, "patches": []],
+            ["type": "patches", "revision": true, "baseRevision": 1, "patches": []],
+        ] as [[String: Any]] {
+            var reducer = CodexInboxStateReducer()
+            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress")]),
+                                   ownerID: ownerID, session: session())
+            var packet = envelope(change); packet["version"] = 99
+            XCTAssertThrowsError(try reducer.accept(packet: packet, ownerID: ownerID, session: session())) { error in
+                var health = CodexInboxCompatibilityHealth()
+                XCTAssertTrue(health.recordFailure(error as? CodexInboxError, sessionID: self.sessionID))
+                XCTAssertEqual(health.issue, .incompatibleFormat)
+            }
+            XCTAssertEqual(reducer.revision, 1)
+        }
+    }
+
+    /// Loading or unknown turn lifecycles cannot apply a read flag to an earlier completed message.
+    @MainActor
+    func testUnknownTurnLifecycleCannotConsumePreviousCompletion() throws {
+        for lifecycle in [nil, NSNull(), "unknown"] as [Any?] {
+            var reducer = CodexInboxStateReducer()
+            let inbox = AgentInboxStore()
+            inbox.apply(try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress")], active: true),
+                                           ownerID: ownerID, session: session()))
+            inbox.apply(try reducer.accept(packet: patches(base: 1, next: 2, values: [
+                ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+            ]), ownerID: ownerID, session: session()))
+            var uncertain = turn(id: "next", status: "unknown", time: 2)
+            uncertain["status"] = lifecycle
+            let update = try reducer.accept(packet: snapshot(turns: [uncertain], revision: 3, unread: false),
+                                            ownerID: ownerID, session: session())
+            XCTAssertEqual(update.status, .unknown)
+            XCTAssertNil(update.nativeHasUnreadTurn)
+            XCTAssertNil(update.completionID)
+            inbox.apply(update)
+            XCTAssertEqual(inbox.items.count, 1)
+            XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
+            inbox.cancelCompletionAlerts()
+        }
+    }
+
+    /// A terminal receipt arriving later releases exactly the observed completion, never historical work.
+    func testDelayedTerminalReceiptReleasesOnlyTheSameLiveCompletion() throws {
+        for endOperation in ["replace", "remove"] {
+            for initialStatus in ["inProgress", "completed"] {
+                var reducer = CodexInboxStateReducer()
+                _ = try reducer.accept(packet: snapshot(turns: [turn(status: initialStatus)], active: true),
+                                       ownerID: ownerID, session: session())
+                let held = try reducer.accept(packet: patches(base: 1, next: 2, values: [
+                    ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+                    ["op": "add", "path": ["unconfirmedTurnSubmissions"], "value": [["terminal": false]]],
+                ]), ownerID: ownerID, session: session())
+                XCTAssertNil(held.completionID)
+                let end: [String: Any] = endOperation == "replace"
+                    ? ["op": "replace", "path": ["unconfirmedTurnSubmissions", 0, "terminal"], "value": true]
+                    : ["op": "remove", "path": ["unconfirmedTurnSubmissions", 0]]
+                let finished = try reducer.accept(packet: patches(base: 2, next: 3, values: [end]),
+                                                 ownerID: ownerID, session: session())
+                XCTAssertEqual(finished.completionID, initialStatus == "inProgress" ? "turn-1" : nil)
+                XCTAssertNil(try reducer.accept(packet: patches(base: 3, next: 4, values: []),
+                                               ownerID: ownerID, session: session()).completionID)
+            }
+        }
+    }
+
+    /// New active flags remain parseable but cannot prematurely release a completion or a read receipt.
+    @MainActor
+    func testUnknownActiveFlagDefersCompletionAndReadingUntilCleared() throws {
+        var reducer = CodexInboxStateReducer()
+        let inbox = AgentInboxStore()
+        inbox.apply(try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress")], active: true),
+                                       ownerID: ownerID, session: session()))
+        let held = try reducer.accept(packet: patches(base: 1, next: 2, values: [
+            ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+            ["op": "add", "path": ["threadRuntimeStatus", "activeFlags"], "value": ["futureBlockingFlag"]],
+            ["op": "add", "path": ["hasUnreadTurn"], "value": false],
+        ]), ownerID: ownerID, session: session())
+        XCTAssertEqual(held.status, .running)
+        XCTAssertNil(held.completionID)
+        XCTAssertNil(held.nativeHasUnreadTurn)
+        inbox.apply(held)
+        XCTAssertEqual(inbox.items.count, 1)
+        let released = try reducer.accept(packet: patches(base: 2, next: 3, values: [
+            ["op": "replace", "path": ["threadRuntimeStatus", "activeFlags"], "value": []],
+        ]), ownerID: ownerID, session: session())
+        XCTAssertEqual(released.completionID, "turn-1")
+        XCTAssertNil(released.nativeHasUnreadTurn, "The flag batch's read state must not be reused")
+        inbox.apply(released)
+        XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
+        inbox.cancelCompletionAlerts()
+    }
+
+    /// New work, interruption, and reconnection invalidate deferred completion evidence.
+    func testDeferredCompletionDoesNotSurviveSupersessionOrReconnect() throws {
+        for replacement in ["newTurn", "interrupted", "reconnect"] {
+            var reducer = CodexInboxStateReducer()
+            _ = try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress")], active: true),
+                                   ownerID: ownerID, session: session())
+            _ = try reducer.accept(packet: patches(base: 1, next: 2, values: [
+                ["op": "replace", "path": ["turns", 0, "status"], "value": "completed"],
+                ["op": "add", "path": ["unconfirmedTurnSubmissions"], "value": [["terminal": false]]],
+            ]), ownerID: ownerID, session: session())
+            if replacement == "reconnect" {
+                reducer.invalidateRevision()
+                XCTAssertNil(try reducer.accept(packet: snapshot(turns: [turn(status: "completed")], revision: 3),
+                                               ownerID: ownerID, session: session()).completionID)
+            } else {
+                let change: [String: Any] = replacement == "newTurn"
+                    ? ["op": "add", "path": ["turns", 1], "value": turn(id: "new", status: "inProgress", time: 2)]
+                    : ["op": "replace", "path": ["turns", 0, "status"], "value": "interrupted"]
+                XCTAssertNil(try reducer.accept(packet: patches(base: 2, next: 3, values: [change]),
+                                               ownerID: ownerID, session: session()).completionID)
+            }
+            let cleared = try reducer.accept(packet: patches(base: 3, next: 4, values: [
+                ["op": "add", "path": ["unconfirmedTurnSubmissions"], "value": []],
+            ]), ownerID: ownerID, session: session())
+            XCTAssertNil(cleared.completionID)
+        }
+    }
+
     /// A finished conversation must not request a reply to a question asked before its final result.
     @MainActor
     func testCompletedConversationDoesNotRequestReplyToMidTurnQuestion() throws {
@@ -450,7 +746,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
             var changed = params; changed[key] = value; bad["params"] = changed
             XCTAssertNil(CodexInboxStateReducer.readStateRefreshSessionID(packet: bad))
         }
-        for (key, value) in [("type", "request" as Any), ("method", "unrelated" as Any), ("version", 2 as Any)] {
+        for (key, value) in [("type", "request" as Any), ("method", "unrelated" as Any), ("version", true as Any)] {
             var bad = packet; bad[key] = value
             XCTAssertNil(CodexInboxStateReducer.readStateRefreshSessionID(packet: bad))
         }
@@ -717,7 +1013,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
         XCTAssertEqual(removed.pendingRequests, [])
     }
 
-    /// Wrong owner, host, session, and unsupported schema do not commit any state.
+    /// Wrong owner, host, session, and malformed version metadata do not commit any state.
     func testSenderIdentityAndSchemaAreRequired() throws {
         var reducer = CodexInboxStateReducer()
         let valid = snapshot(turns: [turn(status: "inProgress")])
@@ -725,7 +1021,7 @@ final class CodexDesktopNotificationTests: XCTestCase {
         for field in ["owner", "host", "session", "version"] {
             var packet = snapshot(turns: [turn(status: "completed")], revision: 2)
             if field == "owner" { packet["sourceClientId"] = "wrong-owner" }
-            if field == "version" { packet["version"] = 12 }
+            if field == "version" { packet["version"] = -1 }
             if field == "host" || field == "session" {
                 var params = packet["params"] as! [String: Any]
                 params[field == "host" ? "hostId" : "conversationId"] = "wrong"

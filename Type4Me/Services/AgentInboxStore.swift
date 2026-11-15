@@ -1,6 +1,11 @@
 import Combine
 import Foundation
 
+/// Content-free source health kept separately from native messages and read receipts.
+enum AgentInboxSourceIssue: Equatable, Sendable {
+    case incompatibleFormat
+}
+
 /// A process-local inbox; it never restores history, schedules, or executes agent tasks.
 @MainActor
 final class AgentInboxStore: ObservableObject {
@@ -19,6 +24,7 @@ final class AgentInboxStore: ObservableObject {
 
     @Published private(set) var items: [AgentInboxItem] = []
     @Published private(set) var configurationError = false
+    @Published private(set) var sourceIssues: [AgentDesktopApplication: AgentInboxSourceIssue] = [:]
     var onCompletion: ((AgentInboxItem) -> Void)?
     var onRequest: ((AgentInboxItem) -> Void)?
 
@@ -34,6 +40,22 @@ final class AgentInboxStore: ObservableObject {
     ///   configuration: Bounds for visible messages and in-memory completion receipts.
     init(configuration: AgentNotificationConfiguration = .init()) {
         self.configuration = configuration
+    }
+
+    /// Updates one source's health without creating messages or changing read state.
+    ///
+    /// Args:
+    ///   issue: Verified compatibility issue, or nil after that source recovers.
+    ///   application: Original desktop application whose observer reported the result.
+    func setSourceIssue(_ issue: AgentInboxSourceIssue?, for application: AgentDesktopApplication) {
+        guard sourceIssues[application] != issue else { return }
+        sourceIssues[application] = issue
+    }
+
+    /// Resets process-local source health when monitoring starts or stops.
+    func clearSourceIssues() {
+        guard !sourceIssues.isEmpty else { return }
+        sourceIssues.removeAll()
     }
 
     /// Merges native activity, removes inactive rows and alerts for newly verified successful completions.

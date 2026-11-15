@@ -23,16 +23,23 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
     /// Observes until cancellation, reconnecting without replaying historical completion alerts.
     ///
     /// Args:
+    ///   reportIssue: Receives format availability independently of conversation contents.
     ///   emit: Receives verified native states; unavailable states retain previous unanswered requests.
-    func run(emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async {
+    func run(reportIssue: @escaping @Sendable (AgentInboxSourceIssue?) async -> Void = { _ in },
+             emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async {
         guard (try? configuration.validate()) != nil else { return }
         let worker = Task.detached(priority: .utility) { [self] in
             var reconnectAttempt = 0
+            var health = CodexInboxCompatibilityHealth()
             while !Task.isCancelled {
                 let started = ProcessInfo.processInfo.systemUptime
-                do { try await observe(emit: emit) }
+                do { try await observe(health: &health, reportIssue: reportIssue, emit: emit) }
                 catch is CancellationError { return }
                 catch {
+                    let previousIssue = health.issue
+                    if error as? CodexInboxError == .socketUnavailable { health.reset() }
+                    else { _ = health.recordFailure(error as? CodexInboxError) }
+                    if health.issue != previousIssue { await reportIssue(health.issue) }
                     let reason = (error as? CodexInboxError).map { String(describing: $0) } ?? "unexpectedError"
                     Logger(subsystem: "com.mytype.app", category: "AgentInbox").error("Codex observer reconnecting: \(reason, privacy: .public)")
                 }
@@ -50,11 +57,15 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
     /// Maintains one authenticated connection and a bounded set of explicitly discovered owners.
     ///
     /// Args:
+    ///   health: Bounded compatibility evidence retained across reconnections.
+    ///   reportIssue: Destination for content-free availability changes.
     ///   emit: Destination for visible conversation observations.
     ///
     /// Raises:
     ///   Error: The peer disappeared, violated the protocol, or exceeded configured bounds.
-    private func observe(emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async throws {
+    private func observe(health: inout CodexInboxCompatibilityHealth,
+                         reportIssue: @escaping @Sendable (AgentInboxSourceIssue?) async -> Void,
+                         emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async throws {
         let socket = try CodexInboxSocket(configuration: configuration)
         defer { socket.close() }
         let initializeID = UUID().uuidString
@@ -82,6 +93,9 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                     }.sorted { $0.updatedAt > $1.updatedAt }.prefix(configuration.maximumSessions)
                     // Old metadata is only a discovery candidate; no matching live owner means no inbox entry.
                     let wanted = Set(candidates.map(\.sessionID))
+                    let previousIssue = health.issue
+                    health.retainSessions(wanted)
+                    if health.issue != previousIssue { await reportIssue(health.issue) }
                     for id in Array(owners.keys) where !wanted.contains(id) {
                         try socket.follow(clientID: clientID, ownerID: owners[id]!, sessionID: id, following: false)
                         if let session = sessions[id] { await emit(.init(session: session, status: .unknown)) }
@@ -159,10 +173,16 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                             throw CodexInboxError.protocolMismatch
                         }
                         clientID = value
+                        let previousIssue = health.issue
+                        health.recordSuccess()
+                        if health.issue != previousIssue { await reportIssue(health.issue) }
                     } else if let discovery = pending.removeValue(forKey: requestID), let clientID {
                         let id = discovery.session.sessionID
                         let owner = packet["handledByClientId"] as? String
                         guard packet["resultType"] as? String == "success", let owner, UUID(uuidString: owner) != nil else {
+                            let previousIssue = health.issue
+                            health.recordSuccess(sessionID: id)
+                            if health.issue != previousIssue { await reportIssue(health.issue) }
                             if let previous = owners.removeValue(forKey: id) {
                                 try socket.follow(clientID: clientID, ownerID: previous, sessionID: id, following: false)
                                 await emit(.init(session: discovery.session, status: .unknown))
@@ -207,7 +227,8 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                     nextDiscovery = min(nextDiscovery, now + configuration.reconnectDelaySeconds)
                 }
                 if packet["method"] as? String == "thread-stream-following-status-requested",
-                   packet["version"] as? Int == 1, let params = packet["params"] as? [String: Any],
+                   CodexInboxProtocolCompatibility.nonnegativeInteger(packet["version"]) != nil,
+                   let params = packet["params"] as? [String: Any],
                    params["hostId"] as? String == "local", let id = params["conversationId"] as? String,
                    let owner = owners[id], packet["sourceClientId"] as? String == owner, let clientID {
                     reducers[id]?.invalidateRevision()
@@ -234,12 +255,25 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                         followDeadlines[id] = nil
                         retries[id] = 0
                     }
+                    let previousIssue = health.issue
+                    health.recordSuccess(sessionID: id)
+                    if health.issue != previousIssue {
+                        DebugFileLogger.log("[AgentInbox] source=codex stage=projection compatibility=recovered")
+                        await reportIssue(health.issue)
+                    }
                     await emit(update)
                     if receivedSnapshot, pendingReadRefreshes.remove(id) != nil {
                         try socket.follow(clientID: clientID, ownerID: owner, sessionID: id, following: true)
                         followDeadlines[id] = now + configuration.ioTimeoutSeconds
                     }
                 } catch {
+                    let previousIssue = health.issue
+                    if health.recordFailure(error as? CodexInboxError, sessionID: id) {
+                        let version = CodexInboxProtocolCompatibility.nonnegativeInteger(packet["version"]).map(String.init) ?? "invalid"
+                        let reason = (error as? CodexInboxError).map { String(describing: $0) } ?? "unexpectedError"
+                        DebugFileLogger.log("[AgentInbox] source=codex stage=projection compatibility=unavailable version=\(version) reason=\(reason)")
+                    }
+                    if health.issue != previousIssue { await reportIssue(health.issue) }
                     await emit(.init(session: session, status: .unknown))
                     let attempts = retries[id, default: 0] + 1
                     if error as? CodexInboxError == .capacityExceeded || attempts > configuration.maximumSnapshotRetries {
@@ -266,7 +300,7 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
 }
 
 enum CodexInboxError: Error, Equatable {
-    case socketUnavailable, untrustedPeer, timeout, disconnected, protocolMismatch, revisionGap, invalidPatch, capacityExceeded
+    case socketUnavailable, untrustedPeer, timeout, disconnected, protocolMismatch, unsupportedState, revisionGap, invalidPatch, capacityExceeded
 }
 
 /// Bounds owner refreshes and rotates unresolved completions without accumulating a request queue.
@@ -318,6 +352,7 @@ struct CodexInboxStateReducer {
     private(set) var readReconciliationTurnID: String?
     private var turnStatuses: [String: String] = [:]
     private var confirmedCompletedTurnID: String?
+    private var deferredCompletionTurnID: String?
     private var readCompletedTurnID: String?
     private var lastProjectedStatus: AgentInboxStatus?
     private var outstanding: [String: (request: AgentInboxRequest, position: Position, sourceEnded: Bool)] = [:]
@@ -362,7 +397,7 @@ struct CodexInboxStateReducer {
     static func readStateRefreshSessionID(packet: [String: Any]) -> String? {
         guard packet["type"] as? String == "broadcast",
               packet["method"] as? String == "thread-read-state-changed",
-              packet["version"] as? Int == 3,
+              CodexInboxProtocolCompatibility.nonnegativeInteger(packet["version"]) != nil,
               let params = packet["params"] as? [String: Any], params["hostId"] as? String == "local",
               let unread = params["hasUnreadTurn"] as? NSNumber, CFGetTypeID(unread) == CFBooleanGetTypeID(),
               let id = params["conversationId"] as? String, UUID(uuidString: id) != nil else { return nil }
@@ -372,7 +407,7 @@ struct CodexInboxStateReducer {
     /// Invalidates patch state while retaining accepted answers and superseded-question evidence.
     mutating func invalidateRevision() {
         state = nil; revision = nil; estimatedBytes = 0; turnStatuses = [:]
-        confirmedCompletedTurnID = nil; readCompletedTurnID = nil
+        confirmedCompletedTurnID = nil; deferredCompletionTurnID = nil; readCompletedTurnID = nil
         readReconciliationTurnID = nil; lastProjectedStatus = nil
     }
 
@@ -398,13 +433,17 @@ struct CodexInboxStateReducer {
     ///   CodexInboxError: State cannot safely be attributed or replayed.
     mutating func accept(packet: [String: Any], ownerID: String, session: AgentSessionDescriptor) throws -> AgentInboxUpdate {
         guard packet["type"] as? String == "broadcast", packet["method"] as? String == "thread-stream-state-changed",
-              packet["version"] as? Int == 11,
+              CodexInboxProtocolCompatibility.nonnegativeInteger(packet["version"]) != nil,
               packet["sourceClientId"] as? String == ownerID,
               let parameters = packet["params"] as? [String: Any], parameters["hostId"] as? String == "local",
               parameters["conversationId"] as? String == session.sessionID,
-              let change = parameters["change"] as? [String: Any], let nextRevision = change["revision"] as? Int,
-              nextRevision >= 0 else { throw CodexInboxError.protocolMismatch }
-        let isSnapshot = change["type"] as? String == "snapshot"
+              let change = parameters["change"] as? [String: Any],
+              let nextRevision = CodexInboxProtocolCompatibility.nonnegativeInteger(change["revision"]) else {
+            throw CodexInboxError.protocolMismatch
+        }
+        guard let changeType = change["type"] as? String,
+              ["snapshot", "patches"].contains(changeType) else { throw CodexInboxError.protocolMismatch }
+        let isSnapshot = changeType == "snapshot"
         var hasFreshReadState = isSnapshot
         let next: [String: Any]
         var nextBytes = estimatedBytes
@@ -413,9 +452,11 @@ struct CodexInboxStateReducer {
             next = Self.notificationValue(snapshot) as! [String: Any]
             nextBytes = try JSONSerialization.data(withJSONObject: next).count
         } else {
-            guard change["type"] as? String == "patches", let revision, let state,
-                  change["baseRevision"] as? Int == revision, nextRevision > revision,
-                  let patches = change["patches"] as? [[String: Any]] else { throw CodexInboxError.revisionGap }
+            guard let baseRevision = CodexInboxProtocolCompatibility.nonnegativeInteger(change["baseRevision"]),
+                  let patches = change["patches"] as? [[String: Any]] else { throw CodexInboxError.protocolMismatch }
+            guard let revision, let state, baseRevision == revision, nextRevision > revision else {
+                throw CodexInboxError.revisionGap
+            }
             var root: Any = state
             for patch in patches {
                 guard let path = patch["path"] as? [Any], let operation = patch["op"] as? String else { throw CodexInboxError.invalidPatch }
@@ -435,8 +476,10 @@ struct CodexInboxStateReducer {
             guard let result = root as? [String: Any] else { throw CodexInboxError.invalidPatch }
             next = result
         }
-        guard next["id"] as? String == session.sessionID, next["hostId"] as? String == "local",
-              next["requests"] is [Any], next["threadRuntimeStatus"] is [String: Any] else { throw CodexInboxError.protocolMismatch }
+        guard next["id"] as? String == session.sessionID, next["hostId"] as? String == "local" else {
+            throw CodexInboxError.protocolMismatch
+        }
+        try CodexInboxProtocolCompatibility.validate(next)
         // A full-state recount limits long-running text replacement streams without serializing history every token.
         if nextBytes > configuration.maximumCodexStateBytes {
             nextBytes = try JSONSerialization.data(withJSONObject: next).count
@@ -646,8 +689,8 @@ struct CodexInboxStateReducer {
             if let value = id as? String, value.count <= AgentSessionMetadataValidation.maximumIdentifierCharacters { requestID = value }
             else if let value = id as? NSNumber { requestID = value.stringValue }
             else { return nil }
-            let approvalMethods = ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"]
-            let inputMethods = ["item/tool/requestUserInput", "mcpServer/elicitation/request"]
+            let approvalMethods = CodexInboxProtocolCompatibility.approvalMethods
+            let inputMethods = CodexInboxProtocolCompatibility.inputMethods
             guard approvalMethods.contains(method) || inputMethods.contains(method) else { return nil }
             let questions = parameters["questions"] as? [[String: Any]] ?? []
             let text = parameters["reason"] as? String ?? parameters["message"] as? String
@@ -660,13 +703,25 @@ struct CodexInboxStateReducer {
             $0.value.position == $1.value.position ? $0.key < $1.key : $0.value.position < $1.value.position
         }.map(\.value.request)
         let runtime = state["threadRuntimeStatus"] as? [String: Any] ?? [:]
+        let runtimeType = runtime["type"] as? String
+        let hasKnownRuntime = runtimeType == "active" || runtimeType == "idle"
         let latest = turns.last?["status"] as? String
         let flags = runtime["activeFlags"] as? [String] ?? []
         let waiting = hasBlockingRequest || flags.contains("waitingOnApproval") || flags.contains("waitingOnUserInput")
+        let hasUnrecognizedActiveFlags = runtimeType == "active" && flags.contains {
+            $0 != "waitingOnApproval" && $0 != "waitingOnUserInput"
+        }
         let latestTurnID = turns.last?["turnId"] as? String
-        let hasPendingTurnSubmission = (state["unconfirmedTurnSubmissions"] as? [Any])?.isEmpty == false
-        let completedWithoutRequests = latest == "completed" && requests.isEmpty && !waiting && !hasPendingTurnSubmission
-        if completion != latestTurnID || hasPendingTurnSubmission { completion = nil }
+        let hasKnownTurnLifecycle = latestTurnID != nil && latest != nil && latest != "unknown"
+        let hasPendingTurnSubmission = CodexInboxProtocolCompatibility.hasPendingTurnSubmission(in: state)
+        let completedWithoutRequests = hasKnownRuntime && latest == "completed" && requests.isEmpty
+            && !waiting && !hasPendingTurnSubmission && !hasUnrecognizedActiveFlags
+        // Completion and a submission's terminal receipt can arrive in separate patch batches.
+        // Keep only an observed live transition, never infer a new event from a loaded snapshot.
+        if let completion, completion == latestTurnID { deferredCompletionTurnID = completion }
+        if latest != "completed" || deferredCompletionTurnID != latestTurnID { deferredCompletionTurnID = nil }
+        completion = !snapshot && completedWithoutRequests ? deferredCompletionTurnID : nil
+        if completion != nil { deferredCompletionTurnID = nil }
         if latest != "completed" || confirmedCompletedTurnID != latestTurnID || hasPendingTurnSubmission {
             confirmedCompletedTurnID = nil
         }
@@ -683,7 +738,9 @@ struct CodexInboxStateReducer {
         readReconciliationTurnID = completedWithoutRequests && readCompletedTurnID != latestTurnID
             ? latestTurnID : nil
         let status: AgentInboxStatus
-        if completion != nil { status = .completed }
+        if !hasKnownRuntime { status = .unknown }
+        else if runtimeType == "idle", !hasKnownTurnLifecycle, requests.isEmpty { status = .unknown }
+        else if completion != nil { status = .completed }
         // A runtime-active snapshot can lag the explicit completion patch. Keep that exact
         // completed turn stable so reconciliation cannot cancel its pending notification.
         else if completedWithoutRequests, confirmedCompletedTurnID != nil,
@@ -696,9 +753,13 @@ struct CodexInboxStateReducer {
         else if runtime["type"] as? String == "idle" { status = .idle }
         else { status = .unknown }
         turnStatuses = newStatuses
-        let resolvedReadState = status == .completed && lastProjectedStatus != .completed && completedWithoutRequests
-            && readCompletedTurnID != nil && readCompletedTurnID == latestTurnID
-            ? false : nativeHasUnreadTurn
+        let resolvedReadState: Bool?
+        if !hasKnownRuntime || !hasKnownTurnLifecycle || hasPendingTurnSubmission || hasUnrecognizedActiveFlags {
+            resolvedReadState = nil
+        }
+        else if status == .completed, lastProjectedStatus != .completed, completedWithoutRequests,
+                readCompletedTurnID != nil, readCompletedTurnID == latestTurnID { resolvedReadState = false }
+        else { resolvedReadState = nativeHasUnreadTurn }
         lastProjectedStatus = status
         return .init(session: session, status: status,
                      pendingRequests: Array(requests.prefix(configuration.maximumPendingRequests)), preview: preview,

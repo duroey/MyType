@@ -336,11 +336,95 @@ final class AgentInboxUITests: XCTestCase {
                 }
             }
             XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], configurationError: true))
+            XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], hasSourceIssue: true))
             XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], isOpening: true))
             XCTAssertFalse(reason.shouldHideWhenQuiet(items: [], hasOpenFailure: true))
         }
         XCTAssertFalse(AgentInboxPresentation.userRequested.shouldHideWhenQuiet(items: []))
         XCTAssertFalse(AgentInboxPresentation.userRequested.shouldHideWhenQuiet(items: [fixture(status: .running)]))
+    }
+
+    /// A source warning uses the existing queue entry and never reveals a hidden panel by itself.
+    @MainActor
+    func testSourceIssueDoesNotRevealAHiddenPanel() async {
+        let store = AgentInboxStore()
+        var reasons: [AgentInboxPresentation] = []
+        var dismissals = 0
+        let controller = AgentInboxPanelController(
+            storeProvider: { store }, present: { reasons.append($0) }, dismiss: { dismissals += 1 }
+        )
+        controller.show()
+        controller.close()
+        reasons.removeAll()
+        dismissals = 0
+
+        store.setSourceIssue(.incompatibleFormat, for: .codex)
+        await settlePublishedUpdates()
+
+        XCTAssertNil(controller.presentation)
+        XCTAssertTrue(reasons.isEmpty)
+        XCTAssertEqual(dismissals, 0)
+    }
+
+    /// Empty and worker-only automatic panels retain warnings until every affected source recovers.
+    @MainActor
+    func testAutomaticPanelRetainsSourceWarningsUntilAllSourcesRecover() async {
+        for hasMessages in [false, true] {
+            var configuration = AgentNotificationConfiguration()
+            configuration.completionAlertDelaySeconds = 0
+            let store = AgentInboxStore(configuration: configuration)
+            let completed = fixture(status: .completed)
+            store.apply(.init(session: completed.session, status: .completed, completionID: "turn"))
+            store.setSourceIssue(.incompatibleFormat, for: .codex)
+            store.setSourceIssue(.incompatibleFormat, for: .claudeCode)
+            var reasons: [AgentInboxPresentation] = []
+            var dismissals = 0
+            let controller = AgentInboxPanelController(
+                storeProvider: { store }, present: { reasons.append($0) }, dismiss: { dismissals += 1 }
+            )
+            controller.showCompletion(completed)
+            if hasMessages {
+                store.apply(.init(session: completed.session, status: .running))
+            } else {
+                store.dismiss(completed.id)
+            }
+            await settlePublishedUpdates()
+            XCTAssertEqual(controller.presentation, .taskCompleted)
+            XCTAssertEqual(dismissals, 0)
+
+            store.setSourceIssue(nil, for: .codex)
+            await settlePublishedUpdates()
+            XCTAssertEqual(controller.presentation, .taskCompleted)
+            XCTAssertEqual(dismissals, 0)
+            XCTAssertEqual(reasons, [.taskCompleted])
+
+            store.setSourceIssue(nil, for: .claudeCode)
+            await settlePublishedUpdates()
+            XCTAssertNil(controller.presentation)
+            XCTAssertEqual(dismissals, 1)
+            XCTAssertEqual(store.items.count, hasMessages ? 1 : 0)
+            if hasMessages { XCTAssertEqual(store.items.first?.status, .running) }
+        }
+    }
+
+    /// Recovering a source never hides a queue opened explicitly by the user.
+    @MainActor
+    func testManualPanelRemainsVisibleAfterSourceRecovery() async {
+        let store = AgentInboxStore()
+        var dismissals = 0
+        let controller = AgentInboxPanelController(
+            storeProvider: { store }, present: { _ in }, dismiss: { dismissals += 1 }
+        )
+        controller.show()
+        store.setSourceIssue(.incompatibleFormat, for: .codex)
+        await settlePublishedUpdates()
+        XCTAssertEqual(controller.presentation, .userRequested)
+
+        store.setSourceIssue(nil, for: .codex)
+        await settlePublishedUpdates()
+        XCTAssertEqual(controller.presentation, .userRequested)
+        XCTAssertEqual(dismissals, 0)
+        controller.close()
     }
 
     /// Waits for already enqueued main-queue publications without a wall-clock delay or native window.

@@ -19,14 +19,15 @@ enum AgentInboxPresentation: Equatable {
     ///   configurationError: Whether invalid configuration prevents live monitoring.
     ///   isOpening: Whether native navigation is in progress.
     ///   hasOpenFailure: Whether the user needs to see a navigation error.
+    ///   hasSourceIssue: Whether a source warning still needs to remain visible.
     ///
     /// Returns:
     ///   True for a quiet automatic panel; manually opened panels always stay visible.
     func shouldHideWhenQuiet(
         items: [AgentInboxItem], configurationError: Bool = false,
-        isOpening: Bool = false, hasOpenFailure: Bool = false
+        isOpening: Bool = false, hasOpenFailure: Bool = false, hasSourceIssue: Bool = false
     ) -> Bool {
-        !isUserInitiated && !configurationError && !isOpening && !hasOpenFailure
+        !isUserInitiated && !configurationError && !hasSourceIssue && !isOpening && !hasOpenFailure
             && !items.contains(where: \.needsAttention)
     }
 }
@@ -280,7 +281,8 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         let store = storeProvider()
         if presentation.shouldHideWhenQuiet(
             items: store.items, configurationError: store.configurationError,
-            isOpening: model?.openingID != nil, hasOpenFailure: model?.failure != nil
+            isOpening: model?.openingID != nil, hasOpenFailure: model?.failure != nil,
+            hasSourceIssue: !store.sourceIssues.isEmpty
         ) {
             close()
         }

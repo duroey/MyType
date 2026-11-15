@@ -49,6 +49,26 @@ enum AgentInboxCopy {
         return language == .zh ? values.0 : values.1
     }
 
+    /// Renders source health without exposing protocol details or native conversation content.
+    ///
+    /// Args:
+    ///   issue: Semantic compatibility issue reported by an observer.
+    ///   application: Desktop application affected by this issue.
+    ///   language: Current interface language, resolved on each render.
+    ///
+    /// Returns:
+    ///   A short localized warning independent of queue messages.
+    static func sourceIssue(
+        _ issue: AgentInboxSourceIssue, application: AgentDesktopApplication, language: AppLanguage
+    ) -> String {
+        switch issue {
+        case .incompatibleFormat:
+            return language == .zh
+                ? "暂不支持 \(application.displayName) 的消息格式，无法确认最新状态。"
+                : "\(application.displayName) updates use an unsupported format. The latest status cannot be confirmed."
+        }
+    }
+
     /// Prioritizes outstanding requests over a completed or idle execution state.
     ///
     /// Args:

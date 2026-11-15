@@ -13,6 +13,7 @@ final class AgentNotificationService {
         guard task == nil else { return }
         let token = UUID()
         generation = token
+        AgentInboxStore.shared.clearSourceIssues()
         task = Task { [weak self] in
             let configuration: AgentNotificationConfiguration
             do { configuration = try .bundled() }
@@ -26,8 +27,15 @@ final class AgentNotificationService {
                 guard !Task.isCancelled else { return }
                 await self?.receive(update, generation: token)
             }
+            let reportCodexIssue: @Sendable (AgentInboxSourceIssue?) async -> Void = { [weak self] issue in
+                guard !Task.isCancelled else { return }
+                await self?.receiveSourceIssue(issue, from: .codex, generation: token)
+            }
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await CodexDesktopNotificationSource(configuration: configuration).run(emit: emit) }
+                group.addTask {
+                    await CodexDesktopNotificationSource(configuration: configuration)
+                        .run(reportIssue: reportCodexIssue, emit: emit)
+                }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { await AntigravityDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { await WorkBuddyDesktopNotificationSource(configuration: configuration).run(emit: emit) }
@@ -47,7 +55,21 @@ final class AgentNotificationService {
         generation = UUID()
         task?.cancel()
         task = nil
+        AgentInboxStore.shared.clearSourceIssues()
         AgentInboxStore.shared.cancelCompletionAlerts()
+    }
+
+    /// Rejects stale or disallowed source reports before changing the visible warning.
+    ///
+    /// Args:
+    ///   issue: Content-free issue, or nil for verified recovery.
+    ///   application: Source whose warning is being changed.
+    ///   token: Monitoring lifecycle that produced the report.
+    private func receiveSourceIssue(
+        _ issue: AgentInboxSourceIssue?, from application: AgentDesktopApplication, generation token: UUID
+    ) {
+        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
+        AgentInboxStore.shared.setSourceIssue(issue, for: application)
     }
 
     /// Rejects callbacks from a stopped observer before changing the shared UI state.

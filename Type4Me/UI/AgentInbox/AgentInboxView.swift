@@ -17,12 +17,19 @@ struct AgentInboxView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.measuringInboxHeight(.header)
-            if store.configurationError {
-                Text(copy(.monitoringUnavailable))
-                    .font(.system(size: 12)).foregroundStyle(TF.settingsAccentAmber)
-                    .padding(.horizontal, TF.spacingMD).padding(.bottom, TF.spacingMD)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .measuringInboxHeight(.warning)
+            if store.configurationError || !store.sourceIssues.isEmpty {
+                VStack(alignment: .leading, spacing: TF.spacingSM) {
+                    if store.configurationError { Text(copy(.monitoringUnavailable)) }
+                    ForEach(AgentDesktopApplication.allCases, id: \.self) { application in
+                        if let issue = store.sourceIssues[application] {
+                            Text(AgentInboxCopy.sourceIssue(issue, application: application, language: language))
+                        }
+                    }
+                }
+                .font(.system(size: 12)).foregroundStyle(TF.settingsAccentAmber)
+                .padding(.horizontal, TF.spacingMD).padding(.bottom, TF.spacingMD)
+                .fixedSize(horizontal: false, vertical: true)
+                .measuringInboxHeight(.warning)
             }
             if store.items.isEmpty {
                 ScrollView {
