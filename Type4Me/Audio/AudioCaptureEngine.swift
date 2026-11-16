@@ -1,10 +1,11 @@
 @preconcurrency import AVFoundation
 
-enum AudioCaptureError: Error, LocalizedError {
+enum AudioCaptureError: Error, LocalizedError, Sendable {
     case converterCreationFailed
     case microphonePermissionDenied
     case noInputDevice
     case preferredInputDeviceUnavailable
+    case hardwareCompanionUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -15,9 +16,17 @@ enum AudioCaptureError: Error, LocalizedError {
         case .noInputDevice:
             return L("找不到麦克风", "No microphone found")
         case .preferredInputDeviceUnavailable:
+            if HardwareCompanionInputConfiguration.isEnabled() {
+                return AudioCaptureError.hardwareCompanionUnavailable.errorDescription
+            }
             return L(
                 "首选麦克风不可用，未自动切换至蓝牙麦克风。请重新连接或在设置中指定麦克风",
                 "Preferred microphone unavailable and will not fall back to Bluetooth. Reconnect it or choose another microphone in Settings"
+            )
+        case .hardwareCompanionUnavailable:
+            return L(
+                "伴侣麦克风不可用，录音已暂停。请连接 MyType Companion 后重试",
+                "Companion microphone unavailable; recording is paused. Connect MyType Companion and retry"
             )
         }
     }
@@ -112,7 +121,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
     // MARK: - Device Selection
 
-    /// Set before calling `start()`. Empty string or nil means system default.
+    /// Set before `start()`. Nil uses the ordinary default only outside companion mode.
     var selectedDeviceUID: String?
 
     /// Returns rich metadata for available audio input devices.
@@ -125,9 +134,20 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         availableAudioInputDevices().map { (uid: $0.uid, name: $0.name) }
     }
 
-    /// Resolve the capture device. An explicit device that disappears must fail
-    /// instead of silently switching to the system-default Bluetooth microphone.
-    private func resolveDevice() -> AVCaptureDevice? {
+    /// Resolves the frozen input policy without falling back from a missing companion.
+    ///
+    /// Args:
+    ///   companionRequired: Whether this capture attempt requires companion hardware.
+    /// Returns:
+    ///   A connected companion input, the explicit ordinary input, or the system default.
+    private func resolveDevice(companionRequired: Bool) -> AVCaptureDevice? {
+        if companionRequired {
+            guard let selected = HardwareCompanionInputConfiguration.microphone(
+                devices: Self.availableAudioInputDevices()
+            ), let device = AVCaptureDevice(uniqueID: selected.uid),
+               device.isConnected, device.hasMediaType(.audio) else { return nil }
+            return device
+        }
         if let uid = selectedDeviceUID, !uid.isEmpty {
             return AVCaptureDevice(uniqueID: uid)
         }
@@ -139,6 +159,15 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     var onAudioChunk: ((Data) -> Void)?
     var onAudioFrame: ((Data) -> Void)?
     var onAudioLevel: ((Float) -> Void)?
+
+    /// Frozen source identity while this engine owns a capture graph.
+    var capturedDeviceUID: String? { stateLock.withLock { activeInputUID } }
+
+    /// Receives a terminal companion stream failure; install before start and stop on the owner queue.
+    var onCaptureFailure: (@Sendable (AudioCaptureError) -> Void)? {
+        get { stateLock.withLock { captureFailureHandler } }
+        set { stateLock.withLock { captureFailureHandler = newValue } }
+    }
 
     /// Optional 20ms frame callback whose timestamp is the first captured sample's uptime.
     /// Install before start(). Invalid or discontinuous capture timing produces nil.
@@ -176,6 +205,11 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private let outputQueueKey = DispatchSpecificKey<UInt8>()
     private let outputQueueTag: UInt8 = 1
     private var activeOutput: AVCaptureAudioDataOutput?
+    private var activeInputUID: String?
+    private var companionCapture = false
+    private var captureStopping = false
+    private var captureFailureReported = false
+    private var captureFailureHandler: (@Sendable (AudioCaptureError) -> Void)?
     private var levelCounter = 0
     private var sessionNotificationTokens: [NSObjectProtocol] = []
     private var lastConversionFailureDiagnosticAt: TimeInterval = 0
@@ -227,11 +261,16 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         try startWithAVCapture()
     }
 
+    /// Starts an explicitly selected input and freezes companion ownership for this graph.
+    ///
+    /// Throws:
+    ///   AudioCaptureError when the required input or capture graph is unavailable.
     private func startWithAVCapture() throws {
         let session = AVCaptureSession()
+        let companionRequired = HardwareCompanionInputConfiguration.isEnabled()
 
-        guard let device = resolveDevice() else {
-            throw AudioCaptureError.noInputDevice
+        guard let device = resolveDevice(companionRequired: companionRequired) else {
+            throw companionRequired ? AudioCaptureError.hardwareCompanionUnavailable : .noInputDevice
         }
 
         let input = try AVCaptureDeviceInput(device: device)
@@ -249,11 +288,19 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         stateLock.withLock {
             captureTimestampMapper.reset()
             activeOutput = output
+            activeInputUID = device.uniqueID
             captureSession = session
+            companionCapture = companionRequired
+            captureStopping = false
+            captureFailureReported = false
         }
         installSessionDiagnostics(for: session, device: device)
 
         session.startRunning()
+        if companionRequired, !session.isRunning || stateLock.withLock({ captureFailureReported }) {
+            stop()
+            throw AudioCaptureError.hardwareCompanionUnavailable
+        }
         isWarmedUp = true
         NSLog("[Audio] Capture session started (AVCapture), device: %@", device.localizedName)
         DebugFileLogger.log(
@@ -261,8 +308,12 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         )
     }
 
+    /// Stops the owned graph without classifying intentional cleanup as hardware loss.
     func stop() {
-        guard let session = stateLock.withLock({ captureSession }) else {
+        guard let session = stateLock.withLock({ () -> AVCaptureSession? in
+            captureStopping = true
+            return captureSession
+        }) else {
             removeSessionDiagnostics()
             clearCaptureState()
             return
@@ -293,7 +344,10 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             session.removeInput(captureInput)
         }
         session.commitConfiguration()
-        stateLock.withLock { captureSession = nil }
+        stateLock.withLock {
+            captureSession = nil
+            activeInputUID = nil
+        }
 
         flushRemaining()
         clearCaptureState()
@@ -302,6 +356,10 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 
     private func clearCaptureState() {
+        stateLock.withLock {
+            captureFailureHandler = nil
+            companionCapture = false
+        }
         bufferLock.lock()
         converter = nil
         onAudioChunk = nil
@@ -328,20 +386,22 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 forName: .AVCaptureSessionRuntimeError,
                 object: session,
                 queue: nil
-            ) { notification in
+            ) { [weak self, weak session] notification in
                 let error = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
                 DebugFileLogger.log(
                     "audio capture runtime error device=\(deviceDescription) error=\(String(describing: error))"
                 )
+                if let session { self?.reportCompanionFailure(for: session) }
             },
             center.addObserver(
                 forName: .AVCaptureSessionWasInterrupted,
                 object: session,
                 queue: nil
-            ) { notification in
+            ) { [weak self, weak session] notification in
                 DebugFileLogger.log(
                     "audio capture interrupted device=\(deviceDescription) userInfo=\(String(describing: notification.userInfo))"
                 )
+                if let session { self?.reportCompanionFailure(for: session) }
             },
             center.addObserver(
                 forName: .AVCaptureSessionInterruptionEnded,
@@ -361,10 +421,39 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 forName: .AVCaptureSessionDidStopRunning,
                 object: session,
                 queue: nil
-            ) { _ in
+            ) { [weak self, weak session] _ in
                 DebugFileLogger.log("audio capture session did stop running device=\(deviceDescription)")
+                if let session { self?.reportCompanionFailure(for: session) }
+            },
+            center.addObserver(
+                forName: AVCaptureDevice.wasDisconnectedNotification,
+                object: device,
+                queue: nil
+            ) { [weak self, weak session] _ in
+                if let session { self?.reportCompanionFailure(for: session) }
             },
         ]
+    }
+
+    /// Revokes a failed companion stream once, without stopping a driver from its callback.
+    ///
+    /// Args:
+    ///   session: Graph that emitted an unexpected loss or runtime failure.
+    private func reportCompanionFailure(for session: AVCaptureSession) {
+        let result = stateLock.withLock { () -> (Bool, (@Sendable (AudioCaptureError) -> Void)?) in
+            guard captureSession === session, companionCapture,
+                  !captureStopping, !captureFailureReported else { return (false, nil) }
+            captureFailureReported = true
+            return (true, captureFailureHandler)
+        }
+        guard result.0 else { return }
+        result.1?(.hardwareCompanionUnavailable)
+        NotificationCenter.default.post(
+            name: .hardwareCompanionInputUnavailable,
+            object: self,
+            userInfo: [HardwareCompanionInputConfiguration.inputKindUserInfoKey:
+                HardwareCompanionInputConfiguration.microphoneInputKind]
+        )
     }
 
     /// Removes AVCaptureSession diagnostic observers for the previous session.
@@ -383,7 +472,10 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        let isActiveOutput = stateLock.withLock { activeOutput === output }
+        let companionRequired = HardwareCompanionInputConfiguration.isEnabled()
+        let isActiveOutput = stateLock.withLock {
+            activeOutput === output && !captureFailureReported && companionCapture == companionRequired
+        }
         guard isActiveOutput else { return }
         let needsTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
         let sourceTimestamp = needsTimestamps ? captureTimestamp(sampleBuffer, output: output) : nil

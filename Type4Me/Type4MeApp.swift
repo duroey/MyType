@@ -241,6 +241,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var recognitionEventContinuation: AsyncStream<RecognitionEventBridgeItem>.Continuation?
     private var pendingRecordingStartTask: Task<Void, Never>?
     private var inputDeviceChangeObservers: [NSObjectProtocol] = []
+    private var hardwareCompanionObservers: [NSObjectProtocol] = []
+    private var hardwareCompanionInputIdentity: String?
+    private var hardwareCompanionRebindTask: Task<Void, Never>?
+    private var hardwareCompanionInputGeneration = 0
+    private var hardwareCompanionInputTransitionInProgress = false
     private var agentActivityResultObserver: NSObjectProtocol?
 
     private var effectiveInputDevice: AudioInputDevice?
@@ -368,6 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AudioInputDeviceMonitor.shared.start()
         BoyaButtonService.shared.start()
         observeEffectiveInputDeviceChanges()
+        observeHardwareCompanionChanges()
 
         AudioKeepAliveManager.syncState()
 
@@ -1188,6 +1194,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Actual input device notification
 
+    /// Observes the opt-in and physical inputs without opening capture devices.
+    private func observeHardwareCompanionChanges() {
+        HardwareCompanionBridge.shared.start()
+        let center = NotificationCenter.default
+        hardwareCompanionObservers = [
+            UserDefaults.didChangeNotification,
+            .audioInputDevicesDidChange,
+            AVCaptureDevice.wasConnectedNotification,
+            AVCaptureDevice.wasDisconnectedNotification,
+        ].map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reconcileHardwareCompanionInput() }
+            }
+        }
+        hardwareCompanionObservers.append(center.addObserver(
+            forName: .hardwareCompanionInputUnavailable, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard HardwareCompanionInputConfiguration.isEnabled() else { return }
+                self?.appState.showTransientNotification(AudioCaptureError.hardwareCompanionUnavailable.localizedDescription)
+            }
+        })
+        reconcileHardwareCompanionInput()
+    }
+
+    /// Releases old capture ownership before rebinding a changed companion source.
+    /// Independent audio/video enumeration events coalesce by the actual input UIDs.
+    private func reconcileHardwareCompanionInput() {
+        let enabled = HardwareCompanionInputConfiguration.isEnabled()
+        let microphone = enabled ? AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid : nil
+        let camera = enabled ? HardwareCompanionInputConfiguration.camera()?.uniqueID : nil
+        let identity = enabled ? "enabled|\(microphone ?? "missing")|\(camera ?? "missing")" : "disabled"
+        guard identity != hardwareCompanionInputIdentity else { return }
+        let wasInitialized = hardwareCompanionInputIdentity != nil
+        hardwareCompanionInputIdentity = identity
+        guard enabled || wasInitialized else { return }
+        hardwareCompanionInputGeneration &+= 1
+        let generation = hardwareCompanionInputGeneration
+        hardwareCompanionRebindTask?.cancel()
+        hardwareCompanionInputTransitionInProgress = true
+        cancelCurrentRecordingStartAttempt()
+        selectionAskFollowUpStartGate.invalidate()
+        NoiseFloorCalibrator.cancel()
+        focusWakeupController?.stop(cancelActiveRecording: false)
+        hardwareCompanionRebindTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, generation == self.hardwareCompanionInputGeneration else { return }
+            let wasPreparing = self.appState.barPhase == .preparing
+            let cancelledLiveCapture = await self.session.cancelLiveCaptureForInputChange()
+            let calibrationReleased = await NoiseFloorCalibrator.waitUntilStopped()
+            let focusReleased = await self.focusWakeupController?.waitForAudioRelease() ?? true
+            guard !Task.isCancelled, generation == self.hardwareCompanionInputGeneration else { return }
+            self.hardwareCompanionInputTransitionInProgress = false
+            if (cancelledLiveCapture || wasPreparing)
+                && (self.appState.barPhase == .preparing || self.appState.barPhase == .recording) {
+                self.recordSelectionAskRecordingDidEnd(.cancel)
+                self.appState.cancel()
+                self.hotkeyManager.resetActiveState()
+            }
+            guard calibrationReleased && focusReleased else {
+                self.appState.showTransientNotification(L(
+                    "输入设备正在释放，请稍后重新连接伴侣。",
+                    "The input device is still releasing. Reconnect the companion shortly."
+                ))
+                return
+            }
+            self.focusWakeupController?.hardwareCompanionInputDidChange()
+            self.syncFocusWakeupState()
+            self.syncMicrophoneKeepAlive()
+        }
+    }
+
     /// The configured microphone policy and the actual device can differ: a
     /// priority device may be unavailable, while Follow System delegates to
     /// CoreAudio's default input. Notify only when that effective device moves.
@@ -1615,7 +1692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quietWakeup: Bool = false,
         externalAudioInput: Bool = false
     ) -> Bool {
-        guard !isEditingManualInput else { return false }
+        guard !isEditingManualInput, !hardwareCompanionInputTransitionInProgress else { return false }
         switch appState.barPhase {
         case .hidden, .focusWaiting, .done, .error:
             break
@@ -2464,6 +2541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Returns:
     ///   `true` when startup was accepted; otherwise `false`.
     private func startSelectionAskFollowUp(requestContext: SelectionAskRequestContext) -> Bool {
+        guard !hardwareCompanionInputTransitionInProgress else { return false }
         let phase = appState.barPhase
         switch phase {
         case .hidden, .focusWaiting, .done, .error:
@@ -3050,6 +3128,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hardwareCompanionRebindTask?.cancel()
+        hardwareCompanionObservers.forEach(NotificationCenter.default.removeObserver)
+        hardwareCompanionObservers.removeAll()
+        HardwareCompanionBridge.shared.stop()
         doubaoPreparationTask?.cancel()
         doubaoPreparationTask = nil
         DoubaoOfflineASRClient.shutdownForApplicationExit()

@@ -84,12 +84,28 @@ enum AudioInputDevicePreferenceStore {
         UserDefaults.standard.removeObject(forKey: obsoletePriorityOrderKey)
     }
 
+    /// Resolves an explicit source, respecting the companion requirement before ordinary priorities.
+    ///
+    /// Args:
+    ///   devices: Current audio inventory.
+    /// Returns:
+    ///   Selected UID, or nil when no explicit source is available.
     static func resolvedDeviceUID(devices: [AudioInputDevice] = AudioInputDeviceDiscovery.availableInputDevices()) -> String? {
-        resolvedDevice(devices: devices)?.uid
+        if HardwareCompanionInputConfiguration.isEnabled() {
+            return HardwareCompanionInputConfiguration.microphone(devices: devices)?.uid
+        }
+        return resolvedDevice(devices: devices)?.uid
     }
 
+    /// Resolves the explicit source from the cached inventory without selecting a fallback.
+    ///
+    /// Returns:
+    ///   The chosen UID, or nil; AudioCaptureEngine enforces missing companion failure.
     static func resolvedCachedDeviceUID() -> String? {
         let devices = cachedDevicesOrRefresh()
+        if HardwareCompanionInputConfiguration.isEnabled() {
+            return HardwareCompanionInputConfiguration.microphone(devices: devices)?.uid
+        }
         return resolvedDevice(devices: devices)?.uid
     }
 
@@ -97,10 +113,22 @@ enum AudioInputDevicePreferenceStore {
     /// falling back to a Bluetooth system default can switch the headset to its
     /// low-bandwidth call profile and interrupt media playback, so that fallback
     /// is deliberately rejected unless the user explicitly follows the system.
+    ///
+    /// Args:
+    ///   devices: Available audio inputs.
+    ///   systemDefault: Ordinary default used only outside companion mode.
+    /// Returns:
+    ///   Explicit input, allowed ordinary default, or unavailable with no fallback.
     static func captureResolution(
         devices: [AudioInputDevice],
         systemDefault: AudioInputDevice?
     ) -> AudioInputCaptureResolution {
+        if HardwareCompanionInputConfiguration.isEnabled() {
+            guard let device = HardwareCompanionInputConfiguration.microphone(devices: devices) else {
+                return .unavailable
+            }
+            return .explicitDevice(uid: device.uid)
+        }
         guard mode() == .priority else { return .systemDefault }
         if let device = resolvedDevice(devices: devices) {
             return .explicitDevice(uid: device.uid)
@@ -194,10 +222,19 @@ enum AudioInputDevicePreferenceStore {
     /// The device Type4Me will use for the next recording. In priority mode,
     /// an unavailable preferred device may fall back to a non-Bluetooth system
     /// input, but never implicitly activates a Bluetooth headset microphone.
+    ///
+    /// Args:
+    ///   devices: Available inputs.
+    ///   systemDefault: Ordinary default used only outside companion mode.
+    /// Returns:
+    ///   The next selected input, or nil when the companion is unavailable.
     static func activeInputDevice(
         devices: [AudioInputDevice],
         systemDefault: AudioInputDevice?
     ) -> AudioInputDevice? {
+        if HardwareCompanionInputConfiguration.isEnabled() {
+            return HardwareCompanionInputConfiguration.microphone(devices: devices)
+        }
         guard mode() == .priority else { return systemDefault }
         if let resolved = resolvedDevice(devices: devices) {
             return resolved

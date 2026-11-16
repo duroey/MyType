@@ -36,12 +36,15 @@ final class FocusAudioMonitor {
     typealias StartCapture = @Sendable (String?, @escaping FrameHandler) throws -> Void
     typealias TimestampedFrameHandler = @Sendable (Data, TimeInterval?) -> Void
     typealias TimestampedStartCapture = @Sendable (String?, @escaping TimestampedFrameHandler) throws -> Void
+    typealias CaptureFailureHandler = @Sendable (AudioCaptureError) -> Void
+    typealias SetCaptureFailureHandler = @Sendable (@escaping CaptureFailureHandler) -> Void
 
     private(set) var state: State = .idle
     private let configuration: Configuration
     private let queue = DispatchQueue(label: "com.mytype.focus-audio-lifecycle", qos: .userInitiated)
     private let startCapture: TimestampedStartCapture
     private let stopCapture: @Sendable () -> Void
+    private let setCaptureFailureHandler: SetCaptureFailureHandler?
     private var generation = 0
     private var cleanupPending = false
     private var watchdog: Task<Void, Never>?
@@ -62,7 +65,8 @@ final class FocusAudioMonitor {
                 engine.onTimestampedAudioFrame = onFrame
                 try engine.start()
             },
-            stopCapture: { engine.stop() }
+            stopCapture: { engine.stop() },
+            setCaptureFailureHandler: { engine.onCaptureFailure = $0 }
         )
     }
 
@@ -92,14 +96,17 @@ final class FocusAudioMonitor {
     ///   configuration: Lifecycle deadlines and release polling cadence.
     ///   startTimestampedCapture: Blocking capture returning actual frame-start uptime.
     ///   stopCapture: Hardware cleanup serialized after startup.
+    ///   setCaptureFailureHandler: Optional driver failure subscription installed per generation.
     init(
         configuration: Configuration,
         startTimestampedCapture: @escaping TimestampedStartCapture,
-        stopCapture: @escaping @Sendable () -> Void
+        stopCapture: @escaping @Sendable () -> Void,
+        setCaptureFailureHandler: SetCaptureFailureHandler? = nil
     ) {
         self.configuration = configuration
         self.startCapture = startTimestampedCapture
         self.stopCapture = stopCapture
+        self.setCaptureFailureHandler = setCaptureFailureHandler
     }
 
     /// Starts at most one capture and delivers callbacks only for its active generation.
@@ -110,7 +117,7 @@ final class FocusAudioMonitor {
     ///   onTimestampedFrame: Optional consumer also receiving frame-start uptime,
     ///     captured before scheduling delivery onto the main actor. Replaces onFrame.
     ///   onReady: Notification after synchronous hardware startup actually returns.
-    ///   onFailure: Notification of startup errors or lifecycle timeouts.
+    ///   onFailure: Notification of startup, stream failures, or lifecycle timeouts.
     ///
     /// Returns:
     ///   True when accepted; false while busy or suspended after a failure.
@@ -132,7 +139,12 @@ final class FocusAudioMonitor {
         failureHandler = onFailure
         startWatchdog(owner: owner)
         DebugFileLogger.log("focus audio: start queued generation=\(owner)")
-        queue.async { [startCapture] in
+        queue.async { [self, startCapture, setCaptureFailureHandler] in
+            setCaptureFailureHandler? { [weak self] error in
+                Task { @MainActor [weak self] in
+                    self?.captureDidFail(error, owner: owner)
+                }
+            }
             let result = Result {
                 try startCapture(deviceUID) { [weak self] frame, startedAt in
                     Task { @MainActor [weak self] in
@@ -196,10 +208,21 @@ final class FocusAudioMonitor {
             readyHandler = nil
             ready?()
         case .failure(let error):
-            state = .failed
-            enqueueStop(preserveFailure: true)
-            failureHandler?(error)
+            captureDidFail(error, owner: owner)
         }
+    }
+
+    /// Suspends one failed stream and rejects delayed failures from older hardware owners.
+    ///
+    /// Args:
+    ///   error: Failure of startup or the currently owned companion stream.
+    ///   owner: Capture generation frozen before its callbacks were installed.
+    private func captureDidFail(_ error: Error, owner: Int) {
+        guard generation == owner, state == .starting || state == .running else { return }
+        let failure = failureHandler
+        state = .failed
+        enqueueStop(preserveFailure: true)
+        failure?(error)
     }
 
     /// Queues exactly one cleanup behind startup, including startup that is still blocked.

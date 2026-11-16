@@ -368,6 +368,19 @@ final class FocusWakeupController {
         performPendingMonitoringRecovery()
     }
 
+    /// Revokes source-dependent calibration and schedules a fresh companion/ordinary capture.
+    /// The app cancels active recognition before applying a mode switch or lost microphone.
+    func hardwareCompanionInputDidChange() {
+        cancelPendingAutomaticStart(reason: "hardware companion input changed")
+        attentionMonitor.inputDeviceDidChange()
+        isAttentionMonitoringRequested = false
+        NoiseFloorCalibrator.cancel()
+        NoiseFloorStore.invalidate()
+        FocusWakeupLearningStore.resetForNoiseCalibration()
+        resetQuietCalibration()
+        inputDeviceDidChange()
+    }
+
     /// Rechecks monitoring only after an explicit user action, preserving feature preferences.
     /// A busy driver or active sentence retains one request until capture is released.
     func retryMonitoring() {
@@ -930,11 +943,15 @@ final class FocusWakeupController {
     }
 
     /// Stops focus watching and releases the local monitor microphone stream.
-    func stop() {
+    ///
+    /// Args:
+    ///   cancelActiveRecording: Requests ordinary app cancellation unless an input-switch
+    ///     coordinator already owns generation-checked live-capture cancellation.
+    func stop(cancelActiveRecording: Bool = true) {
         cancelAttentionCalibration()
         monitoringRecovery.cancel()
         pendingInputDeviceChange = false
-        let shouldCancelRecording = isFocusRecording
+        let shouldCancelRecording = isFocusRecording && cancelActiveRecording
         timer?.invalidate()
         timer = nil
         stopAudioMonitoring(hideWaiting: true)
@@ -1126,13 +1143,27 @@ final class FocusWakeupController {
                 DebugFileLogger.log("focus wakeup: local RMS monitor suspended error=\(error)")
                 guard let self else { return }
                 self.microphonePermissionGate.recordCaptureFailure(error)
+                if let captureError = error as? AudioCaptureError,
+                   let owner = self.externalAudioSessionGeneration {
+                    let session = self.session
+                    self.resetExternalAudioHandoff()
+                    Task { await session.externalAudioInputDidFail(captureError, expectedGeneration: owner) }
+                } else {
+                    self.cancelPendingAutomaticStart(reason: "microphone capture failed")
+                }
                 self.stopAttentionMonitoring()
                 self.resetWaitingAudioState()
                 guard !self.isManualRecordingPaused else { return }
                 if self.appState?.barPhase == .hidden || self.appState?.barPhase == .focusWaiting {
-                    let message = self.microphonePermissionGate.hasPendingPermissionFailure
-                        ? AudioCaptureError.microphonePermissionDenied.localizedDescription
-                        : AudioCaptureError.converterCreationFailed.localizedDescription
+                    let message: String
+                    if let captureError = error as? AudioCaptureError,
+                       case .hardwareCompanionUnavailable = captureError {
+                        message = captureError.localizedDescription
+                    } else if self.microphonePermissionGate.hasPendingPermissionFailure {
+                        message = AudioCaptureError.microphonePermissionDenied.localizedDescription
+                    } else {
+                        message = AudioCaptureError.converterCreationFailed.localizedDescription
+                    }
                     self.appState?.showError(message)
                 }
             }

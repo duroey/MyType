@@ -318,28 +318,43 @@ final class FloatingBarController {
     /// Updates a passive camera-side companion independently of dictation-bar visibility.
     private func presentLookToSpeakIndicator() {
         let recording = !isSuppressedForManualInput && state.barPhase == .recording
-        let cameraScreen = cameraCompanionScreen()
-        lookToSpeakIndicator.update(
-            state: state.barPhase == .hidden ? .disabled : state.lookToSpeakState,
-            preparing: state.barPhase == .preparing || state.needsLookToSpeakPreparationGuidance,
-            paused: !isFocusWakeupEnabled,
-            lookEnabled: LookToSpeakSettings.isEnabled(),
-            recording: recording,
-            processing: state.barPhase == .processing || state.barPhase == .recovering,
-            language: AppLanguage.current,
-            screen: cameraScreen,
-            occupiedMenuFrames: menuBarMonitor.occupiedFrames,
-            badge: CameraCompanionBadge.resolve(
-                calibrationSeconds: state.quietCalibrationSecondsRemaining,
-                sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count,
-                agentEngaged: PersonalAgentEngagement.resolve(
-                    phase: state.barPhase, modeID: state.currentMode.id
-                ),
-                calibrationPauseReason: state.quietCalibrationPauseReason
+        let visualState: LookToSpeakState = state.barPhase == .hidden ? .disabled : state.lookToSpeakState
+        let preparing = state.barPhase == .preparing || state.needsLookToSpeakPreparationGuidance
+        let paused = !isFocusWakeupEnabled
+        let lookEnabled = LookToSpeakSettings.isEnabled()
+        let processing = state.barPhase == .processing || state.barPhase == .recovering
+        let language = AppLanguage.current
+        let badge = CameraCompanionBadge.resolve(
+            calibrationSeconds: state.quietCalibrationSecondsRemaining,
+            sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count,
+            agentEngaged: PersonalAgentEngagement.resolve(
+                phase: state.barPhase, modeID: state.currentMode.id
             ),
+            calibrationPauseReason: state.quietCalibrationPauseReason
+        )
+        let presentation = LookToSpeakIndicatorPresentation.resolve(
+            state: visualState, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
+            recording: recording, processing: processing
+        )
+        // Publish before desktop placement can hide or compact the menu-bar companion.
+        HardwareCompanionBridge.shared.update(snapshot: HardwareCompanionSnapshot(
+            presentation: presentation, badge: badge, language: language,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        ))
+        lookToSpeakIndicator.update(
+            state: visualState,
+            preparing: preparing,
+            paused: paused,
+            lookEnabled: lookEnabled,
+            recording: recording,
+            processing: processing,
+            language: language,
+            screen: cameraCompanionScreen(),
+            occupiedMenuFrames: menuBarMonitor.occupiedFrames,
+            badge: badge,
             interactionFeedback: PersonalAgentFeedback.resolve(
                 phase: state.barPhase,
-                modeName: state.currentMode.localizedDisplayName, language: AppLanguage.current
+                modeName: state.currentMode.localizedDisplayName, language: language
             )
         )
     }

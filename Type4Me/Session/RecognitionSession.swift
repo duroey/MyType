@@ -2207,6 +2207,9 @@ actor RecognitionSession {
             audioEngine.onAudioFrame = { [weak self] data in
                 Task { await self?.handleAutoStopAudioFrame(data, expectedGeneration: myGeneration) }
             }
+            audioEngine.onCaptureFailure = { [weak self] error in
+                Task { await self?.captureInputDidFail(error, expectedGeneration: myGeneration) }
+            }
 
             do {
                 guard !Task.isCancelled,
@@ -2602,6 +2605,50 @@ actor RecognitionSession {
     }
 
     // MARK: - Stop
+
+    /// Rejects a failed external microphone only for the segment that claimed its stream.
+    ///
+    /// Args:
+    ///   error: Terminal failure reported by the Focus capture owner.
+    ///   expectedGeneration: Session generation or buffered capture ID that owns this audio.
+    func externalAudioInputDidFail(_ error: AudioCaptureError, expectedGeneration: Int) async {
+        if bufferedRecordings.snapshot().activeID == expectedGeneration {
+            bufferedCaptureInputDidFail(error, id: expectedGeneration)
+            return
+        }
+        guard usesExternalAudioInput else { return }
+        await captureInputDidFail(error, expectedGeneration: expectedGeneration)
+    }
+
+    /// Cancels the failed recording without allowing a delayed failure to cancel its replacement.
+    ///
+    /// Args:
+    ///   error: Terminal failure from the capture graph owned by this generation.
+    ///   expectedGeneration: Session owner frozen when capture callbacks were installed.
+    private func captureInputDidFail(_ error: AudioCaptureError, expectedGeneration: Int) async {
+        guard sessionGeneration == expectedGeneration, state == .starting || state == .recording else { return }
+        DebugFileLogger.log("companion capture unavailable; cancelling owner=\(expectedGeneration)")
+        emitRecognitionEvent(.error(error), ownerGeneration: expectedGeneration)
+        emitRecognitionEvent(.completed, ownerGeneration: expectedGeneration)
+        await failClaimedRecordingStart(purpose: recordingPurpose, ownerGeneration: expectedGeneration)
+    }
+
+    /// Releases only live microphone ownership before the app changes its physical input.
+    /// Previously sealed audio, replay, typed input, and ongoing processing retain their owners.
+    ///
+    /// Returns:
+    ///   True when an active hardware or external capture was cancelled.
+    func cancelLiveCaptureForInputChange() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if let id = bufferedRecordings.snapshot().activeID {
+            return cancelLiveBufferedCapture(id: id)
+        }
+        guard !isManualInput, replayingRecording == nil,
+              state == .starting || state == .recording else { return false }
+        let owner = sessionGeneration
+        await failClaimedRecordingStart(purpose: recordingPurpose, ownerGeneration: owner)
+        return true
+    }
 
     /// Cancel an in-progress recording: tear down all resources without injecting any text.
     func cancelRecording() async {
@@ -6393,6 +6440,9 @@ extension RecognitionSession {
         engine.onAudioFrame = { [weak self] data in
             Task { await self?.evaluateBufferedEnd(data, id: id) }
         }
+        engine.onCaptureFailure = { [weak self] error in
+            Task { await self?.bufferedCaptureInputDidFail(error, id: id) }
+        }
         bufferedAudioEngine = engine
         do {
             try engine.start()
@@ -6561,6 +6611,40 @@ extension RecognitionSession {
             onPresentationEvent?(.completed, id)
         }
         Task { [weak self] in await self?.drainBufferedRecordings() }
+    }
+
+    /// Cancels only the failed live segment while preserving older queued or polishing work.
+    ///
+    /// Args:
+    ///   error: Failure from the microphone graph or external stream for this segment.
+    ///   id: Capture identity frozen when the source callback was installed.
+    private func bufferedCaptureInputDidFail(_ error: AudioCaptureError, id: Int) {
+        _ = cancelLiveBufferedCapture(id: id, error: error)
+    }
+
+    /// Releases exactly one live capture without removing previously sealed segments.
+    ///
+    /// Args:
+    ///   id: Active capture owner; an older callback cannot release a newer owner.
+    ///   error: Optional hardware failure presented only to this capture's UI.
+    /// Returns:
+    ///   True after the identified live capture was released.
+    @discardableResult
+    private func cancelLiveBufferedCapture(id: Int, error: AudioCaptureError? = nil) -> Bool {
+        guard bufferedRecordings.snapshot().activeID == id else { return false }
+        bufferedDurationTask?.cancel()
+        bufferedDurationTask = nil
+        bufferedAudioEngine?.stop()
+        bufferedAudioEngine = nil
+        bufferedEndGate = nil
+        bufferedRecordings.cancel(id: id)
+        bufferedRecognizers.removeValue(forKey: id)?.cancel()
+        SystemVolumeManager.restore()
+        onCaptureReleased?(id)
+        if let error { onPresentationEvent?(.error(error), id) }
+        else { onPresentationEvent?(.processingResult(text: ""), id) }
+        onPresentationEvent?(.completed, id)
+        return true
     }
 
     /// Cancels the visible buffered segment without cancelling any older polishing work.

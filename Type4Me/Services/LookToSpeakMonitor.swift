@@ -231,6 +231,15 @@ final class LookToSpeakMonitor {
         publishCalibration()
     }
 
+    /// Discards pose and live audiovisual evidence when the physical input policy changes.
+    /// The separately enrolled owner identity remains in protected storage for revalidation.
+    func inputDeviceDidChange() {
+        calibration.cancel()
+        stopCapture(clearReference: true)
+        calibration.reset()
+        publishCalibration()
+    }
+
     /// Revokes live capture before publishing a terminal calibration result.
     ///
     /// Args:
@@ -768,6 +777,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private let queue = DispatchQueue(label: "com.mytype.look-to-speak.camera", qos: .userInitiated)
     private let requestLock = NSLock()
     private var requestedGeneration: Int?
+    private var requestedCompanionMode = false
     private let receive: @Sendable (LookToSpeakCameraEvent, Int) -> Void
     private let isEnabled: @Sendable () -> Bool
     private var session: AVCaptureSession?
@@ -816,7 +826,10 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     ///   enrolling: Whether this user-requested camera lease may collect a new template.
     func start(generation: Int, configuration: LookToSpeakSettings.Configuration,
                profile: OwnerFaceProfile?, enrolling: Bool) {
-        requestLock.withLock { requestedGeneration = generation }
+        requestLock.withLock {
+            requestedGeneration = generation
+            requestedCompanionMode = HardwareCompanionInputConfiguration.isEnabled()
+        }
         queue.async { [self] in
             tearDown()
             guard isCurrent(generation), configuration.isValid else { return }
@@ -855,7 +868,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             receive(.unavailable(.permissionDenied), generation)
             return
         }
-        guard let device = AVCaptureDevice.default(for: .video) else {
+        guard let device = HardwareCompanionInputConfiguration.camera(), device.isConnected else {
             receive(.unavailable(.cameraUnavailable), generation)
             return
         }
@@ -900,7 +913,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             activeGeneration = generation
             lastAnalysisAt = nil
             captureClockMapper.reset()
-            installObservers(session: session, generation: generation)
+            installObservers(session: session, device: device, generation: generation)
             session.startRunning()
             guard isCurrent(generation), session.isRunning else {
                 if isCurrent(generation) { receive(.unavailable(.cameraUnavailable), generation) }
@@ -1316,7 +1329,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     }
 
     /// Watches resource loss on the same serial queue as capture and Vision.
-    private func installObservers(session: AVCaptureSession, generation: Int) {
+    ///
+    /// Args:
+    ///   session: Owned video capture graph.
+    ///   device: Explicit camera whose disconnection also invalidates visual evidence.
+    ///   generation: Owner of this capture attempt.
+    private func installObservers(session: AVCaptureSession, device: AVCaptureDevice, generation: Int) {
         let names: [Notification.Name] = [
             .AVCaptureSessionRuntimeError, .AVCaptureSessionWasInterrupted, .AVCaptureSessionDidStopRunning,
         ]
@@ -1332,11 +1350,30 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             sessionObservers.append(token)
         }
+        let disconnected = NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification, object: device, queue: nil
+        ) { [weak self, weak session] _ in
+            guard let self else { return }
+            self.queue.async { [self, weak session] in
+                guard self.isCurrent(generation), let session, self.session === session else { return }
+                self.receive(.unavailable(.cameraUnavailable), generation)
+                self.tearDown()
+            }
+        }
+        sessionObservers.append(disconnected)
     }
 
-    /// Checks cancellation metadata without touching camera state across queues.
+    /// Checks cancellation and the frozen source mode without reading worker-owned camera state.
+    ///
+    /// Args:
+    ///   generation: Capture request that owns the queued operation.
+    /// Returns:
+    ///   False immediately after opt-out, cancellation, or a companion-mode change.
     private func isCurrent(_ generation: Int) -> Bool {
-        isEnabled() && requestLock.withLock { requestedGeneration == generation }
+        isEnabled() && requestLock.withLock {
+            requestedGeneration == generation
+                && requestedCompanionMode == HardwareCompanionInputConfiguration.isEnabled()
+        }
     }
 
     /// Detaches the graph and immediately discards all image-producing resources.

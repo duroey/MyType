@@ -48,6 +48,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
     @AppStorage(AudioInputDevicePreferenceStore.modeKey) private var microphonePreferenceMode = AudioInputDevicePreferenceMode.systemDefault.rawValue
+    @AppStorage(HardwareCompanionConfiguration.preferenceKey) private var hardwareCompanionEnabled = false
     @AppStorage(AudioInputDevicePreferenceStore.priorityEntriesKey) private var microphonePriorityEntriesStorage = ""
     @AppStorage("tf_selectedSpeakerUID") private var selectedSpeakerUID = ""
 
@@ -174,6 +175,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
             // CARD 1: 录音设置
             // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+            HardwareCompanionSettingsSection()
+            Spacer().frame(height: 16)
 
             settingsGroupCard(L("录音设置", "Recording"), icon: "mic.fill") {
                 microphoneSelectionRow
@@ -536,7 +540,12 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 }
                 .buttonStyle(.plain)
                 .settingsTooltip(L("刷新麦克风列表", "Refresh microphone list"))
-                microphonePreferenceDropdown
+                if hardwareCompanionEnabled {
+                    Text(HardwareCompanionConfiguration.productName)
+                        .font(.system(size: 12))
+                } else {
+                    microphonePreferenceDropdown
+                }
             }
         }
     }

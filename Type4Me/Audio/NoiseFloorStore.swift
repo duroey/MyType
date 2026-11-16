@@ -22,15 +22,31 @@ struct NoiseFloorCalibrationResult: Sendable {
 }
 
 enum NoiseFloorStore {
-    private static let state = OSAllocatedUnfairLock<NoiseFloorSnapshot?>(initialState: nil)
+    private struct SourceSnapshot {
+        let measurement: NoiseFloorSnapshot
+        let companionDeviceUID: String?
+    }
+    private static let state = OSAllocatedUnfairLock<SourceSnapshot?>(initialState: nil)
 
     /// Returns the latest shared noise-floor snapshot.
     ///
     /// Returns:
     ///   The most recent calibrated noise floor, or nil when no calibration has
-    ///   completed in the current process.
+    ///   completed for the current source mode and companion device in this process.
     static func snapshot() -> NoiseFloorSnapshot? {
-        state.withLock { $0 }
+        guard let snapshot = state.withLock({ $0 }) else { return nil }
+        if HardwareCompanionInputConfiguration.isEnabled() {
+            guard let uid = snapshot.companionDeviceUID,
+                  uid == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid else { return nil }
+        } else if snapshot.companionDeviceUID != nil {
+            return nil
+        }
+        return snapshot.measurement
+    }
+
+    /// Drops the shared baseline after an explicit hardware source change.
+    static func invalidate() {
+        state.withLock { $0 = nil }
     }
 
     /// Stores a shared noise-floor snapshot for wakeup and silence decisions.
@@ -40,7 +56,11 @@ enum NoiseFloorStore {
     ///   threshold: Effective RMS threshold derived from the measured floor.
     ///   samples: Number of frames used by the measurement.
     ///   source: Short label identifying the calibration caller.
-    static func update(noiseFloor: Float, threshold: Float, samples: Int, source: String) {
+    ///   companionDeviceUID: Frozen hardware UID, or nil for an ordinary capture.
+    static func update(
+        noiseFloor: Float, threshold: Float, samples: Int, source: String,
+        companionDeviceUID: String? = nil
+    ) {
         let snapshot = NoiseFloorSnapshot(
             noiseFloor: noiseFloor,
             threshold: threshold,
@@ -48,7 +68,7 @@ enum NoiseFloorStore {
             source: source,
             measuredAt: Date()
         )
-        state.withLock { $0 = snapshot }
+        state.withLock { $0 = SourceSnapshot(measurement: snapshot, companionDeviceUID: companionDeviceUID) }
         DebugFileLogger.log(
             "noise floor updated source=\(source) floor=\(Int(noiseFloor)) threshold=\(Int(threshold)) samples=\(samples)"
         )
@@ -232,8 +252,14 @@ enum NoiseFloorCalibrator {
 
         let requiredSamples = max(minSamples, Int(ceil(duration / NoiseFloorCalibrationConfiguration.frameDuration)))
         let samples = OSAllocatedUnfairLock(initialState: [Float]())
+        let captureFailure = OSAllocatedUnfairLock<AudioCaptureError?>(initialState: nil)
+        let requiresCompanion = HardwareCompanionInputConfiguration.isEnabled()
         let engine = AudioCaptureEngine()
         engine.selectedDeviceUID = AudioInputDevicePreferenceStore.resolvedCachedDeviceUID()
+        engine.onCaptureFailure = { error in
+            captureFailure.withLock { $0 = error }
+            run.cancel()
+        }
         engine.onAudioFrame = { frame in
             guard run.isActive,
                   frame.count == AudioCaptureEngine.samplesPerFrame * MemoryLayout<Int16>.size else { return }
@@ -243,6 +269,7 @@ enum NoiseFloorCalibrator {
             }
         }
         var captureStopped = false
+        let capturedDeviceUID: String?
         defer { if !captureStopped { engine.stop() } }
 
         do {
@@ -250,6 +277,10 @@ enum NoiseFloorCalibrator {
                 return cancelledResult(duration: duration)
             }
             try engine.start()
+            capturedDeviceUID = engine.capturedDeviceUID
+            guard HardwareCompanionInputConfiguration.isEnabled() == requiresCompanion else {
+                return cancelledResult(duration: duration)
+            }
             DebugFileLogger.log("noise floor calibration started source=\(source) duration=\(duration)s")
         } catch {
             DebugFileLogger.log("noise floor calibration failed to start source=\(source): \(error)")
@@ -261,7 +292,7 @@ enum NoiseFloorCalibrator {
                 threshold: configuredFallbackThreshold(),
                 duration: duration,
                 message: nil,
-                error: "底噪校准失败: \(error.localizedDescription)"
+                error: L("底噪校准失败：", "Ambient calibration failed: ") + error.localizedDescription
             )
         }
 
@@ -272,7 +303,19 @@ enum NoiseFloorCalibrator {
         )
         engine.stop()
         captureStopped = true
+        if let failure = captureFailure.withLock({ $0 }) {
+            return NoiseFloorCalibrationResult(
+                success: false, enabled: true, samples: samples.withLock { $0.count }, noiseFloor: nil,
+                threshold: configuredFallbackThreshold(), duration: duration,
+                message: nil, error: failure.localizedDescription
+            )
+        }
         guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
+            return cancelledResult(duration: duration)
+        }
+        guard HardwareCompanionInputConfiguration.isEnabled() == requiresCompanion,
+              !requiresCompanion || (capturedDeviceUID != nil
+                && capturedDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid) else {
             return cancelledResult(duration: duration)
         }
 
@@ -297,11 +340,19 @@ enum NoiseFloorCalibrator {
         // Serialize committing metadata with the main-actor setting change. A
         // cancelled run stays revoked even if Auto Focus is immediately enabled again.
         let committed = await MainActor.run {
-            guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else { return false }
+            guard FocusWakeupSettings.isEnabled(), !Task.isCancelled,
+                  HardwareCompanionInputConfiguration.isEnabled() == requiresCompanion,
+                  !requiresCompanion || (capturedDeviceUID != nil
+                    && capturedDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid) else {
+                return false
+            }
             return run.commitIfActive {
                 if acousticMode == .noisy {
                     FocusWakeupLearningStore.resetForNoiseCalibration()
-                    NoiseFloorStore.update(noiseFloor: floor, threshold: threshold, samples: values.count, source: source)
+                    NoiseFloorStore.update(
+                        noiseFloor: floor, threshold: threshold, samples: values.count, source: source,
+                        companionDeviceUID: requiresCompanion ? capturedDeviceUID : nil
+                    )
                 }
             }
         }
