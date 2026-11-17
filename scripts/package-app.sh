@@ -84,6 +84,13 @@ if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     python3 "$PROJECT_DIR/scripts/validate-agent-index-helper.py" "${HELPER_VALIDATION_ARGS[@]}"
 fi
 ACTIVE_SPEAKER_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/ActiveSpeaker"
+COMPANION_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/Companion"
+for companion_artwork in puppy-alert.png puppy-resting.png; do
+    if [ ! -s "$COMPANION_SOURCE_DIR/$companion_artwork" ]; then
+        echo "ERROR: Required companion artwork is missing: $companion_artwork"
+        exit 1
+    fi
+done
 ACTIVE_SPEAKER_MODEL="$ACTIVE_SPEAKER_SOURCE_DIR/ActiveSpeaker.mlpackage"
 OWNER_FACE_SOURCE_DIR="$PROJECT_DIR/Type4Me/Resources/OwnerFace"
 OWNER_FACE_MODEL="$OWNER_FACE_SOURCE_DIR/OwnerFace.mlpackage"
@@ -328,6 +335,9 @@ fi
 
 echo "Packaging app bundle at $APP_PATH..."
 mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
+mkdir -p "$APP_PATH/Contents/Resources/Companion"
+cp "$COMPANION_SOURCE_DIR/puppy-alert.png" "$COMPANION_SOURCE_DIR/puppy-resting.png" \
+    "$APP_PATH/Contents/Resources/Companion/"
 cp "$BINARY" "$APP_PATH/Contents/MacOS/$APP_EXECUTABLE"
 cp "$PROJECT_DIR/Type4Me/Resources/${APP_ICON_NAME}.icns" "$APP_PATH/Contents/Resources/${APP_ICON_NAME}.icns" 2>/dev/null || true
 mkdir -p "$APP_PATH/Contents/Resources/Assets"
