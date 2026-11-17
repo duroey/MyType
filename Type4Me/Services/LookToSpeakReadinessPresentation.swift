@@ -27,6 +27,9 @@ enum LookToSpeakReadinessPresentation {
         }
         if identityAvailable == false { return .identityUnavailable }
         if speakerAvailable == false { return .speakerUnavailable }
+        // An absent or unmatched face cannot supply owner crops. Keep that
+        // actionable waiting reason instead of reporting an analysis failure.
+        if state == .waitingForFace || state == .waitingForOwner { return state }
         guard hasVideoWindow else { return .analysisUnavailable }
         return state
     }

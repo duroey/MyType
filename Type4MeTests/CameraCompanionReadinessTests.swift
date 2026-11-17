@@ -19,6 +19,20 @@ final class CameraCompanionReadinessTests: XCTestCase {
         XCTAssertEqual(displayEvents, [.analysisUnavailable])
     }
 
+    /// Losing the owner's face reports waiting; an attentive pose still needs usable video.
+    @MainActor
+    func testUnbufferedOwnerWaitingDoesNotPublishAnalysisFailure() {
+        let monitor = LookToSpeakMonitor(isEnabled: { false })
+        var controlEvents: [LookToSpeakState] = []
+        var displayEvents: [LookToSpeakState] = []
+        monitor.onStateChange = { controlEvents.append($0) }
+        monitor.onPresentationChange = { displayEvents.append($0) }
+        monitor.publishUnbufferedStateForTesting(.waitingForOwner)
+        monitor.publishUnbufferedStateForTesting(.attentive)
+        XCTAssertEqual(controlEvents, [.waitingForOwner, .attentive])
+        XCTAssertEqual(displayEvents, [.waitingForOwner, .analysisUnavailable])
+    }
+
     /// Synchronous stop or permission updates cannot be overwritten by an older display notification.
     @MainActor
     func testReentrantControlChangeCannotRepublishStaleFeedback() {
@@ -102,9 +116,31 @@ final class CameraCompanionReadinessTests: XCTestCase {
         let slow = (0..<10).map { 100 + Double($0) / 5 }
         let usable = hasVideoWindow(slow, now: slow.last! + 0.01)
         XCTAssertFalse(usable)
-        for state in [LookToSpeakState.attentive, .waitingForAttention, .waitingForOwner,
-                      .waitingForFace, .analysisUnavailable] {
+        for state in [LookToSpeakState.attentive, .waitingForAttention, .analysisUnavailable] {
             XCTAssertEqual(resolve(state, hasVideoWindow: usable), .analysisUnavailable)
+        }
+    }
+
+    /// Missing owner crops are expected while waiting for a face, not an analysis failure.
+    func testMissingFaceWindowKeepsWaitingGuidance() {
+        for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
+            let visible = resolve(state, hasVideoWindow: false)
+            XCTAssertEqual(visible, state)
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: visible, preparing: false), .waiting)
+            XCTAssertTrue(visible.title(english: false).contains("等待"))
+            XCTAssertTrue(visible.title(english: true).contains("Waiting"))
+        }
+    }
+
+    /// Waiting for the owner must not conceal a separately confirmed model failure.
+    func testMissingFaceDoesNotHideActualModelFailures() {
+        for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
+            XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
+                state: state, monitoring: true, calibrating: false,
+                identityAvailable: false, speakerAvailable: true, hasVideoWindow: false), .identityUnavailable)
+            XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
+                state: state, monitoring: true, calibrating: false,
+                identityAvailable: true, speakerAvailable: false, hasVideoWindow: false), .speakerUnavailable)
         }
     }
 
