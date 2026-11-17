@@ -196,6 +196,7 @@ final class FocusWakeupController {
     private struct PreRollFrame {
         let data: Data
         let startedAt: TimeInterval
+        let timing: CapturedAudioFrameTiming?
         let speakerSourceGeneration: Int?
     }
 
@@ -443,6 +444,8 @@ final class FocusWakeupController {
 
     /// Exposes ambient collection without opening devices or changing preferences.
     var quietCalibrationRemainingForTesting: Int { quietGate.calibrationRemaining }
+    /// Exposes only retained-frame count for device-free missing-timestamp admission checks.
+    var preRollFrameCountForTesting: Int { preRollFrames.count }
 
     /// Exercises interruption cleanup without starting or restarting physical capture.
     func interruptQuietCalibrationForTesting() {
@@ -1135,8 +1138,8 @@ final class FocusWakeupController {
         monitoringDeviceUID = deviceUID
         monitorAudio.start(
             deviceUID: AudioInputDevicePreferenceStore.resolvedCachedDeviceUID(),
-            onTimestampedFrame: { [weak self] data, startedAt in
-                self?.handleMonitorAudio(data, startedAt: startedAt)
+            onTimestampedFrame: { [weak self] data, timing in
+                self?.handleMonitorAudio(data, timing: timing)
             },
             onReady: { [weak self] in self?.audioMonitorDidStart() },
             onFailure: { [weak self] error in
@@ -1275,12 +1278,13 @@ final class FocusWakeupController {
     ///
     /// Args:
     ///   data: PCM16 little-endian audio bytes captured from the selected microphone.
-    ///   startedAt: Monotonic start of this 20 ms frame, frozen before main-actor delivery.
-    private func handleMonitorAudio(_ data: Data, startedAt: TimeInterval) {
+    ///   timing: Source PTS and capture-time clock snapshot, frozen before main-actor delivery.
+    private func handleMonitorAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
         let now = ProcessInfo.processInfo.systemUptime
+        let startedAt = timing?.capturedAt ?? .nan
         lastFrameAt = Date()
         monitorFrameCount += 1
-        attentionMonitor.consumeSpeakerAudio(data, startedAt: startedAt)
+        attentionMonitor.consumeSpeakerAudio(data, timing: timing)
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                !pendingAttentionAuthorizationIsCurrent(now: now) {
@@ -1311,7 +1315,7 @@ final class FocusWakeupController {
         publishQuietCalibrationProgress()
 
         processWaitingMonitorAudio(
-            data, startedAt: startedAt, now: now, requiresAttention: LookToSpeakSettings.isEnabled(),
+            data, startedAt: startedAt, now: now, requiresAttention: LookToSpeakSettings.isEnabled(), timing: timing,
             admission: { self.automaticAdmission(now: now, requiringSpeech: $0) },
             confirmedSpeechStartedAt: { self.attentionMonitor.confirmedSpeechStartedAt }
         )
@@ -1322,12 +1326,14 @@ final class FocusWakeupController {
     /// Args:
     ///   data: One complete frame from the current microphone generation.
     ///   startedAt: Original capture uptime, before main-actor delivery.
+    ///   timing: Original source PTS retained for projection with later audiovisual evidence.
     ///   now: Current monotonic uptime for rejecting delayed audio.
     ///   requiresAttention: Whether automatic recording needs visual authorization.
     ///   admission: Live resolver for attention-only or confirmed-speech admission.
     ///   confirmedSpeechStartedAt: Raw speech onset for removing contaminated ambient samples.
     private func processWaitingMonitorAudio(
         _ data: Data, startedAt: TimeInterval, now: TimeInterval, requiresAttention: Bool,
+        timing: CapturedAudioFrameTiming? = nil,
         admission: (Bool) -> AutomaticAdmission?, confirmedSpeechStartedAt: () -> TimeInterval?
     ) {
         if requiresAttention || (acousticMode == .quiet && quietGate.threshold == nil) {
@@ -1342,7 +1348,7 @@ final class FocusWakeupController {
         // Retain original PCM while calibration or visual evidence is pending.
         // Retention alone never authorizes replay or automatic recording.
         preRollFrames.append(PreRollFrame(
-            data: data, startedAt: startedAt,
+            data: data, startedAt: startedAt, timing: timing,
             speakerSourceGeneration: requiresAttention ? attentionMonitor.speakerSourceGeneration : nil
         ))
         if preRollFrames.count > effectivePreRollFrames {
@@ -1470,11 +1476,27 @@ final class FocusWakeupController {
         notAfter: TimeInterval? = nil
     ) -> [Data] {
         frames.compactMap { frame in
-            guard frame.speakerSourceGeneration == sourceGeneration else { return nil }
+            guard frame.speakerSourceGeneration == sourceGeneration,
+                  let projected = speakerFrameTiming(frame) else { return nil }
             return ActiveSpeakerAudioPreRoll.audio(
-                frame.data, startedAt: frame.startedAt, notBefore: notBefore, notAfter: notAfter
+                frame.data, startedAt: projected.startedAt, notBefore: notBefore, notAfter: notAfter,
+                samplesPerSecond: projected.sampleRate
             )
         }
+    }
+
+    /// Projects retained PCM with the exact clock correlation that produced its speaker evidence.
+    ///
+    /// Args:
+    ///   frame: Original bounded pre-roll frame and its capture-clock identity.
+    /// Returns:
+    ///   Capture time, sample rate and model cadence in one uptime domain, or nil across clock epochs.
+    private func speakerFrameTiming(_ frame: PreRollFrame)
+        -> (startedAt: TimeInterval, sampleRate: Double, frameInterval: TimeInterval)? {
+        guard let timing = frame.timing, let clock = attentionMonitor.speakerClockSnapshot,
+              let startedAt = timing.capturedAt(using: clock),
+              let interval = clock.uptimeDuration(ActiveSpeakerPrediction.frameInterval) else { return nil }
+        return (startedAt, Double(ActiveSpeakerMFCC.sampleRate) * clock.relativeRate, interval)
     }
 
     /// Applies the existing energy threshold to the already confirmed speaking interval.
@@ -1489,9 +1511,11 @@ final class FocusWakeupController {
         guard !speakingFrames.isEmpty else { return false }
         var pcm = Data()
         for frame in preRollFrames where frame.speakerSourceGeneration == attentionMonitor.speakerSourceGeneration {
+            guard let projected = speakerFrameTiming(frame) else { continue }
             if let samples = ActiveSpeakerAudioPreRoll.speakingAudio(
-                frame.data, startedAt: frame.startedAt, speakingFrameTimes: speakingFrames,
-                notBefore: evidenceStart, now: now
+                frame.data, startedAt: projected.startedAt, speakingFrameTimes: speakingFrames,
+                notBefore: evidenceStart, now: now,
+                samplesPerSecond: projected.sampleRate, frameInterval: projected.frameInterval
             ) { pcm.append(samples) }
         }
         // Re-form energy frames after joining eligible PCM; tiny original slices are not separate frames.

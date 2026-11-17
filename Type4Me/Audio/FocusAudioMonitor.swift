@@ -34,7 +34,7 @@ final class FocusAudioMonitor {
 
     typealias FrameHandler = @Sendable (Data) -> Void
     typealias StartCapture = @Sendable (String?, @escaping FrameHandler) throws -> Void
-    typealias TimestampedFrameHandler = @Sendable (Data, TimeInterval?) -> Void
+    typealias TimestampedFrameHandler = @Sendable (Data, CapturedAudioFrameTiming?) -> Void
     typealias TimestampedStartCapture = @Sendable (String?, @escaping TimestampedFrameHandler) throws -> Void
     typealias CaptureFailureHandler = @Sendable (AudioCaptureError) -> Void
     typealias SetCaptureFailureHandler = @Sendable (@escaping CaptureFailureHandler) -> Void
@@ -49,7 +49,7 @@ final class FocusAudioMonitor {
     private var cleanupPending = false
     private var watchdog: Task<Void, Never>?
     private var frameHandler: ((Data) -> Void)?
-    private var timestampedFrameHandler: ((Data, TimeInterval) -> Void)?
+    private var timestampedFrameHandler: ((Data, CapturedAudioFrameTiming?) -> Void)?
     private var readyHandler: (() -> Void)?
     private var failureHandler: ((Error) -> Void)?
 
@@ -94,7 +94,7 @@ final class FocusAudioMonitor {
     ///
     /// Args:
     ///   configuration: Lifecycle deadlines and release polling cadence.
-    ///   startTimestampedCapture: Blocking capture returning actual frame-start uptime.
+    ///   startTimestampedCapture: Capture returning original PTS and its immutable clock correlation.
     ///   stopCapture: Hardware cleanup serialized after startup.
     ///   setCaptureFailureHandler: Optional driver failure subscription installed per generation.
     init(
@@ -114,8 +114,8 @@ final class FocusAudioMonitor {
     /// Args:
     ///   deviceUID: Frozen microphone selection for this attempt.
     ///   onFrame: Main-actor consumer of frames from a ready, uncancelled capture.
-    ///   onTimestampedFrame: Optional consumer also receiving frame-start uptime,
-    ///     captured before scheduling delivery onto the main actor. Replaces onFrame.
+    ///   onTimestampedFrame: Optional consumer receiving source PTS and a clock snapshot
+    ///     frozen before main-actor delivery. Unknown timing remains nil. Replaces onFrame.
     ///   onReady: Notification after synchronous hardware startup actually returns.
     ///   onFailure: Notification of startup, stream failures, or lifecycle timeouts.
     ///
@@ -125,7 +125,7 @@ final class FocusAudioMonitor {
     func start(
         deviceUID: String?,
         onFrame: @escaping (Data) -> Void = { _ in },
-        onTimestampedFrame: ((Data, TimeInterval) -> Void)? = nil,
+        onTimestampedFrame: ((Data, CapturedAudioFrameTiming?) -> Void)? = nil,
         onReady: @escaping () -> Void,
         onFailure: @escaping (Error) -> Void
     ) -> Bool {
@@ -146,11 +146,11 @@ final class FocusAudioMonitor {
                 }
             }
             let result = Result {
-                try startCapture(deviceUID) { [weak self] frame, startedAt in
+                try startCapture(deviceUID) { [weak self] frame, timing in
                     Task { @MainActor [weak self] in
                         guard let self, self.generation == owner, self.state == .running else { return }
                         if let timestampedFrameHandler = self.timestampedFrameHandler {
-                            timestampedFrameHandler(frame, startedAt ?? .nan)
+                            timestampedFrameHandler(frame, timing)
                         } else {
                             self.frameHandler?(frame)
                         }

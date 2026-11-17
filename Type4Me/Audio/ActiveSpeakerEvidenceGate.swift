@@ -24,6 +24,7 @@ struct ActiveSpeakerPrediction: Equatable, Sendable {
     let analyzedAt: TimeInterval
     let sourceEpoch: Int
     let window: ActiveSpeakerWindow
+    let captureFrameInterval: TimeInterval
 
     /// Creates explicitly shaped evidence without inferring a valid shape from arbitrary arrays.
     ///
@@ -34,9 +35,11 @@ struct ActiveSpeakerPrediction: Equatable, Sendable {
     ///   analyzedAt: Actual model completion uptime.
     ///   sourceEpoch: Camera and audio ownership generation.
     ///   window: Tensor contract; the original offline reference remains the default.
+    ///   captureFrameInterval: Model cadence mapped to uptime by the window's single clock snapshot.
     init(
         windowStartedAt: TimeInterval, avSpeaking: [Float], visualSpeaking: [Float],
-        analyzedAt: TimeInterval, sourceEpoch: Int, window: ActiveSpeakerWindow = .reference
+        analyzedAt: TimeInterval, sourceEpoch: Int, window: ActiveSpeakerWindow = .reference,
+        captureFrameInterval: TimeInterval = Self.frameInterval
     ) {
         self.windowStartedAt = windowStartedAt
         self.avSpeaking = avSpeaking
@@ -44,6 +47,7 @@ struct ActiveSpeakerPrediction: Equatable, Sendable {
         self.analyzedAt = analyzedAt
         self.sourceEpoch = sourceEpoch
         self.window = window
+        self.captureFrameInterval = captureFrameInterval
     }
 }
 
@@ -128,6 +132,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         acceptedSourceEpoch = prediction.sourceEpoch
         guard prediction.window == expectedWindow,
               prediction.windowStartedAt.isFinite, prediction.windowStartedAt >= 0,
+              prediction.captureFrameInterval.isFinite, prediction.captureFrameInterval > 0,
               prediction.analyzedAt.isFinite,
               prediction.avSpeaking.count == prediction.window.rawValue,
               prediction.visualSpeaking.count == prediction.window.rawValue,
@@ -137,7 +142,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
             return
         }
         let windowEndedAt = prediction.windowStartedAt
-            + Double(prediction.window.rawValue - 1) * ActiveSpeakerPrediction.frameInterval
+            + Double(prediction.window.rawValue - 1) * prediction.captureFrameInterval
         guard windowEndedAt.isFinite,
               prediction.analyzedAt >= windowEndedAt,
               isFresh(prediction.analyzedAt, maximumAge: configuration.maximumPredictionAge, now: now),
@@ -160,7 +165,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         let firstRecentIndex = max(0, prediction.window.rawValue - configuration.recentFrameCount)
         let jointPositiveTimes = (firstRecentIndex..<prediction.window.rawValue).compactMap {
             index -> TimeInterval? in
-            let timestamp = prediction.windowStartedAt + Double(index) * ActiveSpeakerPrediction.frameInterval
+            let timestamp = prediction.windowStartedAt + Double(index) * prediction.captureFrameInterval
             guard timestamp >= notBefore,
                   prediction.avSpeaking[index] >= configuration.avSpeakingThreshold,
                   prediction.visualSpeaking[index] >= configuration.visualSpeakingThreshold else { return nil }

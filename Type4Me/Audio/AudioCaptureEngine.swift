@@ -169,9 +169,9 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         set { stateLock.withLock { captureFailureHandler = newValue } }
     }
 
-    /// Optional 20ms frame callback whose timestamp is the first captured sample's uptime.
+    /// Optional 20ms callback preserving source PTS and a value-only clock correlation.
     /// Install before start(). Invalid or discontinuous capture timing produces nil.
-    var onTimestampedAudioFrame: ((Data, TimeInterval?) -> Void)? {
+    var onTimestampedAudioFrame: ((Data, CapturedAudioFrameTiming?) -> Void)? {
         get { bufferLock.withLock { timestampedAudioFrameHandler } }
         set {
             bufferLock.withLock {
@@ -190,10 +190,12 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var captureSession: AVCaptureSession?
     private let stateLock = NSLock()
     private var captureTimestampMapper = CaptureClockTimestampMapper()
+    private var captureSourceClock: CMClock?
+    private var captureClockID = AudioCaptureClockID(capture: UUID(), epoch: 0)
     private let bufferLock = NSLock()
     private var buffer = Data()
     private var frameBuffer = Data()
-    private var timestampedAudioFrameHandler: ((Data, TimeInterval?) -> Void)?
+    private var timestampedAudioFrameHandler: ((Data, CapturedAudioFrameTiming?) -> Void)?
     private var frameTimestampTimeline = AudioFrameTimestampTimeline()
     /// Survives converter/timeline replacement until a delivered frame revokes old evidence.
     private var conversionDiscontinuityPending = false
@@ -287,6 +289,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         session.addOutput(output)
         stateLock.withLock {
             captureTimestampMapper.reset()
+            captureSourceClock = nil
+            captureClockID = AudioCaptureClockID(capture: UUID(), epoch: 0)
             activeOutput = output
             activeInputUID = device.uniqueID
             captureSession = session
@@ -327,6 +331,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             let current = activeOutput
             activeOutput = nil
             captureTimestampMapper.reset()
+            captureSourceClock = nil
             return current
         }
         output?.setSampleBufferDelegate(nil, queue: nil)
@@ -478,7 +483,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         }
         guard isActiveOutput else { return }
         let needsTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
-        let sourceTimestamp = needsTimestamps ? captureTimestamp(sampleBuffer, output: output) : nil
+        let timing = needsTimestamps ? captureTiming(sampleBuffer, output: output) : nil
         guard let pcmBuffer = sampleBuffer.toPCMBuffer() else { return }
 
         // Emit audio level ~20 times/sec (every 3rd callback at typical 60Hz buffer rate)
@@ -513,7 +518,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             return
         }
         bufferLock.unlock()
-        if !convertCapturedAudio(pcmBuffer, using: conv, sourceTimestamp: sourceTimestamp) {
+        if !convertCapturedAudio(pcmBuffer, using: conv, sourceTimestamp: timing?.sourceStartedAt,
+                                 sourceClock: timing?.clock ?? .uptime) {
             bufferLock.withLock {
                 if converter === conv { converter = nil }
             }
@@ -527,13 +533,15 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// Args:
     ///   pcmBuffer: Unmodified source audio supplied by the existing capture path.
     ///   converter: Existing streaming converter, retaining its normal priming behavior.
-    ///   sourceTimestamp: Actual first-sample capture uptime, or nil for unknown timing.
+    ///   sourceTimestamp: Original first-sample source PTS, or nil for unknown timing.
+    ///   sourceClock: Frozen source-to-uptime correlation; synthetic conversion defaults to uptime.
     /// Returns:
     ///   True only after the converter consumed this input and exhausted available output.
     ///   False invalidates timing; the capture owner must replace the failed converter.
     @discardableResult
     func convertCapturedAudio(_ pcmBuffer: AVAudioPCMBuffer, using converter: AVAudioConverter,
-                              sourceTimestamp: TimeInterval?) -> Bool {
+                              sourceTimestamp: TimeInterval?,
+                              sourceClock: AudioCaptureClockSnapshot = .uptime) -> Bool {
         let outputFrames = ceil(Double(pcmBuffer.frameLength) * Self.sampleRate / pcmBuffer.format.sampleRate)
         guard outputFrames.isFinite, outputFrames > 0, outputFrames <= Double(AVAudioFrameCount.max) else {
             return failConversion(reason: "invalidCapacity")
@@ -571,7 +579,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                                     sampleCount: Int(pcmBuffer.frameLength),
                                     sampleRate: pcmBuffer.format.sampleRate,
                                     capturedAt: sourceTimestamp,
-                                    historyDuration: historyDuration
+                                    historyDuration: historyDuration,
+                                    clockID: sourceClock.id
                                 )
                             } else {
                                 self.frameTimestampTimeline.reset(
@@ -606,12 +615,12 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 if retainsRecordedAudio { accumulatedAudio.append(chunk) }
                 frameBuffer.append(chunk)
                 buffer.append(chunk)
-                let timestampedFrames = emitFullFrames()
+                let timestampedFrames = emitFullFrames(clock: sourceClock)
                 emitFullChunks()
                 let timestampedHandler = timestampedAudioFrameHandler
                 bufferLock.unlock()
                 for frame in timestampedFrames {
-                    timestampedHandler?(frame.data, frame.startedAt)
+                    timestampedHandler?(frame.data, frame.timing)
                 }
             }
             if status == .inputRanDry, !hasData { return true }
@@ -645,14 +654,15 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         return false
     }
 
-    /// Maps capture PTS to uptime without turning an output-queue delay into freshness.
+    /// Captures one source-clock correlation without confusing clock drift with missing PCM.
     ///
     /// Args:
     ///   sampleBuffer: Input whose PTS belongs to the active session clock.
     ///   output: Output used to reject an earlier capture graph.
     /// Returns:
-    ///   Actual capture uptime, or nil if any clock value is unavailable or invalid.
-    private func captureTimestamp(_ sampleBuffer: CMSampleBuffer, output: AVCaptureOutput) -> TimeInterval? {
+    ///   Original PTS plus one measured source/host correlation, or nil for invalid timing.
+    private func captureTiming(_ sampleBuffer: CMSampleBuffer, output: AVCaptureOutput)
+        -> CapturedAudioFrameTiming? {
         let clock = stateLock.withLock { () -> CMClock? in
             guard activeOutput === output else { return nil }
             return captureSession?.synchronizationClock
@@ -661,18 +671,38 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         let presentation = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard presentation.isNumeric else { return nil }
         let hostClock = CMClockGetHostTimeClock()
-        let hostPresentation = CMSyncConvertTime(presentation, from: clock, to: hostClock)
-        guard hostPresentation.isNumeric else { return nil }
+        var relativeRate = 0.0
+        var sourceAnchor = CMTime.invalid
+        var hostAnchor = CMTime.invalid
+        let status = CMSyncGetRelativeRateAndAnchorTime(
+            clock, relativeTo: hostClock, relativeRateOut: &relativeRate,
+            anchorTimeOut: &sourceAnchor, relativeToAnchorTimeOut: &hostAnchor
+        )
+        guard status == noErr, sourceAnchor.isNumeric, hostAnchor.isNumeric,
+              relativeRate.isFinite, relativeRate > 0 else { return nil }
+        let sourceTime = CMTimeGetSeconds(presentation)
+        let hostPresentation = CMTimeGetSeconds(hostAnchor)
+            + (sourceTime - CMTimeGetSeconds(sourceAnchor)) / relativeRate
         let uptime = ProcessInfo.processInfo.systemUptime
         let hostNow = CMClockGetTime(hostClock)
         let uptimeAfterHostRead = ProcessInfo.processInfo.systemUptime
         guard hostNow.isNumeric else { return nil }
         return stateLock.withLock {
             guard activeOutput === output else { return nil }
-            return captureTimestampMapper.map(
-                hostPresentation: CMTimeGetSeconds(hostPresentation), uptime: uptime,
+            if captureSourceClock.map({ !CFEqual($0, clock) }) ?? true {
+                captureSourceClock = clock
+                captureClockID = AudioCaptureClockID(capture: captureClockID.capture,
+                                                     epoch: captureClockID.epoch &+ 1)
+                captureTimestampMapper.reset()
+            }
+            guard let capturedAt = captureTimestampMapper.map(
+                hostPresentation: hostPresentation, uptime: uptime,
                 hostNow: CMTimeGetSeconds(hostNow), uptimeAfterHostRead: uptimeAfterHostRead
-            )
+            ) else { return nil }
+            return CapturedAudioFrameTiming(sourceStartedAt: sourceTime, clock: AudioCaptureClockSnapshot(
+                id: captureClockID, sourceAnchor: sourceTime, uptimeAnchor: capturedAt,
+                relativeRate: relativeRate
+            ))
         }
     }
 
@@ -698,17 +728,22 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// The callback mirrors Python MyType's `block_ms=20` capture path so wakeup
     /// and silence detection use the same temporal resolution as the old app.
     ///
+    /// Args:
+    ///   clock: One correlation used for all source positions emitted in this conversion pass.
     /// Returns:
     ///   Optional timestamped deliveries, invoked after releasing bufferLock.
-    private func emitFullFrames() -> [(data: Data, startedAt: TimeInterval?)] {
-        var timestampedFrames: [(data: Data, startedAt: TimeInterval?)] = []
+    private func emitFullFrames(clock: AudioCaptureClockSnapshot) -> [(data: Data, timing: CapturedAudioFrameTiming?)] {
+        var timestampedFrames: [(data: Data, timing: CapturedAudioFrameTiming?)] = []
         while frameBuffer.count >= Self.frameByteSize {
             let frame = Data(frameBuffer.prefix(Self.frameByteSize))
             frameBuffer.removeFirst(Self.frameByteSize)
             if timestampedAudioFrameHandler != nil {
-                let startedAt = frameTimestampTimeline.takeFrame(byteCount: Self.frameByteSize)
-                timestampedFrames.append((data: frame,
-                    startedAt: conversionDiscontinuityPending ? nil : startedAt))
+                let source = frameTimestampTimeline.takeFrame(byteCount: Self.frameByteSize)
+                let timing = source.flatMap { stamp -> CapturedAudioFrameTiming? in
+                    guard !conversionDiscontinuityPending, stamp.clockID == clock.id, clock.isValid else { return nil }
+                    return CapturedAudioFrameTiming(sourceStartedAt: stamp.time, clock: clock)
+                }
+                timestampedFrames.append((data: frame, timing: timing))
                 conversionDiscontinuityPending = false
             }
             onAudioFrame?(frame)
@@ -762,186 +797,6 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         if !remaining.isEmpty {
             onAudioChunk?(remaining)
         }
-    }
-}
-
-/// Maps streaming converter output to capture time without altering any PCM bytes.
-/// All access is serialized by AudioCaptureEngine.bufferLock.
-private struct AudioFrameTimestampTimeline {
-    private struct SourceSpan {
-        let startOffset: TimeInterval
-        let endOffset: TimeInterval
-        let capturedAt: TimeInterval?
-        let continuity: Int
-    }
-
-    private struct FrameSpan {
-        var byteCount: Int
-        var startedAt: TimeInterval?
-        let continuity: Int
-    }
-
-    /// Allows clock-conversion rounding within two target samples, not a new frame.
-    private static let continuityTolerance = 2 / AudioCaptureEngine.sampleRate
-    private static let discontinuityGuard = Double(AudioCaptureEngine.frameDurationMs) / 1_000
-    private static let maximumSourceSpans = 128
-    private static let bytesPerSample = MemoryLayout<Int16>.size
-
-    private var sourceSpans: [SourceSpan] = []
-    private var frameSpans: [FrameSpan] = []
-    private var inputOffset: TimeInterval = 0
-    private var outputSampleCount: Int64 = 0
-    private var previousInputEnd: TimeInterval?
-    private var untrustedUntilOffset: TimeInterval = 0
-    private var continuity = 0
-    private var suppressed = false
-
-    /// Resets metadata at start/stop/format changes, preserving unknown partial bytes.
-    ///
-    /// Args:
-    ///   bufferedByteCount: Existing PCM partial frame whose old timing is discarded.
-    ///   suppressUntilConverterReset: Whether converter state has become untraceable.
-    mutating func reset(bufferedByteCount: Int = 0, suppressUntilConverterReset: Bool = false) {
-        sourceSpans.removeAll(keepingCapacity: true)
-        frameSpans.removeAll(keepingCapacity: true)
-        inputOffset = 0
-        outputSampleCount = 0
-        previousInputEnd = nil
-        untrustedUntilOffset = 0
-        continuity &+= 1
-        suppressed = suppressUntilConverterReset
-        if bufferedByteCount > 0 {
-            frameSpans.append(FrameSpan(byteCount: bufferedByteCount, startedAt: nil, continuity: continuity))
-        }
-    }
-
-    /// Records only audio actually handed to the converter's input callback.
-    ///
-    /// Args:
-    ///   sampleCount: Input samples in this source buffer.
-    ///   sampleRate: Actual input format rate, before resampling.
-    ///   capturedAt: Uptime corresponding to its first captured sample, if known.
-    ///   historyDuration: Converter filter context that can cross a source discontinuity.
-    mutating func appendInput(sampleCount: Int, sampleRate: Double, capturedAt: TimeInterval?,
-                              historyDuration: TimeInterval) {
-        guard !suppressed else { return }
-        guard sampleCount > 0, sampleRate.isFinite, sampleRate > 0,
-              historyDuration.isFinite, historyDuration >= 0 else {
-            suppressed = true
-            sourceSpans.removeAll(keepingCapacity: true)
-            return
-        }
-        let duration = Double(sampleCount) / sampleRate
-        let timestamp = capturedAt.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
-        let followsPrevious = timestamp.flatMap { time in
-            previousInputEnd.map { abs(time - $0) <= Self.continuityTolerance }
-        } ?? false
-        if inputOffset > 0, !followsPrevious {
-            continuity &+= 1
-            untrustedUntilOffset = inputOffset + max(historyDuration, Self.discontinuityGuard)
-        }
-        let endOffset = inputOffset + duration
-        guard endOffset.isFinite else {
-            suppressed = true
-            sourceSpans.removeAll(keepingCapacity: true)
-            return
-        }
-        sourceSpans.append(SourceSpan(startOffset: inputOffset, endOffset: endOffset,
-                                      capturedAt: timestamp, continuity: continuity))
-        inputOffset = endOffset
-        previousInputEnd = timestamp.map { $0 + duration }
-        if sourceSpans.count > Self.maximumSourceSpans {
-            // A converter that keeps accepting input without output cannot grow metadata forever.
-            sourceSpans.removeAll(keepingCapacity: true)
-            suppressed = true
-        }
-    }
-
-    /// Associates converted samples with their original source interval, including backlog.
-    ///
-    /// Args:
-    ///   sampleCount: Actual samples emitted by this conversion, after resampling.
-    mutating func appendOutput(sampleCount: Int) {
-        guard sampleCount > 0 else { return }
-        let startOffset = Double(outputSampleCount) / AudioCaptureEngine.sampleRate
-        let addition = outputSampleCount.addingReportingOverflow(Int64(sampleCount))
-        if addition.overflow { suppressed = true }
-        let endOffset = addition.overflow
-            ? startOffset : Double(addition.partialValue) / AudioCaptureEngine.sampleRate
-        let stamp = suppressed ? nil : timestamp(startOffset: startOffset, endOffset: endOffset)
-        frameSpans.append(FrameSpan(byteCount: sampleCount * Self.bytesPerSample,
-                                   startedAt: stamp?.time, continuity: stamp?.continuity ?? continuity))
-        if !addition.overflow { outputSampleCount = addition.partialValue }
-        sourceSpans.removeAll { $0.endOffset <= endOffset }
-    }
-
-    /// Consumes the exact same bytes as a complete PCM frame without joining time gaps.
-    ///
-    /// Args:
-    ///   byteCount: Complete 20ms frame size consumed from the existing audio buffer.
-    /// Returns:
-    ///   Its first-sample uptime only when every part belongs to one continuous interval.
-    mutating func takeFrame(byteCount: Int) -> TimeInterval? {
-        var remaining = byteCount
-        var firstTime: TimeInterval?
-        var expectedTime: TimeInterval?
-        var expectedContinuity: Int?
-        var valid = true
-        while remaining > 0 {
-            guard !frameSpans.isEmpty else {
-                suppressed = true
-                return nil
-            }
-            var span = frameSpans[0]
-            let consumed = min(remaining, span.byteCount)
-            let duration = Double(consumed / Self.bytesPerSample) / AudioCaptureEngine.sampleRate
-            if let time = span.startedAt {
-                if remaining == byteCount { firstTime = time }
-                if let expectedTime, abs(time - expectedTime) > Self.continuityTolerance { valid = false }
-                expectedTime = time + duration
-                span.startedAt = time + duration
-            } else {
-                valid = false
-            }
-            if let expectedContinuity, expectedContinuity != span.continuity { valid = false }
-            expectedContinuity = span.continuity
-            span.byteCount -= consumed
-            remaining -= consumed
-            if span.byteCount == 0 { frameSpans.removeFirst() }
-            else { frameSpans[0] = span }
-        }
-        return valid ? firstTime : nil
-    }
-
-    /// Looks up output positions in the bounded source timeline rather than callback time.
-    ///
-    /// Args:
-    ///   startOffset: Cumulative output start, in seconds from converter initialization.
-    ///   endOffset: Cumulative output end on that same virtual sample timeline.
-    /// Returns:
-    ///   Capture start and continuity marker, or nil across unknown/gapped input.
-    private func timestamp(startOffset: TimeInterval, endOffset: TimeInterval)
-        -> (time: TimeInterval, continuity: Int)? {
-        guard startOffset >= untrustedUntilOffset, endOffset > startOffset,
-              endOffset <= inputOffset + Self.continuityTolerance else { return nil }
-        var firstTime: TimeInterval?
-        var intervalContinuity: Int?
-        var coveredUntil = startOffset
-        for span in sourceSpans where span.endOffset > startOffset && span.startOffset < endOffset {
-            guard span.startOffset <= coveredUntil + Self.continuityTolerance,
-                  let capturedAt = span.capturedAt else { return nil }
-            let overlapStart = max(startOffset, span.startOffset)
-            let captureTime = capturedAt + overlapStart - span.startOffset
-            if firstTime == nil { firstTime = captureTime - (overlapStart - startOffset) }
-            if let intervalContinuity, intervalContinuity != span.continuity { return nil }
-            if let firstTime,
-               abs(captureTime - (firstTime + overlapStart - startOffset)) > Self.continuityTolerance { return nil }
-            intervalContinuity = span.continuity
-            coveredUntil = min(span.endOffset, endOffset)
-        }
-        guard coveredUntil >= endOffset - Self.continuityTolerance,
-              let firstTime, let intervalContinuity else { return nil }
-        return (time: firstTime, continuity: intervalContinuity)
     }
 }
 

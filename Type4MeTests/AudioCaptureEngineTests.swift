@@ -80,7 +80,7 @@ final class AudioCaptureEngineTests: XCTestCase {
         let converter = try XCTUnwrap(AVAudioConverter(from: format, to: AudioCaptureEngine.targetFormat))
         let engine = AudioCaptureEngine()
         var times: [TimeInterval?] = []
-        let handler: (Data, TimeInterval?) -> Void = { _, time in times.append(time) }
+        let handler: (Data, CapturedAudioFrameTiming?) -> Void = { _, time in times.append(time?.capturedAt) }
         engine.onTimestampedAudioFrame = handler
         // At 48 kHz, this normal-primed source packet emits exactly one complete frame.
         let initialSamples = 976
@@ -124,7 +124,7 @@ final class AudioCaptureEngineTests: XCTestCase {
         let converter = try XCTUnwrap(AVAudioConverter(from: format, to: AudioCaptureEngine.targetFormat))
         let engine = AudioCaptureEngine()
         var times: [TimeInterval?] = []
-        engine.onTimestampedAudioFrame = { _, time in times.append(time) }
+        engine.onTimestampedAudioFrame = { _, time in times.append(time?.capturedAt) }
         var position = 0
         var gap: TimeInterval = 0
         for (packet, size) in packetSizes.enumerated() {

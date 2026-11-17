@@ -68,7 +68,7 @@ final class SameRateHeadsetAudioTests: XCTestCase {
         converter.primeMethod = .none
         let engine = AudioCaptureEngine()
         var times: [TimeInterval?] = []
-        engine.onTimestampedAudioFrame = { _, time in times.append(time) }
+        engine.onTimestampedAudioFrame = { _, time in times.append(time?.capturedAt) }
         for index in 0..<30 {
             let input = try buffer(format: format, count: 960, start: index * 960)
             XCTAssertTrue(engine.convertCapturedAudio(input, using: converter,
@@ -104,7 +104,7 @@ final class SameRateHeadsetAudioTests: XCTestCase {
             let complete = statistics.withLock { state in
                 state.frames += 1
                 state.maximumRMS = max(state.maximumRMS, level)
-                if let time, time.isFinite, time >= 0 {
+                if let time = time?.capturedAt, time.isFinite, time >= 0 {
                     if time > now {
                         state.futureTimes += 1
                     } else {
@@ -151,7 +151,7 @@ final class SameRateHeadsetAudioTests: XCTestCase {
         let converter = try XCTUnwrap(AVAudioConverter(from: format, to: AudioCaptureEngine.targetFormat))
         let engine = AudioCaptureEngine()
         var times: [TimeInterval?] = []
-        engine.onTimestampedAudioFrame = { _, time in times.append(time) }
+        engine.onTimestampedAudioFrame = { _, time in times.append(time?.capturedAt) }
         var position = 0
         for (index, size) in sizes.enumerated() {
             let input = try buffer(format: format, count: size, start: position)

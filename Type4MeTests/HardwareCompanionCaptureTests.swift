@@ -82,14 +82,16 @@ final class HardwareCompanionCaptureTests: XCTestCase {
         var received: [Data] = []
         XCTAssertTrue(monitor.start(deviceUID: "second", onTimestampedFrame: { data, startedAt in
             received.append(data)
-            XCTAssertEqual(startedAt, 2)
+            XCTAssertEqual(startedAt?.capturedAt, 2)
             secondFrame.fulfill()
         }, onReady: { secondReady.fulfill() }, onFailure: { _ in
             XCTFail("Old capture failure must not stop the replacement")
         }))
         await fulfillment(of: [secondReady], timeout: 1)
         oldFailure(.hardwareCompanionUnavailable)
-        frames.withLock { $0[1] }(Data([2]), 2)
+        // An old queued frame cannot be remapped onto the replacement capture's clock.
+        frames.withLock { $0[0] }(Data([1]), CapturedAudioFrameTiming(sourceStartedAt: 1, clock: .uptime))
+        frames.withLock { $0[1] }(Data([2]), CapturedAudioFrameTiming(sourceStartedAt: 2, clock: .uptime))
         await fulfillment(of: [secondFrame], timeout: 1)
         XCTAssertEqual(monitor.state, .running)
         XCTAssertEqual(received, [Data([2])])

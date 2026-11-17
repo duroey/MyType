@@ -84,6 +84,8 @@ final class FocusWakeupControllerTests: XCTestCase {
             )
         }
         XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 150)
+        XCTAssertEqual(controller.preRollFrameCountForTesting, 0,
+                       "Missing production timing becomes NaN and cannot enter visual pre-roll")
     }
 
     /// Late speech evidence still removes contaminated samples before recording can begin.
