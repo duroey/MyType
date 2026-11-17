@@ -2,7 +2,7 @@ import Foundation
 
 /// Keeps automatic and manual ambient calibration on the same audio duration.
 enum NoiseFloorCalibrationConfiguration {
-    static let duration: TimeInterval = 3
+    static let duration: TimeInterval = 2
     static let frameDuration = Double(AudioCaptureEngine.frameDurationMs) / 1_000
     static let requiredFrames = Int(ceil(duration / frameDuration))
     static let audioInterruptionDelay: TimeInterval = 1

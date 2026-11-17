@@ -3,28 +3,34 @@ import os
 @testable import Type4Me
 
 final class NoiseFloorCalibrationRunTests: XCTestCase {
-    /// A device startup delay does not count toward the required ambient audio frames.
+    /// Manual calibration needs all 32,000 PCM samples; startup time cannot replace the final frame.
     func testSampleWaitCompletesOnlyAfterAllFramesArrive() async {
         let run = NoiseFloorCalibrationRun()
-        let samples = OSAllocatedUnfairLock(initialState: 149)
+        let requiredFrames = NoiseFloorCalibrationConfiguration.requiredFrames
+        XCTAssertEqual(requiredFrames * AudioCaptureEngine.samplesPerFrame, 32_000)
+        let samples = OSAllocatedUnfairLock(initialState: 99)
         let returned = OSAllocatedUnfairLock(initialState: false)
         let waiting = Task {
-            let result = await run.waitForSamples(requiredCount: 150, timeout: 1, sampleCount: { samples.withLock { $0 } })
+            let result = await run.waitForSamples(
+                requiredCount: requiredFrames, timeout: 1, sampleCount: { samples.withLock { $0 } }
+            )
             returned.withLock { $0 = true }
             return result
         }
         try? await Task.sleep(for: .milliseconds(50))
-        XCTAssertFalse(returned.withLock { $0 }, "149 frames cannot complete a 150-frame measurement")
-        samples.withLock { $0 = 150 }
+        XCTAssertFalse(returned.withLock { $0 }, "1.98 seconds of audio cannot complete a 2-second measurement")
+        samples.withLock { $0 = 100 }
         let completed = await waiting.value
         XCTAssertTrue(completed)
         XCTAssertTrue(run.isActive)
     }
 
-    /// Missing frames time out without accepting an incomplete noise floor or cancelling ownership.
+    /// A 1.98-second measurement times out without accepting a partial floor or cancelling ownership.
     func testSampleWaitTimesOutWithoutEnoughAudio() async {
         let run = NoiseFloorCalibrationRun()
-        let completed = await run.waitForSamples(requiredCount: 150, timeout: 0.04, sampleCount: { 149 })
+        let completed = await run.waitForSamples(
+            requiredCount: NoiseFloorCalibrationConfiguration.requiredFrames, timeout: 0.04, sampleCount: { 99 }
+        )
         XCTAssertFalse(completed)
         XCTAssertTrue(run.isActive, "A sampling failure must remain distinguishable from user cancellation")
     }
@@ -32,7 +38,11 @@ final class NoiseFloorCalibrationRunTests: XCTestCase {
     /// Switching off calibration promptly wakes a sample wait and prevents a late result.
     func testSampleWaitCancellationRejectsLaterFrames() async {
         let run = NoiseFloorCalibrationRun()
-        let waiting = Task { await run.waitForSamples(requiredCount: 150, timeout: 1, sampleCount: { 0 }) }
+        let waiting = Task {
+            await run.waitForSamples(
+                requiredCount: NoiseFloorCalibrationConfiguration.requiredFrames, timeout: 1, sampleCount: { 0 }
+            )
+        }
         run.cancel()
         let completed = await waiting.value
         XCTAssertFalse(completed)

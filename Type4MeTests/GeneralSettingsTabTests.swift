@@ -18,15 +18,15 @@ final class GeneralSettingsTabTests: XCTestCase {
         let progress = GeneralSettingsTab.NoiseCalibrationFeedback.calibrating(
             duration: NoiseFloorCalibrationConfiguration.duration
         )
-        XCTAssertEqual(progress.message(english: false), "请保持安静 3 秒")
-        XCTAssertEqual(progress.message(english: true), "Keep quiet for 3 seconds")
-        XCTAssertEqual(progress.message(english: false), "请保持安静 3 秒")
+        XCTAssertEqual(progress.message(english: false), "请保持安静 2 秒")
+        XCTAssertEqual(progress.message(english: true), "Keep quiet for 2 seconds")
+        XCTAssertEqual(progress.message(english: false), "请保持安静 2 秒")
     }
 
     /// Remaining audio uses whole-second boundaries without counting invalid negative frames.
     func testNoiseCalibrationRemainingAudioUsesSharedFrameDuration() {
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 150), 3)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 101), 3)
+        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 150), 2)
+        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 101), 2)
         XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 100), 2)
         XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 51), 2)
         XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 50), 1)

@@ -10,7 +10,7 @@ final class FocusWakeupControllerTests: XCTestCase {
         let controller = FocusWakeupController(appState: state, session: RecognitionSession())
         controller.consumeQuietWaitingAudioForTesting(rms: 20, startedAt: 0, now: 0.02, hasAttention: false)
         controller.interruptQuietCalibrationForTesting()
-        XCTAssertEqual(state.quietCalibrationSecondsRemaining, 3)
+        XCTAssertEqual(state.quietCalibrationSecondsRemaining, 2)
         XCTAssertEqual(state.quietCalibrationPauseReason, .audioUnavailable)
         controller.consumeQuietWaitingAudioForTesting(rms: 20, startedAt: 1, now: 1.02, hasAttention: false)
         XCTAssertNil(state.quietCalibrationPauseReason)
@@ -45,12 +45,12 @@ final class FocusWakeupControllerTests: XCTestCase {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
         controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
-        for index in 0..<150 {
+        for index in 0..<100 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
                 rms: 20, startedAt: startedAt, now: startedAt + 0.02, hasAttention: index < 50
             )
-            if index == 49 { XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100) }
+            if index == 49 { XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 50) }
         }
         XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
         XCTAssertEqual(recordingRequests, 0, "Ambient collection must never authorize recording")
@@ -62,10 +62,10 @@ final class FocusWakeupControllerTests: XCTestCase {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
         controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
-        for index in 0..<175 {
+        for index in 0..<125 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
-                rms: index < 150 ? 20 : 2_000, startedAt: startedAt,
+                rms: index < 100 ? 20 : 2_000, startedAt: startedAt,
                 now: startedAt + 0.02, hasAttention: false
             )
         }
@@ -77,13 +77,13 @@ final class FocusWakeupControllerTests: XCTestCase {
     @MainActor
     func testQuietCalibrationRejectsMissingAndStaleAudio() {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
-        for index in 0..<150 {
+        for index in 0..<100 {
             controller.consumeQuietWaitingAudioForTesting(
                 rms: 20, startedAt: index.isMultiple(of: 2) ? .nan : 0,
                 now: 30, hasAttention: false
             )
         }
-        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 150)
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100)
         XCTAssertEqual(controller.preRollFrameCountForTesting, 0,
                        "Missing production timing becomes NaN and cannot enter visual pre-roll")
     }
@@ -94,15 +94,15 @@ final class FocusWakeupControllerTests: XCTestCase {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
         controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
-        for index in 0..<150 {
+        for index in 0..<100 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
-                rms: index < 140 ? 20 : 800, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
+                rms: index < 90 ? 20 : 800, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
             )
         }
         XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
         controller.consumeQuietWaitingAudioForTesting(
-            rms: 800, startedAt: 3, now: 3.02, hasAttention: true, speechStartedAt: 2.8
+            rms: 800, startedAt: 2, now: 2.02, hasAttention: true, speechStartedAt: 1.8
         )
         let missing = controller.quietCalibrationRemainingForTesting
         XCTAssertGreaterThanOrEqual(missing, 10)
@@ -126,10 +126,10 @@ final class FocusWakeupControllerTests: XCTestCase {
                 rms: 800, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
             )
         }
-        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100)
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 50)
         controller.inputDeviceDidChange()
-        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 150)
-        for index in 0..<150 {
+        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 100)
+        for index in 0..<100 {
             let startedAt = 2 + Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
                 rms: 20, startedAt: startedAt, now: startedAt + 0.02, hasAttention: false
