@@ -2,12 +2,12 @@ import XCTest
 @testable import Type4Me
 
 final class QuietWakeupGateTests: XCTestCase {
-    /// Automatic calibration accepts exactly two seconds of valid ambient audio without triggering speech.
-    func testAutomaticCalibrationRequiresTwoFullSecondsOfValidAudio() {
+    /// Automatic calibration accepts exactly one and a half seconds of valid ambient audio without triggering speech.
+    func testAutomaticCalibrationRequiresOneAndHalfSecondsOfValidAudio() {
         var gate = QuietWakeupGate()
-        XCTAssertEqual(gate.calibrationRemaining, 100)
-        for _ in 0..<99 { XCTAssertFalse(gate.consume(20)) }
-        XCTAssertNil(gate.threshold, "1.98 seconds must not become a completed baseline")
+        XCTAssertEqual(gate.calibrationRemaining, 75)
+        for _ in 0..<74 { XCTAssertFalse(gate.consume(20)) }
+        XCTAssertNil(gate.threshold, "1.48 seconds must not become a completed baseline")
         XCTAssertEqual(gate.calibrationRemaining, 1)
         for invalid in [Float.nan, .infinity, -1] { XCTAssertFalse(gate.consume(invalid)) }
         XCTAssertNil(gate.threshold)
@@ -78,11 +78,11 @@ final class QuietWakeupGateTests: XCTestCase {
     /// Late audiovisual confirmation revokes speech samples even after they froze a bad threshold.
     func testLateSpeechEvidenceCorrectsCompletedAutomaticCalibration() {
         var gate = QuietWakeupGate()
-        for index in 0..<100 {
-            _ = gate.consume(index < 90 ? 20 : 800, startedAt: Double(index) * 0.02)
+        for index in 0..<75 {
+            _ = gate.consume(index < 65 ? 20 : 800, startedAt: Double(index) * 0.02)
         }
         XCTAssertEqual(gate.threshold, 2_000)
-        XCTAssertTrue(gate.excludeSpeech(startedAt: 1.8, endedAt: 2.2))
+        XCTAssertTrue(gate.excludeSpeech(startedAt: 1.3, endedAt: 1.7))
         XCTAssertNil(gate.threshold)
         XCTAssertGreaterThanOrEqual(gate.calibrationRemaining, 10)
         let remaining = gate.calibrationRemaining
@@ -90,7 +90,7 @@ final class QuietWakeupGateTests: XCTestCase {
             XCTAssertFalse(gate.consume(20, startedAt: 4 + Double(index) * 0.02))
         }
         XCTAssertEqual(gate.threshold, 50)
-        XCTAssertFalse(gate.excludeSpeech(startedAt: 1.8, endedAt: 2.2))
+        XCTAssertFalse(gate.excludeSpeech(startedAt: 1.3, endedAt: 1.7))
         XCTAssertEqual(gate.threshold, 50)
         for _ in 0..<5 { XCTAssertFalse(gate.consume(110)) }
         XCTAssertTrue(gate.consume(110))
@@ -134,12 +134,12 @@ final class QuietWakeupGateTests: XCTestCase {
     /// Speech after calibration must not revoke clean ambient merely because audio pre-roll overlaps it.
     func testRecordingLeadInDoesNotEraseEarlierAmbientBaseline() {
         var gate = QuietWakeupGate()
-        for index in 0..<100 { _ = gate.consume(20, startedAt: Double(index) * 0.02) }
+        for index in 0..<75 { _ = gate.consume(20, startedAt: Double(index) * 0.02) }
         let onset = LookToSpeakMonitor.confirmedSpeechOnset(
-            mouthStartedAt: 2.2, firstPositiveAt: 2.24, notBefore: 0
+            mouthStartedAt: 1.7, firstPositiveAt: 1.74, notBefore: 0
         )
-        XCTAssertEqual(onset, 2.2)
-        XCTAssertLessThan(onset - ActiveSpeakerTiming.audioLeadIn, 2)
+        XCTAssertEqual(onset, 1.7)
+        XCTAssertLessThan(onset - ActiveSpeakerTiming.audioLeadIn, 1.5)
         XCTAssertFalse(gate.excludeSpeech(startedAt: onset, endedAt: 2.6))
         XCTAssertEqual(gate.threshold, 50)
         XCTAssertEqual(gate.calibrationRemaining, 0)

@@ -3,6 +3,19 @@ import XCTest
 @testable import Type4Me
 
 final class CameraCompanionControlsTests: XCTestCase {
+    /// The same retained fractional countdown follows live language changes without rounding to two.
+    func testFractionalCalibrationBadgeRendersBothLanguages() {
+        let badge = CameraCompanionBadge.resolve(calibrationSeconds: 1.5, sessionCount: 2)
+        XCTAssertEqual(badge, .quietCalibration(1.5))
+        XCTAssertEqual(badge.text(language: .zh), "1.5秒")
+        XCTAssertEqual(badge.text(language: .en), "1.5s")
+        XCTAssertEqual(badge.text(language: .zh), "1.5秒")
+        XCTAssertEqual(badge.accessibilityLabel(language: .zh), "安静校准，还剩 1.5 秒")
+        XCTAssertEqual(badge.accessibilityLabel(language: .en), "Quiet calibration: 1.5 seconds remaining")
+        XCTAssertEqual(CameraCompanionBadge.quietCalibration(0.5).text(language: .en), "0.5s")
+        XCTAssertEqual(CameraCompanionBadge.quietCalibration(1).text(language: .en), "1s")
+    }
+
     /// Preserves the original countdown priority without inventing unread-message counts.
     func testBadgeUsesQuietCalibrationBeforeWorkingSessions() {
         XCTAssertEqual(CameraCompanionBadge.resolve(calibrationSeconds: 4, sessionCount: 2), .quietCalibration(4))
@@ -46,15 +59,20 @@ final class CameraCompanionControlsTests: XCTestCase {
                        "Waiting for microphone audio. Calibration will resume when audio arrives.")
     }
 
-    /// Pause guidance fits both languages while leaving the physical camera companion anchored.
-    func testPausedCalibrationBadgeFitsWithoutMovingTheCompanion() {
+    /// Fractional countdowns and pause guidance fit both languages without moving the companion.
+    func testCalibrationBadgesFitWithoutMovingTheCompanion() {
         let puppy = NSRect(x: 719, y: 1076.5, width: 36, height: 28)
         let font = NSFont.systemFont(ofSize: CameraCompanionSurfaceLayout.badgeFontSize, weight: .bold)
-        let rounded = font.fontDescriptor.withDesign(.rounded).flatMap {
-            NSFont(descriptor: $0, size: font.pointSize)
-        } ?? font
-        for reason in [NoiseFloorCalibrationPauseReason.speech, .audioUnavailable] {
-            let badge = CameraCompanionBadge.quietCalibrationPaused(reason)
+        let descriptor = (font.fontDescriptor.withDesign(.rounded) ?? font.fontDescriptor).addingAttributes([
+            .featureSettings: [[NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                                NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector]],
+        ])
+        let rounded = NSFont(descriptor: descriptor, size: font.pointSize) ?? font
+        let badges: [CameraCompanionBadge] = [
+            .quietCalibration(1.5), .quietCalibration(1), .quietCalibration(0.5),
+            .quietCalibrationPaused(.speech), .quietCalibrationPaused(.audioUnavailable),
+        ]
+        for badge in badges {
             for language in [AppLanguage.zh, .en] {
                 let text = NSAttributedString(string: badge.text(language: language), attributes: [.font: rounded])
                 XCTAssertLessThanOrEqual(

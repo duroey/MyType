@@ -106,7 +106,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             switch self {
             case .idle: return nil
             case .calibrating(let duration):
-                let seconds = String(format: duration.rounded() == duration ? "%.0f" : "%.1f", duration)
+                let seconds = NoiseFloorCalibrationConfiguration.formattedSeconds(duration)
                 return english ? "Keep quiet for \(seconds) seconds" : "请保持安静 \(seconds) 秒"
             case .calibrated(let noiseFloor, let threshold):
                 return english ? "Noise \(noiseFloor), trigger threshold \(threshold)" : "底噪 \(noiseFloor)，触发阈值 \(threshold)"
@@ -1043,8 +1043,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 if let reason = appState.quietCalibrationPauseReason {
                     Text(reason.message(english: language == "en"))
                 } else {
-                    Text(L("请保持安静，校准剩余 \(appState.quietCalibrationSecondsRemaining) 秒",
-                           "Stay quiet: \(appState.quietCalibrationSecondsRemaining)s of calibration remaining"))
+                    let seconds = NoiseFloorCalibrationConfiguration.formattedSeconds(appState.quietCalibrationSecondsRemaining)
+                    Text(L("请保持安静，校准剩余 \(seconds) 秒",
+                           "Stay quiet: \(seconds)s of calibration remaining"))
                 }
             }
         }

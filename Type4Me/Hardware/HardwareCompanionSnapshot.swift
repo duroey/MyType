@@ -92,7 +92,9 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
         case .none: self.badge = .none
         case .quietCalibration(let seconds):
             self.badge = .quietCalibration
-            value = seconds
+            // Protocol v1 displays whole seconds. Round up until the host clears
+            // the badge; this does not lengthen the actual fractional calibration.
+            value = seconds.isFinite ? Int(min(Double(UInt16.max), ceil(max(0, seconds)))) : 0
         case .quietCalibrationPaused(.speech): self.badge = .quietCalibrationPausedSpeech
         case .quietCalibrationPaused(.audioUnavailable): self.badge = .quietCalibrationPausedAudioUnavailable
         case .sessions(let count):

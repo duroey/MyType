@@ -13,26 +13,22 @@ final class GeneralSettingsTabTests: XCTestCase {
         XCTAssertEqual(result.message(english: true), "Noise 12, trigger threshold 50")
     }
 
-    /// The shared calibration window displays whole seconds without a trailing decimal.
+    /// The shared calibration window retains its fractional duration in both languages.
     func testSharedNoiseCalibrationDurationRendersBothLanguages() {
         let progress = GeneralSettingsTab.NoiseCalibrationFeedback.calibrating(
             duration: NoiseFloorCalibrationConfiguration.duration
         )
-        XCTAssertEqual(progress.message(english: false), "请保持安静 2 秒")
-        XCTAssertEqual(progress.message(english: true), "Keep quiet for 2 seconds")
-        XCTAssertEqual(progress.message(english: false), "请保持安静 2 秒")
+        XCTAssertEqual(progress.message(english: false), "请保持安静 1.5 秒")
+        XCTAssertEqual(progress.message(english: true), "Keep quiet for 1.5 seconds")
+        XCTAssertEqual(progress.message(english: false), "请保持安静 1.5 秒")
     }
 
-    /// Remaining audio uses whole-second boundaries without counting invalid negative frames.
+    /// Half-second countdown boundaries never display zero before the final valid audio frame.
     func testNoiseCalibrationRemainingAudioUsesSharedFrameDuration() {
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 150), 2)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 101), 2)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 100), 2)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 51), 2)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 50), 1)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 1), 1)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: 0), 0)
-        XCTAssertEqual(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: -1), 0)
+        for (frames, expected) in [(150, 1.5), (76, 1.5), (75, 1.5), (51, 1.5),
+                                   (50, 1.0), (26, 1.0), (25, 0.5), (1, 0.5), (0, 0.0), (-1, 0.0)] {
+            XCTAssertEqual(Double(NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: frames)), expected)
+        }
     }
 
     /// A retained pause reason translates at display time instead of retaining stale language.

@@ -20,7 +20,7 @@ enum InputReadinessReport {
         let lookState: LookToSpeakState
         let cameraAuthorized: Bool
         let monitoringStatus: FocusWakeupDiagnosticStatus
-        let calibrationSeconds: Int
+        let calibrationSeconds: TimeInterval
         let usesLocalCredentials: Bool
     }
 
@@ -164,7 +164,7 @@ enum InputReadinessReport {
             "eventMonitor=\(environment.eventMonitorState)",
             "automaticFocus=\(environment.automaticFocusEnabled) lookToSpeak=\(environment.lookEnabled) camera=\(environment.cameraAuthorized)",
             "lookState=\(String(describing: environment.lookState)) automaticStage=\(String(describing: environment.monitoringStatus))",
-            "ambientSecondsRemaining=\(max(0, environment.calibrationSeconds))",
+            "ambientSecondsRemaining=\(NoiseFloorCalibrationConfiguration.formattedSeconds(environment.calibrationSeconds))",
             "credentialStorage=\(environment.usesLocalCredentials ? "privateLocalFile" : "legacy")",
         ]
         if let focus = diagnostics.lastExternalFocus {

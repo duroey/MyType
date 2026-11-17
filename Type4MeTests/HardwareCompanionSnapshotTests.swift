@@ -2,6 +2,17 @@ import XCTest
 @testable import Type4Me
 
 final class HardwareCompanionSnapshotTests: XCTestCase {
+    /// Existing firmware receives whole-second upper bounds without a premature zero badge.
+    func testFractionalCalibrationPreservesVersionOneCountdownUnits() {
+        for (seconds, expected) in [(1.5, UInt16(2)), (1.0, 1), (0.5, 1), (0.0, 0)] {
+            let snapshot = HardwareCompanionSnapshot(
+                presentation: .preparing, badge: .quietCalibration(seconds), language: .zh, reduceMotion: false
+            )
+            XCTAssertEqual(snapshot.badgeValue, expected)
+            XCTAssertEqual(snapshot.featureReport(enabled: true, stateRevision: 1, heartbeatSequence: 1)[3], 1)
+        }
+    }
+
     /// Freezes the cross-device byte contract, including the nonzero report identifier.
     func testFeatureReportMatchesTheVersionOneGoldenBytes() {
         let snapshot = HardwareCompanionSnapshot(
@@ -74,7 +85,7 @@ final class HardwareCompanionSnapshotTests: XCTestCase {
     func testBadgeCountsAreBoundedAndPausedReasonsRemainDistinct() {
         let cases: [(CameraCompanionBadge, UInt8, UInt16)] = [
             (.none, 0, 0), (.quietCalibration(37), 1, 37),
-            (.quietCalibration(Int.min), 1, 0), (.quietCalibration(Int.max), 1, UInt16.max),
+            (.quietCalibration(Double(Int.min)), 1, 0), (.quietCalibration(Double(Int.max)), 1, UInt16.max),
             (.quietCalibrationPaused(.speech), 2, 0),
             (.quietCalibrationPaused(.audioUnavailable), 3, 0),
             (.sessions(99), 4, 99), (.sessions(Int.max), 4, UInt16.max),

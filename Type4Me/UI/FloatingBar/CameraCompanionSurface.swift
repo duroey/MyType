@@ -5,7 +5,7 @@ import SwiftUI
 /// A small, explicit count beside the puppy; its meaning never depends on color.
 enum CameraCompanionBadge: Equatable {
     case none
-    case quietCalibration(Int)
+    case quietCalibration(TimeInterval)
     case quietCalibrationPaused(NoiseFloorCalibrationPauseReason)
     case sessions(Int)
     case agent(Int)
@@ -19,7 +19,7 @@ enum CameraCompanionBadge: Equatable {
     ///   calibrationPauseReason: Why an unfinished calibration is waiting for usable audio.
     /// Returns:
     ///   Calibration guidance first, then Agent mode, otherwise a positive session count or no badge.
-    static func resolve(calibrationSeconds: Int, sessionCount: Int, agentEngaged: Bool = false,
+    static func resolve(calibrationSeconds: TimeInterval, sessionCount: Int, agentEngaged: Bool = false,
                         calibrationPauseReason: NoiseFloorCalibrationPauseReason? = nil) -> Self {
         if calibrationSeconds > 0 {
             if let calibrationPauseReason { return .quietCalibrationPaused(calibrationPauseReason) }
@@ -41,7 +41,9 @@ enum CameraCompanionBadge: Equatable {
     func text(language: AppLanguage) -> String {
         switch self {
         case .none: return ""
-        case .quietCalibration(let seconds): return language == .zh ? "\(seconds)秒" : "\(seconds)s"
+        case .quietCalibration(let seconds):
+            let text = NoiseFloorCalibrationConfiguration.formattedSeconds(seconds)
+            return language == .zh ? "\(text)秒" : "\(text)s"
         case .quietCalibrationPaused(.speech): return language == .zh ? "安静" : "Quiet"
         case .quietCalibrationPaused(.audioUnavailable): return language == .zh ? "等待" : "Wait"
         case .sessions(let count):
@@ -64,7 +66,8 @@ enum CameraCompanionBadge: Equatable {
         case .none: return ""
         case .quietCalibration(let seconds):
             let unit = seconds == 1 ? "second" : "seconds"
-            return language == .zh ? "安静校准，还剩 \(seconds) 秒" : "Quiet calibration: \(seconds) \(unit) remaining"
+            let text = NoiseFloorCalibrationConfiguration.formattedSeconds(seconds)
+            return language == .zh ? "安静校准，还剩 \(text) 秒" : "Quiet calibration: \(text) \(unit) remaining"
         case .quietCalibrationPaused(let reason):
             return reason.message(english: language == .en)
         case .sessions(let count):
@@ -109,6 +112,7 @@ final class CameraCompanionControlState {
 enum CameraCompanionSurfaceLayout {
     static let maximumDisplayedCount = 99
     static let badgeSlotWidth: CGFloat = 24
+    static let calibrationBadgeSlotWidth: CGFloat = 32
     static let calibrationPauseBadgeSlotWidth: CGFloat = 36
     static let agentBadgeSlotWidth: CGFloat = 52
     static let badgeFontSize: CGFloat = 9
@@ -124,6 +128,7 @@ enum CameraCompanionSurfaceLayout {
     ///   The leading status width, or zero when no status is shown.
     static func statusWidth(for badge: CameraCompanionBadge) -> CGFloat {
         if case .agent = badge { return agentBadgeSlotWidth }
+        if case .quietCalibration = badge { return calibrationBadgeSlotWidth }
         if case .quietCalibrationPaused = badge { return calibrationPauseBadgeSlotWidth }
         return badge.isVisible ? badgeSlotWidth : 0
     }

@@ -17,7 +17,7 @@ final class InputReadinessReportTests: XCTestCase {
 
     /// Stale attentive frames must not say to speak while the ambient gate is learning.
     func testAmbientCalibrationNeverReportsReady() {
-        let environment = environment(lookState: .attentive, calibrationSeconds: 2)
+        let environment = environment(lookState: .attentive, calibrationSeconds: 1.5)
         for language in AppLanguage.allCases {
             XCTAssertEqual(
                 InputReadinessReport.summary(environment: environment, language: language),
@@ -179,7 +179,7 @@ final class InputReadinessReportTests: XCTestCase {
         lookState: LookToSpeakState = .attentive,
         cameraAuthorized: Bool = true,
         monitoringStatus: FocusWakeupDiagnosticStatus = .waitingForSpeaker,
-        calibrationSeconds: Int = 0
+        calibrationSeconds: TimeInterval = 0
     ) -> InputReadinessReport.Environment {
         .init(
             version: "2.10.0", build: "test", operatingSystem: "macOS test",
