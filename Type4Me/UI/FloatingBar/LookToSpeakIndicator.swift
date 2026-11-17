@@ -36,7 +36,8 @@ enum LookToSpeakIndicatorNotice: Hashable {
         case .calibration:
             return language == .zh ? "请短暂正对屏幕" : "Face the screen briefly"
         case .analysisUnavailable:
-            return language == .zh ? "暂时无法判断朝向" : "Visual direction unavailable"
+            return language == .zh ? "视觉输入暂不稳定，可使用录音快捷键"
+                : "Visual input is not stable. Use your recording shortcut."
         case .speakerUnavailable:
             return language == .zh ? "本地说话者检测不可用，请重启 MyType 或使用录音快捷键"
                 : "Local speaker detection unavailable. Restart MyType or use your recording shortcut."
@@ -274,6 +275,7 @@ final class LookToSpeakIndicatorController {
     ///   occupiedMenuFrames: Known menu item bounds, or nil while layout is unknown.
     ///   badge: Desired mode or count, shown by the original status item if space is limited.
     ///   interactionFeedback: Captured destination wording while an utterance is active.
+    ///   resolvedPresentation: Shared stabilized expression also sent to the companion board.
     func update(
         state: LookToSpeakState,
         preparing: Bool,
@@ -285,9 +287,10 @@ final class LookToSpeakIndicatorController {
         screen: NSScreen?,
         occupiedMenuFrames: [NSRect]? = nil,
         badge: CameraCompanionBadge = .none,
-        interactionFeedback: PersonalAgentFeedback? = nil
+        interactionFeedback: PersonalAgentFeedback? = nil,
+        resolvedPresentation: LookToSpeakIndicatorPresentation? = nil
     ) {
-        let presentation = LookToSpeakIndicatorPresentation.resolve(
+        let presentation = resolvedPresentation ?? LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
             recording: recording, processing: processing
         )

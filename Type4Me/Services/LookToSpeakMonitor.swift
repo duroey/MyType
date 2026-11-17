@@ -57,9 +57,11 @@ struct LookToSpeakCalibrationDiagnostics: Equatable, Sendable {
 @MainActor
 final class LookToSpeakMonitor {
     var onStateChange: ((LookToSpeakState) -> Void)?
+    var onPresentationChange: ((LookToSpeakState) -> Void)?
     var onCalibrationChange: ((LookToSpeakCalibrationState) -> Void)?
     var onOwnerProfileChange: ((OwnerFaceProfileState) -> Void)?
     private(set) var state: LookToSpeakState = .disabled
+    private(set) var presentationState: LookToSpeakState = .disabled
     var authorizationEpoch: Int { gate.authorizationEpoch }
     var isCalibrating: Bool { calibration.isRunning }
 
@@ -702,16 +704,34 @@ final class LookToSpeakMonitor {
 
     /// Publishes semantic state so every visible surface can localize it on demand.
     private func publish(_ newState: LookToSpeakState) {
-        let visibleState: LookToSpeakState
+        let controlState: LookToSpeakState
         if requested, !isCalibrating, identityAvailable == false {
-            visibleState = .identityUnavailable
+            controlState = .identityUnavailable
         } else if !isCalibrating, newState == .attentive, activeSpeaker.availability == false {
-            visibleState = .speakerUnavailable
-        } else { visibleState = newState }
-        guard state != visibleState else { return }
-        state = visibleState
-        onStateChange?(visibleState)
+            controlState = .speakerUnavailable
+        } else { controlState = newState }
+        let visibleState = LookToSpeakReadinessPresentation.resolve(
+            state: controlState, monitoring: requested, calibrating: isCalibrating,
+            identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
+            hasVideoWindow: activeSpeaker.hasUsableVideoInput(now: ProcessInfo.processInfo.systemUptime)
+        )
+        let controlChanged = state != controlState
+        let presentationChanged = presentationState != visibleState
+        state = controlState
+        presentationState = visibleState
+        if controlChanged { onStateChange?(controlState) }
+        // A control callback may synchronously expire or stop the source. Do not
+        // publish its older display state after that nested state transition.
+        if presentationChanged, presentationState == visibleState { onPresentationChange?(visibleState) }
     }
+
+    #if DEBUG
+    /// Exercises publication with no camera, microphone, model load, or recording start.
+    func publishUnbufferedStateForTesting(_ newState: LookToSpeakState) {
+        requested = true
+        publish(newState)
+    }
+    #endif
 
     /// Advances real sample progress and the independent bounded request deadline.
     ///

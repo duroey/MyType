@@ -70,6 +70,7 @@ final class ActiveSpeakerMonitor {
     private var audioClockEpoch = AudioCaptureClockEpochTracker()
     private(set) var evidenceClockSnapshot: AudioCaptureClockSnapshot?
     private var video: [ActiveSpeakerVideoFrame] = []
+    private var videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
     private var cameraEpoch: Int?
     private var missingVideoWindows = 0
     private var sourceResets = 0
@@ -83,6 +84,38 @@ final class ActiveSpeakerMonitor {
     private var futureAudioFrames = 0
     private var receivedVideoFrames = 0
     private var quietAudioWindows = 0
+
+    /// Checks video readiness without requiring speech energy or running the model.
+    ///
+    /// Args:
+    ///   now: Current monotonic uptime shared with capture timestamps.
+    /// Returns:
+    ///   Whether this source currently supplies a complete real-frame model input.
+    func hasUsableVideoInput(now: TimeInterval) -> Bool {
+        guard running, availability == true,
+              audio.count >= ActiveSpeakerTiming.modelWindow.sampleCount,
+              let audioSourceEnd, let clock = audioClockSnapshot,
+              let frameInterval = clock.uptimeDuration(ActiveSpeakerPrediction.frameInterval),
+              let start = clock.uptime(for: audioSourceEnd
+                  - Double(ActiveSpeakerTiming.modelWindow.sampleCount) / Double(ActiveSpeakerMFCC.sampleRate))
+        else { return false }
+        let selection = ActiveSpeakerInputSelection.VideoConfiguration(
+            frameCount: ActiveSpeakerTiming.videoSelection.frameCount, frameInterval: frameInterval,
+            maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
+            maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
+        )
+        if ActiveSpeakerInputSelection.hasRecentVideoWindow(
+            timestamps: video.map(\.timestamp), windowStartedAt: start, now: now,
+            maximumAge: ActiveSpeakerTiming.maximumCaptureAge,
+            configuration: selection
+        ) {
+            videoInputReadiness.observeWindow(
+                endedAt: start + Double(selection.frameCount - 1) * frameInterval,
+                now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge
+            )
+        }
+        return videoInputReadiness.isReady(now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+    }
 
     /// Starts a fresh capture generation and loads only the bundled local model.
     func start() {
@@ -134,6 +167,7 @@ final class ActiveSpeakerMonitor {
         audioClockSnapshot = nil
         evidenceClockSnapshot = nil
         video.removeAll(keepingCapacity: true)
+        videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
         cameraEpoch = nil
         lastPredictionRequest = 0
         logDiagnosticsIfNeeded(now: ProcessInfo.processInfo.systemUptime)

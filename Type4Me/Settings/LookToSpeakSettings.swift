@@ -174,7 +174,7 @@ enum LookToSpeakState: Equatable, Sendable {
         case .waitingForFace: return english ? "Waiting for one visible face" : "等待一张清晰人脸"
         case .waitingForAttention: return english ? "Face the screen to speak" : "面向屏幕后开口"
         case .attentive: return english ? "Ready, start speaking" : "已关注，请开口"
-        case .analysisUnavailable: return english ? "Visual signal unavailable" : "暂时无法判断朝向"
+        case .analysisUnavailable: return english ? "Visual input is not stable" : "视觉输入暂不稳定"
         case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
         case .enrollmentRequired: return english ? "Enroll your face in Settings" : "请先在设置中录入你的面部"
         case .waitingForOwner: return english ? "Waiting to recognize you" : "等待识别到你"
@@ -218,8 +218,8 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "开口后会先在本机核对音画再接话；录音开始后可以转头查看文档。"
         case .analysisUnavailable:
             return english
-                ? "Keep your face well lit and facing the screen, or recalibrate the neutral direction."
-                : "请保持面部光线充足并面向屏幕，也可以重新校准正对方向。"
+                ? "Keep your face visible and check that camera video is continuous. Automatic recording waits for usable input; your recording shortcut remains available."
+                : "请保持人脸清晰可见，并检查摄像头画面是否连贯。自动录音会等待可用画面，仍可使用录音快捷键。"
         case .speakerUnavailable:
             return english
                 ? "Restart MyType to retry. Automatic recording is paused; your recording shortcut remains available."

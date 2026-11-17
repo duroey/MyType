@@ -162,6 +162,9 @@ final class FloatingBarController {
 
     let panel: FloatingBarPanel
     private let lookToSpeakIndicator = LookToSpeakIndicatorController()
+    private var companionPresentation = CameraCompanionPresentationStability()
+    private var companionReadinessTask: Task<Void, Never>?
+    private var companionReadinessDeadline: TimeInterval?
     private let menuBarMonitor = CameraMenuBarMonitor()
     private let state: AppState
     private var currentLayout = FloatingBarPanelLayout.hidden
@@ -247,6 +250,7 @@ final class FloatingBarController {
     }
 
     deinit {
+        companionReadinessTask?.cancel()
         if let feedbackPreferenceObserver {
             NotificationCenter.default.removeObserver(feedbackPreferenceObserver)
         }
@@ -332,10 +336,14 @@ final class FloatingBarController {
             ),
             calibrationPauseReason: state.quietCalibrationPauseReason
         )
-        let presentation = LookToSpeakIndicatorPresentation.resolve(
+        let requestedPresentation = LookToSpeakIndicatorPresentation.resolve(
             state: visualState, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
             recording: recording, processing: processing
         )
+        let presentation = companionPresentation.resolve(
+            requestedPresentation, now: ProcessInfo.processInfo.systemUptime
+        )
+        synchronizeCompanionReadiness()
         // Publish before desktop placement can hide or compact the menu-bar companion.
         HardwareCompanionBridge.shared.update(snapshot: HardwareCompanionSnapshot(
             presentation: presentation, badge: badge, language: language,
@@ -355,8 +363,27 @@ final class FloatingBarController {
             interactionFeedback: PersonalAgentFeedback.resolve(
                 phase: state.barPhase,
                 modeName: state.currentMode.localizedDisplayName, language: language
-            )
+            ),
+            resolvedPresentation: presentation
         )
+    }
+
+    /// Finishes a stable readiness hold even when no further state notification arrives.
+    private func synchronizeCompanionReadiness() {
+        let deadline = companionPresentation.readinessDeadline
+        guard deadline != companionReadinessDeadline else { return }
+        companionReadinessTask?.cancel()
+        companionReadinessTask = nil
+        companionReadinessDeadline = deadline
+        guard let deadline else { return }
+        let delay = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+        companionReadinessTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self, !Task.isCancelled, self.companionReadinessDeadline == deadline else { return }
+            self.companionReadinessDeadline = nil
+            self.companionReadinessTask = nil
+            self.presentLookToSpeakIndicator()
+        }
     }
 
     /// Keeps the companion on the built-in camera's display across focus changes.

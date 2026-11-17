@@ -2,6 +2,36 @@ import Foundation
 
 /// Selects real synchronized model inputs without opening devices or authorizing speech.
 enum ActiveSpeakerInputSelection {
+    /// Retains one proven input window only until its original capture time expires.
+    struct VideoReadiness {
+        private var latestWindowEndedAt: TimeInterval?
+
+        /// Records a usable input without letting repeated display polls renew stale evidence.
+        ///
+        /// Args:
+        ///   endedAt: Last model-frame capture time, projected with the window's audio clock.
+        ///   now: Current monotonic uptime.
+        ///   maximumAge: Existing model input freshness limit.
+        mutating func observeWindow(endedAt: TimeInterval, now: TimeInterval, maximumAge: TimeInterval) {
+            guard endedAt.isFinite, endedAt >= 0, now.isFinite, now >= endedAt,
+                  maximumAge.isFinite, maximumAge > 0, now - endedAt <= maximumAge else { return }
+            latestWindowEndedAt = max(latestWindowEndedAt ?? endedAt, endedAt)
+        }
+
+        /// Checks the captured window's age independently of the current audio/video callback phase.
+        ///
+        /// Args:
+        ///   now: Current monotonic uptime; backwards and invalid clocks cannot claim readiness.
+        ///   maximumAge: Existing model capture-age limit.
+        /// Returns:
+        ///   Whether a real recent input was observed, without proving speech.
+        func isReady(now: TimeInterval, maximumAge: TimeInterval) -> Bool {
+            guard let latestWindowEndedAt, now.isFinite, now >= latestWindowEndedAt,
+                  maximumAge.isFinite, maximumAge > 0 else { return false }
+            return now - latestWindowEndedAt <= maximumAge
+        }
+    }
+
     /// Bounds both alignment work and the accepted capture-time error.
     struct VideoConfiguration: Equatable, Sendable {
         let frameCount: Int
@@ -29,6 +59,31 @@ enum ActiveSpeakerInputSelection {
                 && maximumSamples / frameSampleCount >= minimumConsecutiveFrames
                 && minimumFrameRMS.isFinite && minimumFrameRMS > 0
         }
+    }
+
+    /// Checks input readiness using the same distinct-frame assignment required for inference.
+    ///
+    /// Args:
+    ///   timestamps: Original face-crop times retained by the current source generation.
+    ///   windowStartedAt: Actual audio-window start projected with its single capture-clock snapshot.
+    ///   now: Current uptime, used to reject stale or future windows.
+    ///   maximumAge: Existing model capture-age limit.
+    ///   configuration: Actual model cadence, frame count, and alignment tolerance.
+    /// Returns:
+    ///   Whether a fresh complete video window exists; this never proves speech or admits capture.
+    static func hasRecentVideoWindow(
+        timestamps: [TimeInterval], windowStartedAt: TimeInterval,
+        now: TimeInterval, maximumAge: TimeInterval,
+        configuration: VideoConfiguration
+    ) -> Bool {
+        guard configuration.isValid, now.isFinite, now >= 0,
+              maximumAge.isFinite, maximumAge > 0,
+              let latest = timestamps.last, latest.isFinite, latest <= now,
+              now - latest <= maximumAge else { return false }
+        let end = windowStartedAt + Double(configuration.frameCount - 1) * configuration.frameInterval
+        guard end.isFinite, end <= now, now - end <= maximumAge else { return false }
+        return videoFrameIndices(timestamps: timestamps, windowStartedAt: windowStartedAt,
+                                 configuration: configuration) != nil
     }
 
     /// Finds a complete ordered assignment with the smallest total capture-time error.

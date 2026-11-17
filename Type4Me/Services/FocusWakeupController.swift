@@ -566,6 +566,9 @@ final class FocusWakeupController {
         attentionMonitor.onStateChange = { [weak self] state in
             self?.attentionStateDidChange(state)
         }
+        attentionMonitor.onPresentationChange = { [weak self] state in
+            self?.attentionPresentationDidChange(state)
+        }
         attentionMonitor.onCalibrationChange = { [weak self] state in
             self?.appState?.lookToSpeakCalibration = state
         }
@@ -718,15 +721,7 @@ final class FocusWakeupController {
     /// Args:
     ///   state: Latest semantic state from the local attention monitor.
     private func attentionStateDidChange(_ state: LookToSpeakState) {
-        if attentionMonitor.isCalibrating {
-            appState?.lookToSpeakState = state
-            return
-        }
-        guard isAttentionMonitoringRequested else {
-            appState?.lookToSpeakState = .disabled
-            return
-        }
-        publishAttentionReadiness(state)
+        guard !attentionMonitor.isCalibrating, isAttentionMonitoringRequested else { return }
         // Sensor getters may publish a stale-state transition synchronously. Leave
         // queued cancellation to the frame/poll paths so final validation only returns.
         guard !isFocusRecording else { return }
@@ -740,6 +735,20 @@ final class FocusWakeupController {
         if !isAttentive || waitingAttentionEpoch != attentionMonitor.authorizationEpoch {
             resetWaitingAudioState(keepingPreRoll: true)
             waitingAttentionEpoch = isAttentive ? attentionMonitor.authorizationEpoch : nil
+        }
+    }
+
+    /// Updates feedback without clearing the independent audio or recording-admission state.
+    ///
+    /// Args:
+    ///   state: Display readiness including whether current frames can feed visual speech analysis.
+    private func attentionPresentationDidChange(_ state: LookToSpeakState) {
+        if attentionMonitor.isCalibrating {
+            appState?.lookToSpeakState = state
+        } else if isAttentionMonitoringRequested {
+            publishAttentionReadiness(state)
+        } else {
+            appState?.lookToSpeakState = .disabled
         }
     }
 
@@ -880,7 +889,7 @@ final class FocusWakeupController {
             lastFrameAt: quietCalibrationLastFrameAt, now: now, speechDetected: quietCalibrationSpeechPaused
         )
         if appState?.quietCalibrationPauseReason != reason { appState?.quietCalibrationPauseReason = reason }
-        if isAttentionMonitoringRequested { publishAttentionReadiness(attentionMonitor.state) }
+        if isAttentionMonitoringRequested { publishAttentionReadiness(attentionMonitor.presentationState) }
     }
 
     /// Returns whether a mode can be used by focus-triggered dictation.
