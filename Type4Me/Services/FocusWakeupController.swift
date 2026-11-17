@@ -1503,8 +1503,9 @@ final class FocusWakeupController {
     private func speakerFrameTiming(_ frame: PreRollFrame)
         -> (startedAt: TimeInterval, sampleRate: Double, frameInterval: TimeInterval)? {
         guard let timing = frame.timing, let clock = attentionMonitor.speakerClockSnapshot,
+              let inputTiming = attentionMonitor.speakerInputTiming,
               let startedAt = timing.capturedAt(using: clock),
-              let interval = clock.uptimeDuration(ActiveSpeakerPrediction.frameInterval) else { return nil }
+              let interval = clock.uptimeDuration(inputTiming.videoFrameInterval) else { return nil }
         return (startedAt, Double(ActiveSpeakerMFCC.sampleRate) * clock.relativeRate, interval)
     }
 

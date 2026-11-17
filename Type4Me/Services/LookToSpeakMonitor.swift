@@ -371,6 +371,7 @@ final class LookToSpeakMonitor {
 
     /// Frozen clock correlation used by the latest audiovisual evidence and its PCM pre-roll.
     var speakerClockSnapshot: AudioCaptureClockSnapshot? { activeSpeaker.evidenceClockSnapshot }
+    var speakerInputTiming: ActiveSpeakerInputTiming? { activeSpeaker.evidenceInputTiming }
 
     /// Freezes admission after claim while leaving warm capture owned by the caller.
     func didClaimUtterance() { activeSpeaker.didClaimUtterance() }
@@ -588,7 +589,8 @@ final class LookToSpeakMonitor {
             return
         }
         switch event {
-        case .started(let deviceID):
+        case .started(let deviceID, let inputTiming):
+            activeSpeaker.configureInput(deviceID: deviceID, inputTiming: inputTiming)
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
                 if !isCalibrating {
@@ -783,7 +785,7 @@ final class LookToSpeakMonitor {
 
 /// Queue messages carry bounded in-memory crops and scalar evidence, never file references.
 private enum LookToSpeakCameraEvent: Sendable {
-    case started(deviceID: String)
+    case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming)
     case observation(LookToSpeakObservation)
     case speakerFrame(ActiveSpeakerVideoFrame)
     case speakerUnavailable
@@ -917,11 +919,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             session.commitConfiguration()
             if device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-                $0.minFrameRate <= ActiveSpeakerTiming.framesPerSecond
-                    && ActiveSpeakerTiming.framesPerSecond <= $0.maxFrameRate
+                $0.minFrameRate <= ActiveSpeakerTiming.captureFramesPerSecond
+                    && ActiveSpeakerTiming.captureFramesPerSecond <= $0.maxFrameRate
             }) {
                 try device.lockForConfiguration()
-                let interval = CMTime(seconds: 1 / ActiveSpeakerTiming.framesPerSecond,
+                let interval = CMTime(seconds: 1 / ActiveSpeakerTiming.captureFramesPerSecond,
                                       preferredTimescale: CMTimeScale(NSEC_PER_SEC))
                 device.activeVideoMinFrameDuration = interval
                 device.activeVideoMaxFrameDuration = interval
@@ -943,7 +945,9 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 tearDown()
                 return
             }
-            receive(.started(deviceID: device.uniqueID), generation)
+            let inputTiming: ActiveSpeakerInputTiming =
+                HardwareCompanionInputConfiguration.matchesProductName(device.localizedName) ? .companion20 : .standard25
+            receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming), generation)
         } catch {
             tearDown()
             DebugFileLogger.log("look-to-speak camera configuration failed: \(error.localizedDescription)")

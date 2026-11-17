@@ -1,0 +1,214 @@
+import XCTest
+@testable import Type4Me
+
+/// Exercises production scheduling with scalar worker fixtures, never Core ML or capture devices.
+final class ActiveSpeakerMonitorTimingTests: XCTestCase {
+    /// A source switch clears all history and rejects the old queued result before another job runs.
+    @MainActor
+    func testSourceSwitchRejectsOldCompletionAndFreezesEachJobCadence() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.companion20)
+        defer { monitor.stop() }
+        feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
+        let old = try XCTUnwrap(worker.jobs.first)
+        XCTAssertEqual(old.inputTiming, .companion20)
+        XCTAssertEqual(old.samples.count, 8_300)
+        XCTAssertTrue(old.samples.allSatisfy { $0 == 100 })
+        XCTAssertEqual(old.faces.count, 10)
+        XCTAssertEqual(Set(old.faces.compactMap(\.first)).count, 10)
+        XCTAssertEqual(old.captureFrameInterval, 0.05)
+        XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+        let oldGeneration = monitor.sourceGeneration
+        monitor.configureInput(deviceID: "ordinary-camera", inputTiming: .standard25)
+        XCTAssertGreaterThan(monitor.sourceGeneration, oldGeneration)
+        XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+        XCTAssertNil(monitor.evidenceClockSnapshot)
+        XCTAssertNil(monitor.evidenceInputTiming)
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 2)
+        XCTAssertEqual(worker.jobs.count, 1, "the old worker slot remains occupied")
+        old.complete(at: clock.now)
+        // A new job proves the old asynchronous callback has released its slot.
+        for _ in 0..<100 where worker.jobs.count < 2 {
+            try await Task.sleep(for: .milliseconds(1))
+            feed(monitor, clock: clock, videoFPS: 25, epoch: 2, ticks: 1)
+        }
+        XCTAssertEqual(worker.jobs.count, 2)
+        XCTAssertNil(monitor.evidenceInputTiming, "old 20 fps completion must not revive evidence")
+        let current = try XCTUnwrap(worker.jobs.last)
+        XCTAssertEqual(current.inputTiming, .standard25)
+        XCTAssertEqual(current.samples.count, 6_640)
+        XCTAssertEqual(current.captureFrameInterval, 0.04)
+        XCTAssertNotEqual(current.sourceEpoch, old.sourceEpoch)
+        current.complete(at: clock.now)
+        await waitForEvidence(monitor, timing: .standard25)
+        XCTAssertNotNil(monitor.evidenceClockSnapshot)
+        let generation = monitor.sourceGeneration
+        monitor.configureInput(deviceID: "ordinary-camera", inputTiming: .standard25)
+        XCTAssertEqual(monitor.sourceGeneration, generation, "unchanged source must not clear windows")
+        monitor.configureInput(deviceID: "other-ordinary-camera", inputTiming: .standard25)
+        XCTAssertGreaterThan(monitor.sourceGeneration, generation, "same cadence still has distinct device ownership")
+        XCTAssertNil(monitor.evidenceInputTiming)
+    }
+
+    /// The existing 120 ms real-video discontinuity revokes both evidence and buffered audio.
+    @MainActor
+    func testCompanionVideoDiscontinuityStillRevokesEvidence() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.companion20)
+        defer { monitor.stop() }
+        feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
+        try XCTUnwrap(worker.jobs.first).complete(at: clock.now)
+        await waitForEvidence(monitor, timing: .companion20)
+        XCTAssertNotNil(monitor.speechEvidenceStart(now: clock.now))
+        let generation = monitor.sourceGeneration
+        clock.now += ActiveSpeakerTiming.maximumVideoGap + 0.001
+        monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(99), sourceEpoch: 1))
+        XCTAssertGreaterThan(monitor.sourceGeneration, generation)
+        XCTAssertNil(monitor.evidenceInputTiming)
+        XCTAssertNil(monitor.evidenceClockSnapshot)
+        XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
+        XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+        XCTAssertEqual(monitor.inputTiming, .companion20, "discontinuity cannot dynamically retune cadence")
+    }
+
+    /// Capture age and unknown timing retain their fail-closed behavior at the slower model cadence.
+    @MainActor
+    func testCompanionStaleAndUnknownCaptureRemainUnavailable() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.companion20)
+        defer { monitor.stop() }
+        feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
+        try XCTUnwrap(worker.jobs.first).complete(at: clock.now)
+        await waitForEvidence(monitor, timing: .companion20)
+        clock.now += ActiveSpeakerTiming.maximumCaptureAge + 0.001
+        XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+        XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
+        monitor.consumeAudio(pcm(), timing: nil)
+        XCTAssertNil(monitor.evidenceInputTiming)
+        XCTAssertNil(monitor.evidenceClockSnapshot)
+    }
+
+    /// Creates a production monitor whose only external work is supplied by a deterministic fixture.
+    ///
+    /// Args:
+    ///   timing: Actual camera profile selected for this fixture.
+    /// Returns:
+    ///   Monitor, inspectable bounded worker and manually advanced monotonic clock.
+    @MainActor
+    private func makeMonitor(_ timing: ActiveSpeakerInputTiming) async
+        -> (ActiveSpeakerMonitor, Worker, Clock) {
+        let worker = Worker()
+        let clock = Clock()
+        let monitor = ActiveSpeakerMonitor(worker: worker, uptime: { clock.now })
+        let ready = expectation(description: "fixture model readiness")
+        monitor.onAvailabilityChange = { if $0 { ready.fulfill() } }
+        monitor.start()
+        await fulfillment(of: [ready], timeout: 1)
+        monitor.configureInput(deviceID: "companion-camera", inputTiming: timing)
+        return (monitor, worker, clock)
+    }
+
+    /// Delivers uniquely identified synthetic video and unchanged PCM in capture-time order.
+    ///
+    /// Args:
+    ///   monitor: Production input scheduler under test.
+    ///   clock: Manually advanced shared uptime domain.
+    ///   videoFPS: Real input frame rate, intentionally independent of model cadence.
+    ///   epoch: Actual camera track generation.
+    ///   ticks: Number of original 20 ms PCM packets to deliver.
+    @MainActor
+    private func feed(_ monitor: ActiveSpeakerMonitor, clock: Clock, videoFPS: Double, epoch: Int, ticks: Int = 32) {
+        let start = clock.now + 0.02
+        var nextVideo = start
+        var frame = 0
+        for tick in 0..<ticks {
+            clock.now = start + Double(tick) * 0.02
+            while nextVideo <= clock.now {
+                monitor.consumeVideo(.init(timestamp: nextVideo, grayscale: crop(UInt8(frame + 1)), sourceEpoch: epoch))
+                frame += 1
+                nextVideo = start + Double(frame) / videoFPS
+            }
+            monitor.consumeAudio(pcm(), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
+        }
+    }
+
+    /// Waits briefly for an actor-delivered scalar callback, with no model or device polling.
+    ///
+    /// Args:
+    ///   monitor: Monitor receiving the queued fixture completion.
+    ///   timing: Expected frozen evidence profile.
+    @MainActor
+    private func waitForEvidence(_ monitor: ActiveSpeakerMonitor, timing: ActiveSpeakerInputTiming) async {
+        for _ in 0..<100 where monitor.evidenceInputTiming != timing {
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(monitor.evidenceInputTiming, timing)
+    }
+
+    /// Creates one unchanged energetic PCM packet without captured speech.
+    ///
+    /// Returns:
+    ///   Exactly 320 mono PCM16 samples.
+    private func pcm() -> Data { Array(repeating: Int16(100), count: 320).withUnsafeBytes { Data($0) } }
+
+    /// Encodes a frame identity into a valid synthetic grayscale crop.
+    ///
+    /// Args:
+    ///   value: Distinct source-frame identifier for duplicate detection.
+    /// Returns:
+    ///   One 112 by 112 crop without a face image.
+    private func crop(_ value: UInt8) -> [UInt8] { Array(repeating: value, count: 112 * 112) }
+
+    @MainActor
+    private final class Clock { var now: TimeInterval = 100 }
+
+    /// Stores only the bounded synthetic requests used by each test.
+    private final class Worker: ActiveSpeakerPredicting, @unchecked Sendable {
+        struct Job: Sendable {
+            let samples: [Int16]
+            let faces: [[UInt8]]
+            let startedAt: TimeInterval
+            let captureFrameInterval: TimeInterval
+            let sourceEpoch: Int
+            let inputTiming: ActiveSpeakerInputTiming
+            let completion: @Sendable (Result<ActiveSpeakerPrediction, Error>) -> Void
+
+            /// Completes a fixture with scalar positive probabilities and its original metadata.
+            ///
+            /// Args:
+            ///   time: Deterministic inference-completion uptime.
+            func complete(at time: TimeInterval) {
+                completion(.success(.init(windowStartedAt: startedAt,
+                    avSpeaking: Array(repeating: 0.99, count: 10), visualSpeaking: Array(repeating: 0.99, count: 10),
+                    analyzedAt: time, sourceEpoch: sourceEpoch, window: .responsive,
+                    captureFrameInterval: captureFrameInterval)))
+            }
+        }
+        private let lock = NSLock()
+        private var pending: [Job] = []
+        var jobs: [Job] { lock.withLock { pending } }
+
+        /// Reports fixture readiness immediately without constructing a model.
+        ///
+        /// Args:
+        ///   completion: Availability callback from the production monitor.
+        func load(completion: @escaping @Sendable (Bool) -> Void) { completion(true) }
+
+        /// Retains one request so tests control completion ordering across source generations.
+        ///
+        /// Args:
+        ///   samples: Original PCM passed by production scheduling.
+        ///   faces: Distinct selected synthetic crops.
+        ///   startedAt: Window capture uptime.
+        ///   captureFrameInterval: Projected model interval.
+        ///   sourceEpoch: Frozen source generation.
+        ///   inputTiming: Frozen MFCC cadence.
+        ///   completion: Production result callback retained until explicit completion.
+        func predict(samples: [Int16], faces: [[UInt8]], startedAt: TimeInterval,
+                     captureFrameInterval: TimeInterval, sourceEpoch: Int, inputTiming: ActiveSpeakerInputTiming,
+                     completion: @escaping @Sendable (Result<ActiveSpeakerPrediction, Error>) -> Void) {
+            lock.withLock {
+                pending.append(.init(samples: samples, faces: faces, startedAt: startedAt,
+                    captureFrameInterval: captureFrameInterval, sourceEpoch: sourceEpoch,
+                    inputTiming: inputTiming, completion: completion))
+            }
+        }
+    }
+}

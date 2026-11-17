@@ -9,10 +9,10 @@ struct ActiveSpeakerVideoFrame: Sendable {
     let sourceEpoch: Int
 }
 
-/// Fixed timing and storage limits shared by capture and the pretrained model.
+/// Fixed capture request and evidence limits, independent of model input cadence.
 enum ActiveSpeakerTiming {
     static let modelWindow = ActiveSpeakerWindow.responsive
-    static let framesPerSecond = 25.0
+    static let captureFramesPerSecond = 25.0
     static let contextDuration = 1.8
     static let audioContinuityTolerance = 0.003
     static let videoMatchTolerance = 0.026
@@ -36,12 +36,41 @@ enum ActiveSpeakerTiming {
         maximumDeviation: videoMatchTolerance,
         maximumBufferedFrames: maximumVideoFrames
     )
-    static let energySelection = ActiveSpeakerInputSelection.EnergyConfiguration(
-        frameSampleCount: AudioCaptureEngine.samplesPerFrame,
-        minimumConsecutiveFrames: minimumInferenceEnergyFrames,
-        minimumFrameRMS: minimumInferenceRMS,
-        maximumSamples: modelWindow.sampleCount
-    )
+    /// Keeps the same energy evidence while bounding the source-specific PCM window.
+    ///
+    /// Args:
+    ///   inputTiming: Cadence frozen for the actual camera source.
+    /// Returns:
+    ///   The existing 20 ms energy policy with only its maximum sample count adjusted.
+    static func energySelection(for inputTiming: ActiveSpeakerInputTiming) -> ActiveSpeakerInputSelection.EnergyConfiguration {
+        .init(frameSampleCount: AudioCaptureEngine.samplesPerFrame,
+              minimumConsecutiveFrames: minimumInferenceEnergyFrames,
+              minimumFrameRMS: minimumInferenceRMS,
+              maximumSamples: inputTiming.sampleCount(for: modelWindow))
+    }
+}
+
+/// The bounded model worker boundary; tests supply scalar fixtures without loading Core ML.
+protocol ActiveSpeakerPredicting: Sendable {
+    /// Prepares inference resources and reports availability without creating capture devices.
+    ///
+    /// Args:
+    ///   completion: Availability callback delivered once resource preparation finishes.
+    func load(completion: @escaping @Sendable (Bool) -> Void)
+
+    /// Scores one immutable source window without changing its PCM or timestamp metadata.
+    ///
+    /// Args:
+    ///   samples: Original contiguous mono PCM16 window.
+    ///   faces: Ordered distinct real face crops.
+    ///   startedAt: First model-frame uptime.
+    ///   captureFrameInterval: Model interval projected by this window's clock snapshot.
+    ///   sourceEpoch: Source generation retained through asynchronous completion.
+    ///   inputTiming: Feature cadence frozen before dispatch.
+    ///   completion: Scalar probabilities or an explicit inference failure.
+    func predict(samples: [Int16], faces: [[UInt8]], startedAt: TimeInterval,
+                 captureFrameInterval: TimeInterval, sourceEpoch: Int, inputTiming: ActiveSpeakerInputTiming,
+                 completion: @escaping @Sendable (Result<ActiveSpeakerPrediction, Error>) -> Void)
 }
 
 /// Owns local, synchronized face/audio inference without creating either capture device.
@@ -51,14 +80,17 @@ final class ActiveSpeakerMonitor {
     enum SourceResetReason: String, CaseIterable {
         case lifecycle, external, audioFrame, audioTime, audioContinuity
         case videoFrame, videoTrack, videoContinuity, faceFrameUnavailable, visualAnalysis
-        case cameraUnavailable, modelFailure
+        case cameraUnavailable, cameraSource, modelFailure
     }
     var onAvailabilityChange: ((Bool) -> Void)?
     private(set) var availability: Bool?
     private(set) var sourceGeneration = 0
     private(set) var evidenceNotBefore: TimeInterval = 0
     var authorizationEpoch: Int { gate.authorizationEpoch }
-    private let worker = ActiveSpeakerModelWorker()
+    private let worker: any ActiveSpeakerPredicting
+    private let uptime: () -> TimeInterval
+    private(set) var inputTiming = ActiveSpeakerInputTiming.standard25
+    private var cameraDeviceID: String?
     private var gate = ActiveSpeakerEvidenceGate(expectedWindow: ActiveSpeakerTiming.modelWindow)
     private var running = false
     private var scoringEnabled = true
@@ -69,6 +101,7 @@ final class ActiveSpeakerMonitor {
     private var audioClockSnapshot: AudioCaptureClockSnapshot?
     private var audioClockEpoch = AudioCaptureClockEpochTracker()
     private(set) var evidenceClockSnapshot: AudioCaptureClockSnapshot?
+    private(set) var evidenceInputTiming: ActiveSpeakerInputTiming?
     private var video: [ActiveSpeakerVideoFrame] = []
     private var videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
     private var cameraEpoch: Int?
@@ -85,6 +118,34 @@ final class ActiveSpeakerMonitor {
     private var receivedVideoFrames = 0
     private var quietAudioWindows = 0
 
+    /// Creates the production serial model worker without opening either capture device.
+    init() {
+        worker = ActiveSpeakerModelWorker()
+        uptime = { ProcessInfo.processInfo.systemUptime }
+    }
+
+    /// Injects a bounded inference worker and clock for deterministic lifecycle verification.
+    ///
+    /// Args:
+    ///   worker: Production-compatible prediction boundary; fixtures need no model or hardware.
+    ///   uptime: Monotonic time source shared by synthetic captures and completion callbacks.
+    init(worker: any ActiveSpeakerPredicting, uptime: @escaping () -> TimeInterval) {
+        self.worker = worker
+        self.uptime = uptime
+    }
+
+    /// Freezes the actual selected camera's cadence before accepting its first frame.
+    ///
+    /// Args:
+    ///   deviceID: Stable identity of the device that successfully started capture.
+    ///   inputTiming: Explicit model profile; never inferred from recent callback arrival rates.
+    func configureInput(deviceID: String, inputTiming: ActiveSpeakerInputTiming) {
+        guard cameraDeviceID != deviceID || self.inputTiming != inputTiming else { return }
+        cameraDeviceID = deviceID
+        self.inputTiming = inputTiming
+        invalidateSource(reason: .cameraSource)
+    }
+
     /// Checks video readiness without requiring speech energy or running the model.
     ///
     /// Args:
@@ -93,11 +154,11 @@ final class ActiveSpeakerMonitor {
     ///   Whether this source currently supplies a complete real-frame model input.
     func hasUsableVideoInput(now: TimeInterval) -> Bool {
         guard running, availability == true,
-              audio.count >= ActiveSpeakerTiming.modelWindow.sampleCount,
+              audio.count >= inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow),
               let audioSourceEnd, let clock = audioClockSnapshot,
-              let frameInterval = clock.uptimeDuration(ActiveSpeakerPrediction.frameInterval),
+              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval),
               let start = clock.uptime(for: audioSourceEnd
-                  - Double(ActiveSpeakerTiming.modelWindow.sampleCount) / Double(ActiveSpeakerMFCC.sampleRate))
+                  - Double(inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)) / Double(ActiveSpeakerMFCC.sampleRate))
         else { return false }
         let selection = ActiveSpeakerInputSelection.VideoConfiguration(
             frameCount: ActiveSpeakerTiming.videoSelection.frameCount, frameInterval: frameInterval,
@@ -145,8 +206,10 @@ final class ActiveSpeakerMonitor {
     /// Re-arms with fresh evidence while retaining the warm model context.
     func prepareForNextUtterance() {
         sourceGeneration &+= 1
-        evidenceNotBefore = ProcessInfo.processInfo.systemUptime
+        evidenceNotBefore = uptime()
         gate.reset(notBefore: evidenceNotBefore)
+        evidenceClockSnapshot = nil
+        evidenceInputTiming = nil
         scoringEnabled = true
     }
 
@@ -158,7 +221,7 @@ final class ActiveSpeakerMonitor {
         sourceGeneration &+= 1
         sourceResets += 1
         sourceResetReasons[reason, default: 0] += 1
-        evidenceNotBefore = ProcessInfo.processInfo.systemUptime
+        evidenceNotBefore = uptime()
         gate.reset(notBefore: evidenceNotBefore)
         // An old result loses authorization immediately. Keep its worker slot
         // occupied until completion so repeated source resets cannot queue work.
@@ -166,11 +229,12 @@ final class ActiveSpeakerMonitor {
         audioSourceEnd = nil
         audioClockSnapshot = nil
         evidenceClockSnapshot = nil
+        evidenceInputTiming = nil
         video.removeAll(keepingCapacity: true)
         videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
         cameraEpoch = nil
         lastPredictionRequest = 0
-        logDiagnosticsIfNeeded(now: ProcessInfo.processInfo.systemUptime)
+        logDiagnosticsIfNeeded(now: uptime())
     }
 
     /// Appends actual mono PCM16 capture using its first-sample uptime.
@@ -181,7 +245,7 @@ final class ActiveSpeakerMonitor {
     func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
         guard running else { return }
         receivedAudioFrames += 1
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = uptime()
         guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size) else {
             invalidateSource(reason: .audioFrame)
             return
@@ -228,7 +292,7 @@ final class ActiveSpeakerMonitor {
     func consumeVideo(_ frame: ActiveSpeakerVideoFrame) {
         guard running else { return }
         receivedVideoFrames += 1
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = uptime()
         guard frame.grayscale.count == ActiveSpeakerVideoFrame.side * ActiveSpeakerVideoFrame.side,
               fresh(frame.timestamp, now: now), frame.sourceEpoch >= 0 else {
             invalidateSource(reason: .videoFrame)
@@ -304,11 +368,12 @@ final class ActiveSpeakerMonitor {
     private func schedulePrediction(now: TimeInterval) {
         guard running, scoringEnabled, availability == true, predictingGeneration == nil,
               now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
-              audio.count >= ActiveSpeakerTiming.modelWindow.sampleCount,
+              audio.count >= inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow),
               let audioSourceEnd, let clock = audioClockSnapshot else { return }
-        let samples = Array(audio.suffix(ActiveSpeakerTiming.modelWindow.sampleCount))
+        let inputTiming = self.inputTiming
+        let samples = Array(audio.suffix(inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)))
         guard ActiveSpeakerInputSelection.hasSustainedEnergy(
-            samples, configuration: ActiveSpeakerTiming.energySelection
+            samples, configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
         ) else {
             quietAudioWindows += 1
             logDiagnosticsIfNeeded(now: now)
@@ -318,7 +383,7 @@ final class ActiveSpeakerMonitor {
         // window with one correlation, rather than mixing earlier calibrations.
         let sourceStart = audioSourceEnd - Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
         guard let start = clock.uptime(for: sourceStart),
-              let frameInterval = clock.uptimeDuration(ActiveSpeakerPrediction.frameInterval) else { return }
+              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval) else { return }
         let selection = ActiveSpeakerInputSelection.VideoConfiguration(
             frameCount: ActiveSpeakerTiming.videoSelection.frameCount,
             frameInterval: frameInterval,
@@ -338,19 +403,20 @@ final class ActiveSpeakerMonitor {
         predictingGeneration = generation
         lastPredictionRequest = now
         worker.predict(samples: samples, faces: crops, startedAt: start,
-                       captureFrameInterval: frameInterval, sourceEpoch: generation) {
+                       captureFrameInterval: frameInterval, sourceEpoch: generation, inputTiming: inputTiming) {
             [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.predictingGeneration == generation else { return }
                 self.predictingGeneration = nil
                 guard self.running, self.sourceGeneration == generation else { return }
-                let completedAt = ProcessInfo.processInfo.systemUptime
+                let completedAt = self.uptime()
                 self.completedPredictions += 1
                 self.lastInferenceMilliseconds = Int(max(0, completedAt - now) * 1_000)
                 self.logDiagnosticsIfNeeded(now: completedAt)
                 switch result {
                 case .success(let prediction):
                     self.evidenceClockSnapshot = clock
+                    self.evidenceInputTiming = inputTiming
                     self.gate.consume(prediction, now: completedAt)
                 case .failure:
                     self.availability = false
@@ -402,7 +468,7 @@ final class ActiveSpeakerMonitor {
 }
 
 /// Runs Core ML and exact MFCC preprocessing on a single bounded background worker.
-private final class ActiveSpeakerModelWorker: @unchecked Sendable {
+private final class ActiveSpeakerModelWorker: ActiveSpeakerPredicting, @unchecked Sendable {
     private enum Failure: Error { case modelMissing, invalidOutput }
     private let queue = DispatchQueue(label: "com.mytype.active-speaker", qos: .userInitiated)
     private var model: MLModel?
@@ -447,14 +513,19 @@ private final class ActiveSpeakerModelWorker: @unchecked Sendable {
     ///   startedAt: First frame's monotonic window time.
     ///   captureFrameInterval: Model cadence projected by the window's frozen clock snapshot.
     ///   sourceEpoch: Source ownership token used to reject obsolete queued results.
+    ///   inputTiming: Immutable cadence selected for the actual camera source.
     ///   completion: Callback containing scalar decisions or a fail-closed error.
     func predict(samples: [Int16], faces: [[UInt8]], startedAt: TimeInterval,
-                 captureFrameInterval: TimeInterval, sourceEpoch: Int,
+                 captureFrameInterval: TimeInterval, sourceEpoch: Int, inputTiming: ActiveSpeakerInputTiming,
                  completion: @escaping @Sendable (Result<ActiveSpeakerPrediction, Error>) -> Void) {
         queue.async { [self] in
             do {
-                guard let model, let mfcc else { throw Failure.modelMissing }
+                guard let model else { throw Failure.modelMissing }
                 let window = ActiveSpeakerTiming.modelWindow
+                if mfcc?.inputTiming != inputTiming {
+                    mfcc = try ActiveSpeakerMFCC(window: window, inputTiming: inputTiming)
+                }
+                guard let mfcc else { throw Failure.modelMissing }
                 guard faces.count == window.rawValue,
                       faces.allSatisfy({ $0.count == ActiveSpeakerVideoFrame.side * ActiveSpeakerVideoFrame.side })
                 else { throw Failure.invalidOutput }

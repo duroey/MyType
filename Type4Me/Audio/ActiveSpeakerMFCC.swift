@@ -20,8 +20,6 @@ final class ActiveSpeakerMFCC {
 
     /// Fixed preprocessing parameters used by the upstream pretrained model.
     private enum Configuration {
-        static let frameLength = ActiveSpeakerWindow.audioFrameLength
-        static let frameStep = ActiveSpeakerWindow.audioFrameStep
         static let dftLength = 512
         static let spectrumLength = dftLength / 2 + 1
         static let filterCount = 26
@@ -41,6 +39,8 @@ final class ActiveSpeakerMFCC {
     private let filters: [MelFilter]
     private let cepstralWeights: [[Double]]
     private let window: ActiveSpeakerWindow
+    let inputTiming: ActiveSpeakerInputTiming
+    private let sampleCount: Int
     private var emphasized: [Double]
     private var inputReal = [Double](repeating: 0, count: Configuration.dftLength)
     private let inputImaginary = [Double](repeating: 0, count: Configuration.dftLength)
@@ -53,11 +53,14 @@ final class ActiveSpeakerMFCC {
     ///
     /// Args:
     ///   window: Explicit responsive or reference tensor contract.
+    ///   inputTiming: Immutable source cadence; both supported windows fit the 512-point DFT.
     /// Throws:
     ///   Failure.dftSetupUnavailable if Accelerate cannot construct the fixed DFT.
-    init(window: ActiveSpeakerWindow = .reference) throws {
+    init(window: ActiveSpeakerWindow = .reference, inputTiming: ActiveSpeakerInputTiming = .standard25) throws {
         self.window = window
-        emphasized = [Double](repeating: 0, count: window.sampleCount)
+        self.inputTiming = inputTiming
+        sampleCount = inputTiming.sampleCount(for: window)
+        emphasized = [Double](repeating: 0, count: sampleCount)
         guard let setup = vDSP_DFT_zop_CreateSetupD(
             nil, vDSP_Length(Configuration.dftLength), .FORWARD
         ) else { throw Failure.dftSetupUnavailable }
@@ -71,30 +74,30 @@ final class ActiveSpeakerMFCC {
     /// Converts a complete mono PCM16 window to its configured row-major MFCCs.
     ///
     /// Args:
-    ///   samples: Exactly window.sampleCount contiguous 16 kHz samples in Int16 units.
+    ///   samples: Exactly the configured cadence's contiguous 16 kHz samples in Int16 units.
     /// Returns:
     ///   Finite Float coefficients with log frame energy replacing coefficient zero.
     /// Throws:
     ///   Failure.invalidSampleCount for a partial or oversized window, or
     ///   Failure.nonFiniteFeature when an internal transform produces invalid data.
     func extract(_ samples: [Int16]) throws -> [Float] {
-        guard samples.count == window.sampleCount else {
-            throw Failure.invalidSampleCount(expected: window.sampleCount, actual: samples.count)
+        guard samples.count == sampleCount else {
+            throw Failure.invalidSampleCount(expected: sampleCount, actual: samples.count)
         }
         emphasized[0] = Double(samples[0])
-        for index in 1..<window.sampleCount {
+        for index in 1..<sampleCount {
             emphasized[index] = Double(samples[index])
                 - Configuration.preemphasis * Double(samples[index - 1])
         }
 
         var coefficients = [Float](repeating: 0, count: window.audioFrameCount * Self.coefficientCount)
         for frame in 0..<window.audioFrameCount {
-            let firstSample = frame * Configuration.frameStep
-            for offset in 0..<Configuration.frameLength {
+            let firstSample = frame * inputTiming.audioFrameStep
+            for offset in 0..<inputTiming.audioFrameLength {
                 inputReal[offset] = emphasized[firstSample + offset]
             }
-            // The remaining DFT input stays zero. Upstream uses a rectangular
-            // 400-sample window and zero-pads to 512; no Hann window is applied.
+            // Cadence is immutable for this instance, so the DFT tail stays zero.
+            // The rectangular 400/500-sample window is padded to 512, never truncated.
             executeDFT()
             var frameEnergy = 0.0
             for bin in 0..<Configuration.spectrumLength {
