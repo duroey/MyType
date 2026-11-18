@@ -9,7 +9,14 @@ struct AntigravityNativeSummary: Decodable, Sendable {
         let markedAsUnread: Bool?
     }
     struct Workspace: Decodable, Sendable { let workspaceFolderAbsoluteUri: String? }
-    struct Metadata: Decodable, Sendable { let parentConversationId: String? }
+    struct Metadata: Decodable, Sendable {
+        struct Source: Decodable, Sendable {
+            struct Sidecar: Decodable, Sendable { let sidecarId: String? }
+            let sidecar: Sidecar?
+        }
+        let parentConversationId: String?
+        let sourceMetadata: Source?
+    }
     struct Questions: Decodable, Sendable {
         struct Question: Decodable, Sendable { let question: String? }
         let questions: [Question]?
@@ -49,6 +56,8 @@ struct AntigravityNativeSummary: Decodable, Sendable {
     let interrupted: Bool?
     let cloud: Bool?
     let latestExecutorTerminationReason: String?
+
+    var isTopLevelLocal: Bool { cloud != true && (trajectoryMetadata?.parentConversationId ?? "").isEmpty }
 
     var isWorking: Bool {
         notFullyIdle == true || ["CASCADE_RUN_STATUS_RUNNING", "CASCADE_RUN_STATUS_BUSY",
@@ -152,6 +161,7 @@ struct AntigravityInboxProjection {
         var turnID: String?
         var activeTurn: String?
         var completedID: String?
+        var timerReplyFloor: Int?
         var status: AgentInboxStatus
     }
     private let configuration: AgentNotificationConfiguration
@@ -212,11 +222,13 @@ struct AntigravityInboxProjection {
     /// Args:
     ///   summaries: Bounded, top-level desktop conversations.
     ///   tails: User-visible reply evidence read from exact native paths.
+    ///   timers: Verified or unresolved background timers by conversation, or nil when unavailable.
     ///   runtimeIdentity: Verified PID and kernel start identity; changes discard old active cycles.
     ///   observedAt: Receipt time used by the shared queue to reject late updates.
     /// Returns:
     ///   State updates containing no tool, thinking, or credential payloads.
     mutating func apply(summaries: [String: AntigravityNativeSummary], tails: [String: AntigravityTranscriptTail],
+                        timers: [String: AntigravityTimerStatus]? = [:],
                         runtimeIdentity: String, observedAt: Date = Date()) -> [AgentInboxUpdate] {
         var updates: [AgentInboxUpdate] = []
         let restarting = self.runtimeIdentity != nil && self.runtimeIdentity != runtimeIdentity
@@ -229,7 +241,7 @@ struct AntigravityInboxProjection {
             entries.removeAll()
             self.runtimeIdentity = runtimeIdentity
         }
-        let selected = Self.select(summaries, maximum: configuration.maximumSessions)
+        let selected = Self.select(summaries, maximum: configuration.maximumSessions, timers: timers)
         let present = Set(selected.map(\.key))
         for key in entries.keys.sorted() where !present.contains(key) {
             if let previous = entries.removeValue(forKey: key) {
@@ -244,12 +256,22 @@ struct AntigravityInboxProjection {
                 workspacePath: workspace, updatedAt: Self.date(native.lastModifiedTime)?.timeIntervalSince1970 ?? 0,
                 matchTexts: title.isEmpty ? [] : [title], openCapability: .antigravityLocalNavigation)
             var entry = entries[id] ?? Entry(session: session, turnID: native.turnID, status: .idle)
+            let hasActiveTimer = timers?[id] == .active
+            let latestStep = native.stepCount.flatMap { $0 > 0 ? $0 - 1 : nil }
             let newConversation = !restarting && entries[id] == nil
                 && Self.date(native.lastUserInputTime).map { $0 >= startedAt } == true
-            if native.turnID != entry.turnID || native.isWorking || newConversation {
-                if entry.turnID != native.turnID { entry.completedID = nil }
+            if entry.turnID != native.turnID {
+                entry.completedID = nil
+                entry.timerReplyFloor = nil
+            }
+            if native.turnID != entry.turnID || native.isWorking || hasActiveTimer || newConversation {
                 entry.activeTurn = native.turnID
             }
+            if hasActiveTimer, let latestStep {
+                // A wake-up can remove the timer before the agent starts its next response.
+                entry.timerReplyFloor = max(entry.timerReplyFloor ?? latestStep, latestStep)
+            }
+            let timerStatusUncertain = timers?[id] == .unresolved || (timers == nil && entry.timerReplyFloor != nil)
             entry.session = session
             entry.turnID = native.turnID
             let requests = requests(native, sessionID: id)
@@ -261,27 +283,31 @@ struct AntigravityInboxProjection {
                 || (native.status == "CASCADE_RUN_STATUS_IDLE" && reason == "EXECUTOR_TERMINATION_REASON_USER_CANCELED") {
                 status = .interrupted
                 entry.activeTurn = nil
-            } else if native.isWorking { status = .running }
+                entry.timerReplyFloor = nil
+            } else if native.isWorking || hasActiveTimer { status = .running }
             else if native.status == "CASCADE_RUN_STATUS_IDLE" {
                 let failures = ["ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"]
                 if failures.contains(where: { reason == "EXECUTOR_TERMINATION_REASON_" + $0 }) {
                     status = .failed
                     entry.activeTurn = nil
+                    entry.timerReplyFloor = nil
                 } else {
                     status = .idle
                     let success = ["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "INJECTED_RESPONSE"]
                         .contains { reason == "EXECUTOR_TERMINATION_REASON_" + $0 }
                     if success, entry.activeTurn != nil { status = .unknown }
-                    if success, let turn = entry.activeTurn, turn == native.turnID,
+                    if success, !timerStatusUncertain, let turn = entry.activeTurn, turn == native.turnID,
                        let userIndex = native.lastUserInputStepIndex,
                        let userDate = Self.date(native.lastUserInputTime), let tail = tails[id],
-                       tail.stepIndex > userIndex, tail.stepIndex == (native.stepCount ?? 0) - 1,
+                       tail.stepIndex > max(userIndex, entry.timerReplyFloor ?? userIndex),
+                       tail.stepIndex == latestStep,
                        tail.wasCreated(atOrAfter: userDate),
                        let modified = Self.date(native.lastModifiedTime), tail.date <= modified,
                        !tail.text.isEmpty {
                         let receipt = "\(turn):\(tail.stepIndex)"
                         if receipt != entry.completedID { completion = receipt; entry.completedID = receipt }
                         entry.activeTurn = nil
+                        entry.timerReplyFloor = nil
                         status = .completed
                     }
                 }
@@ -292,7 +318,9 @@ struct AntigravityInboxProjection {
             updates.append(AgentInboxUpdate(session: session, status: status,
                 pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
                 preview: tail?.text ?? "", completionID: completion,
-                nativeHasUnreadTurn: Self.nativeReadState(native), observedAt: observedAt))
+                nativeHasUnreadTurn: Self.nativeReadState(native, awaitingTimerResult: hasActiveTimer
+                    || timerStatusUncertain || entry.timerReplyFloor != nil),
+                observedAt: observedAt))
         }
         return updates
     }
@@ -301,11 +329,12 @@ struct AntigravityInboxProjection {
     ///
     /// Args:
     ///   native: Fresh native summary containing the current turn and viewing annotations.
+    ///   awaitingTimerResult: Whether a newer reply is still required after background work.
     /// Returns:
     ///   Explicit unread, verified viewing after the latest quiescent update, or nil without evidence.
-    private static func nativeReadState(_ native: AntigravityNativeSummary) -> Bool? {
+    private static func nativeReadState(_ native: AntigravityNativeSummary, awaitingTimerResult: Bool) -> Bool? {
         if native.annotations?.markedAsUnread == true { return true }
-        guard native.status == "CASCADE_RUN_STATUS_IDLE", !native.isWorking, native.turnID != nil,
+        guard !awaitingTimerResult, native.status == "CASCADE_RUN_STATUS_IDLE", !native.isWorking, native.turnID != nil,
               let inputAt = Self.date(native.lastUserInputTime),
               let modifiedAt = Self.date(native.lastModifiedTime), modifiedAt >= inputAt,
               let viewedAt = Self.date(native.annotations?.lastUserViewTime), viewedAt >= modifiedAt else { return nil }
@@ -330,16 +359,17 @@ struct AntigravityInboxProjection {
     /// Args:
     ///   summaries: Native summary map.
     ///   maximum: Maximum retained conversation count.
+    ///   timers: Verified one-shot timers to prioritize together with foreground work.
     /// Returns:
     ///   Native UUIDs and summaries, with cloud and child trajectories excluded.
-    static func select(_ summaries: [String: AntigravityNativeSummary], maximum: Int)
+    static func select(_ summaries: [String: AntigravityNativeSummary], maximum: Int,
+                       timers: [String: AntigravityTimerStatus]? = nil)
         -> [(key: String, value: AntigravityNativeSummary)] {
         summaries.filter {
-            UUID(uuidString: $0.key) != nil && $0.value.cloud != true
-                && ($0.value.trajectoryMetadata?.parentConversationId ?? "").isEmpty
+            UUID(uuidString: $0.key) != nil && $0.value.isTopLevelLocal
         }.sorted {
-            let left = $0.value.isWorking || !($0.value.waitingSteps ?? []).isEmpty
-            let right = $1.value.isWorking || !($1.value.waitingSteps ?? []).isEmpty
+            let left = $0.value.isWorking || !($0.value.waitingSteps ?? []).isEmpty || timers?[$0.key] == .active
+            let right = $1.value.isWorking || !($1.value.waitingSteps ?? []).isEmpty || timers?[$1.key] == .active
             if left != right { return left }
             let a = $0.value.lastModifiedTime ?? "", b = $1.value.lastModifiedTime ?? ""
             return a == b ? $0.key < $1.key : a > b
@@ -395,6 +425,7 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     ///   emit: Receives verified updates on the existing queue's lifecycle generation.
     func run(emit: @escaping @Sendable (AgentInboxUpdate) async -> Void) async {
         var projection = AntigravityInboxProjection(configuration: configuration)
+        var timerObserver = AntigravityBackgroundTimerObserver()
         var endpoint: AntigravityLocalRuntime.Endpoint?
         var nextDiscovery: TimeInterval = 0
         var tails: [String: AntigravityTranscriptTail] = [:]
@@ -413,11 +444,24 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
                     let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
                     guard !Task.isCancelled, accessCheck() else { break }
                     let summaries = try AntigravityInboxProjection.decodeSummaries(data)
-                    if previousIdentity != endpoint.identity { tails.removeAll(); previousIdentity = endpoint.identity; tailCursor = 0 }
-                    let selected = AntigravityInboxProjection.select(summaries, maximum: configuration.maximumSessions)
+                    if previousIdentity != endpoint.identity {
+                        tails.removeAll()
+                        previousIdentity = endpoint.identity
+                        tailCursor = 0
+                        timerObserver = AntigravityBackgroundTimerObserver()
+                    }
+                    // Older native versions may only support summaries. Keep foreground updates
+                    // and preserve any already observed timer's reply boundary on a partial read.
+                    let timers = try? await timerObserver.observe(endpoint: endpoint, summaries: summaries,
+                                                                  configuration: configuration, accessCheck: accessCheck)
+                    guard !Task.isCancelled, accessCheck() else { break }
+                    let selected = AntigravityInboxProjection.select(summaries, maximum: configuration.maximumSessions,
+                                                                      timers: timers)
                     let present = Set(selected.map(\.key))
                     tails = tails.filter { present.contains($0.key) }
-                    let needed = selected.filter { projection.needsTail(sessionID: $0.key, summary: $0.value) }
+                    let needed = selected.filter {
+                        timers?[$0.key] == .active || projection.needsTail(sessionID: $0.key, summary: $0.value)
+                    }
                     if !needed.isEmpty {
                         let count = min(needed.count, configuration.maximumAntigravityTranscriptReads)
                         for offset in 0..<count {
@@ -430,7 +474,8 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
                     guard !Task.isCancelled, accessCheck() else { break }
                     guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
                     lastFailureCategory = nil
-                    for update in projection.apply(summaries: summaries, tails: tails, runtimeIdentity: endpoint.identity) {
+                    for update in projection.apply(summaries: summaries, tails: tails, timers: timers,
+                                                   runtimeIdentity: endpoint.identity) {
                         guard !Task.isCancelled, accessCheck() else { return }
                         await emit(update)
                     }

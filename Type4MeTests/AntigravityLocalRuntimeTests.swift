@@ -44,6 +44,25 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         }
     }
 
+    /// Sends the exact native step offset to loopback with conversation rehydration disabled.
+    func testTimerStepRequestIsReadOnlyAndConversationBound() throws {
+        let sessionID = "00000000-0000-4000-8000-000000000001"
+        let request = try AntigravityLocalRuntime.timerStepRequest(httpPort: 52124, csrfToken: "fixture-token",
+                                                                  timeout: 3, sessionID: sessionID, stepIndex: 5)
+        XCTAssertEqual(request.url?.absoluteString,
+                       "http://127.0.0.1:52124/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-codeium-csrf-token"), "fixture-token")
+        let body = try XCTUnwrap(request.httpBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["cascadeId"] as? String, sessionID)
+        XCTAssertEqual(object["stepOffset"] as? Int, 5)
+        XCTAssertEqual(object["disableRehydration"] as? Bool, true)
+        XCTAssertEqual(object["trajectoryVerbosity"] as? String, "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI")
+        XCTAssertThrowsError(try AntigravityLocalRuntime.timerStepRequest(httpPort: 52124, csrfToken: "fixture-token",
+                                                                         timeout: 3, sessionID: "invalid", stepIndex: 5))
+    }
+
     /// Requires native record identity to match the actual daemon filename and both port fields.
     func testRegistrationRejectsAliasesAndDuplicatePorts() throws {
         let valid = AntigravityLocalRuntime.Registration(pid: 42, httpPort: 52124, httpsPort: 52123, csrfToken: "token")
@@ -116,6 +135,9 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         let requests = [
             ("POST", "/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction"),
             ("GET", "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"),
+            ("GET", "/exa.language_server_pb.LanguageServerService/ListBackgroundTasks"),
+            ("GET", "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps"),
+            ("POST", "/exa.language_server_pb.LanguageServerService/StopBackgroundTask"),
             ("POST", "/json/list"),
             ("GET", "/json/list?redirect=elsewhere")
         ]
@@ -131,7 +153,7 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         }
     }
 
-    /// Probes only native discovery and read-only summaries when explicitly enabled by the developer.
+    /// Probes native discovery, summaries and timer reads when explicitly enabled by the developer.
     ///
     /// Raises:
     ///   Error: The opted-in local probe cannot verify the running app or its summary protocol.
@@ -153,6 +175,15 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
         let summaries = try AntigravityInboxProjection.decodeSummaries(data)
         XCTAssertTrue(summaries.keys.allSatisfy { UUID(uuidString: $0) != nil })
+        let background = try await AntigravityLocalRuntime.backgroundTasks(endpoint: endpoint, configuration: configuration)
+        let schedules = try AntigravityLiveSchedule.candidates(in: background, summaries: summaries)
+        if let timer = schedules.first(where: {
+            Int($0.stepIndex) < (summaries[$0.sessionID]?.stepCount ?? 0)
+        }) {
+            let step = try await AntigravityLocalRuntime.timerStep(endpoint: endpoint, configuration: configuration,
+                                                                  sessionID: timer.sessionID, stepIndex: timer.stepIndex)
+            XCTAssertNotNil(try timer.isSingleTimer(in: step))
+        }
         XCTAssertTrue(endpoint.isCurrent())
     }
 

@@ -25,6 +25,14 @@ enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
 
 /// Reads the desktop app's native loopback API without starting an agent or adding hooks.
 enum AntigravityLocalRuntime {
+    private enum ObservationRPC: String, CaseIterable {
+        case summaries = "GetAllCascadeTrajectories"
+        case backgroundTasks = "ListBackgroundTasks"
+        case trajectorySteps = "GetCascadeTrajectorySteps"
+
+        var path: String { "/exa.language_server_pb.LanguageServerService/" + rawValue }
+    }
+
     struct Endpoint: Sendable {
         let applicationURL: URL
         let httpPort: Int
@@ -124,7 +132,7 @@ enum AntigravityLocalRuntime {
         return endpoints.first
     }
 
-    /// Fetches native summaries through the sole allowlisted read-only RPC.
+    /// Fetches native conversation summaries through the verified local runtime.
     ///
     /// Args:
     ///   endpoint: Previously verified Google desktop daemon.
@@ -134,10 +142,52 @@ enum AntigravityLocalRuntime {
     /// Raises:
     ///   Error: Consent, process identity, transport or response validation failed.
     static func summaries(endpoint: Endpoint, configuration: AgentNotificationConfiguration) async throws -> Data {
-        try requireAccess()
-        guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
         let request = try summaryRequest(httpPort: endpoint.httpPort, csrfToken: endpoint.csrfToken,
                                          timeout: configuration.ioTimeoutSeconds)
+        return try await readObservation(request, endpoint: endpoint, configuration: configuration)
+    }
+
+    /// Lists the live native background tasks, with their owning conversation IDs.
+    ///
+    /// Args:
+    ///   endpoint: Previously verified Google desktop daemon.
+    ///   configuration: Timeout and body-size bounds.
+    /// Returns:
+    ///   Bounded native background-task JSON.
+    static func backgroundTasks(endpoint: Endpoint, configuration: AgentNotificationConfiguration) async throws -> Data {
+        let request = try observationRequest(.backgroundTasks, body: [:], httpPort: endpoint.httpPort,
+                                             csrfToken: endpoint.csrfToken, timeout: configuration.ioTimeoutSeconds)
+        return try await readObservation(request, endpoint: endpoint, configuration: configuration)
+    }
+
+    /// Reads the native step at a live task's offset without rehydrating the conversation.
+    ///
+    /// Args:
+    ///   endpoint: Previously verified Google desktop daemon.
+    ///   configuration: Timeout and body-size bounds.
+    ///   sessionID: Exact native conversation UUID from the live task list.
+    ///   stepIndex: Native task step index.
+    /// Returns:
+    ///   Bounded native JSON with the requested step at the start of the response.
+    static func timerStep(endpoint: Endpoint, configuration: AgentNotificationConfiguration,
+                          sessionID: String, stepIndex: UInt32) async throws -> Data {
+        let request = try timerStepRequest(httpPort: endpoint.httpPort, csrfToken: endpoint.csrfToken,
+                                           timeout: configuration.ioTimeoutSeconds, sessionID: sessionID, stepIndex: stepIndex)
+        return try await readObservation(request, endpoint: endpoint, configuration: configuration)
+    }
+
+    /// Applies the same consent and listener-identity checks to every observation.
+    ///
+    /// Args:
+    ///   request: An allowlisted read request built from the verified endpoint.
+    ///   endpoint: Previously verified Google desktop daemon.
+    ///   configuration: Timeout and body-size bounds.
+    /// Returns:
+    ///   Bounded response bytes from the same runtime generation.
+    private static func readObservation(_ request: URLRequest, endpoint: Endpoint,
+                                        configuration: AgentNotificationConfiguration) async throws -> Data {
+        try requireAccess()
+        guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
         let data = try await execute(request, configuration: configuration,
                                      maximumBytes: configuration.maximumAntigravityResponseBytes)
         try requireAccess()
@@ -180,15 +230,50 @@ enum AntigravityLocalRuntime {
     /// Raises:
     ///   AntigravityRuntimeError: Port, timeout or header value is malformed.
     static func summaryRequest(httpPort: Int, csrfToken: String, timeout: TimeInterval) throws -> URLRequest {
+        try observationRequest(.summaries, body: ["excludeSubtrajectories": true],
+                               httpPort: httpPort, csrfToken: csrfToken, timeout: timeout)
+    }
+
+    /// Requests the live task's exact step suffix using the native UI response format.
+    ///
+    /// Args:
+    ///   httpPort: Verified loopback listener port.
+    ///   csrfToken: Native token retained only in memory.
+    ///   timeout: Request deadline in seconds.
+    ///   sessionID: Exact native conversation UUID.
+    ///   stepIndex: Native step index from the task snapshot.
+    /// Returns:
+    ///   A fixed local read request with rehydration disabled.
+    static func timerStepRequest(httpPort: Int, csrfToken: String, timeout: TimeInterval,
+                                 sessionID: String, stepIndex: UInt32) throws -> URLRequest {
+        guard UUID(uuidString: sessionID) != nil else { throw AntigravityRuntimeError.invalidRegistry }
+        return try observationRequest(.trajectorySteps, body: [
+            "cascadeId": sessionID, "stepOffset": stepIndex, "disableRehydration": true,
+            "trajectoryVerbosity": "CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",
+        ], httpPort: httpPort, csrfToken: csrfToken, timeout: timeout)
+    }
+
+    /// Builds a POST request with a fixed observation path and a header-safe native token.
+    ///
+    /// Args:
+    ///   rpc: One of the native read-only operations.
+    ///   body: Operation-specific JSON object.
+    ///   httpPort: Verified loopback listener port.
+    ///   csrfToken: Native token retained only in memory.
+    ///   timeout: Request deadline in seconds.
+    /// Returns:
+    ///   An authenticated loopback observation request.
+    private static func observationRequest(_ rpc: ObservationRPC, body: [String: Any], httpPort: Int,
+                                            csrfToken: String, timeout: TimeInterval) throws -> URLRequest {
         guard (1...65_535).contains(httpPort), isValidToken(csrfToken), timeout.isFinite, timeout > 0,
-              let url = URL(string: "http://127.0.0.1:\(httpPort)/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories") else {
+              let url = URL(string: "http://127.0.0.1:\(httpPort)\(rpc.path)") else {
             throw AntigravityRuntimeError.invalidRegistry
         }
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(csrfToken, forHTTPHeaderField: "x-codeium-csrf-token")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["excludeSubtrajectories": true])
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
 
@@ -230,8 +315,8 @@ enum AntigravityLocalRuntime {
               let port = components.port, (1...65_535).contains(port), maximumBytes > 0 else {
             throw AntigravityRuntimeError.untrustedRuntime
         }
-        let summariesPath = "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories"
-        guard (request.httpMethod == "POST" && components.percentEncodedPath == summariesPath)
+        let isObservation = ObservationRPC.allCases.contains { $0.path == components.percentEncodedPath }
+        guard (request.httpMethod == "POST" && isObservation)
                 || (request.httpMethod == "GET" && components.percentEncodedPath == "/json/list") else {
             throw AntigravityRuntimeError.untrustedRuntime
         }
