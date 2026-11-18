@@ -27,6 +27,8 @@ final class AgentInboxStore: ObservableObject {
     @Published private(set) var sourceIssues: [AgentDesktopApplication: AgentInboxSourceIssue] = [:]
     var onCompletion: ((AgentInboxItem) -> Void)?
     var onRequest: ((AgentInboxItem) -> Void)?
+    /// Synchronous, content-free occurrences; streamed text and polling do not produce events.
+    let companionChanges = PassthroughSubject<CompanionAgentChange, Never>()
 
     private let configuration: AgentNotificationConfiguration
     private var receipts: [String] = []
@@ -64,6 +66,14 @@ final class AgentInboxStore: ObservableObject {
     ///   update: Identity-checked state from one original desktop application.
     func apply(_ update: AgentInboxUpdate) {
         guard lastObserved[update.session.id].map({ update.observedAt >= $0 }) ?? true else { return }
+        let priorCompanionState = CompanionActivity.Agent.resolve(items)
+        var companionEvents: [CompanionActivity.Event] = []
+        defer {
+            let state = CompanionActivity.Agent.resolve(items)
+            if state != priorCompanionState || !companionEvents.isEmpty {
+                companionChanges.send(.init(state: state, events: companionEvents))
+            }
+        }
         let previous = items.first { $0.id == update.session.id }
         let hidden = dismissed[update.session.id]
         let old = previous ?? hidden
@@ -83,6 +93,7 @@ final class AgentInboxStore: ObservableObject {
             }
             cancelCompletionAlert(update.session.id)
             if let previous {
+                if previous.status != update.status { companionEvents.append(.agent(update.status)) }
                 var inactive = previous
                 inactive.status = update.status
                 inactive.pendingRequests = []
@@ -143,6 +154,20 @@ final class AgentInboxStore: ObservableObject {
         sortItems()
         items = Array(items.prefix(configuration.maximumInboxItems))
         trimBookkeeping()
+        // A newly discovered row establishes current state, never a burst of historical actions.
+        // Native receipt/request identities above distinguish two real events of the same kind.
+        if let old {
+            companionEvents = next.pendingRequests.filter {
+                !previousRequestIDs.contains($0.kind.rawValue + ":" + $0.id)
+            }.map { $0.kind == .approval ? .approval : .input }
+            if newCompletion { companionEvents.append(.agentCompleted) }
+            if companionEvents.isEmpty, old.status != next.status {
+                companionEvents.append(.agent(next.status))
+            } else if companionEvents.isEmpty,
+                      previousRequestIDs != Set(next.pendingRequests.map { $0.kind.rawValue + ":" + $0.id }) {
+                companionEvents.append(.agentChanged)
+            }
+        }
         // Native read state consumes only this observed result, never an unanswered request.
         if update.nativeHasUnreadTurn == false, next.canAcknowledge {
             dismiss(next.id)
@@ -212,6 +237,7 @@ final class AgentInboxStore: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id }), items[index].isUnread else { return }
         items[index].isUnread = false
         sortItems()
+        companionChanges.send(.init(state: CompanionActivity.Agent.resolve(items), events: []))
     }
 
     /// Consumes the opened notification without clearing newer work or unresolved requests.
@@ -236,6 +262,7 @@ final class AgentInboxStore: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         dismissed[id] = items.remove(at: index)
         trimBookkeeping()
+        companionChanges.send(.init(state: CompanionActivity.Agent.resolve(items), events: []))
     }
 
     /// Bounds retained visible data while keeping the exact navigation identity.

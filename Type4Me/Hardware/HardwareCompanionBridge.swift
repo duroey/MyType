@@ -105,6 +105,8 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
     private var connectionState = HardwareCompanionConnectionState.disabled
     private let pendingLock = NSLock()
     private var pendingUpdate: (snapshot: HardwareCompanionSnapshot, enabled: Bool)?
+    private var pendingEvents = HardwareCompanionEventBuffer()
+    private var acceptsEvents = false
     private var updateScheduled = false
     private var snapshot = HardwareCompanionSnapshot.resting
     private var enabled = false
@@ -113,7 +115,13 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
     private var heartbeatSequence: UInt32 = 0
     private var manager: IOHIDManager?
     private var managerGeneration: UInt64 = 0
-    private var devices: [IOHIDDevice: Int] = [:]
+    private struct DeviceState {
+        var failures = 0
+        var isOpen = true
+        var retryAt: TimeInterval = 0
+        var eventCursor: UInt64
+    }
+    private var devices: [IOHIDDevice: DeviceState] = [:]
     private var heartbeat: DispatchSourceTimer?
 
     /// Installs feedback without moving any IOKit ownership onto the caller's actor.
@@ -146,12 +154,16 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
     ///   snapshot: Full state to send on a change, heartbeat, or reconnection.
     ///   enabled: Whether USB display synchronization is currently permitted.
     func update(snapshot: HardwareCompanionSnapshot, enabled: Bool) {
-        // Coalesce rapid UI updates while a USB write is blocked; never replay a stale queue.
+        // Live state coalesces; distinct short events retain their identities separately.
         pendingLock.lock()
         pendingUpdate = (snapshot, enabled)
+        let overflow = enabled && acceptsEvents
+            ? pendingEvents.append(snapshot.activity, now: ProcessInfo.processInfo.systemUptime) : false
+        if !enabled { pendingEvents.discardPending() }
         let needsScheduling = !updateScheduled
         updateScheduled = true
         pendingLock.unlock()
+        if overflow { logger.warning("Companion event buffer reached its bounded capacity; oldest action retired") }
         if needsScheduling { queue.async { [self] in applyPendingUpdate() } }
     }
 
@@ -164,17 +176,17 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
         updateScheduled = false
         pendingLock.unlock()
         guard let update else { return }
-        let stateChanged = snapshot != update.snapshot
+        let stateChanged = snapshot != update.snapshot.withoutEvent
         let availabilityChanged = enabled != update.enabled
-        guard stateChanged || availabilityChanged else { return }
-        snapshot = update.snapshot
+        snapshot = update.snapshot.withoutEvent
         enabled = update.enabled
         if enabled {
             if availabilityChanged {
                 publishConnectionState(.waitingForDevice)
                 beginDiscovery()
             }
-            if stateChanged { transmitToConnectedDevices() }
+            // Events may differ even when the current lifecycle and Agent aggregate are identical.
+            if stateChanged || !devices.isEmpty { transmitToConnectedDevices() }
         } else if availabilityChanged {
             transmitToConnectedDevices()
             endDiscovery()
@@ -219,6 +231,7 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
             logger.error("Companion discovery could not open: \(Self.errorCode(result), privacy: .public)")
             endDiscovery()
             publishConnectionState(.unavailable)
+            scheduleDiscoveryRetry()
             return
         }
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -245,14 +258,19 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
               IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String == C.productName,
               IOHIDDeviceConformsTo(device, UInt32(C.usagePage), UInt32(C.usage)) else { return }
         let openResult = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        pendingLock.lock()
+        let cursor = pendingEvents.newestOrdinal
+        pendingLock.unlock()
+        devices[device] = DeviceState(isOpen: openResult == kIOReturnSuccess, eventCursor: cursor)
         guard openResult == kIOReturnSuccess else {
             logger.error("Companion HID could not open: \(Self.errorCode(openResult), privacy: .public)")
-            if devices.isEmpty { publishConnectionState(.unavailable) }
+            recordFailure(device, result: openResult)
             return
         }
-        devices[device] = 0
         logger.info("Companion display connected")
-        transmit(to: device)
+        // Establish state first; an attachment never replays events from its offline interval.
+        _ = transmit(to: device, occurrence: nil)
+        synchronizeEventAdmission()
     }
 
     /// Forgets a disconnected display; the next attachment receives the current snapshot.
@@ -262,29 +280,58 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
     ///   generation: Discovery incarnation that delivered this callback.
     private func detach(_ device: IOHIDDevice, generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard generation == managerGeneration, devices.removeValue(forKey: device) != nil else { return }
-        IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        guard generation == managerGeneration, let removed = devices.removeValue(forKey: device) else { return }
+        if removed.isOpen { IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
         logger.info("Companion display disconnected")
         if devices.isEmpty { publishConnectionState(.waitingForDevice) }
+        synchronizeEventAdmission()
     }
 
     /// Sends full state rather than replaying transitions, including during a heartbeat.
     private func transmitToConnectedDevices() {
         dispatchPrecondition(condition: .onQueue(queue))
-        for device in Array(devices.keys) { transmit(to: device) }
+        var hasMore = false
+        for device in Array(devices.keys) {
+            guard recoverIfNeeded(device), let state = devices[device] else { continue }
+            pendingLock.lock()
+            let events = pendingEvents.pending(after: state.eventCursor, now: ProcessInfo.processInfo.systemUptime)
+            pendingLock.unlock()
+            if events.isEmpty { _ = transmit(to: device, occurrence: nil) }
+            for entry in events {
+                guard transmit(to: device, occurrence: entry.activity) else { break }
+                devices[device]?.eventCursor = entry.ordinal
+            }
+            if let state = devices[device], state.failures == 0 {
+                pendingLock.lock()
+                hasMore = hasMore || !pendingEvents.pending(after: state.eventCursor,
+                    now: ProcessInfo.processInfo.systemUptime, limit: 1).isEmpty
+                pendingLock.unlock()
+            }
+        }
+        if let cursor = devices.values.map(\.eventCursor).min() {
+            pendingLock.lock()
+            pendingEvents.acknowledge(through: cursor)
+            pendingLock.unlock()
+        }
+        synchronizeEventAdmission()
+        // Bounded batches let newer stop/recording snapshots run before the remaining events.
+        if hasMore { queue.async { [weak self] in self?.transmitToConnectedDevices() } }
     }
 
-    /// Writes one report and stops retrying a failed interface after a bounded allowance.
+    /// Writes one report; a failure retains its event identity for bounded retry.
     ///
     /// Args:
     ///   device: Nonexclusively opened HID interface belonging to this transport.
-    private func transmit(to device: IOHIDDevice) {
-        guard let previousFailures = devices[device] else { return }
+    ///   occurrence: One queued action, or nil for an eventless current-state heartbeat.
+    /// Returns: Whether IOKit accepted this exact report.
+    private func transmit(to device: IOHIDDevice, occurrence: CompanionActivity?) -> Bool {
+        guard devices[device]?.isOpen == true else { return false }
         // A queued heartbeat or attachment must not revive listening after a newer stop.
         pendingLock.lock()
         let latest = pendingUpdate
         pendingLock.unlock()
-        let reportSnapshot = latest?.snapshot ?? snapshot
+        let liveSnapshot = (latest?.snapshot ?? snapshot).withoutEvent
+        let reportSnapshot = occurrence.map { liveSnapshot.withActivity(liveSnapshot.activity?.carrying($0)) } ?? liveSnapshot
         let reportEnabled = enabled && (latest?.enabled ?? true)
         if lastReportedSnapshot != reportSnapshot {
             stateRevision &+= 1
@@ -298,21 +345,67 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
             IOHIDDeviceSetReport(device, kIOHIDReportTypeFeature, CFIndex(C.reportID), bytes.baseAddress!, bytes.count)
         }
         if result == kIOReturnSuccess {
-            devices[device] = 0
+            devices[device]?.failures = 0
+            devices[device]?.retryAt = 0
             if reportEnabled { publishConnectionState(.connected) }
-            return
+            return true
         }
-        let failures = previousFailures + 1
-        devices[device] = failures
+        recordFailure(device, result: result)
+        return false
+    }
+
+    /// Retains a discovered interface for bounded retry instead of requiring a physical replug.
+    /// Args:
+    ///   device: Still-enumerated HID interface.
+    ///   result: Failed open or report result.
+    private func recordFailure(_ device: IOHIDDevice, result: IOReturn) {
+        guard var state = devices[device] else { return }
+        state.failures += 1
+        let failures = state.failures
+        state.retryAt = ProcessInfo.processInfo.systemUptime
+            + min(C.maximumRetrySeconds, C.heartbeatSeconds * pow(2, Double(min(failures - 1, 4))))
         if failures == 1 {
             logger.error("Companion state write failed: \(Self.errorCode(result), privacy: .public)")
         }
-        if devices.values.allSatisfy({ $0 > 0 }) { publishConnectionState(.unavailable) }
-        if failures >= C.maximumConsecutiveWriteFailures {
-            devices.removeValue(forKey: device)
+        if failures >= C.maximumConsecutiveWriteFailures, state.isOpen {
             IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
-            logger.error("Companion display stopped after repeated write failures; reconnect the device to retry")
-            if devices.isEmpty { publishConnectionState(.unavailable) }
+            state.isOpen = false
+        }
+        devices[device] = state
+        if devices.values.allSatisfy({ $0.failures > 0 }) { publishConnectionState(.unavailable) }
+    }
+
+    /// Reopens after backoff and sends an eventless baseline before accepting fresh occurrences.
+    /// Args: device: Discovered interface, retained until its removal callback.
+    /// Returns: Whether it is available for this queue turn.
+    private func recoverIfNeeded(_ device: IOHIDDevice) -> Bool {
+        guard var state = devices[device], ProcessInfo.processInfo.systemUptime >= state.retryAt else { return false }
+        guard !state.isOpen else { return true }
+        let result = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        guard result == kIOReturnSuccess else { recordFailure(device, result: result); return false }
+        pendingLock.lock()
+        state.eventCursor = pendingEvents.newestOrdinal
+        pendingLock.unlock()
+        state.isOpen = true
+        state.failures = 0
+        devices[device] = state
+        return transmit(to: device, occurrence: nil)
+    }
+
+    /// Queues actions only for live interfaces; offline state is restored without old motion.
+    private func synchronizeEventAdmission() {
+        pendingLock.lock()
+        acceptsEvents = enabled && devices.values.contains { $0.isOpen }
+        if !acceptsEvents { pendingEvents.discardPending() }
+        pendingLock.unlock()
+    }
+
+    /// Retries failed discovery slowly, rejecting callbacks from an earlier enable lifecycle.
+    private func scheduleDiscoveryRetry() {
+        let generation = managerGeneration
+        queue.asyncAfter(deadline: .now() + C.maximumRetrySeconds) { [weak self] in
+            guard let self, self.enabled, self.manager == nil, self.managerGeneration == generation else { return }
+            self.beginDiscovery()
         }
     }
 
@@ -321,8 +414,9 @@ private final class HardwareCompanionHIDTransport: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(queue))
         heartbeat?.cancel()
         heartbeat = nil
-        for device in devices.keys { IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
+        for (device, state) in devices where state.isOpen { IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone)) }
         devices.removeAll()
+        synchronizeEventAdmission()
         guard let manager else { return }
         self.manager = nil
         managerGeneration &+= 1

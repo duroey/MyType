@@ -276,6 +276,7 @@ final class LookToSpeakIndicatorController {
     ///   badge: Desired mode or count, shown by the original status item if space is limited.
     ///   interactionFeedback: Captured destination wording while an utterance is active.
     ///   resolvedPresentation: Shared stabilized expression also sent to the companion board.
+    ///   activity: Optional shared activity; real capture keeps the primary visual signal.
     func update(
         state: LookToSpeakState,
         preparing: Bool,
@@ -288,7 +289,8 @@ final class LookToSpeakIndicatorController {
         occupiedMenuFrames: [NSRect]? = nil,
         badge: CameraCompanionBadge = .none,
         interactionFeedback: PersonalAgentFeedback? = nil,
-        resolvedPresentation: LookToSpeakIndicatorPresentation? = nil
+        resolvedPresentation: LookToSpeakIndicatorPresentation? = nil,
+        activity: CompanionActivity? = nil
     ) {
         let presentation = resolvedPresentation ?? LookToSpeakIndicatorPresentation.resolve(
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
@@ -359,7 +361,8 @@ final class LookToSpeakIndicatorController {
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
             acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
-            stopMotion: changed || layoutChanged || motionChanged
+            stopMotion: changed || layoutChanged || motionChanged,
+            activity: activity
         )
         visibilityTask?.cancel()
         visibilityTask = nil
@@ -373,15 +376,20 @@ final class LookToSpeakIndicatorController {
         guard let puppyFrame = publishVisibleAnchor() else { return }
         let semanticTitle = interactionFeedback?.title
             ?? presentation.accessibilityLabel(language: language)
-        indicatorView.setAccessibilityLabel("Personal Agent. \(semanticTitle)")
+        let reactionDescription = CompanionSignal.resolve(activity: activity, presentation: presentation)?.label(language: language) ?? ""
+        let agentDescription = activity?.agentLabel(language: language) ?? ""
+        let activityDescription = [reactionDescription, agentDescription == reactionDescription ? "" : agentDescription]
+            .filter { !$0.isEmpty }.joined(separator: ". ")
+        indicatorView.setAccessibilityLabel(["Personal Agent", semanticTitle, activityDescription]
+            .filter { !$0.isEmpty }.joined(separator: ". "))
         let status = badge.accessibilityLabel(language: language)
         let phaseDescription = recording || processing || preparing
             ? presentation.accessibilityLabel(language: language) : ""
         let action = language == .zh ? "点击查看消息队列，右键打开菜单"
             : "Click for messages. Right-click to open the menu."
-        indicatorView.setAccessibilityHelp([phaseDescription, status, interactionFeedback?.help ?? "", action]
+        indicatorView.setAccessibilityHelp([phaseDescription, activityDescription, status, interactionFeedback?.help ?? "", action]
             .filter { !$0.isEmpty }.joined(separator: ". "))
-        indicatorView.toolTip = ["Personal Agent", semanticTitle, phaseDescription, status,
+        indicatorView.toolTip = ["Personal Agent", semanticTitle, phaseDescription, activityDescription, status,
                                 interactionFeedback?.help ?? "", action]
             .filter { !$0.isEmpty }.joined(separator: "\n")
         if changed || layoutChanged || newlyPresented {

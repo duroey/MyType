@@ -163,6 +163,10 @@ final class FloatingBarController {
     let panel: FloatingBarPanel
     private let lookToSpeakIndicator = LookToSpeakIndicatorController()
     private var companionPresentation = CameraCompanionPresentationStability()
+    private var companionActivity = CompanionActivityReducer()
+    private var companionRecentOccurrence: CompanionActivity?
+    private var companionReactionTask: Task<Void, Never>?
+    private var companionAgentObserver: AnyCancellable?
     private var companionReadinessTask: Task<Void, Never>?
     private var companionReadinessDeadline: TimeInterval?
     private let menuBarMonitor = CameraMenuBarMonitor()
@@ -222,6 +226,16 @@ final class FloatingBarController {
         companionInboxObserver = AgentInboxStore.shared.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshLookToSpeakFeedback() }
+        _ = companionActivity.updateLifecycle(state.companionLifecycle)
+        _ = companionActivity.updateAgent(.init(state: CompanionActivity.Agent.resolve(AgentInboxStore.shared.items), events: []))
+        state.onCompanionLifecycleChange = { [weak self] lifecycle, occurrence in
+            guard let self, let activity = self.companionActivity.updateLifecycle(lifecycle, newOccurrence: occurrence) else { return }
+            self.publishCompanionActivity(activity)
+        }
+        companionAgentObserver = AgentInboxStore.shared.companionChanges.sink { [weak self] change in
+            guard let self else { return }
+            for activity in self.companionActivity.updateAgent(change) { self.publishCompanionActivity(activity) }
+        }
         observeLookToSpeakFeedback()
         feedbackPreferenceObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
@@ -250,6 +264,7 @@ final class FloatingBarController {
     }
 
     deinit {
+        companionReactionTask?.cancel()
         companionReadinessTask?.cancel()
         if let feedbackPreferenceObserver {
             NotificationCenter.default.removeObserver(feedbackPreferenceObserver)
@@ -320,7 +335,7 @@ final class FloatingBarController {
     }
 
     /// Updates a passive camera-side companion independently of dictation-bar visibility.
-    private func presentLookToSpeakIndicator() {
+    private func presentLookToSpeakIndicator(activity occurrence: CompanionActivity? = nil) {
         let recording = !isSuppressedForManualInput && state.barPhase == .recording
         let visualState: LookToSpeakState = state.barPhase == .hidden ? .disabled : state.lookToSpeakState
         let preparing = state.barPhase == .preparing || state.needsLookToSpeakPreparationGuidance
@@ -347,8 +362,11 @@ final class FloatingBarController {
         // Publish before desktop placement can hide or compact the menu-bar companion.
         HardwareCompanionBridge.shared.update(snapshot: HardwareCompanionSnapshot(
             presentation: presentation, badge: badge, language: language,
-            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            activity: occurrence ?? companionActivity.snapshot
         ))
+        let desktopActivity = companionRecentOccurrence.map { companionActivity.snapshot.carrying($0) }
+            ?? companionActivity.snapshot
         lookToSpeakIndicator.update(
             state: visualState,
             preparing: preparing,
@@ -364,8 +382,28 @@ final class FloatingBarController {
                 phase: state.barPhase,
                 modeName: state.currentMode.localizedDisplayName, language: language
             ),
-            resolvedPresentation: presentation
+            resolvedPresentation: presentation,
+            activity: desktopActivity
         )
+    }
+
+    /// Sends each occurrence before UI observation can collapse it into a later phase.
+    /// Args: activity: Latest main state plus one process-qualified event.
+    private func publishCompanionActivity(_ activity: CompanionActivity) {
+        if activity.event != .none {
+            companionRecentOccurrence = activity
+            companionReactionTask?.cancel()
+            companionReactionTask = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(HardwareCompanionConfiguration.reactionHoldSeconds)) }
+                catch { return }
+                guard let self, !Task.isCancelled,
+                      self.companionRecentOccurrence?.eventSequence == activity.eventSequence else { return }
+                self.companionRecentOccurrence = nil
+                self.companionReactionTask = nil
+                self.presentLookToSpeakIndicator()
+            }
+        }
+        presentLookToSpeakIndicator(activity: activity)
     }
 
     /// Finishes a stable readiness hold even when no further state notification arrives.

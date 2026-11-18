@@ -14,6 +14,24 @@ enum HardwareCompanionConfiguration {
     static let heartbeatSeconds: TimeInterval = 0.5
     static let heartbeatLeewaySeconds: TimeInterval = 0.05
     static let maximumConsecutiveWriteFailures = 3
+    static let maximumPendingEvents = 256
+    static let maximumEventsPerDrain = 16
+    static let eventLifetimeSeconds: TimeInterval = 5
+    static let maximumRetrySeconds: TimeInterval = 4
+    static let reactionHoldSeconds: TimeInterval = 1.4
+
+    /// Optional P1 extension; offsets zero through eighteen remain the original v1 contract.
+    enum ActivityOffset {
+        static let marker = 19
+        static let version = 20
+        static let lifecycle = 21
+        static let agent = 22
+        static let event = 23
+        static let eventSequence = 24
+        static let hostEpoch = 28
+    }
+    static let activityMarker: UInt8 = 0x50
+    static let activityVersion: UInt8 = 1
 
     /// Fixed offsets include the nonzero HID report identifier at byte zero.
     enum ReportOffset {

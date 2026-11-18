@@ -28,6 +28,7 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
     let badgeValue: UInt16
     let language: Language
     let reduceMotion: Bool
+    let activity: CompanionActivity?
 
     static let resting = Self(
         pose: .minimal, notice: .none, badge: .none, badgeValue: 0,
@@ -43,14 +44,16 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
     ///   badgeValue: Nonnegative count or remaining calibration seconds.
     ///   language: Language used by the hardware's labels.
     ///   reduceMotion: Whether the display should keep static state feedback.
+    ///   activity: Optional content-free P1 activity; nil retains the legacy zero padding.
     init(pose: Pose, notice: Notice, badge: Badge, badgeValue: UInt16,
-         language: Language, reduceMotion: Bool) {
+         language: Language, reduceMotion: Bool, activity: CompanionActivity? = nil) {
         self.pose = pose
         self.notice = notice
         self.badge = badge
         self.badgeValue = badgeValue
         self.language = language
         self.reduceMotion = reduceMotion
+        self.activity = activity
     }
 
     /// Preserves every existing desktop expression and count in the wire vocabulary.
@@ -60,8 +63,9 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
     ///   badge: Full desired status, including badges that do not fit in the menu bar.
     ///   language: Current application language.
     ///   reduceMotion: Current accessibility motion preference.
+    ///   activity: Optional shared activity and one uniquely identified occurrence.
     init(presentation: LookToSpeakIndicatorPresentation, badge: CameraCompanionBadge,
-         language: AppLanguage, reduceMotion: Bool) {
+         language: AppLanguage, reduceMotion: Bool, activity: CompanionActivity? = nil) {
         var reason = Notice.none
         switch presentation {
         case .hidden: pose = .hidden
@@ -107,7 +111,19 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
         badgeValue = UInt16(clamping: value)
         self.language = language == .zh ? .chinese : .english
         self.reduceMotion = reduceMotion
+        self.activity = activity
     }
+
+    /// Keeps current legacy fields while replacing only the optional activity extension.
+    /// Args: activity: Current content-free state, optionally carrying one queued occurrence.
+    /// Returns: A complete immutable snapshot for the serial USB worker.
+    func withActivity(_ activity: CompanionActivity?) -> Self {
+        Self(pose: pose, notice: notice, badge: badge, badgeValue: badgeValue,
+             language: language, reduceMotion: reduceMotion, activity: activity)
+    }
+
+    /// Heartbeats and reconnects restore state without replaying an earlier occurrence.
+    var withoutEvent: Self { withActivity(activity?.withoutEvent) }
 
     /// Encodes a complete versioned Feature Report, including its HID identifier.
     ///
@@ -116,7 +132,7 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
     ///   stateRevision: Counter changed only when the semantic snapshot changes.
     ///   heartbeatSequence: Counter changed for every transmission, including heartbeats.
     /// Returns:
-    ///   Exactly 64 bytes; bytes 19 through 63 are reserved and zeroed.
+    ///   Exactly 64 bytes; absent extensions and bytes 32 through 63 stay zero.
     func featureReport(enabled: Bool, stateRevision: UInt32, heartbeatSequence: UInt32) -> [UInt8] {
         typealias C = HardwareCompanionConfiguration
         typealias O = C.ReportOffset
@@ -132,6 +148,17 @@ struct HardwareCompanionSnapshot: Equatable, Sendable {
         Self.writeLittleEndian(heartbeatSequence, into: &report, at: O.heartbeatSequence)
         Self.writeLittleEndian(enabled ? badgeValue : 0, into: &report, at: O.badgeValue)
         report[O.language] = language.rawValue
+        if enabled, let activity, activity.hostEpoch != 0 {
+            typealias A = C.ActivityOffset
+            report[A.marker] = C.activityMarker
+            report[A.version] = C.activityVersion
+            report[A.lifecycle] = activity.lifecycle.rawValue
+            report[A.agent] = activity.agent.rawValue
+            let hasEvent = activity.event != .none && activity.eventSequence != 0
+            report[A.event] = hasEvent ? activity.event.rawValue : 0
+            Self.writeLittleEndian(hasEvent ? activity.eventSequence : 0, into: &report, at: A.eventSequence)
+            Self.writeLittleEndian(activity.hostEpoch, into: &report, at: A.hostEpoch)
+        }
         return report
     }
 

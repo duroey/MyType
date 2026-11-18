@@ -1680,6 +1680,10 @@ final class AppState {
 
     // MARK: Floating Bar
 
+    private(set) var companionLifecycle = CompanionActivity.Lifecycle.neutral
+    @ObservationIgnored var onCompanionLifecycleChange: ((CompanionActivity.Lifecycle, Bool) -> Void)?
+    @ObservationIgnored private var companionTerminalOutcome: CompanionActivity.Lifecycle?
+
     var barPhase: FloatingBarPhase = .hidden {
         didSet {
             if barPhase != .preparing { isLookToSpeakStartPending = false }
@@ -1690,7 +1694,28 @@ final class AppState {
             case .preparing, .recording, .processing, .recovering:
                 break
             }
+            publishCompanionLifecycle()
         }
+    }
+
+    /// Publishes synchronously so a short real state cannot disappear inside UI observation coalescing.
+    /// Terminal results must supply their semantic outcome; a generic done notice is never success.
+    private func publishCompanionLifecycle() {
+        let next: CompanionActivity.Lifecycle
+        switch barPhase {
+        case .preparing: next = .preparing
+        case .recording: next = .listening
+        case .processing: next = .processing
+        case .recovering: next = .recovering
+        case .error: next = .failure
+        case .done: next = companionTerminalOutcome ?? .neutral
+        case .hidden, .focusWaiting: next = .neutral
+        }
+        companionTerminalOutcome = nil
+        let occurrence = barPhase == .done || barPhase == .error
+        let changed = companionLifecycle != next
+        companionLifecycle = next
+        if changed || occurrence { onCompanionLifecycleChange?(next, occurrence) }
     }
     var segments: [TranscriptionSegment] = []
     var currentMode: ProcessingMode
@@ -1954,11 +1979,16 @@ final class AppState {
         showRecovery(text: text, message: message)
     }
 
-    func showRecoveryResult(text: String, message: String) {
+    /// Displays a recovery result without inferring success from its translated message.
+    /// Args:
+    ///   text: Recovered transcript retained by the existing result surface.
+    ///   message: Existing localized feedback.
+    ///   outcome: Actual recovery success, failure or interruption warning.
+    func showRecoveryResult(text: String, message: String, outcome: CompanionActivity.Lifecycle = .warning) {
         segments = text.isEmpty ? [] : [TranscriptionSegment(text: text, isConfirmed: true)]
         processingLabelOverride = nil
         pinsTranscriptPopup = !text.isEmpty
-        showDone(message: message, delay: .seconds(2.5))
+        showDone(message: message, delay: .seconds(2.5), companionOutcome: outcome)
     }
 
     func finalize(text: String, outcome: InjectionOutcome, llmFailed: Bool = false,
@@ -1974,11 +2004,13 @@ final class AppState {
             return
         }
         segments = [TranscriptionSegment(text: text, isConfirmed: true)]
+        let companionOutcome = CompanionActivity.Lifecycle.delivery(outcome, llmFailed: llmFailed)
         if llmFailed {
             feedbackKind = .warning
             if let failureReason {
                 let feedback = ProcessingFailureFeedback(reason: failureReason, outcome: outcome)
-                showDone(message: feedback.message(english: AppLanguage.current == .en), delay: .seconds(2.0))
+                showDone(message: feedback.message(english: AppLanguage.current == .en), delay: .seconds(2.0),
+                         companionOutcome: companionOutcome)
                 processingFailureFeedback = feedback
                 return
             }
@@ -2004,13 +2036,13 @@ final class AppState {
             case .inputAttempted:
                 message = L("处理失败，输入未确认；已存历史", "Processing failed; input unconfirmed. Saved in history")
             }
-            showDone(message: message, delay: .seconds(2.0))
+            showDone(message: message, delay: .seconds(2.0), companionOutcome: companionOutcome)
         } else {
             feedbackKind = outcome.requiresAttention ? .warning : .standard
             if outcome.requiresAttention {
-                showDone(message: outcome.completionMessage, delay: .seconds(2.0))
+                showDone(message: outcome.completionMessage, delay: .seconds(2.0), companionOutcome: companionOutcome)
             } else {
-                showDone(message: outcome.completionMessage)
+                showDone(message: outcome.completionMessage, companionOutcome: companionOutcome)
             }
         }
     }
@@ -2168,7 +2200,12 @@ final class AppState {
     /// `.failure` routes through `.error` to inherit the red gradient background;
     /// `.success` and `.unsure` reuse `.done` and rely on `feedbackKind` to
     /// differentiate (green check vs amber question mark).
-    func showMacActionResult(message: String, status: MacActionResultStatus) {
+    /// Args:
+    ///   message: Existing localized action feedback.
+    ///   status: Verified action result category.
+    ///   companionOutcome: Optional narrower classification, such as neutral for user cancellation.
+    func showMacActionResult(message: String, status: MacActionResultStatus,
+                             companionOutcome: CompanionActivity.Lifecycle? = nil) {
         segments = []
         audioLevel.current = 0
         recordingStartDate = nil
@@ -2177,12 +2214,14 @@ final class AppState {
         switch status {
         case .success:
             feedbackKind = .macActionSuccess
+            companionTerminalOutcome = companionOutcome ?? .success
             barPhase = .done
         case .failure:
             feedbackKind = .macActionFailure
             barPhase = .error
         case .unsure:
             feedbackKind = .macActionUnsure
+            companionTerminalOutcome = companionOutcome ?? .warning
             barPhase = .done
         }
         onShowPanel?()
@@ -2201,7 +2240,8 @@ final class AppState {
         latestReviseUndoTicketID = nil
         processingLabelOverride = nil
         processingFinishTime = nil
-        showMacActionResult(message: result.message, status: Self.agentRoutingFeedbackStatus(for: result))
+        showMacActionResult(message: result.message, status: Self.agentRoutingFeedbackStatus(for: result),
+                            companionOutcome: result.outcome == .cancelled ? .neutral : nil)
         agentRoutingResult = result
     }
 
@@ -2276,6 +2316,7 @@ final class AppState {
         feedbackKind = .standard
         feedbackMessage = message
         DebugFileLogger.log("transient notice presented phase=\(barPhase)")
+        companionTerminalOutcome = .warning
         barPhase = .done
         onShowPanel?()
         scheduleAutoHide(for: .done, delay: delay)
@@ -2296,9 +2337,16 @@ final class AppState {
         return notification.message
     }
 
-    private func showDone(message: String = L("已完成", "Done"), delay: Duration = .seconds(0.5)) {
+    /// Presents an actual result with a separately typed companion outcome.
+    /// Args:
+    ///   message: Localized result already chosen by the result owner.
+    ///   delay: Existing floating-bar hold duration.
+    ///   companionOutcome: Evidence-qualified result; cancellation and generic notices remain distinct.
+    private func showDone(message: String = L("已完成", "Done"), delay: Duration = .seconds(0.5),
+                          companionOutcome: CompanionActivity.Lifecycle = .success) {
         DebugFileLogger.log("showDone: barPhase → .done, message=\(message)")
         feedbackMessage = message
+        companionTerminalOutcome = companionOutcome
         barPhase = .done
         scheduleAutoHide(for: .done, delay: delay)
     }

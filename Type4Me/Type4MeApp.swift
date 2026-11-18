@@ -519,18 +519,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.hotkeyManager.isProcessing = false
                         self.hotkeyManager.resetActiveState()
                     case .recoverySucceeded(let text, let message):
-                        appState.showRecoveryResult(text: text, message: message)
+                        appState.showRecoveryResult(text: text, message: message, outcome: .success)
                         self.focusWakeupController?.sessionDidFinish()
                         self.hotkeyManager.isProcessing = false
                         self.safeResetHotkeyState()
                     case .recoveryFailed(let text, let message):
-                        appState.showRecoveryResult(text: text, message: message)
+                        appState.showRecoveryResult(text: text, message: message, outcome: .failure)
                         self.focusWakeupController?.sessionDidFinish()
                         self.hotkeyManager.isProcessing = false
                         self.safeResetHotkeyState()
                     case .recoveryInterrupted(let text, let message):
                         if appState.barPhase == .recovering {
-                            appState.showRecoveryResult(text: text, message: message)
+                            appState.showRecoveryResult(text: text, message: message, outcome: .warning)
                         }
                         self.hotkeyManager.isProcessing = false
                         self.hotkeyManager.resetActiveState()
