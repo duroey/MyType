@@ -42,6 +42,7 @@ final class PetWirelessMediaTests: XCTestCase {
         let failureCount = OSAllocatedUnfairLock(initialState: 0)
         engine.onCaptureFailure = { _ in failureCount.withLock { $0 += 1 }; failed.signal() }
         try engine.start()
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](Data(repeating: 5, count: 320), nil) }
         source.disconnections[0]()
         source.receivers[0](Data(repeating: 4, count: 640), nil)
         XCTAssertEqual(failed.wait(timeout: .now() + 1), .success)
@@ -50,6 +51,99 @@ final class PetWirelessMediaTests: XCTestCase {
         engine.stop()
         XCTAssertEqual(failureCount.withLock { $0 }, 1)
         XCTAssertTrue(engine.getRecordedAudio().isEmpty)
+    }
+
+    /// A normal release may synchronously deliver its final captured packet before closing ingress.
+    func testStopIncludesSynchronousReleaseTailAndRejectsLaterCallbacks() throws {
+        let source = MicrophoneFixture()
+        let engine = AudioCaptureEngine(wirelessSource: source.source, microphonePermission: { .authorized })
+        let tail = Data(repeating: 7, count: 320)
+        var chunks: [Data] = []
+        engine.onAudioChunk = { chunks.append($0) }
+        try engine.start()
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](tail, nil) }
+        engine.stop()
+        XCTAssertEqual(engine.getRecordedAudio(), tail)
+        XCTAssertEqual(chunks, [tail])
+        source.receivers[0](Data(repeating: 9, count: 320), nil)
+        source.disconnections[0]()
+        engine.stop()
+        XCTAssertEqual(engine.getRecordedAudio(), tail)
+        XCTAssertEqual(source.unsubscribed.count, 1)
+    }
+
+    /// Packets already queued behind a busy audio callback survive stop in their original order.
+    func testStopDrainsPendingPCMBeforeFlushingReleaseTail() throws {
+        let source = MicrophoneFixture()
+        let engine = AudioCaptureEngine(wirelessSource: source.source, microphonePermission: { .authorized })
+        let entered = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        let released = DispatchSemaphore(value: 0), stopped = DispatchSemaphore(value: 0)
+        let chunks = OSAllocatedUnfairLock(initialState: [Data]())
+        let first = Data(repeating: 1, count: 640)
+        let pending = Data(repeating: 2, count: 320)
+        let tail = Data(repeating: 3, count: 320)
+        engine.onAudioFrame = { frame in
+            guard frame == first else { return }
+            entered.signal()
+            XCTAssertEqual(resume.wait(timeout: .now() + 3), .success)
+        }
+        engine.onAudioChunk = { data in chunks.withLock { $0.append(data) } }
+        try engine.start()
+        source.receivers[0](first, nil)
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        source.receivers[0](pending, nil)
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](tail, nil); released.signal() }
+        DispatchQueue.global().async { engine.stop(); stopped.signal() }
+        XCTAssertEqual(released.wait(timeout: .now() + 2), .success)
+        resume.signal()
+        XCTAssertEqual(stopped.wait(timeout: .now() + 2), .success)
+        let expected = first + pending + tail
+        XCTAssertEqual(engine.getRecordedAudio(), expected)
+        XCTAssertEqual(chunks.withLock { $0 }, [expected])
+    }
+
+    /// A frame callback owns bufferLock; stopping there must finish after that callback unwinds.
+    func testStopFromAudioOutputCallbackDoesNotDeadlockOrLoseTail() throws {
+        let source = MicrophoneFixture()
+        let engine = AudioCaptureEngine(wirelessSource: source.source, microphonePermission: { .authorized })
+        let returned = DispatchSemaphore(value: 0), flushed = DispatchSemaphore(value: 0)
+        let first = Data(repeating: 4, count: 640), tail = Data(repeating: 5, count: 320)
+        engine.onAudioFrame = { _ in engine.stop(); returned.signal() }
+        engine.onAudioChunk = { _ in flushed.signal() }
+        try engine.start()
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](tail, nil) }
+        source.receivers[0](first, nil)
+        XCTAssertEqual(returned.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(flushed.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(engine.getRecordedAudio(), first + tail)
+        XCTAssertEqual(source.unsubscribed.count, 1)
+    }
+
+    /// Selecting another source revokes permission to append the old source's release packet.
+    func testSourceChangeDoesNotFlushOldReleaseTail() throws {
+        let source = MicrophoneFixture()
+        let engine = AudioCaptureEngine(wirelessSource: source.source, microphonePermission: { .authorized })
+        try engine.start()
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](Data(repeating: 6, count: 320), nil) }
+        source.selected = false
+        engine.stop()
+        XCTAssertTrue(engine.getRecordedAudio().isEmpty)
+        XCTAssertEqual(source.unsubscribed.count, 1)
+    }
+
+    /// Queue overflow is a capture failure, not a normal release that can append a held packet.
+    func testOverrunRejectsSynchronousReleaseTail() throws {
+        let source = MicrophoneFixture()
+        let engine = AudioCaptureEngine(wirelessSource: source.source, microphonePermission: { .authorized })
+        let failed = DispatchSemaphore(value: 0)
+        engine.onCaptureFailure = { _ in failed.signal() }
+        try engine.start()
+        source.onUnsubscribe = { [weak source] in source?.receivers[0](Data(repeating: 7, count: 320), nil) }
+        source.receivers[0](Data(repeating: 8, count: PetWirelessPCMQueue.maximumPendingBytes + 2), nil)
+        XCTAssertEqual(failed.wait(timeout: .now() + 2), .success)
+        engine.stop()
+        XCTAssertTrue(engine.getRecordedAudio().isEmpty)
+        XCTAssertEqual(source.unsubscribed.count, 1)
     }
 
     /// Wireless packets retain every PCM byte and the original capture clock across frame boundaries.
@@ -146,13 +240,23 @@ private final class MicrophoneFixture: @unchecked Sendable {
     var receivers: [(Data, CapturedAudioFrameTiming?) -> Void] = []
     var disconnections: [() -> Void] = []
     var unsubscribed: [UUID] = []
+    var onUnsubscribe: (() -> Void)?
     private let lock = NSLock()
+    private var selection = true
+
+    var selected: Bool {
+        get { lock.withLock { selection } }
+        set { lock.withLock { selection = newValue } }
+    }
 
     var source: PetWirelessMicrophoneSource {
-        .init(isSelected: { true }, identity: { "pet-wifi:test:microphone" }, subscribe: { receive, disconnected in
+        .init(isSelected: { self.selected }, identity: { "pet-wifi:test:microphone" }, subscribe: { receive, disconnected in
             self.receivers.append(receive)
             self.disconnections.append(disconnected)
             return UUID()
-        }, unsubscribe: { identifier in self.lock.withLock { self.unsubscribed.append(identifier) } })
+        }, unsubscribe: { identifier in
+            self.lock.withLock { self.unsubscribed.append(identifier) }
+            self.onUnsubscribe?()
+        })
     }
 }

@@ -219,6 +219,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var wirelessPending = PetWirelessPCMQueue()
     private var wirelessDrainScheduled = false
     private var wirelessOverrun = false
+    /// Only the current lease may synchronously hand off its held packet during normal release.
+    private var wirelessReleasing = false
     private var levelCounter = 0
     private var sessionNotificationTokens: [NSObjectProtocol] = []
     private var lastConversionFailureDiagnosticAt: TimeInterval = 0
@@ -293,6 +295,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             wirelessPending = PetWirelessPCMQueue()
             wirelessDrainScheduled = false
             wirelessOverrun = false
+            wirelessReleasing = false
             activeInputUID = identity
             companionCapture = true
             captureStopping = false
@@ -326,7 +329,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// Args: data: Valid PCM packet; timing: Optional first-sample time; generation: Capture owner.
     private func enqueueWirelessPCM(_ data: Data, timing: CapturedAudioFrameTiming?, generation: UUID) {
         let result = stateLock.withLock { () -> (schedule: Bool, failed: Bool) in
-            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported, !wirelessOverrun,
+            guard wirelessGeneration == generation, (!captureStopping || wirelessReleasing),
+                  !captureFailureReported, !wirelessOverrun,
                   wirelessSource.isSelected() else { return (false, false) }
             guard wirelessPending.append(.init(data: data, timing: timing)) else {
                 wirelessOverrun = true
@@ -344,10 +348,11 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 
     /// Delivers current-lease PCM on the same serial queue as USB audio callbacks.
-    /// Args: generation: Owner whose queued data may still be consumed.
-    private func drainWirelessPCM(generation: UUID) {
+    /// Args: generation: Queue owner; finishing: Drain already accepted data after ingress is closed.
+    private func drainWirelessPCM(generation: UUID, finishing: Bool = false) {
         while let packet = stateLock.withLock({ () -> PetWirelessPCMPacket? in
-            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported, !wirelessOverrun,
+            guard wirelessGeneration == generation, (!captureStopping || (finishing && !wirelessReleasing)),
+                  !captureFailureReported, !wirelessOverrun,
                   wirelessSource.isSelected() else { return nil }
             guard let packet = wirelessPending.take() else {
                 wirelessDrainScheduled = false
@@ -366,18 +371,20 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// Args: generation: Failed connection owner; delayed callbacks from earlier owners are ignored.
     private func reportWirelessFailure(generation: UUID) {
         let result = stateLock.withLock { () -> (Bool, UUID?, (@Sendable (AudioCaptureError) -> Void)?) in
-            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported else {
+            guard wirelessGeneration == generation, (!captureStopping || wirelessReleasing),
+                  !captureFailureReported else {
                 return (false, nil, nil)
             }
             captureFailureReported = true
+            wirelessReleasing = false
             wirelessPending = PetWirelessPCMQueue()
             wirelessDrainScheduled = false
             let subscription = wirelessSubscription
             wirelessSubscription = nil
-            return (true, subscription, captureFailureHandler)
+            return (!captureStopping, subscription, captureFailureHandler)
         }
-        guard result.0 else { return }
         if let subscription = result.1 { wirelessSource.unsubscribe(subscription) }
+        guard result.0 else { return }
         outputQueue.async { [weak self] in
             guard let self, self.stateLock.withLock({
                 self.wirelessGeneration == generation && !self.captureStopping
@@ -440,20 +447,31 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
     /// Stops the owned graph without classifying intentional cleanup as hardware loss.
     func stop() {
-        let wireless = stateLock.withLock { () -> (Bool, UUID?) in
+        let wireless = stateLock.withLock { () -> (generation: UUID?, subscription: UUID?, begin: Bool) in
+            if let generation = wirelessGeneration {
+                guard !captureStopping else { return (generation, nil, false) }
+                captureStopping = true
+                wirelessReleasing = !captureFailureReported && !wirelessOverrun && wirelessSource.isSelected()
+                let subscription = wirelessSubscription
+                wirelessSubscription = nil
+                return (generation, subscription, true)
+            }
             captureStopping = true
-            let result = (wirelessGeneration != nil, wirelessSubscription)
-            wirelessGeneration = nil
-            wirelessSubscription = nil
-            wirelessPending = PetWirelessPCMQueue()
-            wirelessDrainScheduled = false
-            return result
+            return (nil, nil, false)
         }
-        if let subscription = wireless.1 { wirelessSource.unsubscribe(subscription) }
-        if wireless.0 {
-            drainOutputQueue()
-            flushRemaining()
-            clearCaptureState()
+        if let generation = wireless.generation {
+            guard wireless.begin else { return }
+            if let subscription = wireless.subscription { wirelessSource.unsubscribe(subscription) }
+            stateLock.withLock {
+                if wirelessGeneration == generation { wirelessReleasing = false }
+            }
+            let finish: @Sendable () -> Void = { [self] in finishWirelessStop(generation: generation) }
+            if DispatchQueue.getSpecific(key: outputQueueKey) == outputQueueTag {
+                // Frame callbacks can still hold bufferLock. Finish after that callback returns.
+                outputQueue.async(execute: finish)
+            } else {
+                outputQueue.sync(execute: finish)
+            }
             return
         }
         guard let session = stateLock.withLock({ () -> AVCaptureSession? in
@@ -500,6 +518,22 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         clearCaptureState()
         NSLog("[Audio] Capture session stopped and graph detached")
         DebugFileLogger.log("audio capture stopped; AVCapture graph detached")
+    }
+
+    /// Drains the bounded, closed wireless queue before flushing the final partial ASR chunk.
+    /// Args: generation: Released lease whose callbacks can no longer enqueue audio.
+    private func finishWirelessStop(generation: UUID) {
+        guard stateLock.withLock({ wirelessGeneration == generation && captureStopping }) else { return }
+        drainWirelessPCM(generation: generation, finishing: true)
+        flushRemaining()
+        let finished = stateLock.withLock { () -> Bool in
+            guard wirelessGeneration == generation else { return false }
+            wirelessGeneration = nil
+            wirelessPending = PetWirelessPCMQueue()
+            wirelessDrainScheduled = false
+            return true
+        }
+        if finished { clearCaptureState() }
     }
 
     private func clearCaptureState() {

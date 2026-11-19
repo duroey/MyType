@@ -17,12 +17,20 @@ final class PetWirelessLink: @unchecked Sendable {
 
     enum Status { case off, unpaired, waiting, connected, unavailable }
     typealias Receiver = (Data, CapturedAudioFrameTiming?) -> Void
+    private struct MicrophoneBlock {
+        let captured: UInt64
+        let data: Data
+        let timing: CapturedAudioFrameTiming?
+        let arrived: TimeInterval
+    }
     private struct Subscriber {
         let kind: PetWirelessProtocol.Kind
         let receive: Receiver
         let disconnected: () -> Void
         var minimumCaptureUS: UInt64?
-        var nextSampleUS: UInt64?
+        var recording: PetWirelessPCMContinuity?
+        var pendingAudio: MicrophoneBlock?
+        var lastAudioAt: TimeInterval = 0
     }
     private typealias Wire = PetWirelessProtocol
     private let queue = DispatchQueue(label: "com.mytype.pet.wireless", qos: .userInitiated)
@@ -51,6 +59,10 @@ final class PetWirelessLink: @unchecked Sendable {
     private var lastReport: HardwareCompanionSnapshot?
     private var hasRemoteReply = false
     private static let peerTimeout: TimeInterval = 5
+    /// A live control connection can outlast its microphone. Bound silent recording startup/stalls.
+    private static let microphoneTimeout: TimeInterval = 2
+    /// Give a potentially delayed DMA interrupt two block periods to be disambiguated.
+    private static let successorWait: TimeInterval = 0.020
     private static let maximumPendingWrites = 12
     private static let pskAES128GCM = tls_ciphersuite_t(rawValue: 0x00A8)!
 
@@ -213,6 +225,12 @@ final class PetWirelessLink: @unchecked Sendable {
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - (clock.lastReply ?? connectedAt) < Self.peerTimeout else { closeSession(); return }
+        for (id, sink) in subscribers where sink.recording != nil {
+            if let block = sink.pendingAudio, now - block.arrived >= Self.successorWait {
+                flushAudio(id)
+            }
+            if now - sink.lastAudioAt >= Self.microphoneTimeout { interruptRecording(id, reason: "noSamples") }
+        }
         transmitState()
         if now - lastPingAt >= 1 {
             sendPing(at: now)
@@ -318,27 +336,74 @@ final class PetWirelessLink: @unchecked Sendable {
         case .captured(let value): timing = value
         }
         let data = Data(body.dropFirst(8))
-        var interrupted: [Subscriber] = []
         for (id, sink) in sinks {
-            if kind == .pcm {
-                if let expected = sink.nextSampleUS, !Wire.continuousPCM(captured, expected: expected) {
-                    interrupted.append(sink)
-                    subscribers.removeValue(forKey: id)
-                    continue
+            guard subscribers[id] != nil else { continue }
+            if sink.recording != nil {
+                if let held = sink.pendingAudio {
+                    if captured == held.captured { continue }
+                    guard captured > held.captured else { interruptRecording(id, reason: "backwardsClock"); continue }
+                    flushAudio(id, successor: captured)
                 }
-                let sampleCount = UInt64(data.count / MemoryLayout<Int16>.size)
-                subscribers[id]?.nextSampleUS = captured + sampleCount * 1_000_000 / 16_000
+                deliverAudio(MicrophoneBlock(captured: captured, data: data, timing: timing, arrived: now), to: id)
+            } else {
+                sink.receive(data, timing)
             }
-            sink.receive(data, timing)
-        }
-        if !interrupted.isEmpty {
-            sendSubscriptions()
-            for sink in interrupted { sink.disconnected() }
         }
     }
 
-    /// Requests PCM only for the lifetime of the caller's audio graph.
+    /// Resolves the one ambiguous timestamp before releasing a lease or delivering its successor.
+    private func flushAudio(_ id: UUID, successor: UInt64? = nil) {
+        guard let held = subscribers[id]?.pendingAudio else { return }
+        subscribers[id]?.pendingAudio = nil
+        deliverAudio(held, to: id, successor: successor, finalize: true)
+    }
+
+    /// Keeps the order of real samples and marks any confirmed padding as untimed.
+    /// Args: block: Real device samples. id: Recording lease. successor: Next sample clock if known.
+    ///   finalize: Resolve the last packet when the input stalls or the caller stops recording.
+    private func deliverAudio(_ block: MicrophoneBlock, to id: UUID, successor: UInt64? = nil, finalize: Bool = false) {
+        guard let sink = subscribers[id], var recording = sink.recording else { return }
+        let delivery = recording.accept(captured: block.captured, sampleCount: block.data.count / MemoryLayout<Int16>.size,
+                                        successorUS: successor, finalize: finalize)
+        subscribers[id]?.recording = recording
+        switch delivery {
+        case .duplicate: return
+        case .interrupted: interruptRecording(id, reason: "sampleGap")
+        case .awaitSuccessor:
+            subscribers[id]?.pendingAudio = block
+            subscribers[id]?.lastAudioAt = block.arrived
+        case .deliver(let missingSamples):
+            subscribers[id]?.lastAudioAt = block.arrived
+            if missingSamples > 0 {
+                sink.receive(Data(repeating: 0, count: missingSamples * MemoryLayout<Int16>.size), nil)
+                guard subscribers[id] != nil else { return }
+            }
+            sink.receive(block.data, block.timing)
+        }
+    }
+
+    /// Removes only a recording that lost too much speech; camera and level monitoring continue.
+    /// Args: id: Lease on this connection. reason: Non-identifying failure category.
+    private func interruptRecording(_ id: UUID, reason: String) {
+        guard let removed = subscribers.removeValue(forKey: id) else { return }
+        logRecording(removed, reason: reason)
+        sendSubscriptions()
+        removed.disconnected()
+    }
+
+    /// Records sample counts for troubleshooting without retaining any audio.
+    private func logRecording(_ sink: Subscriber, reason: String) {
+        guard let record = sink.recording else { return }
+        DebugFileLogger.log("pet wireless recording end reason=\(reason) packets=\(record.receivedPackets) missingSamples=\(record.missingSamples) offsetUS=\(record.lastOffsetUS)")
+    }
+
+    /// Subscribes a recording that must keep missing samples in their real place in time.
     func subscribeMicrophone(_ receive: @escaping Receiver, disconnected: @escaping () -> Void) -> UUID? {
+        subscribe(.pcm, recording: PetWirelessPCMContinuity(), receive: receive, disconnected: disconnected)
+    }
+
+    /// Delivers only actual microphone samples to the level meter, including after missing blocks.
+    func subscribeMicrophoneLevels(_ receive: @escaping Receiver, disconnected: @escaping () -> Void) -> UUID? {
         subscribe(.pcm, receive: receive, disconnected: disconnected)
     }
 
@@ -347,11 +412,13 @@ final class PetWirelessLink: @unchecked Sendable {
         subscribe(.jpeg, receive: receive, disconnected: disconnected)
     }
 
-    private func subscribe(_ kind: Wire.Kind, receive: @escaping Receiver, disconnected: @escaping () -> Void) -> UUID? {
+    private func subscribe(_ kind: Wire.Kind, recording: PetWirelessPCMContinuity? = nil,
+                           receive: @escaping Receiver, disconnected: @escaping () -> Void) -> UUID? {
         onQueue {
             guard hasRemoteReply else { return nil }
             let id = UUID()
-            subscribers[id] = Subscriber(kind: kind, receive: receive, disconnected: disconnected)
+            subscribers[id] = Subscriber(kind: kind, receive: receive, disconnected: disconnected,
+                                         recording: recording, lastAudioAt: ProcessInfo.processInfo.systemUptime)
             sendSubscriptions()
             // In-flight bytes from a previous subscription must never enter a new recording.
             sendPing(at: ProcessInfo.processInfo.systemUptime)
@@ -362,7 +429,11 @@ final class PetWirelessLink: @unchecked Sendable {
     /// Releases just this subscriber, allowing a preview and dictation to overlap.
     func unsubscribe(_ id: UUID) {
         onQueue {
-            if subscribers.removeValue(forKey: id) != nil { sendSubscriptions() }
+            flushAudio(id)
+            if let removed = subscribers.removeValue(forKey: id) {
+                logRecording(removed, reason: "released")
+                sendSubscriptions()
+            }
         }
     }
 
@@ -386,7 +457,10 @@ final class PetWirelessLink: @unchecked Sendable {
         hasRemoteReply = false
         occurrences.discardPending()
         setStatus(enabled ? .waiting : .off)
-        for sink in old { sink.disconnected() }
+        for sink in old {
+            logRecording(sink, reason: "connectionEnded")
+            sink.disconnected()
+        }
     }
 
     private func stopListener() {

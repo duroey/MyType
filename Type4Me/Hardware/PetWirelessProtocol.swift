@@ -48,12 +48,6 @@ enum PetWirelessProtocol {
         withUnsafeBytes(of: value.bigEndian) { Data($0) }
     }
 
-    /// DMA completion jitter may vary by half a 10 ms block. A lost block must break recording.
-    static func continuousPCM(_ captured: UInt64, expected: UInt64) -> Bool {
-        let delta = captured > expected ? captured - expected : expected - captured
-        return delta < 5_000
-    }
-
     /// Validates user-entered values before sending any configuration to a device.
     static func pairingBlob(ssid: String, password: String, host: String, key: Data) throws -> Data {
         let name = Data(ssid.utf8), pass = Data(password.utf8), address = Data(host.utf8)
@@ -106,6 +100,100 @@ enum PetWirelessProtocol {
     }
 }
 
+/// Tracks missing 10 ms DMA blocks in one recording using the Pet's sample clock.
+struct PetWirelessPCMContinuity {
+    enum Delivery: Equatable {
+        case deliver(missingSamples: Int)
+        case awaitSuccessor
+        case duplicate
+        case interrupted
+    }
+
+    private static let samplesPerBlock = 160
+    private static let blockUS: Int64 = 10_000
+    /// Permit up to 60 ms of missing input in any rolling second.
+    private static let lossBudget = 6
+    private static let windowUS: UInt64 = 1_000_000
+    private var lastCaptureUS: UInt64?
+    private var expectedUS: Int64 = 0
+    private var losses: [(time: UInt64, blocks: Int)] = []
+    private(set) var receivedPackets = 0
+    private(set) var missingSamples = 0
+    private(set) var lastOffsetUS: Int64 = 0
+
+    /// Confirms a possible gap against one successor before changing the recording timeline.
+    /// Args:
+    ///   captured: First sample on the device clock, already checked by the session clock.
+    ///   sampleCount: Real samples in this packet.
+    ///   successorUS: Next packet's first-sample time; an equal timestamp is only a duplicate.
+    ///   finalize: Flush without a successor at a bounded deadline or stop. In that case the
+    ///     single timestamp is the best available estimate and cannot disambiguate ISR delay.
+    /// Returns: Silence preceding real samples, a state-preserving request for one successor,
+    ///   or rejection. Awaiting never advances the cadence, counters, or rolling loss budget.
+    mutating func accept(captured: UInt64, sampleCount: Int, successorUS: UInt64? = nil,
+                         finalize: Bool = false) -> Delivery {
+        guard sampleCount > 0, sampleCount <= PetWirelessProtocol.maxPCM / MemoryLayout<Int16>.size else {
+            return .interrupted
+        }
+        let duration = Int64(sampleCount) * 1_000_000 / 16_000
+        guard captured > 0, captured <= UInt64(Int64.max - duration) else {
+            return .interrupted
+        }
+        if let successorUS {
+            guard successorUS >= captured, successorUS <= UInt64(Int64.max) else { return .interrupted }
+        }
+        let start = Int64(captured)
+        var missing = 0
+        if let lastCaptureUS {
+            if captured == lastCaptureUS { return .duplicate }
+            guard captured > lastCaptureUS else { return .interrupted }
+            let observedOffset = start - expectedUS
+            var confirmedOffset = observedOffset
+            if observedOffset >= Self.blockUS / 2 {
+                if let successorUS, successorUS > captured {
+                    // Only the delay shared by both packets is evidence of missing samples.
+                    // For t, t+16 ms, t+20 ms the offsets are +6 ms and zero, not a lost block.
+                    let successorOffset = Int64(successorUS) - expectedUS - duration
+                    confirmedOffset = min(observedOffset, successorOffset)
+                } else if !finalize {
+                    // A monotonic successor cannot recover more than this packet's duration.
+                    // Reject only when even that best case necessarily exceeds the total budget.
+                    if Self.missingBlocks(for: observedOffset - duration + 1) > Int64(Self.lossBudget) {
+                        lastOffsetUS = observedOffset
+                        return .interrupted
+                    }
+                    return .awaitSuccessor
+                }
+            }
+            lastOffsetUS = observedOffset
+            let blocks = Self.missingBlocks(for: confirmedOffset)
+            if blocks > 0 {
+                guard blocks <= Int64(Self.lossBudget) else { return .interrupted }
+                let recentLosses = losses.filter { captured - $0.time < Self.windowUS }
+                guard recentLosses.reduce(0, { $0 + $1.blocks }) + Int(blocks) <= Self.lossBudget else {
+                    return .interrupted
+                }
+                losses = recentLosses
+                losses.append((captured, Int(blocks)))
+                missing = Int(blocks) * Self.samplesPerBlock
+                missingSamples += missing
+            }
+        }
+        lastCaptureUS = captured
+        expectedUS = start + duration
+        receivedPackets += 1
+        return .deliver(missingSamples: missing)
+    }
+
+    /// Rounds a confirmed positive offset without overflowing when an input is extreme.
+    /// Args: offset: Shared source-clock delay in microseconds.
+    /// Returns: Whole missing DMA blocks; sub-half-block jitter contributes no loss.
+    private static func missingBlocks(for offset: Int64) -> Int64 {
+        guard offset >= blockUS / 2 else { return 0 }
+        return offset / blockUS + (offset % blockUS >= blockUS / 2 ? 1 : 0)
+    }
+}
+
 /// Maps a Pet boot clock only after a fresh, low-latency round trip on the same TLS session.
 struct PetWirelessClock {
     enum DeliveryTime {
@@ -149,7 +237,10 @@ struct PetWirelessClock {
         let snapshot = AudioCaptureClockSnapshot(id: id, sourceAnchor: anchor.device,
             uptimeAnchor: anchor.host, relativeRate: 1)
         let timing = CapturedAudioFrameTiming(sourceStartedAt: Double(microseconds) / 1_000_000, clock: snapshot)
-        guard let uptime = timing.capturedAt, uptime <= now, now - uptime <= 1 else { return .invalid }
+        guard let uptime = timing.capturedAt, now - uptime <= 1 else { return .invalid }
+        // An asymmetric round trip can put a current sample slightly ahead of its midpoint estimate.
+        // It is usable for sound or preview, but has no trustworthy time for lip/voice matching.
+        if uptime > now { return uptime - now <= anchor.roundTrip / 2 ? .uncorrelated : .invalid }
         return .captured(timing)
     }
 }
