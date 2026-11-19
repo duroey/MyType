@@ -19,8 +19,14 @@ final class HardwareCompanionBridge: ObservableObject {
     @Published private(set) var connectionState = HardwareCompanionConnectionState.disabled
 
     private lazy var transport = HardwareCompanionHIDTransport { [weak self] state in
-        Task { @MainActor [weak self] in self?.connectionState = state }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.usbState = state
+            self.refreshConnectionState()
+        }
     }
+    private var usbState = HardwareCompanionConnectionState.disabled
+    private var wirelessObserver: NSObjectProtocol?
     private var snapshot = HardwareCompanionSnapshot.resting
     private var started = false
     private var sleeping = false
@@ -36,6 +42,10 @@ final class HardwareCompanionBridge: ObservableObject {
     func start() {
         guard !started, !terminating else { return }
         started = true
+        wirelessObserver = NotificationCenter.default.addObserver(forName: .petWirelessConnectionChanged,
+            object: PetWirelessLink.shared, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshConnectionState() }
+            }
         preferenceObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -70,11 +80,14 @@ final class HardwareCompanionBridge: ObservableObject {
         started = false
         if let preferenceObserver { NotificationCenter.default.removeObserver(preferenceObserver) }
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+        if let wirelessObserver { NotificationCenter.default.removeObserver(wirelessObserver) }
+        wirelessObserver = nil
         preferenceObserver = nil
         terminationObserver = nil
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
         transport.update(snapshot: snapshot, enabled: false)
+        PetWirelessLink.shared.update(snapshot: snapshot, enabled: false, pairedID: nil)
     }
 
     /// Caches the actual application state independently of desktop menu-bar placement.
@@ -91,7 +104,24 @@ final class HardwareCompanionBridge: ObservableObject {
     private func refreshAvailability() {
         let enabled = started && !sleeping
             && UserDefaults.standard.bool(forKey: HardwareCompanionConfiguration.preferenceKey)
-        transport.update(snapshot: snapshot, enabled: enabled)
+        let wireless = enabled && PetWirelessLink.isSelected
+        transport.update(snapshot: snapshot, enabled: enabled && !wireless)
+        PetWirelessLink.shared.update(snapshot: snapshot, enabled: wireless,
+            pairedID: wireless ? UserDefaults.standard.string(forKey: PetWirelessPairing.deviceIDKey) : nil)
+        refreshConnectionState()
+    }
+
+    /// Reports the selected transport even when both physical connections are present.
+    private func refreshConnectionState() {
+        let state: HardwareCompanionConnectionState
+        if PetWirelessLink.isSelected {
+            switch PetWirelessLink.shared.connectionStatus {
+            case .off, .unpaired, .waiting: state = .waitingForDevice
+            case .connected: state = .connected
+            case .unavailable: state = .unavailable
+            }
+        } else { state = usbState }
+        if connectionState != state { connectionState = state }
     }
 }
 

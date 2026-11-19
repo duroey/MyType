@@ -10,6 +10,20 @@ enum HardwareCompanionInputConfiguration {
     static let inputKindUserInfoKey = "inputKind"
     static let microphoneInputKind = "microphone"
 
+    /// Identifies the authenticated physical Pet without pretending it is an AVFoundation device.
+    static var wirelessMicrophoneUID: String? {
+        PetWirelessLink.shared.sourceIdentity.map { "pet-wifi:\($0):microphone" }
+    }
+
+    /// Returns the current camera source identity for source-change cancellation.
+    /// Returns: Authenticated wireless identity, actual USB/default UID, or nil while unavailable.
+    static func cameraIdentity() -> String? {
+        if PetWirelessLink.isSelected {
+            return PetWirelessLink.shared.sourceIdentity.map { "pet-wifi:\($0):camera" }
+        }
+        return camera()?.uniqueID
+    }
+
     struct Candidate: Equatable, Sendable {
         let uid: String
         let name: String
@@ -62,8 +76,14 @@ enum HardwareCompanionInputConfiguration {
     static func microphone(
         devices: [AudioInputDevice], defaults: UserDefaults = .standard
     ) -> AudioInputDevice? {
-        guard isEnabled(defaults: defaults),
-              let selected = selectCandidate(
+        guard isEnabled(defaults: defaults) else { return nil }
+        // A supplied preference suite has no ownership of the live application transport.
+        if defaults === UserDefaults.standard, PetWirelessLink.isSelected {
+            guard PetWirelessLink.shared.isConnected, let uid = wirelessMicrophoneUID else { return nil }
+            return AudioInputDevice(uid: uid, name: L("MyType 伴侣（无线）", "MyType Companion (Wi-Fi)"),
+                                    category: .other)
+        }
+        guard let selected = selectCandidate(
                 from: devices.filter { $0.category == .external }.map { Candidate(uid: $0.uid, name: $0.name) },
                 rememberedUID: defaults.string(forKey: microphoneUIDKey)
               ) else { return nil }
@@ -76,6 +96,7 @@ enum HardwareCompanionInputConfiguration {
     /// Returns:
     ///   The explicit companion camera when enabled, otherwise the existing default.
     static func camera() -> AVCaptureDevice? {
+        guard !PetWirelessLink.isSelected else { return nil }
         guard isEnabled() else { return AVCaptureDevice.default(for: .video) }
         let devices = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.external], mediaType: .video, position: .unspecified

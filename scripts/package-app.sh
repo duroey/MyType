@@ -122,6 +122,7 @@ fi
 # Can be overridden via environment variables.
 MICROPHONE_USAGE_DESCRIPTION="${MICROPHONE_USAGE_DESCRIPTION:-mytype needs microphone access to capture your voice for transcription.}"
 CAMERA_USAGE_DESCRIPTION="${CAMERA_USAGE_DESCRIPTION:-MyType uses the camera locally to detect when you face the screen and speak before starting automatic dictation. Camera frames are not saved or uploaded.}"
+LOCAL_NETWORK_USAGE_DESCRIPTION="MyType connects to your paired Pet on this network for its camera, microphone, and display."
 SPEECH_RECOGNITION_USAGE_DESCRIPTION="${SPEECH_RECOGNITION_USAGE_DESCRIPTION:-mytype needs speech recognition access to transcribe your voice into text.}"
 APPLE_EVENTS_USAGE_DESCRIPTION="${APPLE_EVENTS_USAGE_DESCRIPTION:-mytype needs permission to control other applications to perform automation actions.}"
 
@@ -409,6 +410,8 @@ ${NATIVE_ARCHITECTURE_PLIST}
     <string>${MICROPHONE_USAGE_DESCRIPTION}</string>
     <key>NSCameraUsageDescription</key>
     <string>${CAMERA_USAGE_DESCRIPTION}</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>${LOCAL_NETWORK_USAGE_DESCRIPTION}</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>${SPEECH_RECOGNITION_USAGE_DESCRIPTION}</string>
     <key>NSAppleEventsUsageDescription</key>
@@ -490,6 +493,7 @@ cat >"$APP_PATH/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<EOF
 "NSMicrophoneUsageDescription" = "${ZH_HANS_MICROPHONE_USAGE_DESCRIPTION}";
 
 "NSCameraUsageDescription" = "${ZH_HANS_CAMERA_USAGE_DESCRIPTION}";
+"NSLocalNetworkUsageDescription" = "MyType 通过局域网连接已配对的小狗，使用它的摄像头、麦克风并同步屏幕状态。";
 
 "NSSpeechRecognitionUsageDescription" = "${ZH_HANS_SPEECH_RECOGNITION_USAGE_DESCRIPTION}";
 

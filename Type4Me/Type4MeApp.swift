@@ -1201,6 +1201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hardwareCompanionObservers = [
             UserDefaults.didChangeNotification,
             .audioInputDevicesDidChange,
+            .petWirelessConnectionChanged,
             AVCaptureDevice.wasConnectedNotification,
             AVCaptureDevice.wasDisconnectedNotification,
         ].map { name in
@@ -1224,8 +1225,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reconcileHardwareCompanionInput() {
         let enabled = HardwareCompanionInputConfiguration.isEnabled()
         let microphone = enabled ? AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid : nil
-        let camera = enabled ? HardwareCompanionInputConfiguration.camera()?.uniqueID : nil
-        let identity = enabled ? "enabled|\(microphone ?? "missing")|\(camera ?? "missing")" : "disabled"
+        let camera = enabled ? HardwareCompanionInputConfiguration.cameraIdentity() : nil
+        let route = PetWirelessLink.isSelected ? "wifi-\(PetWirelessLink.shared.connectionGeneration)" : "usb"
+        let identity = enabled ? "\(route)|\(microphone ?? "missing")|\(camera ?? "missing")" : "disabled"
         guard identity != hardwareCompanionInputIdentity else { return }
         let wasInitialized = hardwareCompanionInputIdentity != nil
         hardwareCompanionInputIdentity = identity

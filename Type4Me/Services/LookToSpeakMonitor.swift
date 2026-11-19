@@ -803,10 +803,21 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private let requestLock = NSLock()
     private var requestedGeneration: Int?
     private var requestedCompanionMode = false
+    private var requestedWirelessMode = false
     private let receive: @Sendable (LookToSpeakCameraEvent, Int) -> Void
     private let isEnabled: @Sendable () -> Bool
     private var session: AVCaptureSession?
     private var output: AVCaptureVideoDataOutput?
+    private var wirelessSubscription: UUID?
+    private struct WirelessPacket: Sendable {
+        let data: Data
+        let timing: CapturedAudioFrameTiming?
+        let receivedAt: TimeInterval
+        let generation: Int
+    }
+    private var wirelessPending: WirelessPacket?
+    private var wirelessDrainScheduled = false
+    private var wirelessClockID: AudioCaptureClockID?
     private var sessionObservers: [NSObjectProtocol] = []
     private var activeGeneration: Int?
     private var configuration = LookToSpeakSettings.Configuration()
@@ -842,6 +853,10 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         self.receive = receive
     }
 
+    deinit {
+        if let wirelessSubscription { PetWirelessLink.shared.unsubscribe(wirelessSubscription) }
+    }
+
     /// Requests startup, cancellable before any queued configuration begins.
     ///
     /// Args:
@@ -854,6 +869,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         requestLock.withLock {
             requestedGeneration = generation
             requestedCompanionMode = HardwareCompanionInputConfiguration.isEnabled()
+            requestedWirelessMode = PetWirelessLink.isSelected
         }
         queue.async { [self] in
             tearDown()
@@ -891,6 +907,10 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         guard isCurrent(generation) else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             receive(.unavailable(.permissionDenied), generation)
+            return
+        }
+        if PetWirelessLink.isSelected {
+            configureWireless(generation: generation)
             return
         }
         guard let device = HardwareCompanionInputConfiguration.camera(), device.isConnected else {
@@ -955,6 +975,79 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
+    /// Acquires a camera-only network lease under the existing permission and gaze lifecycle.
+    /// Args: generation: The current visual owner; no microphone subscription is created here.
+    private func configureWireless(generation: Int) {
+        guard let identity = HardwareCompanionInputConfiguration.cameraIdentity() else {
+            receive(.unavailable(.cameraUnavailable), generation)
+            return
+        }
+        activeGeneration = generation
+        wirelessSubscription = PetWirelessLink.shared.subscribeCamera({ [weak self] data, timing in
+            self?.enqueueWirelessImage(data, timing: timing, generation: generation)
+        }, disconnected: { [weak self] in
+            guard let self else { return }
+            self.requestLock.withLock {
+                if self.requestedGeneration == generation {
+                    self.requestedGeneration = nil
+                    self.wirelessPending = nil
+                }
+            }
+            self.queue.async { [weak self] in
+                guard let self, self.activeGeneration == generation else { return }
+                self.tearDown()
+                self.receive(.unavailable(.cameraUnavailable), generation)
+            }
+        })
+        guard wirelessSubscription != nil, isCurrent(generation) else {
+            tearDown()
+            receive(.unavailable(.cameraUnavailable), generation)
+            return
+        }
+        receive(.started(deviceID: identity, inputTiming: .companion20), generation)
+    }
+
+    /// Coalesces network pictures before expensive decoding; only one waiting JPEG is retained.
+    /// Args: data: Complete JPEG; timing: Optional actual capture clock; generation: Current lease.
+    private func enqueueWirelessImage(_ data: Data, timing: CapturedAudioFrameTiming?, generation: Int) {
+        guard data.count <= PetWirelessCameraDecoder.maximumJPEGBytes, isCurrent(generation) else { return }
+        let schedule = requestLock.withLock { () -> Bool in
+            guard requestedGeneration == generation else { return false }
+            wirelessPending = WirelessPacket(data: data, timing: timing,
+                receivedAt: ProcessInfo.processInfo.systemUptime, generation: generation)
+            guard !wirelessDrainScheduled else { return false }
+            wirelessDrainScheduled = true
+            return true
+        }
+        if schedule { queue.async { [weak self] in self?.consumeWirelessImage() } }
+    }
+
+    /// Decodes the latest picture and rejects expired, old-lease or unreliable synchronized evidence.
+    private func consumeWirelessImage() {
+        let packet = requestLock.withLock { () -> WirelessPacket? in
+            defer { wirelessPending = nil; wirelessDrainScheduled = false }
+            return wirelessPending
+        }
+        guard let packet, isCurrent(packet.generation), activeGeneration == packet.generation,
+              wirelessSubscription != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let timestamp = PetWirelessVideoTimestamp.resolve(timing: packet.timing,
+            receivedAt: packet.receivedAt, now: now, maximumAge: configuration.visualMaximumAge),
+              let image = PetWirelessCameraDecoder.decodeJPEG(packet.data) else {
+            invalidateVisualSource(now: now)
+            receive(.unavailable(.analysisUnavailable), packet.generation)
+            return
+        }
+        let clockID = packet.timing?.clock.id
+        if wirelessClockID != clockID {
+            invalidateVisualSource(now: now)
+            lastAnalysisAt = nil
+            wirelessClockID = clockID
+        }
+        consumeImage(image, timestamp: timestamp, generation: packet.generation,
+                     allowsSpeakerFrames: packet.timing != nil)
+    }
+
     /// Analyzes head landmarks at their configured rate and crops real speaker frames.
     ///
     /// Args:
@@ -972,6 +1065,14 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             receive(.unavailable(.analysisUnavailable), generation)
             return
         }
+        consumeImage(image, timestamp: timestamp, generation: generation, allowsSpeakerFrames: true)
+    }
+
+    /// Shares the actual decoded image between gaze, owner identity and valid speaker crops.
+    /// Args: image: Unmirrored BGRA pixels; timestamp: Analysis time; generation: Current lease;
+    ///   allowsSpeakerFrames: False when the network has no trustworthy capture-clock mapping.
+    private func consumeImage(_ image: CVPixelBuffer, timestamp: TimeInterval, generation: Int,
+                              allowsSpeakerFrames: Bool) {
         autoreleasepool {
             do {
                 if lastAnalysisAt.map({ timestamp >= $0 }) ?? true {
@@ -982,7 +1083,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                     reportedAnalysisFailure = false
                     receive(.observation(observation), generation)
                 }
-                if let face = trackedFace, let trackedFaceAt,
+                if allowsSpeakerFrames, let face = trackedFace, let trackedFaceAt,
                    timestamp - trackedFaceAt <= ActiveSpeakerTiming.maximumVideoGap,
                    let pixels = speakerCrop(image, face: face) {
                     receive(.speakerFrame(ActiveSpeakerVideoFrame(
@@ -1400,11 +1501,19 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         isEnabled() && requestLock.withLock {
             requestedGeneration == generation
                 && requestedCompanionMode == HardwareCompanionInputConfiguration.isEnabled()
+                && requestedWirelessMode == PetWirelessLink.isSelected
         }
     }
 
     /// Detaches the graph and immediately discards all image-producing resources.
     private func tearDown() {
+        if let wirelessSubscription { PetWirelessLink.shared.unsubscribe(wirelessSubscription) }
+        wirelessSubscription = nil
+        wirelessClockID = nil
+        requestLock.withLock {
+            wirelessPending = nil
+            wirelessDrainScheduled = false
+        }
         for token in sessionObservers { NotificationCenter.default.removeObserver(token) }
         sessionObservers.removeAll()
         output?.setSampleBufferDelegate(nil, queue: nil)

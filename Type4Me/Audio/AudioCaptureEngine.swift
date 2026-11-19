@@ -188,6 +188,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     // MARK: - Private
 
     private var captureSession: AVCaptureSession?
+    private let wirelessSource: PetWirelessMicrophoneSource
+    private let microphonePermission: () -> AVAuthorizationStatus
     private let stateLock = NSLock()
     private var captureTimestampMapper = CaptureClockTimestampMapper()
     private var captureSourceClock: CMClock?
@@ -212,6 +214,11 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var captureStopping = false
     private var captureFailureReported = false
     private var captureFailureHandler: (@Sendable (AudioCaptureError) -> Void)?
+    private var wirelessSubscription: UUID?
+    private var wirelessGeneration: UUID?
+    private var wirelessPending = PetWirelessPCMQueue()
+    private var wirelessDrainScheduled = false
+    private var wirelessOverrun = false
     private var levelCounter = 0
     private var sessionNotificationTokens: [NSObjectProtocol] = []
     private var lastConversionFailureDiagnosticAt: TimeInterval = 0
@@ -219,9 +226,21 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     // MARK: - Warm-up
 
     private var isWarmedUp = false
-    override init() {
+    override convenience init() {
+        self.init(wirelessSource: .live, microphonePermission: { AVCaptureDevice.authorizationStatus(for: .audio) })
+    }
+
+    /// Supplies a device-free capture boundary for deterministic media lifecycle checks.
+    /// Args: wirelessSource: Current subscription owner; microphonePermission: Existing permission policy.
+    init(wirelessSource: PetWirelessMicrophoneSource, microphonePermission: @escaping () -> AVAuthorizationStatus) {
+        self.wirelessSource = wirelessSource
+        self.microphonePermission = microphonePermission
         super.init()
         outputQueue.setSpecific(key: outputQueueKey, value: outputQueueTag)
+    }
+
+    deinit {
+        if let wirelessSubscription { wirelessSource.unsubscribe(wirelessSubscription) }
     }
 
     /// Pre-initialize the audio capture pipeline so the first real recording starts instantly.
@@ -245,7 +264,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     // MARK: - Start / Stop
 
     func start() throws {
-        let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let authStatus = microphonePermission()
         guard authStatus == .authorized else {
             throw AudioCaptureError.microphonePermissionDenied
         }
@@ -260,7 +279,114 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         converter = nil
         bufferLock.unlock()
 
-        try startWithAVCapture()
+        if wirelessSource.isSelected() { try startWithWirelessPet() }
+        else { try startWithAVCapture() }
+    }
+
+    /// Subscribes only after the ordinary microphone permission and source policy have passed.
+    /// Throws: Companion-unavailable when the chosen network source has no current connection.
+    private func startWithWirelessPet() throws {
+        let generation = UUID()
+        guard let identity = wirelessSource.identity() else { throw AudioCaptureError.hardwareCompanionUnavailable }
+        stateLock.withLock {
+            wirelessGeneration = generation
+            wirelessPending = PetWirelessPCMQueue()
+            wirelessDrainScheduled = false
+            wirelessOverrun = false
+            activeInputUID = identity
+            companionCapture = true
+            captureStopping = false
+            captureFailureReported = false
+        }
+        let subscription = wirelessSource.subscribe({ [weak self] data, timing in
+            self?.enqueueWirelessPCM(data, timing: timing, generation: generation)
+        }, { [weak self] in
+            self?.reportWirelessFailure(generation: generation)
+        })
+        let accepted = stateLock.withLock { () -> Bool in
+            guard let subscription, wirelessGeneration == generation,
+                  !captureStopping, !captureFailureReported, wirelessSource.isSelected() else { return false }
+            wirelessSubscription = subscription
+            return true
+        }
+        guard accepted else {
+            if let subscription { wirelessSource.unsubscribe(subscription) }
+            stateLock.withLock {
+                if wirelessGeneration == generation {
+                    wirelessGeneration = nil
+                    activeInputUID = nil
+                    companionCapture = false
+                }
+            }
+            throw AudioCaptureError.hardwareCompanionUnavailable
+        }
+    }
+
+    /// Hands off ordered PCM with one scheduled drain and a finite memory budget.
+    /// Args: data: Valid PCM packet; timing: Optional first-sample time; generation: Capture owner.
+    private func enqueueWirelessPCM(_ data: Data, timing: CapturedAudioFrameTiming?, generation: UUID) {
+        let result = stateLock.withLock { () -> (schedule: Bool, failed: Bool) in
+            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported, !wirelessOverrun,
+                  wirelessSource.isSelected() else { return (false, false) }
+            guard wirelessPending.append(.init(data: data, timing: timing)) else {
+                wirelessOverrun = true
+                return (false, true)
+            }
+            guard !wirelessDrainScheduled else { return (false, false) }
+            wirelessDrainScheduled = true
+            return (true, false)
+        }
+        if result.failed {
+            reportWirelessFailure(generation: generation)
+        } else if result.schedule {
+            outputQueue.async { [weak self] in self?.drainWirelessPCM(generation: generation) }
+        }
+    }
+
+    /// Delivers current-lease PCM on the same serial queue as USB audio callbacks.
+    /// Args: generation: Owner whose queued data may still be consumed.
+    private func drainWirelessPCM(generation: UUID) {
+        while let packet = stateLock.withLock({ () -> PetWirelessPCMPacket? in
+            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported, !wirelessOverrun,
+                  wirelessSource.isSelected() else { return nil }
+            guard let packet = wirelessPending.take() else {
+                wirelessDrainScheduled = false
+                return nil
+            }
+            return packet
+        }) {
+            guard appendWirelessPCM(packet.data, timing: packet.timing) else {
+                reportWirelessFailure(generation: generation)
+                return
+            }
+        }
+    }
+
+    /// Revokes a wireless lease once and uses the existing companion capture-failure path.
+    /// Args: generation: Failed connection owner; delayed callbacks from earlier owners are ignored.
+    private func reportWirelessFailure(generation: UUID) {
+        let result = stateLock.withLock { () -> (Bool, UUID?, (@Sendable (AudioCaptureError) -> Void)?) in
+            guard wirelessGeneration == generation, !captureStopping, !captureFailureReported else {
+                return (false, nil, nil)
+            }
+            captureFailureReported = true
+            wirelessPending = PetWirelessPCMQueue()
+            wirelessDrainScheduled = false
+            let subscription = wirelessSubscription
+            wirelessSubscription = nil
+            return (true, subscription, captureFailureHandler)
+        }
+        guard result.0 else { return }
+        if let subscription = result.1 { wirelessSource.unsubscribe(subscription) }
+        outputQueue.async { [weak self] in
+            guard let self, self.stateLock.withLock({
+                self.wirelessGeneration == generation && !self.captureStopping
+            }) else { return }
+            result.2?(.hardwareCompanionUnavailable)
+            NotificationCenter.default.post(name: .hardwareCompanionInputUnavailable, object: self,
+                userInfo: [HardwareCompanionInputConfiguration.inputKindUserInfoKey:
+                            HardwareCompanionInputConfiguration.microphoneInputKind])
+        }
     }
 
     /// Starts an explicitly selected input and freezes companion ownership for this graph.
@@ -314,6 +440,22 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
     /// Stops the owned graph without classifying intentional cleanup as hardware loss.
     func stop() {
+        let wireless = stateLock.withLock { () -> (Bool, UUID?) in
+            captureStopping = true
+            let result = (wirelessGeneration != nil, wirelessSubscription)
+            wirelessGeneration = nil
+            wirelessSubscription = nil
+            wirelessPending = PetWirelessPCMQueue()
+            wirelessDrainScheduled = false
+            return result
+        }
+        if let subscription = wireless.1 { wirelessSource.unsubscribe(subscription) }
+        if wireless.0 {
+            drainOutputQueue()
+            flushRemaining()
+            clearCaptureState()
+            return
+        }
         guard let session = stateLock.withLock({ () -> AVCaptureSession? in
             captureStopping = true
             return captureSession
@@ -364,6 +506,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         stateLock.withLock {
             captureFailureHandler = nil
             companionCapture = false
+            activeInputUID = nil
         }
         bufferLock.lock()
         converter = nil
@@ -479,7 +622,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     ) {
         let companionRequired = HardwareCompanionInputConfiguration.isEnabled()
         let isActiveOutput = stateLock.withLock {
-            activeOutput === output && !captureFailureReported && companionCapture == companionRequired
+            activeOutput === output && !captureStopping && !captureFailureReported
+                && companionCapture == companionRequired && !wirelessSource.isSelected()
         }
         guard isActiveOutput else { return }
         let needsTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
@@ -527,6 +671,38 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 
     // MARK: - Internal
+
+    /// Feeds native wireless PCM through the existing frame/chunk consumers without resampling.
+    /// Args: data: Mono PCM16 at 16 kHz; timing: True first-sample capture time, or nil when unknown.
+    /// Returns: False for malformed or oversized packets; no samples are appended on failure.
+    @discardableResult
+    func appendWirelessPCM(_ data: Data, timing: CapturedAudioFrameTiming?) -> Bool {
+        guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size),
+              data.count <= PetWirelessPCMQueue.maximumPendingBytes else { return false }
+        let clock = timing?.clock ?? .uptime
+        bufferLock.lock()
+        if timestampedAudioFrameHandler != nil {
+            frameTimestampTimeline.appendInput(sampleCount: data.count / MemoryLayout<Int16>.size,
+                sampleRate: Self.sampleRate, capturedAt: timing?.sourceStartedAt,
+                historyDuration: 0, clockID: clock.id)
+            frameTimestampTimeline.appendOutput(sampleCount: data.count / MemoryLayout<Int16>.size)
+        }
+        if retainsRecordedAudio { accumulatedAudio.append(data) }
+        frameBuffer.append(data)
+        buffer.append(data)
+        let timestampedFrames = emitFullFrames(clock: clock)
+        emitFullChunks()
+        let timestampedHandler = timestampedAudioFrameHandler
+        bufferLock.unlock()
+        for frame in timestampedFrames { timestampedHandler?(frame.data, frame.timing) }
+        levelCounter += 1
+        if levelCounter % 3 == 0, let onAudioLevel {
+            let rms = Self.pcm16FrameStats(from: data).rms / Float(Int16.max)
+            let decibels = 20 * log10(max(rms, 1e-7))
+            onAudioLevel(max(0, min(1, (decibels + 50) / 50)))
+        }
+        return true
+    }
 
     /// Converts one captured PCM buffer and drains residual output before returning.
     ///

@@ -22,6 +22,8 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>mytype needs microphone access to capture your voice for transcription.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>MyType connects to your paired Pet on this network for its camera, microphone, and display.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>mytype needs speech recognition access to transcribe your voice into text.</string>
     <key>NSAppleEventsUsageDescription</key>
