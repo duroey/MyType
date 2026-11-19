@@ -174,6 +174,40 @@ final class FocusAutomaticStartClaim: @unchecked Sendable {
     }
 }
 
+/// Retries only a transport-reported wireless failure, without competing with its stall deadline.
+struct FocusWirelessMonitoringRecovery {
+    private enum Configuration {
+        static let initialDelay: TimeInterval = 1
+        static let maximumDelay: TimeInterval = 4
+    }
+    private var nextDelay = Configuration.initialDelay
+    private var retryAt: TimeInterval?
+
+    /// Schedules one bounded-backoff retry after the current wireless lease actually fails.
+    /// Args: error: Current capture failure; usesWirelessPet: Frozen source choice; now: Monotonic time.
+    mutating func captureFailed(_ error: Error, usesWirelessPet: Bool, now: TimeInterval) {
+        guard usesWirelessPet, let error = error as? AudioCaptureError,
+              case .hardwareCompanionUnavailable = error, now.isFinite, retryAt == nil else { return }
+        retryAt = now + nextDelay
+        nextDelay = min(Configuration.maximumDelay, nextDelay * 2)
+    }
+
+    /// Grants one retry when the source is connected and automatic monitoring may own capture.
+    /// Args: now: Monotonic time; canRetry: Connected, enabled, focused, and not recording manually.
+    /// Returns: True once per failure; ineligible polls leave the pending retry intact.
+    mutating func takeRetry(now: TimeInterval, canRetry: Bool) -> Bool {
+        guard canRetry, now.isFinite, let retryAt, now >= retryAt else { return false }
+        self.retryAt = nil
+        return true
+    }
+
+    /// Cancels deferred recovery and restores the initial delay after actual audio or explicit stop.
+    mutating func reset() {
+        retryAt = nil
+        nextDelay = Configuration.initialDelay
+    }
+}
+
 @MainActor
 final class FocusWakeupController {
     private struct FocusSignature: Equatable {
@@ -299,7 +333,9 @@ final class FocusWakeupController {
     private let monitorAudio = FocusAudioMonitor()
     private var microphonePermissionGate = FocusMicrophonePermissionGate()
     private var monitoringRecovery = FocusMonitoringRecoveryPolicy()
+    private var wirelessMonitoringRecovery = FocusWirelessMonitoringRecovery()
     private var monitoringDeviceUID: String?
+    private var monitoringUsesWirelessPet = false
     private let attentionMonitor = LookToSpeakMonitor()
     private var isAttentionMonitoringRequested = false
     private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
@@ -364,6 +400,7 @@ final class FocusWakeupController {
     /// Rebinds the monitor after any effective device change, without cutting off a sentence.
     /// Active sessions retain their frozen gate and defer reopening until completion.
     func inputDeviceDidChange() {
+        wirelessMonitoringRecovery.reset()
         pendingInputDeviceChange = true
         monitoringRecovery.request()
         performPendingMonitoringRecovery()
@@ -385,6 +422,7 @@ final class FocusWakeupController {
     /// Rechecks monitoring only after an explicit user action, preserving feature preferences.
     /// A busy driver or active sentence retains one request until capture is released.
     func retryMonitoring() {
+        wirelessMonitoringRecovery.reset()
         config = Config.load()
         guard config.enabled else { return }
         monitoringRecovery.request()
@@ -446,6 +484,41 @@ final class FocusWakeupController {
     var quietCalibrationRemainingForTesting: Int { quietGate.calibrationRemaining }
     /// Exposes only retained-frame count for device-free missing-timestamp admission checks.
     var preRollFrameCountForTesting: Int { preRollFrames.count }
+
+    /// Selects a synthetic waiting source and focus window without opening capture or accessibility.
+    /// Args: beganAt: Focus uptime; wireless: Frozen source kind; mode: Acoustic algorithm;
+    ///   calibratedThreshold: Optional existing quiet-room calibration.
+    func configureWaitingFocusForTesting(beganAt: TimeInterval, wireless: Bool,
+                                        mode: FocusAcousticMode = .noisy, calibratedThreshold: Float? = nil) {
+        monitoringUsesWirelessPet = wireless
+        acousticMode = mode
+        quietGate = QuietWakeupGate(calibratedThreshold: calibratedThreshold)
+        beginFocusWindow(at: beganAt)
+    }
+
+    /// Passes one generated frame through the nonvisual production waiting path.
+    /// Args: rms: Constant sample amplitude; startedAt: Capture uptime, or NaN; now: Delivery uptime.
+    func consumeNonvisualWaitingAudioForTesting(rms: Int16, startedAt: TimeInterval, now: TimeInterval) {
+        let samples = Array(repeating: rms, count: AudioCaptureEngine.samplesPerFrame)
+        processWaitingMonitorAudio(samples.withUnsafeBytes { Data($0) }, startedAt: startedAt, now: now,
+            requiresAttention: false, admission: { _ in nil }, confirmedSpeechStartedAt: { nil })
+    }
+
+    /// Exercises claimed-utterance routing without starting recognition or a physical source.
+    /// Args: data: Synthetic PCM; timing: Original timing, which may be delayed or uncorrelated.
+    /// Returns: The frame retained by the existing recording handoff.
+    func receiveClaimedMonitorAudioForTesting(_ data: Data, timing: CapturedAudioFrameTiming?) -> Data? {
+        isFocusRecording = true
+        externalAudioHandoff.beginBuffering(maxBufferedFrames: 1)
+        guard let owner = externalAudioHandoff.claimDirectDelivery() else { return nil }
+        externalAudioDeliveryTask = Task {}
+        defer {
+            isFocusRecording = false
+            resetExternalAudioHandoff()
+        }
+        handleMonitorAudio(data, timing: timing)
+        return externalAudioHandoff.takeNextDeliveryFrame(ownerGeneration: owner)
+    }
 
     /// Exercises interruption cleanup without starting or restarting physical capture.
     func interruptQuietCalibrationForTesting() {
@@ -960,6 +1033,7 @@ final class FocusWakeupController {
     ///   cancelActiveRecording: Requests ordinary app cancellation unless an input-switch
     ///     coordinator already owns generation-checked live-capture cancellation.
     func stop(cancelActiveRecording: Bool = true) {
+        wirelessMonitoringRecovery.reset()
         cancelAttentionCalibration()
         monitoringRecovery.cancel()
         pendingInputDeviceChange = false
@@ -1043,6 +1117,7 @@ final class FocusWakeupController {
     /// Starts or stops the local RMS monitor according to the current focus state.
     private func checkFocusedElement() {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
+        retryWirelessMonitoringIfNeeded()
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
         guard !attentionMonitor.isCalibrating else { return }
@@ -1073,9 +1148,8 @@ final class FocusWakeupController {
         let decision = focusRetentionPolicy.update(probe, at: Date())
         switch decision {
         case .arm(let focus):
-            if LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
             currentFocus = focus
-            focusBeganAt = ProcessInfo.processInfo.systemUptime
+            beginFocusWindow(at: ProcessInfo.processInfo.systemUptime)
             DebugFileLogger.log(
                 "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
             )
@@ -1106,6 +1180,13 @@ final class FocusWakeupController {
             currentFocus = nil
             stopAudioMonitoring(hideWaiting: true)
         }
+    }
+
+    /// Opens one receiver's uptime window without carrying earlier wireless speech into it.
+    /// Args: now: Monotonic focus-observation time, in the same domain as captured audio.
+    private func beginFocusWindow(at now: TimeInterval) {
+        if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
+        focusBeganAt = now
     }
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
@@ -1145,6 +1226,7 @@ final class FocusWakeupController {
             resetQuietCalibration()
         }
         monitoringDeviceUID = deviceUID
+        monitoringUsesWirelessPet = PetWirelessLink.isSelected
         monitorAudio.start(
             deviceUID: AudioInputDevicePreferenceStore.resolvedCachedDeviceUID(),
             onTimestampedFrame: { [weak self] data, timing in
@@ -1154,6 +1236,8 @@ final class FocusWakeupController {
             onFailure: { [weak self] error in
                 DebugFileLogger.log("focus wakeup: local RMS monitor suspended error=\(error)")
                 guard let self else { return }
+                self.wirelessMonitoringRecovery.captureFailed(error,
+                    usesWirelessPet: self.monitoringUsesWirelessPet, now: ProcessInfo.processInfo.systemUptime)
                 self.microphonePermissionGate.recordCaptureFailure(error)
                 if let captureError = error as? AudioCaptureError,
                    let owner = self.externalAudioSessionGeneration {
@@ -1275,6 +1359,7 @@ final class FocusWakeupController {
         lastFrameAt = nil
         monitorFrameCount = 0
         monitoringDeviceUID = nil
+        monitoringUsesWirelessPet = false
         if hideWaiting, appState?.barPhase == .focusWaiting {
             appState?.cancel()
         }
@@ -1289,6 +1374,7 @@ final class FocusWakeupController {
     ///   data: PCM16 little-endian audio bytes captured from the selected microphone.
     ///   timing: Source PTS and capture-time clock snapshot, frozen before main-actor delivery.
     private func handleMonitorAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
+        wirelessMonitoringRecovery.reset()
         let now = ProcessInfo.processInfo.systemUptime
         let startedAt = timing?.capturedAt ?? .nan
         lastFrameAt = Date()
@@ -1345,9 +1431,10 @@ final class FocusWakeupController {
         timing: CapturedAudioFrameTiming? = nil,
         admission: (Bool) -> AutomaticAdmission?, confirmedSpeechStartedAt: () -> TimeInterval?
     ) {
-        if requiresAttention || (acousticMode == .quiet && quietGate.threshold == nil) {
+        if monitoringUsesWirelessPet || requiresAttention || (acousticMode == .quiet && quietGate.threshold == nil) {
             guard startedAt.isFinite, startedAt >= 0, now >= startedAt,
-                  now - startedAt <= maximumAdmissionAudioAge else {
+                  now - startedAt <= maximumAdmissionAudioAge,
+                  !monitoringUsesWirelessPet || startedAt >= focusBeganAt else {
                 resetWaitingAudioState()
                 publishQuietCalibrationProgress(now: now)
                 return
@@ -1707,7 +1794,18 @@ final class FocusWakeupController {
         externalAudioHandoff.reset()
     }
 
-    /// Restarts the RMS monitor when AVCapture stopped delivering frames.
+    /// Re-arms a failed wireless monitor through the existing cleanup gate after bounded backoff.
+    private func retryWirelessMonitoringIfNeeded() {
+        let canRetry = monitorAudio.state == .failed && currentFocus != nil && timer != nil
+            && !isFocusRecording && !isManualRecordingPaused && !attentionMonitor.isCalibrating
+            && PetWirelessLink.isSelected && PetWirelessLink.shared.isConnected
+        if wirelessMonitoringRecovery.takeRetry(now: ProcessInfo.processInfo.systemUptime, canRetry: canRetry) {
+            DebugFileLogger.log("focus wakeup: retrying wireless capture after transport failure")
+            monitoringRecovery.request()
+        }
+    }
+
+    /// Restarts only AVCapture stalls; wireless owns its bounded no-sample failure callback.
     private func recoverStaleAudioMonitoringIfNeeded() {
         let now = Date()
         guard Self.shouldReopenAudioMonitor(
@@ -1715,7 +1813,8 @@ final class FocusWakeupController {
             noFrameReopen: config.noFrameReopen,
             lastFrameAt: lastFrameAt,
             monitorStartedAt: monitorStartedAt,
-            now: now
+            now: now,
+            usesWirelessPet: monitoringUsesWirelessPet
         ) else {
             return
         }
@@ -1735,6 +1834,7 @@ final class FocusWakeupController {
     ///   lastFrameAt: Time when the most recent frame arrived.
     ///   monitorStartedAt: Time when the monitor was started.
     ///   now: Current timestamp.
+    ///   usesWirelessPet: Whether transport supervision already owns the capture stall deadline.
     ///
     /// Returns:
     ///   `true` when the monitor has produced no frames or stale frames past the timeout.
@@ -1743,9 +1843,10 @@ final class FocusWakeupController {
         noFrameReopen: TimeInterval,
         lastFrameAt: Date?,
         monitorStartedAt: Date?,
-        now: Date
+        now: Date,
+        usesWirelessPet: Bool = false
     ) -> Bool {
-        guard isMonitoringAudio, noFrameReopen > 0 else { return false }
+        guard !usesWirelessPet, isMonitoringAudio, noFrameReopen > 0 else { return false }
         guard let reference = lastFrameAt ?? monitorStartedAt else { return false }
         return now.timeIntervalSince(reference) >= noFrameReopen
     }

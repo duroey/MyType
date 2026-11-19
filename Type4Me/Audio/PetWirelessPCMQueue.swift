@@ -23,11 +23,13 @@ struct PetWirelessPCMPacket: Sendable {
 
 /// Bounded handoff to the existing audio queue; an overrun fails the source instead of dropping speech.
 struct PetWirelessPCMQueue {
-    /// A quarter second covers scheduling jitter without accumulating a delayed conversation.
-    static let maximumPendingBytes = 16_000 * MemoryLayout<Int16>.size / 4
-    private static let maximumPendingPackets = 32
+    /// Holds the same brief retransmission window as the Pet's capture ring, scoped to one lease.
+    static let recoveryWindow: TimeInterval = 2.5
+    static let maximumPendingBytes = Int(AudioCaptureEngine.sampleRate * recoveryWindow) * MemoryLayout<Int16>.size
+    private static let maximumPendingPackets = Int(recoveryWindow * 100) // 10 ms hardware blocks.
     private let maximumBytes: Int
-    private var packets: [PetWirelessPCMPacket] = []
+    private var incoming: [PetWirelessPCMPacket] = []
+    private var draining: [PetWirelessPCMPacket] = []
     private(set) var byteCount = 0
 
     /// Creates a queue with an explicit finite byte budget.
@@ -41,9 +43,10 @@ struct PetWirelessPCMQueue {
     /// Returns: False for malformed input or overload; no old packet is evicted.
     mutating func append(_ packet: PetWirelessPCMPacket) -> Bool {
         guard !packet.data.isEmpty, packet.data.count.isMultiple(of: MemoryLayout<Int16>.size),
-              packets.count < Self.maximumPendingPackets,
+              packet.data.count <= PetWirelessProtocol.maxPCM,
+              incoming.count + draining.count < Self.maximumPendingPackets,
               packet.data.count <= maximumBytes - byteCount else { return false }
-        packets.append(packet)
+        incoming.append(packet)
         byteCount += packet.data.count
         return true
     }
@@ -51,8 +54,11 @@ struct PetWirelessPCMQueue {
     /// Removes the oldest packet after the consumer becomes ready.
     /// Returns: The next complete packet, or nil when empty.
     mutating func take() -> PetWirelessPCMPacket? {
-        guard !packets.isEmpty else { return nil }
-        let packet = packets.removeFirst()
+        if draining.isEmpty {
+            swap(&incoming, &draining)
+            draining.reverse()
+        }
+        guard let packet = draining.popLast() else { return nil }
         byteCount -= packet.data.count
         return packet
     }

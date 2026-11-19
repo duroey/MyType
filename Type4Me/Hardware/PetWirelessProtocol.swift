@@ -11,9 +11,21 @@ enum PetWirelessProtocol {
     static let chunkOffset = 9
     static let maxJPEG = 256 * 1024
     static let maxPCM = 4096
+    /// Older boards echo this ordinary ping; capable boards also enable bounded JPEG fragments.
+    static let featureProbe = Data("PETFEAT1".utf8)
+
+    /// Session bounds shared by the serial writer and its outstanding probe ledger.
+    enum Transport {
+        static let peerTimeout: TimeInterval = 5
+        static let writeTimeout: TimeInterval = 5
+        static let probeInterval: TimeInterval = 1
+        static let minimumProbeSpacing: TimeInterval = 0.1
+        // At most 51 probes can be sent during the five-second lifetime, including both ends.
+        static let maximumProbes = 64
+    }
 
     enum Kind: UInt8 {
-        case state = 1, subscriptions, jpeg, pcm, ping, pong
+        case state = 1, subscriptions, jpeg, pcm, ping, pong, diagnostics, jpegChunk
     }
 
     /// Encodes the exact length of a single record before its payload.
@@ -33,7 +45,10 @@ enum PetWirelessProtocol {
         switch kind {
         case .jpeg where (12...maxJPEG + 8).contains(size),
              .pcm where (10...maxPCM + 8).contains(size) && size.isMultiple(of: 2),
-             .pong where size == 16: return (kind, size)
+             .pong where size == 16,
+             .diagnostics where size == PetWirelessSessionReport.byteCount,
+             .jpegChunk where (PetWirelessJPEGAssembler.headerSize + 1...PetWirelessJPEGAssembler.headerSize
+                + PetWirelessJPEGAssembler.maximumChunkBytes).contains(size): return (kind, size)
         default: return nil
         }
     }
@@ -204,40 +219,63 @@ struct PetWirelessClock {
     private let id = AudioCaptureClockID(capture: UUID(), epoch: 0)
     private static let maximumRoundTrip = 0.08
     private static let anchorLifetime: TimeInterval = 8
-    private var sent: UInt64?
+    private struct Probe {
+        let token: UInt64
+        let sentAt: TimeInterval
+        let barrier: UInt64
+    }
+    private var probes: [Probe] = []
+    private var nextToken: UInt64 = 0
     private var anchor: (device: Double, host: Double, roundTrip: Double, observed: Double)?
     private(set) var lastReply: TimeInterval?
+    private(set) var lastReplyBarrier: UInt64 = 0
+    var outstandingProbeCount: Int { probes.count }
 
-    /// Starts one exchange. A delayed echo from a superseded ping is ignored.
-    mutating func ping(at now: TimeInterval) -> Data {
-        let value = UInt64(now * 1_000_000)
-        sent = value
-        return PetWirelessProtocol.timeBytes(value)
+    /// Registers a probe only when its bytes are actually submitted to the serial transport.
+    /// Args:
+    ///   now: Actual send time, kept separately from the opaque identifier for RTT estimation.
+    ///   barrier: Latest subscription generation already sent before this probe.
+    /// Returns: A unique echo token, including when several requests share a clock tick.
+    mutating func ping(at now: TimeInterval, barrier: UInt64 = 0) -> Data {
+        probes.removeAll { now - $0.sentAt >= PetWirelessProtocol.Transport.peerTimeout }
+        if probes.count >= PetWirelessProtocol.Transport.maximumProbes { probes.removeFirst() }
+        nextToken &+= 1
+        probes.append(Probe(token: nextToken, sentAt: now, barrier: barrier))
+        return PetWirelessProtocol.timeBytes(nextToken)
     }
 
     /// Records liveness separately from whether the exchange was precise enough for media.
+    /// Args: data: Echo and device timestamp. now: Monotonic receive time.
+    /// Returns: True for one unexpired, actually sent probe; replayed or unknown echoes are ignored.
     mutating func pong(_ data: Data, now: TimeInterval) -> Bool {
-        guard data.count == 16, let sent, PetWirelessProtocol.readTime(data) == sent else { return false }
-        self.sent = nil
-        let start = Double(sent) / 1_000_000
-        let rtt = now - start
-        guard rtt >= 0 else { return false }
+        probes.removeAll { now - $0.sentAt >= PetWirelessProtocol.Transport.peerTimeout }
+        guard data.count == 16,
+              let index = probes.firstIndex(where: { $0.token == PetWirelessProtocol.readTime(data) }) else { return false }
+        let probe = probes[index]
+        let rtt = now - probe.sentAt
+        guard rtt >= 0, rtt.isFinite else { return false }
+        probes.remove(at: index)
         lastReply = now
-        let device = Double(PetWirelessProtocol.readTime(data.suffix(8))) / 1_000_000
-        guard device > 0, rtt <= Self.maximumRoundTrip else { return true }
+        lastReplyBarrier = probe.barrier
+        let deviceUS = PetWirelessProtocol.readTime(data.suffix(8))
+        guard deviceUS > 0, deviceUS <= UInt64(Int64.max), rtt <= Self.maximumRoundTrip else { return true }
+        let device = Double(deviceUS) / 1_000_000
         if let anchor, now - anchor.observed < Self.anchorLifetime / 2, anchor.roundTrip < rtt { return true }
-        anchor = (device, start + rtt / 2, rtt, now)
+        anchor = (device, probe.sentAt + rtt / 2, rtt, now)
         return true
     }
 
     /// Keeps an uncalibrated clock distinct from demonstrably stale or impossible media.
-    func deliveryTime(_ microseconds: UInt64, now: TimeInterval) -> DeliveryTime {
+    /// Args: microseconds: Original capture time. now: Current host uptime.
+    ///   maximumAge: Bounded recording catch-up window; visual and metering consumers keep one second.
+    func deliveryTime(_ microseconds: UInt64, now: TimeInterval, maximumAge: TimeInterval = 1) -> DeliveryTime {
         guard microseconds > 0, microseconds <= UInt64(Int64.max) else { return .invalid }
         guard let anchor, now - anchor.observed <= Self.anchorLifetime else { return .uncorrelated }
         let snapshot = AudioCaptureClockSnapshot(id: id, sourceAnchor: anchor.device,
             uptimeAnchor: anchor.host, relativeRate: 1)
         let timing = CapturedAudioFrameTiming(sourceStartedAt: Double(microseconds) / 1_000_000, clock: snapshot)
-        guard let uptime = timing.capturedAt, now - uptime <= 1 else { return .invalid }
+        guard maximumAge.isFinite, maximumAge >= 0,
+              let uptime = timing.capturedAt, now - uptime <= maximumAge else { return .invalid }
         // An asymmetric round trip can put a current sample slightly ahead of its midpoint estimate.
         // It is usable for sound or preview, but has no trustworthy time for lip/voice matching.
         if uptime > now { return uptime - now <= anchor.roundTrip / 2 ? .uncorrelated : .invalid }

@@ -712,7 +712,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     @discardableResult
     func appendWirelessPCM(_ data: Data, timing: CapturedAudioFrameTiming?) -> Bool {
         guard !data.isEmpty, data.count.isMultiple(of: MemoryLayout<Int16>.size),
-              data.count <= PetWirelessPCMQueue.maximumPendingBytes else { return false }
+              data.count <= PetWirelessProtocol.maxPCM else { return false }
         let clock = timing?.clock ?? .uptime
         bufferLock.lock()
         if timestampedAudioFrameHandler != nil {

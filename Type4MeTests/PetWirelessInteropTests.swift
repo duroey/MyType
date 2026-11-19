@@ -53,6 +53,63 @@ final class PetWirelessInteropTests: XCTestCase {
         XCTAssertEqual(timing.capturedAt ?? 0, 4.01, accuracy: 0.00001)
     }
 
+    /// Decodes the pinned firmware's actual outgoing records for a legacy host and a capable host.
+    func testPinnedPetNegotiatesChunksAndPreservesTheLegacyImage() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let pet = repo.appendingPathComponent("hardware/pet")
+        let harness = pet.appendingPathComponent("tools/test-pet-wireless.py")
+        guard FileManager.default.fileExists(atPath: harness.path) else {
+            throw XCTSkip("Initialize hardware/pet to test its media transport.")
+        }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        _ = try run(URL(fileURLWithPath: "/usr/bin/env"), ["python3", harness.path, "--output", temp.path])
+        let board = temp.appendingPathComponent("wireless-runtime-test")
+        let image = Data((0..<4_100).map { UInt8($0 % 251) })
+        let expected = PetWirelessProtocol.timeBytes(2_000_000) + image
+
+        for supportsChunks in [false, true] {
+            let probe = supportsChunks ? PetWirelessProtocol.featureProbe : PetWirelessProtocol.timeBytes(1_000_000)
+            let request = PetWirelessProtocol.frame(.ping, probe)
+            let bytes = try run(board, ["--wire-fixture"], input: request)
+            var remaining = bytes[...]
+            var assembler = PetWirelessJPEGAssembler()
+            var kinds: [PetWirelessProtocol.Kind] = []
+            var images: [Data] = []
+            while !remaining.isEmpty {
+                let header = try XCTUnwrap(PetWirelessProtocol.incomingHeader(Data(remaining.prefix(8))))
+                remaining = remaining.dropFirst(8)
+                guard remaining.count >= header.1 else { return XCTFail("Incomplete firmware record") }
+                let body = Data(remaining.prefix(header.1))
+                remaining = remaining.dropFirst(header.1)
+                kinds.append(header.0)
+                switch header.0 {
+                case .diagnostics:
+                    let report = try XCTUnwrap(PetWirelessSessionReport(body))
+                    XCTAssertEqual(report.reason, "none")
+                case .jpegChunk:
+                    if let complete = assembler.consume(body) { images.append(complete) }
+                case .jpeg: images.append(body)
+                case .pong: XCTAssertEqual(Data(body.prefix(8)), probe)
+                case .pcm: break
+                default: XCTFail("Pet emitted a host-only message")
+                }
+            }
+            XCTAssertEqual(images, [expected])
+            if supportsChunks {
+                XCTAssertEqual(kinds.filter { $0 == .diagnostics }.count, 1)
+                XCTAssertGreaterThan(kinds.filter { $0 == .jpegChunk }.count, 1)
+                XCTAssertFalse(kinds.contains(.jpeg))
+            } else {
+                XCTAssertTrue(kinds.contains(.pong))
+                XCTAssertTrue(kinds.contains(.jpeg))
+                XCTAssertFalse(kinds.contains(.diagnostics))
+                XCTAssertFalse(kinds.contains(.jpegChunk))
+            }
+        }
+    }
+
     /// Runs a bounded local compiler or the pinned frame parser using synthetic bytes only.
     private func run(_ program: URL, _ arguments: [String], input: Data = Data()) throws -> Data {
         let process = Process(), output = Pipe(), stdin = Pipe()

@@ -16,6 +16,18 @@ final class PetWirelessLink: @unchecked Sendable {
     }
 
     enum Status { case off, unpaired, waiting, connected, unavailable }
+    enum EndReason: String {
+        case configurationChanged, pairingChanged, listenerFailed, connectionFailed, connectionCancelled
+        case pongTimeout, writeStalled, writeFailed, invalidHeader, readFailed, peerEOF, emptyRead
+    }
+    /// First cause only; contains neither an endpoint nor payloads from the device.
+    struct SessionEnd {
+        let reason: EndReason
+        let errorDomain: String
+        let errorCode: Int
+        let durationMS: Int
+        let sincePongMS: Int
+    }
     typealias Receiver = (Data, CapturedAudioFrameTiming?) -> Void
     private struct MicrophoneBlock {
         let captured: UInt64
@@ -27,12 +39,14 @@ final class PetWirelessLink: @unchecked Sendable {
         let kind: PetWirelessProtocol.Kind
         let receive: Receiver
         let disconnected: () -> Void
+        let barrierGeneration: UInt64
         var minimumCaptureUS: UInt64?
         var recording: PetWirelessPCMContinuity?
         var pendingAudio: MicrophoneBlock?
         var lastAudioAt: TimeInterval = 0
     }
     private typealias Wire = PetWirelessProtocol
+    private typealias Transport = PetWirelessProtocol.Transport
     private let queue = DispatchQueue(label: "com.mytype.pet.wireless", qos: .userInitiated)
     private let queueKey = DispatchSpecificKey<Bool>()
     private let port: NWEndpoint.Port
@@ -44,13 +58,28 @@ final class PetWirelessLink: @unchecked Sendable {
     private var listener: NWListener?
     private var candidates: [ObjectIdentifier: NWConnection] = [:]
     private var peer: NWConnection?
+    private var waitingError: NWError?
     private var subscribers: [UUID: Subscriber] = [:]
     private var heartbeat: DispatchSourceTimer?
     private var clock = PetWirelessClock()
     private var connectedAt: TimeInterval = 0
     private var lastPingAt: TimeInterval = 0
+    private var lastReceivedAt: TimeInterval = 0
     private var epoch: UInt64 = 0
-    private var outstanding = 0
+    private var sessionSerial: UInt64 = 0
+    private var endedSession: SessionEnd?
+    private var lastDeviceUptimeUS: UInt64?
+    private var writeInFlight: (kind: Wire.Kind, startedAt: TimeInterval)?
+    private var subscriptionsPending = false
+    private var statePending = false
+    private var probePending = false
+    private var probeWake: DispatchWorkItem?
+    private var subscriptionGeneration: UInt64 = 0
+    private var sentSubscriptionGeneration: UInt64 = 0
+    private var featuresPending = false
+    private var featuresRequested = false
+    private var receivedDiagnostics = false
+    private var jpegAssembler = PetWirelessJPEGAssembler()
     private var rebindGeneration: UInt64 = 0
     private var snapshot = HardwareCompanionSnapshot.resting.withoutEvent
     private var occurrences = HardwareCompanionEventBuffer()
@@ -58,12 +87,12 @@ final class PetWirelessLink: @unchecked Sendable {
     private var sequence: UInt32 = 0
     private var lastReport: HardwareCompanionSnapshot?
     private var hasRemoteReply = false
-    private static let peerTimeout: TimeInterval = 5
     /// A live control connection can outlast its microphone. Bound silent recording startup/stalls.
     private static let microphoneTimeout: TimeInterval = 2
+    /// An established recording may catch up the firmware's finite real-sample backlog.
+    private static let microphoneRecoveryTimeout: TimeInterval = 3
     /// Give a potentially delayed DMA interrupt two block periods to be disambiguated.
     private static let successorWait: TimeInterval = 0.020
-    private static let maximumPendingWrites = 12
     private static let pskAES128GCM = tls_ciphersuite_t(rawValue: 0x00A8)!
 
     /// Configures an isolated endpoint. Device-free transport tests bind only to loopback.
@@ -85,6 +114,7 @@ final class PetWirelessLink: @unchecked Sendable {
     var isConnected: Bool { connectionStatus == .connected }
     var sourceIdentity: String? { onQueue { hasRemoteReply ? pairedID : nil } }
     var connectionGeneration: UInt64 { onQueue { epoch } }
+    var lastSessionEnd: SessionEnd? { onQueue { endedSession } }
     var listeningPort: NWEndpoint.Port? {
         onQueue {
             guard let port = listener?.port, port != .any else { return nil }
@@ -96,9 +126,10 @@ final class PetWirelessLink: @unchecked Sendable {
     func update(snapshot: HardwareCompanionSnapshot, enabled: Bool, pairedID: String?) {
         queue.async { [self] in
             if self.enabled != enabled || self.pairedID != pairedID {
+                if self.pairedID != pairedID { lastDeviceUptimeUS = nil }
                 self.enabled = enabled
                 self.pairedID = pairedID
-                stopListener()
+                stopListener(reason: .configurationChanged)
                 if enabled { listen() } else { setStatus(.off) }
             }
             let latest = snapshot.withoutEvent
@@ -115,7 +146,7 @@ final class PetWirelessLink: @unchecked Sendable {
     func pairingDidComplete(for deviceID: String) {
         queue.async { [self] in
             guard enabled, pairedID == deviceID else { return }
-            stopListener()
+            stopListener(reason: .pairingChanged)
             listen()
         }
     }
@@ -158,7 +189,9 @@ final class PetWirelessLink: @unchecked Sendable {
                 switch state {
                 case .ready: if self.peer == nil { self.setStatus(.waiting) }
                 case .waiting: if self.peer == nil { self.setStatus(.unavailable) }
-                case .failed: self.stopListener(); self.retryListener()
+                case .failed(let error):
+                    self.stopListener(reason: .listenerFailed, error: error)
+                    self.retryListener()
                 default: break
                 }
             }
@@ -188,19 +221,25 @@ final class PetWirelessLink: @unchecked Sendable {
             guard let self, let connection else { return }
             switch state {
             case .ready:
+                if self.peer === connection { self.waitingError = nil; return }
                 guard self.candidates.removeValue(forKey: id) != nil,
                       let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
                       sec_protocol_metadata_get_negotiated_tls_ciphersuite(tls.securityProtocolMetadata) == Self.pskAES128GCM,
                       self.enabled, self.peer == nil else { connection.cancel(); return }
                 self.openSession(connection)
-            case .failed, .cancelled:
+            case .failed(let error):
                 self.candidates.removeValue(forKey: id)
-                if self.peer === connection { self.closeSession() }
+                if self.peer === connection { self.closeSession(reason: .connectionFailed, error: error) }
+            case .cancelled:
+                self.candidates.removeValue(forKey: id)
+                if self.peer === connection { self.closeSession(reason: .connectionCancelled) }
+            case .waiting(let error):
+                if self.peer === connection { self.waitingError = error }
             default: break
             }
         }
         connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + Self.peerTimeout) { [weak self] in
+        queue.asyncAfter(deadline: .now() + Transport.peerTimeout) { [weak self] in
             self?.candidates.removeValue(forKey: id)?.cancel()
         }
     }
@@ -208,7 +247,10 @@ final class PetWirelessLink: @unchecked Sendable {
     /// Requires a matching clock echo before declaring the asynchronous stream usable.
     private func openSession(_ connection: NWConnection) {
         peer = connection
+        waitingError = nil
+        sessionSerial &+= 1
         connectedAt = ProcessInfo.processInfo.systemUptime
+        lastReceivedAt = connectedAt
         lastPingAt = 0
         clock = PetWirelessClock()
         lastReport = nil
@@ -223,60 +265,111 @@ final class PetWirelessLink: @unchecked Sendable {
 
     /// Sends an unchanged state heartbeat and independently checks the return path.
     private func tick() {
+        guard peer != nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - (clock.lastReply ?? connectedAt) < Self.peerTimeout else { closeSession(); return }
+        if let writeInFlight, now - writeInFlight.startedAt >= Transport.writeTimeout {
+            closeSession(reason: .writeStalled, error: waitingError)
+            return
+        }
+        guard now - (clock.lastReply ?? connectedAt) < Transport.peerTimeout else {
+            closeSession(reason: .pongTimeout, error: waitingError)
+            return
+        }
         for (id, sink) in subscribers where sink.recording != nil {
             if let block = sink.pendingAudio, now - block.arrived >= Self.successorWait {
                 flushAudio(id)
             }
-            if now - sink.lastAudioAt >= Self.microphoneTimeout { interruptRecording(id, reason: "noSamples") }
+            let timeout = (sink.recording?.receivedPackets ?? 0) > 0
+                ? Self.microphoneRecoveryTimeout : Self.microphoneTimeout
+            if now - sink.lastAudioAt >= timeout { interruptRecording(id, reason: "noSamples") }
         }
+        if now - lastPingAt >= Transport.probeInterval { probePending = true }
         transmitState()
-        if now - lastPingAt >= 1 {
-            sendPing(at: now)
-        }
     }
 
-    /// A returned echo is also an ordered boundary after any earlier media on this TCP stream.
-    private func sendPing(at now: TimeInterval) {
-        lastPingAt = now
-        send(.ping, clock.ping(at: now))
-    }
-
-    /// Sends events individually using the same ID1 payload as the USB writer.
+    /// Coalesces ordinary state while retaining distinct semantic events in the bounded log.
     private func transmitState() {
-        let events = occurrences.pending(after: 0, now: ProcessInfo.processInfo.systemUptime)
-        if events.isEmpty { sendSnapshot(snapshot) }
-        for event in events where peer != nil {
-            sendSnapshot(snapshot.withActivity(snapshot.activity?.carrying(event.activity)))
-            occurrences.acknowledge(through: event.ordinal)
-        }
+        statePending = true
+        drainWrites()
     }
 
     /// Preserves state, occurrence and heartbeat counters across ordinary reconnects.
-    private func sendSnapshot(_ report: HardwareCompanionSnapshot) {
+    private func snapshotBody(_ report: HardwareCompanionSnapshot) -> Data {
         if lastReport != report { revision &+= 1; lastReport = report }
         sequence &+= 1
-        send(.state, Data(report.featureReport(enabled: true, stateRevision: revision, heartbeatSequence: sequence)))
+        return Data(report.featureReport(enabled: true, stateRevision: revision, heartbeatSequence: sequence))
     }
 
-    /// Bounds queued writes if the device stalls while its socket still appears connected.
-    private func send(_ kind: Wire.Kind, _ body: Data) {
-        guard let peer else { return }
-        guard outstanding < Self.maximumPendingWrites else { closeSession(); return }
-        outstanding += 1
+    /// Submits one bounded control record; bursts replace unsent state and subscription masks.
+    /// Events stay in their existing finite log until a successful write, never in an unbounded
+    /// Data queue. A stalled actual write has its own deadline even if incoming PONGs continue.
+    private func drainWrites() {
+        guard let peer, writeInFlight == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let kind: Wire.Kind, body: Data
+        var deliveredEvent: UInt64?
+        if subscriptionsPending {
+            subscriptionsPending = false
+            sentSubscriptionGeneration = subscriptionGeneration
+            let mask = subscribers.values.reduce(UInt8(0)) { $0 | ($1.kind == .jpeg ? 1 : 2) }
+            kind = .subscriptions
+            body = Data([mask])
+        } else if featuresPending {
+            featuresPending = false
+            featuresRequested = true
+            kind = .ping
+            body = Wire.featureProbe
+        } else if probePending, now - lastPingAt >= Transport.minimumProbeSpacing {
+            probePending = false
+            probeWake?.cancel()
+            probeWake = nil
+            lastPingAt = now
+            kind = .ping
+            body = clock.ping(at: now, barrier: sentSubscriptionGeneration)
+        } else {
+            scheduleProbeWake(at: now)
+            if let event = occurrences.pending(after: 0, now: now, limit: 1).first {
+                deliveredEvent = event.ordinal
+                kind = .state
+                body = snapshotBody(snapshot.withActivity(snapshot.activity?.carrying(event.activity) ?? event.activity))
+            } else if statePending {
+                statePending = false
+                kind = .state
+                body = snapshotBody(snapshot)
+            } else { return }
+        }
+        writeInFlight = (kind, now)
         peer.send(content: Wire.frame(kind, body), completion: .contentProcessed { [weak self, weak peer] error in
             guard let self, let peer, self.peer === peer else { return }
-            self.outstanding -= 1
-            if error != nil { self.closeSession() }
+            if let error { self.closeSession(reason: .writeFailed, error: error); return }
+            self.writeInFlight = nil
+            if let deliveredEvent { self.occurrences.acknowledge(through: deliveredEvent) }
+            self.drainWrites()
         })
+    }
+
+    /// Coalesces rapid barrier requests without letting them evict every unexpired probe.
+    /// Args: now: Monotonic time on the link queue.
+    private func scheduleProbeWake(at now: TimeInterval) {
+        guard probePending, probeWake == nil else { return }
+        let session = sessionSerial
+        let wake = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionSerial == session, self.peer != nil else { return }
+            self.probeWake = nil
+            self.drainWrites()
+        }
+        probeWake = wake
+        queue.asyncAfter(deadline: .now() + max(0, Transport.minimumProbeSpacing - (now - lastPingAt)), execute: wake)
     }
 
     /// Reads a fixed-size header before accepting any length supplied by the peer.
     private func readHeader(_ connection: NWConnection) {
         readExact(Wire.headerSize, from: connection) { [weak self] bytes in
             guard let self else { return }
-            guard let (kind, count) = Wire.incomingHeader(bytes) else { self.closeSession(); return }
+            guard let (kind, count) = Wire.incomingHeader(bytes) else {
+                self.closeSession(reason: .invalidHeader)
+                return
+            }
             self.readExact(count, from: connection) { [weak self] body in
                 guard let self else { return }
                 self.consume(kind, body)
@@ -293,11 +386,16 @@ final class PetWirelessLink: @unchecked Sendable {
             connection.receive(minimumIncompleteLength: 1, maximumLength: min(32 * 1024, count - result.count)) {
                 [weak self, weak connection] data, _, eof, error in
                 guard let self, let connection, self.peer === connection else { return }
-                guard error == nil, let data, !data.isEmpty else { self.closeSession(); return }
+                if let error { self.closeSession(reason: .readFailed, error: error); return }
+                guard let data, !data.isEmpty else {
+                    self.closeSession(reason: eof ? .peerEOF : .emptyRead)
+                    return
+                }
+                self.lastReceivedAt = ProcessInfo.processInfo.systemUptime
                 result.append(data)
                 if result.count == count { deliver(result) }
                 if eof {
-                    if self.peer === connection { self.closeSession() }
+                    if self.peer === connection { self.closeSession(reason: .peerEOF) }
                 } else if result.count < count { readPart() }
             }
         }
@@ -308,36 +406,63 @@ final class PetWirelessLink: @unchecked Sendable {
     private func consume(_ kind: Wire.Kind, _ body: Data) {
         let now = ProcessInfo.processInfo.systemUptime
         if kind == .pong {
+            // Legacy firmware echoes the feature request as an ordinary PONG. It is neither
+            // a clock sample nor a post-subscription permission barrier.
+            guard body.prefix(8) != Wire.featureProbe else { return }
             guard clock.pong(body, now: now) else { return }
             let barrier = Wire.readTime(body.suffix(8))
-            guard barrier > 0 else { return }
+            guard barrier > 0, barrier <= UInt64(Int64.max) else { return }
             for id in Array(subscribers.keys) where subscribers[id]?.minimumCaptureUS == nil {
-                subscribers[id]?.minimumCaptureUS = barrier
+                if let sink = subscribers[id], sink.barrierGeneration <= clock.lastReplyBarrier {
+                    subscribers[id]?.minimumCaptureUS = barrier
+                }
             }
             if !hasRemoteReply {
+                let regressed = lastDeviceUptimeUS.map { barrier < $0 ? "true" : "false" } ?? "unknown"
+                DebugFileLogger.log("pet wireless session connected session=\(sessionSerial) " +
+                    "deviceUptimeMS=\(barrier / 1_000) deviceClockRegressed=\(regressed)")
+                lastDeviceUptimeUS = barrier
                 hasRemoteReply = true
                 epoch &+= 1
+                featuresPending = true
                 setStatus(.connected)
                 sendSubscriptions()
+            } else {
+                lastDeviceUptimeUS = max(lastDeviceUptimeUS ?? 0, barrier)
             }
             return
         }
         guard hasRemoteReply else { return }
+        if kind == .diagnostics {
+            guard featuresRequested, !receivedDiagnostics, PetWirelessSessionReport(body) != nil else { return }
+            receivedDiagnostics = true
+            PetWirelessSessionReport.log(body)
+            return
+        }
+        if kind == .jpegChunk {
+            guard featuresRequested, subscribers.values.contains(where: { $0.kind == .jpeg }) else { return }
+            // Reassembly precedes the same per-consumer barrier and source-clock validation
+            // used for original JPEGs. No camera lease means no accumulation of image bytes.
+            if let complete = jpegAssembler.consume(body) { consume(.jpeg, complete) }
+            return
+        }
+        guard kind == .jpeg || kind == .pcm else { return }
         let captured = Wire.readTime(body)
         let sinks = subscribers.filter { _, sink in
             guard sink.kind == kind, let minimum = sink.minimumCaptureUS else { return false }
             return captured >= minimum
         }
         guard !sinks.isEmpty else { return }
-        let timing: CapturedAudioFrameTiming?
-        switch clock.deliveryTime(captured, now: now) {
-        case .invalid: return
-        case .uncorrelated: timing = nil
-        case .captured(let value): timing = value
-        }
         let data = Data(body.dropFirst(8))
         for (id, sink) in sinks {
             guard subscribers[id] != nil else { continue }
+            let timing: CapturedAudioFrameTiming?
+            let maximumAge = sink.recording == nil ? 1 : PetWirelessPCMQueue.recoveryWindow
+            switch clock.deliveryTime(captured, now: now, maximumAge: maximumAge) {
+            case .invalid: continue
+            case .uncorrelated: timing = nil
+            case .captured(let value): timing = value
+            }
             if sink.recording != nil {
                 if let held = sink.pendingAudio {
                     if captured == held.captured { continue }
@@ -412,16 +537,24 @@ final class PetWirelessLink: @unchecked Sendable {
         subscribe(.jpeg, receive: receive, disconnected: disconnected)
     }
 
+    /// Creates a consumer that waits for a probe sent after its subscription control record.
+    /// Args: kind: Requested media. recording: Optional continuity policy. receive: Data callback.
+    ///   disconnected: Called exactly once if this lease loses its session or recording continuity.
+    /// Returns: A lease only for the currently authenticated session.
     private func subscribe(_ kind: Wire.Kind, recording: PetWirelessPCMContinuity? = nil,
                            receive: @escaping Receiver, disconnected: @escaping () -> Void) -> UUID? {
         onQueue {
             guard hasRemoteReply else { return nil }
+            if kind == .jpeg, !subscribers.values.contains(where: { $0.kind == .jpeg }) { jpegAssembler.reset() }
+            subscriptionGeneration &+= 1
             let id = UUID()
             subscribers[id] = Subscriber(kind: kind, receive: receive, disconnected: disconnected,
-                                         recording: recording, lastAudioAt: ProcessInfo.processInfo.systemUptime)
+                                         barrierGeneration: subscriptionGeneration, recording: recording,
+                                         lastAudioAt: ProcessInfo.processInfo.systemUptime)
+            // This requests a future send. It does not register a probe while an earlier
+            // control write is still pending, nor accept an echo sent before this lease.
+            probePending = true
             sendSubscriptions()
-            // In-flight bytes from a previous subscription must never enter a new recording.
-            sendPing(at: ProcessInfo.processInfo.systemUptime)
             return id
         }
     }
@@ -432,6 +565,9 @@ final class PetWirelessLink: @unchecked Sendable {
             flushAudio(id)
             if let removed = subscribers.removeValue(forKey: id) {
                 logRecording(removed, reason: "released")
+                if removed.kind == .jpeg, !subscribers.values.contains(where: { $0.kind == .jpeg }) {
+                    jpegAssembler.reset()
+                }
                 sendSubscriptions()
             }
         }
@@ -439,18 +575,32 @@ final class PetWirelessLink: @unchecked Sendable {
 
     /// Derives both capture bits from current subscriptions after every ownership change.
     private func sendSubscriptions() {
-        let mask = subscribers.values.reduce(UInt8(0)) { $0 | ($1.kind == .jpeg ? 1 : 2) }
-        send(.subscriptions, Data([mask]))
+        subscriptionsPending = true
+        drainWrites()
     }
 
-    /// Invalidates capture owners before invoking any disconnect callback.
-    private func closeSession() {
+    /// Records the first cause and invalidates owners before invoking any disconnect callback.
+    /// Args: reason: Fixed non-identifying category. error: Network.framework domain and code only.
+    private func closeSession(reason: EndReason, error: NWError? = nil) {
+        if peer != nil { recordSessionEnd(reason: reason, error: error) }
         heartbeat?.cancel()
         heartbeat = nil
+        probeWake?.cancel()
+        probeWake = nil
         let previous = peer
         peer = nil
         previous?.cancel()
-        outstanding = 0
+        waitingError = nil
+        writeInFlight = nil
+        subscriptionsPending = false
+        statePending = false
+        probePending = false
+        subscriptionGeneration = 0
+        sentSubscriptionGeneration = 0
+        featuresPending = false
+        featuresRequested = false
+        receivedDiagnostics = false
+        jpegAssembler.reset()
         let old = Array(subscribers.values)
         subscribers.removeAll()
         if hasRemoteReply { epoch &+= 1 }
@@ -463,14 +613,45 @@ final class PetWirelessLink: @unchecked Sendable {
         }
     }
 
-    private func stopListener() {
+    /// Writes only transport metadata; neither endpoints, credentials nor sensor content is logged.
+    /// Args: reason: First terminal decision. error: Optional underlying network failure.
+    private func recordSessionEnd(reason: EndReason, error: NWError?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let domain: String, code: Int
+        switch error {
+        case .posix(let value): domain = "posix"; code = Int(value.rawValue)
+        case .dns(let value): domain = "dns"; code = Int(value)
+        case .tls(let value): domain = "tls"; code = Int(value)
+        case nil: domain = "none"; code = 0
+        case .some(let value):
+            // New OS error families still have a numeric NSError identity. Never log userInfo
+            // or localizedDescription, which may embed addresses or other connection details.
+            let identity = value as NSError
+            domain = identity.domain
+            code = identity.code
+        }
+        let summary = SessionEnd(reason: reason, errorDomain: domain, errorCode: code,
+            durationMS: Int(max(0, now - connectedAt) * 1_000),
+            sincePongMS: clock.lastReply.map { Int(max(0, now - $0) * 1_000) } ?? -1)
+        endedSession = summary
+        DebugFileLogger.log("pet wireless session end session=\(sessionSerial) reason=\(reason.rawValue) " +
+            "nwDomain=\(domain) nwCode=\(code) durationMS=\(summary.durationMS) sincePongMS=\(summary.sincePongMS) " +
+            "sinceReceiveMS=\(Int(max(0, now - lastReceivedAt) * 1_000)) " +
+            "writeKind=\(writeInFlight?.kind.rawValue ?? 0) " +
+            "writeAgeMS=\(writeInFlight.map { Int(max(0, now - $0.startedAt) * 1_000) } ?? 0) " +
+            "probes=\(clock.outstandingProbeCount) subscribers=\(subscribers.count)")
+    }
+
+    /// Stops both listener and active ownership, retaining the initiating close reason.
+    /// Args: reason: User/configuration or listener failure category. error: Optional listener error.
+    private func stopListener(reason: EndReason, error: NWError? = nil) {
         rebindGeneration &+= 1
         let server = listener
         listener = nil
         server?.cancel()
         for candidate in candidates.values { candidate.cancel() }
         candidates.removeAll()
-        closeSession()
+        closeSession(reason: reason, error: error)
     }
 
     /// Announces a route transition on the application's existing reconciliation queue.

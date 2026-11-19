@@ -138,6 +138,8 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
     private var microphone: UUID?
     private var videoPackets = 0
     private var audioPackets = 0
+    private var videoBytes = 0
+    private var audioBytes = 0
 
     /// Supplies a bounded media source and monotonic clock without opening hardware at construction.
     /// Args: source: Lease provider; now: Monotonic time; decodeImage: Validated JPEG decoder.
@@ -158,6 +160,8 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
             running = true
             videoPackets = 0
             audioPackets = 0
+            videoBytes = 0
+            audioBytes = 0
             deadline = now() + Self.duration
             return true
         }
@@ -170,7 +174,7 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
         let change = lock.withLock { () -> ([UUID], UUID?) in
             guard running else { return ([], nil) }
             guard now() < deadline else {
-                running = false
+                finishLocked()
                 return (detachLocked(), nil)
             }
             if connectionGeneration == connection, connection == nil || generation != nil { return ([], nil) }
@@ -215,6 +219,7 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
             jpeg = data
             lastVideo = now()
             videoPackets += 1
+            videoBytes += data.count
         }
     }
 
@@ -232,6 +237,7 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
             peak = Double(level) / 32768
             lastAudio = now()
             audioPackets += 1
+            audioBytes += data.count
         }
     }
 
@@ -274,15 +280,22 @@ final class PetInspectionBuffer: ObservableObject, @unchecked Sendable {
             audioState: value.2 ?? (value.1 == nil ? .waiting : .ready))
     }
 
+    /// Records application payload totals once per inspection without saving any images or sound.
+    private func finishLocked() {
+        guard running else { return }
+        running = false
+        let elapsed = min(Self.duration, max(0, now() - (deadline - Self.duration)))
+        DebugFileLogger.log("pet wireless inspection ended videoPackets=\(videoPackets) audioPackets=\(audioPackets) " +
+            "videoBytes=\(videoBytes) audioBytes=\(audioBytes) durationMS=\(Int(elapsed * 1_000))")
+    }
+
     /// Ends this inspection and releases both inputs exactly once, including cancellation paths.
     func stop() {
-        let result = lock.withLock { () -> ([UUID], String?) in
-            let counts = running ? "pet wireless inspection ended videoPackets=\(videoPackets) audioPackets=\(audioPackets)" : nil
-            running = false
-            return (detachLocked(), counts)
+        let leases = lock.withLock {
+            finishLocked()
+            return detachLocked()
         }
-        result.0.forEach(source.unsubscribe)
-        if let counts = result.1 { DebugFileLogger.log(counts) }
+        leases.forEach(source.unsubscribe)
     }
 }
 

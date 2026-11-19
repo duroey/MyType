@@ -182,6 +182,24 @@ final class PetWirelessMediaTests: XCTestCase {
         XCTAssertEqual(engine.getRecordedAudio().count, 640)
     }
 
+    /// A brief retransmission pause can deliver the entire dictation backlog before the audio queue runs.
+    func testHandoffPreservesTwoSecondsOfRealAudioInCaptureOrder() {
+        var queue = PetWirelessPCMQueue()
+        for index in 0..<200 {
+            let data = Data(repeating: UInt8(index), count: 320)
+            let timing = CapturedAudioFrameTiming(sourceStartedAt: 10 + Double(index) / 100, clock: .uptime)
+            guard queue.append(.init(data: data, timing: timing)) else { return XCTFail("Dropped real audio at packet " + String(index)) }
+        }
+        XCTAssertEqual(queue.byteCount, 64_000)
+        for index in 0..<200 {
+            let packet = queue.take()
+            XCTAssertEqual(packet?.data, Data(repeating: UInt8(index), count: 320))
+            XCTAssertEqual(packet?.timing?.sourceStartedAt, 10 + Double(index) / 100)
+        }
+        XCTAssertNil(queue.take())
+        XCTAssertEqual(queue.byteCount, 0)
+    }
+
     /// A slow consumer has a finite backlog and cannot silently drop part of an utterance.
     func testAudioQueueRejectsOverflowAndPreservesOrder() {
         var queue = PetWirelessPCMQueue(maximumBytes: 640)
