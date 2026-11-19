@@ -93,6 +93,14 @@ verify integration → continue the next iteration or delivery.**
   dependent iteration. Explicitly abandoned work stays identified as unmerged
   and must not be silently included.
 
+### MyType 与 Pet 的接口变更
+
+MyType 负责 macOS 客户端，Pet 仓库负责硬件固件和小狗模型。MyType 通过 `hardware/pet` 子模块固定配套的 Pet 提交。
+
+- 任一端修改电脑与 Pet 之间的接口时，都要核对发送端和接收端的实现。用同一条受影响的消息验证双方对字段、协议版本和状态含义的理解一致，并检查仍需支持的新旧版本能否配合工作。
+- 如果需要修改 Pet，先把改动提交并合入 Pet 的本地 `main`。在 MyType 中让 `hardware/pet` 检出验证过的确切提交，用 `git add hardware/pet` 把新指针和配套的桌面改动一起提交。即使此次接口变更只涉及固件代码，也要在 MyType 提交更新后的指针。
+- 合入 MyType 本地 `main` 后，核对 `git ls-tree HEAD hardware/pet` 记录的提交号和 `git -C hardware/pet rev-parse HEAD` 的输出，两者都应与验证通过的 Pet 提交号一致。
+
 ## Build & Run
 
 ### Mandatory MyType packaging skill
