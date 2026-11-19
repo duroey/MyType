@@ -1,0 +1,4 @@
+[submodule "pet"]
+	path = hardware/pet
+	url = ../esp32-companion
+	branch = main
