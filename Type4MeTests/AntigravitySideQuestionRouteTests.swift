@@ -48,11 +48,29 @@ final class AntigravitySideQuestionRouteTests: XCTestCase {
         XCTAssertFalse(try route.confirmsActiveTab(layout(activeID: selectedID, version: 2)))
     }
 
+    /// Uses a mounted tab only when its stored content and title identify the requested ID.
+    func testMountedTabRequiresExactContentAndUnambiguousLabel() throws {
+        let unique = try XCTUnwrap(AntigravitySideQuestionRoute.resolve(
+            sessionID: selectedID, summaries: catalog(otherTitle: "Neighbor"), maximumRows: 20
+        ))
+        let ambiguous = try XCTUnwrap(AntigravitySideQuestionRoute.resolve(
+            sessionID: selectedID, summaries: catalog(), maximumRows: 20
+        ))
+        XCTAssertEqual(try unique.tabState(layout(activeID: otherID)).directTitle, "Same title")
+        XCTAssertFalse(try unique.tabState(layout(activeID: otherID)).active)
+        XCTAssertTrue(try unique.tabState(layout(activeID: selectedID)).active)
+        XCTAssertNil(try unique.tabState(layout(activeID: otherID, misboundContent: true)).directTitle)
+        XCTAssertNil(try unique.tabState(layout(activeID: otherID, storedOwner: otherID)).directTitle)
+        XCTAssertNil(try ambiguous.tabState(layout(activeID: otherID)).directTitle)
+        XCTAssertEqual(try ambiguous.tabState(layout(activeID: selectedID, onlyTarget: true)).directTitle, "Same title")
+    }
+
     /// Makes native summary fixtures with the same title on both questions and the owner.
-    private func catalog(additionalOwner: Bool = false, ownerIsCloud: Bool = false) throws -> [String: AntigravityNativeSummary] {
+    private func catalog(additionalOwner: Bool = false, ownerIsCloud: Bool = false,
+                         otherTitle: String = "Same title") throws -> [String: AntigravityNativeSummary] {
         let annotations = """
             {"sideQuestionCascadeIds":["\(selectedID)","\(otherID)"],
-             "sideQuestionTitles":{"\(selectedID)":"Same title","\(otherID)":"Same title"}}
+             "sideQuestionTitles":{"\(selectedID)":"Same title","\(otherID)":"\(otherTitle)"}}
             """
         let thirdOwner = additionalOwner ? """
             , "00000000-0000-4000-8000-000000000004":{"annotations":\(annotations)}
@@ -69,8 +87,9 @@ final class AntigravitySideQuestionRouteTests: XCTestCase {
 
     /// Encodes a native auxiliary-pane receipt with independent owner, tab and conversation identities.
     private func layout(activeID: String, misboundContent: Bool = false, storedOwner: String? = nil,
-                        version: Int = 1) throws -> Data {
-        let tabs = [otherID, selectedID].map { id -> [String: Any] in
+                        version: Int = 1, onlyTarget: Bool = false) throws -> Data {
+        let ids = onlyTarget ? [selectedID] : [otherID, selectedID]
+        let tabs = ids.map { id -> [String: Any] in
             let conversation = id == selectedID && misboundContent ? otherID : id
             return [
                 "id": "side_question__" + id,

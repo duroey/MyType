@@ -2,6 +2,11 @@ import Foundation
 
 /// Resolves one user-authored side question against the native owner's overview order.
 struct AntigravitySideQuestionRoute: Equatable, Sendable {
+    struct TabState {
+        let active: Bool
+        let directTitle: String?
+    }
+
     private struct Row: Equatable, Sendable {
         let id: String
         let label: String
@@ -84,17 +89,41 @@ struct AntigravitySideQuestionRoute: Equatable, Sendable {
     /// Returns:
     ///   Whether the known layout schema records the selected tab as active.
     func confirmsActiveTab(_ data: Data) throws -> Bool {
+        try tabState(data).active
+    }
+
+    /// Resolves an already-mounted side tab using its saved ID and unambiguous native label.
+    ///
+    /// Args:
+    ///   data: Bounded Antigravity app storage from the current local user.
+    /// Returns:
+    ///   The active-ID receipt and any label suitable for selecting the existing tab.
+    func tabState(_ data: Data) throws -> TabState {
+        let unavailable = TabState(active: false, directTitle: nil)
         let decoder = JSONDecoder()
-        guard let stored = try decoder.decode(Preferences.self, from: data).auxiliaryPane else { return false }
+        guard let stored = try decoder.decode(Preferences.self, from: data).auxiliaryPane else { return unavailable }
         let layout = try decoder.decode(Layout.self, from: Data(stored.utf8))
-        guard layout.version == 1, let pane = layout.conversationPanes[ownerID],
-              pane.activeTabId == "side_question__" + sessionID else { return false }
-        let matches = pane.tabs.filter { $0.id == pane.activeTabId }
-        guard matches.count == 1, let content = matches.first?.content, content.type == "sideQuestionView",
-              let question = content.sideQuestionView, Self.canonicalID(question.cascadeId) == sessionID else {
-            return false
+        let target = "side_question__" + sessionID
+        guard layout.version == 1, let pane = layout.conversationPanes[ownerID] else { return unavailable }
+        let matches = pane.tabs.filter { $0.id == target }
+        guard matches.count == 1, let tab = matches.first, boundID(tab) == sessionID else {
+            return unavailable
         }
-        return question.parentCascadeId == nil || Self.canonicalID(question.parentCascadeId) == ownerID
+        let mounted = pane.tabs.filter { $0.content.type == "sideQuestionView" }
+        let labels = mounted.compactMap { tab in
+            boundID(tab).flatMap { id in rows.first(where: { $0.id == id })?.label }
+        }
+        let title = labels.count == mounted.count && labels.filter { $0 == selectedLabel }.count == 1
+            ? selectedLabel : nil
+        return TabState(active: pane.activeTabId == target, directTitle: title)
+    }
+
+    /// Accepts only a saved side-question tab whose content agrees with its key and owner.
+    private func boundID(_ tab: Layout.Pane.Tab) -> String? {
+        guard tab.content.type == "sideQuestionView", let question = tab.content.sideQuestionView,
+              let id = Self.canonicalID(question.cascadeId), tab.id == "side_question__" + id,
+              question.parentCascadeId == nil || Self.canonicalID(question.parentCascadeId) == ownerID else { return nil }
+        return id
     }
 
     /// Normalizes the whitespace display used by Antigravity overview labels.

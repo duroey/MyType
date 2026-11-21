@@ -55,12 +55,14 @@ enum AntigravityDesktopNavigator {
             }
             let title = uniqueSearchTitle(sessionID: nativeRoute, summaries: searchable,
                                           maximumCharacters: configuration.maximumPreviewCharacters)
-            try await AntigravityAccessibilityNavigator.open(sessionID: nativeRoute, searchTitle: title, endpoint: endpoint,
-                                                               configuration: configuration)
             if let sideQuestion {
-                try await AntigravityAccessibilityNavigator.openSideQuestion(sideQuestion, endpoint: endpoint,
+                try await AntigravityAccessibilityNavigator.openSideQuestion(sideQuestion, ownerSearchTitle: title,
+                                                                             endpoint: endpoint,
                                                                              configuration: configuration,
                                                                              storageDirectory: directory)
+            } else {
+                try await AntigravityAccessibilityNavigator.open(sessionID: nativeRoute, searchTitle: title,
+                                                                   endpoint: endpoint, configuration: configuration)
             }
             return
         }
