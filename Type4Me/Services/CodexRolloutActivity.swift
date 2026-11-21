@@ -1,21 +1,44 @@
 import Darwin
 import Foundation
 
-/// Reads local Codex turn boundaries and successful results when Desktop stops broadcasting thread state.
+/// Identity shared by the Codex owner's snapshots and the local event log.
+struct CodexInboxTurn: Codable, Equatable, Sendable {
+    let id: String
+    let startedAt: Date?
+
+    /// Compares distinct turns using a known start time, never a snapshot's arrival time.
+    func follows(_ earlier: Self) -> Bool {
+        guard id != earlier.id, let startedAt else { return false }
+        return earlier.startedAt.map { startedAt > $0 } ?? false
+    }
+}
+
+/// Reads local Codex turn boundaries and visible assistant messages.
 struct CodexRolloutActivity {
+    struct VisiblePreview: Equatable, Sendable {
+        let text: String
+        let observedAt: Date
+    }
+
+    struct Running: Equatable, Sendable {
+        let session: AgentSessionDescriptor
+        let turn: CodexInboxTurn
+        let preview: VisiblePreview?
+    }
+
     struct Snapshot: Sendable {
-        var running: [String: AgentSessionDescriptor] = [:]
+        var running: [String: Running] = [:]
         var settled: Set<String> = []
         var terminalUpdates: [AgentInboxUpdate] = []
     }
 
     private enum Turn: Equatable {
-        case running(id: String, startedAt: Date)
+        case running(CodexInboxTurn, VisiblePreview?)
         case ended(Outcome)
     }
 
     private struct Outcome: Equatable {
-        let id: String?
+        let turn: CodexInboxTurn?
         let status: AgentInboxStatus
         let endedAt: Date?
         let preview: String
@@ -59,8 +82,28 @@ struct CodexRolloutActivity {
         let payload: Payload
     }
 
+    /// Decodes response items separately so new content fields cannot break lifecycle records.
+    private struct ResponseRecord: Decodable {
+        struct Payload: Decodable {
+            struct Content: Decodable {
+                let type: String
+                let text: String?
+            }
+            let type: String
+            let role: String
+            let phase: String?
+            let turn_id: String?
+            let content: [Content]
+        }
+
+        let type: String
+        let timestamp: String?
+        let payload: Payload
+    }
+
     private static let desktopOriginators: Set<String> = ["Codex Desktop", "codex_work_desktop"]
     private static let lifecycleMarkers = ["task_started", "task_complete", "turn_aborted"].map { Data($0.utf8) }
+    private static let visibleMessageMarkers = ["response_item", "assistant", "output_text"].map { Data($0.utf8) }
     private let home: URL
     private let configuration: AgentNotificationConfiguration
     private let monitoringStartedAt: Date
@@ -105,16 +148,19 @@ struct CodexRolloutActivity {
             let previous = cursors[session.id]?.turn
             let turn = readTurn(for: session)
             switch turn {
-            case .running(_, let startedAt):
-                if let writerStartedAt, startedAt >= writerStartedAt { result.running[session.id] = session }
+            case .running(let identity, let preview):
+                if let writerStartedAt, let startedAt = identity.startedAt, startedAt >= writerStartedAt {
+                    result.running[session.id] = .init(session: session, turn: identity, preview: preview)
+                }
             case .ended(let outcome):
                 result.settled.insert(session.id)
                 if turn != previous, let endedAt = outcome.endedAt, endedAt >= monitoringStartedAt,
                    writerStartedAt.map({ endedAt >= $0 }) ?? true {
-                    let completionID = outcome.status == .completed ? outcome.id : nil
+                    let completionID = outcome.status == .completed ? outcome.turn?.id : nil
                     if outcome.status != .completed || completionID != nil {
                         result.terminalUpdates.append(.init(session: session, status: outcome.status,
-                                                            preview: outcome.preview, completionID: completionID))
+                                                            preview: outcome.preview, completionID: completionID,
+                                                            codexTurn: outcome.turn))
                     }
                 }
             case nil: break
@@ -202,9 +248,13 @@ struct CodexRolloutActivity {
             if start < end {
                 for line in data[start..<end].split(separator: 0x0A) {
                     guard !Task.isCancelled else { return nil }
-                    guard Self.lifecycleMarkers.contains(where: { line.range(of: $0) != nil }),
-                          let record = try? decoder.decode(Record.self, from: line), record.type == "event_msg" else { continue }
-                    apply(record, to: &cursor.turn)
+                    if Self.lifecycleMarkers.contains(where: { line.range(of: $0) != nil }),
+                       let record = try? decoder.decode(Record.self, from: line), record.type == "event_msg" {
+                        apply(record, to: &cursor.turn)
+                    } else if Self.visibleMessageMarkers.allSatisfy({ line.range(of: $0) != nil }),
+                              let record = try? decoder.decode(ResponseRecord.self, from: line) {
+                        applyVisibleMessage(record, to: &cursor.turn)
+                    }
                 }
             }
             cursor.offset = offset + off_t(end + 1 - data.startIndex)
@@ -213,22 +263,46 @@ struct CodexRolloutActivity {
         return cursor.turn
     }
 
+    /// Captures only user-visible assistant messages attributed to the active turn.
+    private func applyVisibleMessage(_ record: ResponseRecord, to turn: inout Turn?) {
+        let payload = record.payload
+        guard record.type == "response_item", payload.type == "message", payload.role == "assistant",
+              payload.phase == "commentary" || payload.phase == "final_answer",
+              case .running(let identity, let previous) = turn,
+              payload.turn_id == nil || payload.turn_id == identity.id else { return }
+        let observedAt = Self.eventDate(record.timestamp, fallback: nil) ?? Date()
+        guard observedAt >= (previous?.observedAt ?? identity.startedAt ?? .distantPast) else { return }
+        let text = payload.content.compactMap { $0.type == "output_text" ? $0.text : nil }.joined(separator: "\n")
+        guard !text.isEmpty else { return }
+        let preview = String(text.prefix(configuration.maximumPreviewCharacters))
+        turn = .running(identity, .init(text: preview, observedAt: observedAt))
+    }
+
+    /// Advances the verified lifecycle without replaying an earlier turn's terminal event.
     private func apply(_ record: Record, to turn: inout Turn?) {
         let payload = record.payload
         switch payload.type {
         case "task_started":
             guard let id = payload.turn_id, AgentSessionMetadataValidation.isValidIdentifier(id),
                   let start = Self.eventDate(record.timestamp, fallback: payload.started_at) else { return }
-            turn = .running(id: id, startedAt: start)
+            if case .running(let identity, _) = turn, identity.id == id { return }
+            turn = .running(.init(id: id, startedAt: start), nil)
         case "task_complete", "turn_aborted":
-            if case .running(let id, _) = turn, let endedID = payload.turn_id, id != endedID { return }
+            let id = payload.turn_id.flatMap { AgentSessionMetadataValidation.isValidIdentifier($0) ? $0 : nil }
+            var identity = id.map { CodexInboxTurn(id: $0, startedAt: nil) }
+            var lastPreview: String?
+            if case .running(let running, let preview) = turn {
+                if let endedID = payload.turn_id, running.id != endedID { return }
+                if id != nil { identity = running }
+                lastPreview = preview?.text
+            }
             let status: AgentInboxStatus
             if payload.type == "turn_aborted" { status = .interrupted }
             else { status = payload.error == nil ? .completed : .failed }
-            let id = payload.turn_id.flatMap { AgentSessionMetadataValidation.isValidIdentifier($0) ? $0 : nil }
             let endedAt = Self.eventDate(record.timestamp, fallback: payload.completed_at)
-            let preview = String((payload.last_agent_message ?? "").prefix(configuration.maximumPreviewCharacters))
-            turn = .ended(.init(id: id, status: status, endedAt: endedAt, preview: preview))
+            let finalText = payload.last_agent_message.flatMap { $0.isEmpty ? nil : $0 } ?? lastPreview ?? ""
+            let preview = String(finalText.prefix(configuration.maximumPreviewCharacters))
+            turn = .ended(.init(turn: identity, status: status, endedAt: endedAt, preview: preview))
         default: break
         }
     }
@@ -241,34 +315,112 @@ struct CodexRolloutActivity {
     }
 }
 
-/// Prefers native snapshots and uses rollout evidence only for sessions without a live snapshot.
+/// Keeps native request and read state while merging visible messages for the current Codex turn.
 struct CodexInboxActivity {
-    private var nativeSessions: Set<String> = []
-    private var running: [String: AgentSessionDescriptor] = [:]
+    private struct NativeObservation {
+        let update: AgentInboxUpdate
+        let preview: CodexRolloutActivity.VisiblePreview?
+    }
 
+    private var native: [String: NativeObservation] = [:]
+    private var running: [String: CodexRolloutActivity.Running] = [:]
+
+    /// Keeps the running preview on disconnect and protects a confirmed newer turn from an older native snapshot.
     mutating func receiveNative(_ update: AgentInboxUpdate) -> AgentInboxUpdate {
         let id = update.session.id
-        if update.status != .unknown {
-            nativeSessions.insert(id)
-        } else {
-            nativeSessions.remove(id)
-            if running[id] != nil {
-                return AgentInboxUpdate(session: update.session, status: .running,
-                                        pendingRequests: update.pendingRequests, observedAt: update.observedAt)
+        let former = native[id]
+        let active = running[id]
+        if update.status == .unknown {
+            if let active {
+                // Keep the last confirmed text for this active turn across repeated disconnects.
+                native[id] = former.flatMap { observation in
+                    guard observation.update.codexTurn?.id == active.turn.id,
+                          let preview = observation.preview else { return nil }
+                    let disconnected = AgentInboxUpdate(session: update.session, status: .unknown, codexTurn: active.turn)
+                    return .init(update: disconnected, preview: preview)
+                }
+                return runningUpdate(active, native: former, status: .running,
+                                     pendingRequests: update.pendingRequests, observedAt: update.observedAt)
             }
+            native.removeValue(forKey: id)
+            return update
+        }
+
+        let previous = former?.update.codexTurn?.id == update.codexTurn?.id ? former?.preview : nil
+        let current = update.preview.isEmpty || update.preview == previous?.text
+            ? previous : CodexRolloutActivity.VisiblePreview(text: update.preview, observedAt: update.observedAt)
+        let observation = NativeObservation(update: update, preview: current)
+        native[id] = observation
+        guard let active, let identity = update.codexTurn else { return update }
+        if active.turn.follows(identity) {
+            return runningUpdate(active, native: observation, status: activeStatus(update.status), pendingRequests: update.pendingRequests,
+                                 observedAt: update.observedAt)
+        }
+        if identity.id == active.turn.id, update.status == .running || update.status == .waiting {
+            var result = update
+            result.preview = preferredPreview(active, native: observation)
+            return result
         }
         return update
     }
 
+    /// Publishes a changed local preview even while a native observer tracks the same live turn.
     mutating func receiveRollouts(_ snapshot: CodexRolloutActivity.Snapshot) -> [AgentInboxUpdate] {
-        let started = snapshot.running.values.filter { running[$0.id] == nil && !nativeSessions.contains($0.id) }
-        let terminal = snapshot.terminalUpdates.filter { !nativeSessions.contains($0.session.id) }
+        let changed = snapshot.running.values.compactMap { active -> AgentInboxUpdate? in
+            let id = active.session.id
+            let previous = running[id]
+            guard previous?.turn != active.turn || previous?.preview != active.preview else { return nil }
+            let observation = native[id]
+            var status: AgentInboxStatus = .running
+            if let update = observation?.update, update.status != .unknown {
+                guard let identity = update.codexTurn else { return nil }
+                if identity.id == active.turn.id {
+                    guard update.status == .running || update.status == .waiting else { return nil }
+                } else if !active.turn.follows(identity) {
+                    return nil
+                }
+                status = activeStatus(update.status)
+            }
+            return runningUpdate(active, native: observation, status: status)
+        }
+        let terminal = snapshot.terminalUpdates.filter { !nativeOwns($0.session.id, turn: $0.codexTurn) }
         let terminalIDs = Set(terminal.map(\.session.id))
         let stopped = running.values.filter {
-            snapshot.running[$0.id] == nil && !nativeSessions.contains($0.id) && !terminalIDs.contains($0.id)
+            let id = $0.session.id
+            return snapshot.running[id] == nil && !nativeOwns(id, turn: $0.turn) && !terminalIDs.contains(id)
         }
         running = snapshot.running
-        return started.map { AgentInboxUpdate(session: $0, status: .running) } + terminal
-            + stopped.map { AgentInboxUpdate(session: $0, status: snapshot.settled.contains($0.id) ? .idle : .unknown) }
+        native = native.filter { $0.value.update.status != .unknown || running[$0.key] != nil }
+        return changed + terminal + stopped.map {
+            AgentInboxUpdate(session: $0.session, status: snapshot.settled.contains($0.session.id) ? .idle : .unknown)
+        }
+    }
+
+    /// Defers lifecycle to the owner unless the rollout has positively identified a newer turn.
+    private func nativeOwns(_ sessionID: String, turn: CodexInboxTurn?) -> Bool {
+        guard let update = native[sessionID]?.update, update.status != .unknown else { return false }
+        guard let identity = update.codexTurn, let turn else { return true }
+        return !turn.follows(identity)
+    }
+
+    /// Preserves verified native waiting state during a local progress update.
+    private func activeStatus(_ nativeStatus: AgentInboxStatus) -> AgentInboxStatus {
+        nativeStatus == .waiting ? .waiting : .running
+    }
+
+    /// Emits the active turn and bounded preview without replaying previous-turn completion or read evidence.
+    private func runningUpdate(_ active: CodexRolloutActivity.Running, native: NativeObservation?, status: AgentInboxStatus,
+                               pendingRequests: [AgentInboxRequest]? = nil, observedAt: Date = Date()) -> AgentInboxUpdate {
+        return .init(session: active.session, status: status, pendingRequests: pendingRequests,
+                     preview: preferredPreview(active, native: native), observedAt: observedAt, codexTurn: active.turn)
+    }
+
+    /// Uses the latest observed visible change for this exact turn.
+    private func preferredPreview(_ active: CodexRolloutActivity.Running, native: NativeObservation?) -> String {
+        if let native, native.update.codexTurn?.id == active.turn.id, let preview = native.preview,
+           active.preview.map({ preview.observedAt > $0.observedAt }) ?? true {
+            return preview.text
+        }
+        return active.preview?.text ?? ""
     }
 }

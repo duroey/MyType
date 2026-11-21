@@ -20,6 +20,7 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
     /// Last meaningful state/request/completion change, excluding polling and streamed text.
     var updatedAt: Date
     var isUnread: Bool
+    var previewTurn: CodexInboxTurn? = nil
     var id: String { session.id }
 
     /// Whether this completed or failed update can be acknowledged without visiting its conversation.
@@ -42,10 +43,11 @@ struct AgentInboxUpdate: Sendable {
     let session: AgentSessionDescriptor
     let status: AgentInboxStatus
     let pendingRequests: [AgentInboxRequest]?
-    let preview: String
+    var preview: String
     let completionID: String?
     let nativeHasUnreadTurn: Bool?
     let observedAt: Date
+    let codexTurn: CodexInboxTurn?
 
     /// Creates a verified observation without conflating idle with completion.
     ///
@@ -57,9 +59,11 @@ struct AgentInboxUpdate: Sendable {
     ///   completionID: Stable ID only for a newly observed successful turn.
     ///   nativeHasUnreadTurn: Fresh owner read state or verified same-turn completion receipt; nil means unavailable.
     ///   observedAt: Local observation time used to reject late updates.
+    ///   codexTurn: Known Codex turn that owns this update's visible preview.
     init(session: AgentSessionDescriptor, status: AgentInboxStatus,
          pendingRequests: [AgentInboxRequest]? = nil, preview: String = "",
-         completionID: String? = nil, nativeHasUnreadTurn: Bool? = nil, observedAt: Date = Date()) {
+         completionID: String? = nil, nativeHasUnreadTurn: Bool? = nil, observedAt: Date = Date(),
+         codexTurn: CodexInboxTurn? = nil) {
         self.session = session
         self.status = status
         self.pendingRequests = pendingRequests
@@ -67,6 +71,7 @@ struct AgentInboxUpdate: Sendable {
         self.completionID = completionID
         self.nativeHasUnreadTurn = nativeHasUnreadTurn
         self.observedAt = observedAt
+        self.codexTurn = codexTurn
     }
 }
 

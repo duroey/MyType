@@ -55,6 +55,43 @@ final class CodexDesktopNotificationTests: XCTestCase {
         }
     }
 
+    /// Replaces the previous turn's text and updates the active preview from native live items.
+    @MainActor
+    func testNativePreviewIsScopedToNewestTurnAndRefreshesLiveText() throws {
+        var reducer = CodexInboxStateReducer()
+        let inbox = AgentInboxStore()
+        let previous = turn(status: "inProgress", items: [
+            ["type": "agentMessage", "id": "previous", "text": "Previous reply"],
+        ])
+        inbox.apply(try reducer.accept(packet: snapshot(turns: [previous], active: true),
+                                       ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.preview, "Previous reply")
+
+        var ended = previous
+        ended["status"] = "completed"
+        let current = turn(id: "turn-2", status: "inProgress", time: 2)
+        inbox.apply(try reducer.accept(packet: snapshot(turns: [ended, current], active: true, revision: 2),
+                                       ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.preview, "")
+        XCTAssertEqual(inbox.items.first?.status, .running)
+
+        var live = current
+        live["items"] = [
+            ["type": "reasoning", "id": "private", "text": "Private trace"],
+            ["type": "agentMessage", "id": "progress", "text": "Current progress", "phase": "commentary"],
+        ]
+        var packet = snapshot(turns: [ended, live], active: true, revision: 3)
+        var params = packet["params"] as! [String: Any]
+        var change = params["change"] as! [String: Any]
+        var state = change["conversationState"] as! [String: Any]
+        state["turnHistory"] = ["history": ["entitiesByKey": ["turn-2": current]]]
+        change["conversationState"] = state
+        params["change"] = change
+        packet["params"] = params
+        inbox.apply(try reducer.accept(packet: packet, ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.preview, "Current progress")
+    }
+
     /// New protocol numbers are hints, while malformed envelopes remain rejected atomically.
     func testVersionMetadataMustBeAnIntegerRatherThanABoolean() throws {
         for value in [true, -1, "13", 13.5, NSNull()] as [Any] {

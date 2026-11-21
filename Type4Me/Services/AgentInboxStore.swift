@@ -77,6 +77,7 @@ final class AgentInboxStore: ObservableObject {
         let previous = items.first { $0.id == update.session.id }
         let hidden = dismissed[update.session.id]
         let old = previous ?? hidden
+        if let observedTurn = update.codexTurn, old?.previewTurn?.follows(observedTurn) == true { return }
         if hidden != nil, update.status == .unknown {
             lastObserved[update.session.id] = update.observedAt
             return
@@ -113,10 +114,15 @@ final class AgentInboxStore: ObservableObject {
         }
         let status: AgentInboxStatus = update.status == .idle ? .waiting : update.status
         if status != .completed || !pending.isEmpty { cancelCompletionAlert(update.session.id) }
-        let preview = update.preview.isEmpty ? old?.preview ?? "" : update.preview
+        let priorTurn = old?.previewTurn
+        var turn = update.codexTurn ?? priorTurn
+        if turn?.id == priorTurn?.id, turn?.startedAt == nil { turn = priorTurn ?? turn }
+        let preservePreview = turn?.id == priorTurn?.id && update.preview.isEmpty
+        let preview = preservePreview ? old?.preview ?? "" : update.preview
         var next = bounded(AgentInboxItem(session: update.session, status: status,
                                          pendingRequests: pending, preview: preview,
-                                         updatedAt: update.observedAt, isUnread: old?.isUnread ?? false))
+                                         updatedAt: update.observedAt, isUnread: old?.isUnread ?? false,
+                                         previewTurn: turn))
         let receipt = update.completionID.map { update.session.id + "|" + $0 }
         // A turn ending with a question still needs the user; only finished work pops the queue.
         let newCompletion = update.status == .completed && next.pendingRequests.isEmpty

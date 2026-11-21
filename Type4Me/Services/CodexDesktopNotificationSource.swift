@@ -605,7 +605,6 @@ struct CodexInboxStateReducer {
             let left = $0["turnStartedAtMs"] as? Double ?? 0, right = $1["turnStartedAtMs"] as? Double ?? 0
             return left == right ? ($0["turnId"] as? String ?? "") < ($1["turnId"] as? String ?? "") : left < right
         }
-        var preview = ""
         var completion: String?
         var newStatuses: [String: String] = [:]
         for turn in turns {
@@ -614,13 +613,6 @@ struct CodexInboxStateReducer {
             newStatuses[turnID] = status
             if !snapshot, status == "completed", turnStatuses[turnID] == "inProgress" {
                 completion = turnID
-            }
-            // Receipt merging must not reorder the existing canonical message preview.
-            let previewTurn = history[turnID] as? [String: Any] ?? turn
-            for item in previewTurn["items"] as? [[String: Any]] ?? [] {
-                if item["type"] as? String == "agentMessage", let text = item["text"] as? String, !text.isEmpty {
-                    preview = String(text.prefix(configuration.maximumPreviewCharacters))
-                }
             }
             for (index, item) in (turn["items"] as? [[String: Any]] ?? []).enumerated() {
                 let position = Position(time: turn["turnStartedAtMs"] as? Double ?? 0, turnID: turnID, itemIndex: index)
@@ -761,9 +753,34 @@ struct CodexInboxStateReducer {
                 readCompletedTurnID != nil, readCompletedTurnID == latestTurnID { resolvedReadState = false }
         else { resolvedReadState = nativeHasUnreadTurn }
         lastProjectedStatus = status
-        return .init(session: session, status: status,
-                     pendingRequests: Array(requests.prefix(configuration.maximumPendingRequests)), preview: preview,
-                     completionID: completion, nativeHasUnreadTurn: resolvedReadState)
+        let latestTurn = latestTurnID.flatMap { id -> CodexInboxTurn? in
+            guard AgentSessionMetadataValidation.isValidIdentifier(id) else { return nil }
+            let startedAt = (turns.last?["turnStartedAtMs"] as? Double).flatMap {
+                $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0 / 1_000) : nil
+            }
+            return .init(id: id, startedAt: startedAt)
+        }
+        let latestItems = turns.last?["items"] as? [[String: Any]] ?? []
+        let canonical = latestTurnID.flatMap { history[$0] as? [String: Any] }
+        let canonicalItems = canonical?["items"] as? [[String: Any]] ?? []
+        let canonicalPreview = canonicalItems.last { Self.visibleAgentText($0) != nil }
+        let canonicalPreviewID = canonicalPreview?["id"] as? String
+        // A card merged solely for request tracking doesn't replace an existing canonical preview.
+        let visibleText = latestItems.reversed().lazy.filter { item in
+            canonicalPreview == nil || item["delivery"] as? String != "async" || item["id"] as? String == canonicalPreviewID
+        }.compactMap(Self.visibleAgentText).first ?? canonicalPreview.flatMap(Self.visibleAgentText) ?? ""
+        return .init(session: session, status: status, pendingRequests: Array(requests.prefix(configuration.maximumPendingRequests)),
+                     preview: String(visibleText.prefix(configuration.maximumPreviewCharacters)), completionID: completion,
+                     nativeHasUnreadTurn: resolvedReadState, codexTurn: latestTurn)
+    }
+
+    /// Projects a public assistant message and supports older native items without a phase field.
+    private static func visibleAgentText(_ item: [String: Any]) -> String? {
+        let phase = item["phase"] as? String
+        guard item["type"] as? String == "agentMessage",
+              item["phase"] == nil || item["phase"] is NSNull || phase == "commentary" || phase == "final_answer",
+              let text = item["text"] as? String, !text.isEmpty else { return nil }
+        return text
     }
 
     /// Creates the exact composite ID used by native asynchronous question cards.
@@ -808,6 +825,10 @@ struct CodexInboxStateReducer {
             let identity = ItemIdentity(type: type, id: id)
             if let index = indexes[identity] {
                 if type == "steeringUserMessage", item["status"] as? String == "accepted" {
+                    items[index] = item
+                } else if type == "agentMessage", !isTerminalTurn(canonical["status"] as? String ?? ""),
+                          let text = visibleAgentText(item),
+                          !(visibleAgentText(items[index]) ?? "").hasPrefix(text) {
                     items[index] = item
                 }
             } else {

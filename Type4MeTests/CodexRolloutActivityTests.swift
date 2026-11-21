@@ -45,6 +45,53 @@ final class CodexRolloutActivityTests: XCTestCase {
         XCTAssertEqual(AgentInboxSummary(items: inbox.items).count, 0)
     }
 
+    /// Displays only visible messages from the current turn, even before its completion event.
+    @MainActor
+    func testNewLocalTurnClearsOldPreviewAndRefreshesVisibleProgress() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        var activity = CodexRolloutActivity(home: fixture.home)
+        var sources = CodexInboxActivity()
+        let inbox = immediateInbox()
+        var completions: [String] = []
+        inbox.onCompletion = { completions.append($0.preview) }
+
+        try append(event("task_started", id: "old"), to: fixture.transcript)
+        try append(event("task_complete", id: "old", preview: "Previous reply"), to: fixture.transcript)
+        let old = activity.snapshot(loadSessions: { [fixture.session] })
+        sources.receiveRollouts(old).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.preview, "Previous reply")
+
+        try append(event("task_started", id: "new"), to: fixture.transcript)
+        sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] })).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.status, .running)
+        XCTAssertEqual(inbox.items.first?.preview, "")
+        let currentTime = inbox.items.first?.updatedAt
+
+        try append(message("Initial progress"), to: fixture.transcript)
+        try append(message("Hidden reasoning", phase: "analysis"), to: fixture.transcript)
+        try append(message("Private user text", role: "user"), to: fixture.transcript)
+        let progress = activity.snapshot(loadSessions: { [fixture.session] })
+        sources.receiveRollouts(progress).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.preview, "Initial progress")
+        XCTAssertEqual(inbox.items.first?.updatedAt, currentTime)
+        XCTAssertTrue(sources.receiveRollouts(progress).isEmpty)
+
+        let final = try message("Current reply", phase: "final_answer")
+        try append(String(final.dropLast()), to: fixture.transcript)
+        sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] })).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.preview, "Initial progress")
+        try append("\n", to: fixture.transcript)
+        sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] })).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.status, .running)
+        XCTAssertEqual(inbox.items.first?.preview, "Current reply")
+
+        try append(event("task_complete", id: "new"), to: fixture.transcript)
+        sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] })).forEach(inbox.apply)
+        XCTAssertEqual(inbox.items.first?.status, .completed)
+        XCTAssertEqual(completions, ["Previous reply", "Current reply"])
+    }
+
     @MainActor
     func testShortTurnCompletingBetweenPollsAddsOneQueueEntry() throws {
         let fixture = try makeFixture()
@@ -114,7 +161,8 @@ final class CodexRolloutActivityTests: XCTestCase {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.home) }
         let session = fixture.session
-        let running = CodexRolloutActivity.Snapshot(running: [session.id: session])
+        let active = CodexRolloutActivity.Running(session: session, turn: .init(id: "current", startedAt: Date()), preview: nil)
+        let running = CodexRolloutActivity.Snapshot(running: [session.id: active])
         var sources = CodexInboxActivity()
         let inbox = AgentInboxStore()
         let request = AgentInboxRequest(id: "native-approval", kind: .approval, text: "Approval")
@@ -130,6 +178,68 @@ final class CodexRolloutActivityTests: XCTestCase {
         inbox.apply(sources.receiveNative(.init(session: session, status: .idle, pendingRequests: [])))
         XCTAssertTrue(sources.receiveRollouts(running).isEmpty)
         XCTAssertEqual(AgentInboxSummary(items: inbox.items).count, 0)
+    }
+
+    /// Keeps local progress in the same verified native waiting row across repeat snapshots.
+    @MainActor
+    func testLocalPreviewRefreshPreservesNativeRequestsAndNewerNativeText() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let session = fixture.session
+        let turn = CodexInboxTurn(id: "current", startedAt: Date())
+        let request = AgentInboxRequest(id: "approval", kind: .approval, text: "Native approval")
+        let inbox = AgentInboxStore()
+        var sources = CodexInboxActivity()
+        inbox.apply(sources.receiveNative(.init(session: session, status: .waiting,
+            pendingRequests: [request], preview: "Native first message", codexTurn: turn)))
+        let pendingSince = inbox.items.first?.updatedAt
+
+        let active = CodexRolloutActivity.Running(session: session, turn: turn,
+            preview: .init(text: "New local progress", observedAt: Date()))
+        let snapshot = CodexRolloutActivity.Snapshot(running: [session.id: active])
+        sources.receiveRollouts(snapshot).forEach(inbox.apply)
+        inbox.apply(sources.receiveNative(.init(session: session, status: .waiting,
+            pendingRequests: [request], preview: "Native first message", codexTurn: turn)))
+        XCTAssertEqual(inbox.items.first?.preview, "New local progress")
+        XCTAssertEqual(inbox.items.first?.updatedAt, pendingSince)
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [request])
+
+        inbox.apply(sources.receiveNative(.init(session: session, status: .waiting,
+            pendingRequests: [request], preview: "New native message", codexTurn: turn)))
+        for _ in 0..<2 { inbox.apply(sources.receiveNative(.init(session: session, status: .unknown))) }
+        XCTAssertEqual(inbox.items.first?.preview, "New native message")
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [request])
+        XCTAssertEqual(AgentInboxSummary(items: inbox.items).count, 1)
+    }
+
+    /// A delayed observer of an earlier turn cannot restore its preview or dismiss the current result.
+    @MainActor
+    func testOlderNativeSnapshotCannotOverwriteNewerRollout() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let session = fixture.session
+        let old = CodexInboxTurn(id: "old", startedAt: Date().addingTimeInterval(-60))
+        let current = CodexInboxTurn(id: "new", startedAt: Date())
+        let inbox = immediateInbox()
+        var sources = CodexInboxActivity()
+        inbox.apply(sources.receiveNative(.init(session: session, status: .completed,
+            preview: "Old text", completionID: old.id, codexTurn: old)))
+
+        let active = CodexRolloutActivity.Running(session: session, turn: current, preview: nil)
+        sources.receiveRollouts(.init(running: [session.id: active])).forEach(inbox.apply)
+        inbox.apply(sources.receiveNative(.init(session: session, status: .completed,
+            preview: "Old text", nativeHasUnreadTurn: false, codexTurn: old)))
+        XCTAssertEqual(inbox.items.first?.status, .running)
+        XCTAssertEqual(inbox.items.first?.preview, "")
+
+        let result = AgentInboxUpdate(session: session, status: .completed,
+            preview: "Current result", completionID: current.id, codexTurn: current)
+        sources.receiveRollouts(.init(settled: [session.id], terminalUpdates: [result])).forEach(inbox.apply)
+        inbox.apply(sources.receiveNative(.init(session: session, status: .completed,
+            preview: "Old text", nativeHasUnreadTurn: false, codexTurn: old)))
+        XCTAssertEqual(inbox.items.first?.status, .completed)
+        XCTAssertEqual(inbox.items.first?.preview, "Current result")
+        XCTAssertEqual(inbox.items.first?.isUnread, true)
     }
 
     @MainActor
@@ -168,6 +278,14 @@ final class CodexRolloutActivityTests: XCTestCase {
         if let preview { payload["last_agent_message"] = preview }
         if failed { payload["error"] = ["message": "Synthetic error"] }
         let data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "payload": payload])
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    /// Builds the Desktop's recorded response item without any real conversation data.
+    private func message(_ text: String, phase: String = "commentary", role: String = "assistant") throws -> String {
+        let payload: [String: Any] = ["type": "message", "role": role, "phase": phase,
+                                      "content": [["type": "output_text", "text": text]]]
+        let data = try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": payload])
         return String(decoding: data, as: UTF8.self) + "\n"
     }
 
