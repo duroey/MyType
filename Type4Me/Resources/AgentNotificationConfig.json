@@ -7,6 +7,7 @@
   "antigravityReconcileIntervalSeconds": 2,
   "maximumAntigravityResponseBytes": 8388608,
   "maximumAntigravityDescriptors": 4096,
+  "maximumAntigravityNavigationElements": 2048,
   "maximumAntigravityTranscriptReads": 8,
   "antigravitySigningTeamIdentifier": "EQHXZ8M8AV",
   "workBuddyReconcileIntervalSeconds": 1,

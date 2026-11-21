@@ -113,6 +113,37 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
         XCTAssertTrue(endpoint.isCurrent())
     }
 
+    /// Exercises the queue's production navigation path on an existing already-read conversation.
+    func testOptedInNormalLaunchOpensExistingConversation() async throws {
+        guard let id = ProcessInfo.processInfo.environment["MYTYPE_ANTIGRAVITY_NAVIGATION_TEST_ID"],
+              UUID(uuidString: id) != nil else {
+            throw XCTSkip("Provide the ID of an already-read local Antigravity conversation for native navigation.")
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var allowed = previous
+        allowed[AgentSessionPrivacy.consentVersionKey] = AgentSessionPrivacy.currentConsentVersion
+        allowed[AgentHistorySearchPreference.storageKey] = true
+        defaults.setVolatileDomain(allowed, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
+
+        let configuration = AgentNotificationConfiguration()
+        let endpoint = try XCTUnwrap(AntigravityLocalRuntime.discover(configuration: configuration))
+        let debugger = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Antigravity/DevToolsActivePort")
+        try XCTSkipIf(FileManager.default.fileExists(atPath: debugger.path), "The native test requires a normal launch.")
+        let received = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
+        let summaries = try AntigravityInboxProjection.decodeSummaries(received)
+        let target = try XCTUnwrap(summaries.first { UUID(uuidString: $0.key) == UUID(uuidString: id) }?.value)
+        let viewed = try XCTUnwrap(AntigravityInboxProjection.date(target.annotations?.lastUserViewTime))
+        let modified = try XCTUnwrap(AntigravityInboxProjection.date(target.lastModifiedTime))
+        try XCTSkipUnless(viewed >= modified && !target.isWorking && target.annotations?.markedAsUnread != true
+            && target.waitingSteps?.isEmpty != false, "Select an already-read idle conversation without pending requests.")
+        try await AgentDesktopLauncherService.shared.open(application: .antigravity, sessionID: id,
+                                                          waitForReadReceipt: true)
+        XCTAssertTrue(endpoint.isCurrent())
+    }
+
     /// Builds an exact native UUID route without carrying a previous conversation's project query.
     func testDestinationUsesExactNativeConversation() throws {
         let url = try AntigravityDesktopNavigator.destinationURL(sessionID: sessionID.uppercased(), httpsPort: httpsPort)
@@ -156,6 +187,44 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
         }
         XCTAssertThrowsError(try AntigravityDesktopNavigator.selectTarget(rejected, sessionID: sessionID,
                                                                          httpsPort: httpsPort, debugPort: debugPort))
+    }
+
+    /// Matches only a conversation route on the verified local Antigravity renderer.
+    func testNativeConversationURLUsesExactConversationAndOrigin() throws {
+        let exact = "https://127.0.0.1:52123/c/" + sessionID
+        XCTAssertTrue(AntigravityDesktopNavigator.matchesConversationURL(
+            try XCTUnwrap(URL(string: exact + "?project=example")), sessionID: sessionID, httpsPort: httpsPort
+        ))
+        for invalid in [
+            "https://127.0.0.1:52123/c/00000000-0000-4000-8000-000000000002",
+            "https://127.0.0.1:52124/c/" + sessionID,
+            "https://example.com:52123/c/" + sessionID,
+            "http://127.0.0.1:52123/c/" + sessionID,
+            "https://user@127.0.0.1:52123/c/" + sessionID,
+            exact + "/more",
+            "https://127.0.0.1:52123/?conversation=" + sessionID,
+        ] {
+            XCTAssertFalse(AntigravityDesktopNavigator.matchesConversationURL(
+                try XCTUnwrap(URL(string: invalid)), sessionID: sessionID, httpsPort: httpsPort
+            ))
+        }
+    }
+
+    /// Allows a title-based search only for an unambiguous local conversation.
+    func testSearchTitleRejectsDuplicateAndMissingTitles() throws {
+        let differentID = "00000000-0000-4000-8000-000000000002"
+        let first = try AntigravityInboxProjection.decodeSummaries(Data("""
+            {"trajectorySummaries":{"\(sessionID)":{"summary":"Original","annotations":{"title":" Display title "}}}}
+            """.utf8))
+        let second = try AntigravityInboxProjection.decodeSummaries(Data("""
+            {"trajectorySummaries":{"\(differentID)":{"summary":"display title"}}}
+            """.utf8))
+        XCTAssertEqual(AntigravityDesktopNavigator.uniqueSearchTitle(sessionID: sessionID, summaries: first,
+                                                                     maximumCharacters: 100), "Display title")
+        XCTAssertNil(AntigravityDesktopNavigator.uniqueSearchTitle(sessionID: sessionID,
+            summaries: first.merging(second) { current, _ in current }, maximumCharacters: 100))
+        XCTAssertNil(AntigravityDesktopNavigator.uniqueSearchTitle(sessionID: differentID, summaries: first,
+                                                                   maximumCharacters: 100))
     }
 
     /// Requires the root frame's exact conversation and origin rather than an incidental child-frame match.

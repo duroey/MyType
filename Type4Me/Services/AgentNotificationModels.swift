@@ -88,6 +88,7 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     var antigravityReconcileIntervalSeconds: Double = 2
     var maximumAntigravityResponseBytes = 8_388_608
     var maximumAntigravityDescriptors = 4_096
+    var maximumAntigravityNavigationElements = 2_048
     var maximumAntigravityTranscriptReads = 8
     var antigravitySigningTeamIdentifier = "EQHXZ8M8AV"
     var workBuddyReconcileIntervalSeconds: Double = 1
@@ -157,6 +158,7 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
               antigravityReconcileIntervalSeconds.isFinite, (0.5...30).contains(antigravityReconcileIntervalSeconds),
               (1_024...16_777_216).contains(maximumAntigravityResponseBytes),
               (128...16_384).contains(maximumAntigravityDescriptors),
+              (128...4_096).contains(maximumAntigravityNavigationElements),
               (1...32).contains(maximumAntigravityTranscriptReads),
               antigravitySigningTeamIdentifier == "EQHXZ8M8AV",
               workBuddyReconcileIntervalSeconds.isFinite, (0.5...30).contains(workBuddyReconcileIntervalSeconds),

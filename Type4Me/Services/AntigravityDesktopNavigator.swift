@@ -45,8 +45,16 @@ enum AntigravityDesktopNavigator {
         }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let directory = home.appendingPathComponent("Library/Application Support/Antigravity", isDirectory: true)
+        let debuggerRecord = directory.appendingPathComponent("DevToolsActivePort")
+        if !FileManager.default.fileExists(atPath: debuggerRecord.path) {
+            let title = uniqueSearchTitle(sessionID: identifier, summaries: summaries,
+                                          maximumCharacters: configuration.maximumPreviewCharacters)
+            try await AntigravityAccessibilityNavigator.open(sessionID: identifier, searchTitle: title, endpoint: endpoint,
+                                                               configuration: configuration)
+            return
+        }
         try AntigravityLocalRuntime.validateDirectoryTree(home: home, directory: directory)
-        let metadata = try AntigravityLocalRuntime.readOwnedFile(directory.appendingPathComponent("DevToolsActivePort"),
+        let metadata = try AntigravityLocalRuntime.readOwnedFile(debuggerRecord,
                                                                 maximumBytes: configuration.maximumRegistryFileBytes,
                                                                 privatePermissions: false)
         let debugPort = try debuggerPort(metadata)
@@ -121,6 +129,33 @@ enum AntigravityDesktopNavigator {
         let matches = summaries.filter { UUID(uuidString: $0.key) == identifier }
         return matches.count == 1 && matches.first?.value.cloud != true
             && (matches.first?.value.trajectoryMetadata?.parentConversationId ?? "").isEmpty
+    }
+
+    /// Resolves an unambiguous native display title for the app's conversation picker.
+    ///
+    /// Args:
+    ///   sessionID: Exact local conversation validated against the native catalog.
+    ///   summaries: Fresh native conversation catalog.
+    ///   maximumCharacters: Hard bound on a title used as picker input.
+    /// Returns:
+    ///   The native display title, or nil if a text search cannot uniquely identify it.
+    static func uniqueSearchTitle(sessionID: String, summaries: [String: AntigravityNativeSummary],
+                                  maximumCharacters: Int) -> String? {
+        guard let identifier = UUID(uuidString: sessionID),
+              let selected = summaries.first(where: { UUID(uuidString: $0.key) == identifier }),
+              let title = displayTitle(selected.value), title.count <= maximumCharacters,
+              !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !summaries.contains(where: { entry in
+                  entry.key != selected.key && displayTitle(entry.value)?.caseInsensitiveCompare(title) == .orderedSame
+              }) else { return nil }
+        return title
+    }
+
+    /// Uses the user-visible title exposed by the native conversation catalog.
+    private static func displayTitle(_ summary: AntigravityNativeSummary) -> String? {
+        [summary.annotations?.title, summary.summary].compactMap { value in
+            value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.first(where: { !$0.isEmpty })
     }
 
     /// Retries only native startup connection or explicit gateway-warming failures within the original launch budget.
@@ -305,10 +340,22 @@ enum AntigravityDesktopNavigator {
     /// Returns:
     ///   False for a child-frame-only match, external origin or another conversation.
     static func confirmsConversation(_ result: [String: Any], sessionID: String, httpsPort: Int) -> Bool {
-        guard UUID(uuidString: sessionID) != nil, let url = rootFrameURL(result), isNativePage(url, httpsPort: httpsPort) else {
-            return false
-        }
-        return url.path == "/c/" + sessionID.lowercased()
+        guard let url = rootFrameURL(result) else { return false }
+        return matchesConversationURL(url, sessionID: sessionID, httpsPort: httpsPort)
+    }
+
+    /// Confirms the selected UUID at the verified local renderer origin.
+    ///
+    /// Args:
+    ///   url: Route reported by the native window or its conversation link.
+    ///   sessionID: Previously verified native conversation UUID.
+    ///   httpsPort: Loopback HTTPS port of the signed language server.
+    /// Returns:
+    ///   True for the exact conversation path on that origin.
+    static func matchesConversationURL(_ url: URL, sessionID: String, httpsPort: Int) -> Bool {
+        guard let identifier = UUID(uuidString: sessionID), isNativePage(url, httpsPort: httpsPort),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return components.percentEncodedPath == "/c/" + identifier.uuidString.lowercased()
     }
 
     /// Reads the root frame URL without accepting a matching child frame as navigation evidence.
@@ -330,7 +377,7 @@ enum AntigravityDesktopNavigator {
     ///   httpsPort: Port belonging to the verified desktop daemon.
     /// Returns:
     ///   Whether the URL is the native app origin without embedded credentials.
-    private static func isNativePage(_ url: URL, httpsPort: Int) -> Bool {
+    static func isNativePage(_ url: URL, httpsPort: Int) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         return components.scheme == "https" && components.host == "127.0.0.1" && components.port == httpsPort
             && components.user == nil && components.password == nil && (1...65_535).contains(httpsPort)
