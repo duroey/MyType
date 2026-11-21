@@ -6,6 +6,7 @@ final class AgentNotificationService {
     static let shared = AgentNotificationService()
     private var task: Task<Void, Never>?
     private var generation = UUID()
+    private var codexActivity = CodexInboxActivity()
 
     /// Starts live desktop observers without restoring messages from a previous app lifetime.
     func start() {
@@ -32,9 +33,18 @@ final class AgentNotificationService {
                 await self?.receiveSourceIssue(issue, from: .codex, generation: token)
             }
             await withTaskGroup(of: Void.self) { group in
-                group.addTask {
+                group.addTask { [weak self] in
                     await CodexDesktopNotificationSource(configuration: configuration)
-                        .run(reportIssue: reportCodexIssue, emit: emit)
+                        .run(reportIssue: reportCodexIssue) { [weak self] update in
+                            guard !Task.isCancelled else { return }
+                            await self?.receiveCodexNative(update, generation: token)
+                        }
+                }
+                group.addTask { [weak self] in
+                    await CodexRolloutActivity.run(configuration: configuration) { [weak self] snapshot in
+                        guard !Task.isCancelled else { return }
+                        await self?.receiveCodexRollouts(snapshot, generation: token)
+                    }
                 }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { await AntigravityDesktopNotificationSource(configuration: configuration).run(emit: emit) }
@@ -55,6 +65,8 @@ final class AgentNotificationService {
         generation = UUID()
         task?.cancel()
         task = nil
+        for update in codexActivity.receiveRollouts(.init()) { AgentInboxStore.shared.apply(update) }
+        codexActivity = CodexInboxActivity()
         AgentInboxStore.shared.clearSourceIssues()
         AgentInboxStore.shared.cancelCompletionAlerts()
     }
@@ -70,6 +82,16 @@ final class AgentNotificationService {
     ) {
         guard generation == token, AgentSessionPrivacy.isAllowed else { return }
         AgentInboxStore.shared.setSourceIssue(issue, for: application)
+    }
+
+    private func receiveCodexNative(_ update: AgentInboxUpdate, generation token: UUID) {
+        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
+        receive(codexActivity.receiveNative(update), generation: token)
+    }
+
+    private func receiveCodexRollouts(_ snapshot: CodexRolloutActivity.Snapshot, generation token: UUID) {
+        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
+        for update in codexActivity.receiveRollouts(snapshot) { receive(update, generation: token) }
     }
 
     /// Rejects callbacks from a stopped observer before changing the shared UI state.
