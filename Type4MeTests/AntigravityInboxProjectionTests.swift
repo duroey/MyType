@@ -26,6 +26,49 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         return try AntigravityInboxProjection.decodeSummaries(data)[identifier]!
     }
 
+    /// Shows a user-started root in a full snapshot that also includes its running automatic child.
+    @MainActor
+    func testFullSnapshotEnqueuesRunningRootAndHidesChild() throws {
+        let childID = "00000000-0000-4000-8000-000000000002"
+        let root = try summary("RUNNING", extra: ["trajectoryMetadata": ["rootConversationId": identifier]])
+        let child = try summary("RUNNING", extra: ["trajectoryMetadata": [
+            "rootConversationId": identifier, "parentConversationId": identifier,
+        ]])
+        let summaries = [identifier: root, childID: child]
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let inbox = AgentInboxStore()
+
+        let updates = projection.apply(summaries: summaries, tails: [:], runtimeIdentity: "one")
+        updates.forEach { inbox.apply($0) }
+
+        XCTAssertEqual(updates.map(\.session.sessionID), [identifier])
+        XCTAssertEqual(inbox.items.map(\.status), [.running])
+        XCTAssertTrue(AntigravityDesktopNavigator.confirmsMembership(sessionID: identifier, summaries: summaries))
+        XCTAssertFalse(AntigravityDesktopNavigator.confirmsMembership(sessionID: childID, summaries: summaries))
+    }
+
+    /// Enqueues an unread reply when a newly observed root already finished between polls.
+    @MainActor
+    func testFullSnapshotEnqueuesRootCompletedBetweenPolls() throws {
+        let root = try summary(extra: [
+            "trajectoryMetadata": ["rootConversationId": identifier],
+            "lastUserInputTime": "2033-05-18T03:33:25Z",
+            "lastUserInputStepIndex": 58,
+            "stepCount": 60,
+        ])
+        let reply = AntigravityTranscriptTail(stepIndex: 59, date: start.addingTimeInterval(7), text: "Final reply")
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let inbox = AgentInboxStore()
+
+        let update = try XCTUnwrap(projection.apply(summaries: [identifier: root], tails: [identifier: reply],
+                                                    runtimeIdentity: "one").first)
+        inbox.apply(update)
+
+        XCTAssertEqual(inbox.items.map(\.status), [.completed])
+        XCTAssertEqual(inbox.items.first?.isUnread, true)
+        XCTAssertNotNil(update.completionID)
+    }
+
     /// Historical idle snapshots are quiet; one observed successful turn alerts exactly once.
     func testHistoryAndRepeatedCompletionStayQuiet() throws {
         var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)

@@ -18,8 +18,8 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    /// Keeps the native token on one numeric loopback read-only RPC with no caller-controlled method.
-    func testSummaryRequestIsReadOnlyAndLocal() throws {
+    /// Requests all native summaries while keeping the token on the fixed read-only loopback RPC.
+    func testSummaryRequestReadsAllSummariesOnLoopback() throws {
         let request = try AntigravityLocalRuntime.summaryRequest(httpPort: 52124, csrfToken: "fixture-token", timeout: 3)
         XCTAssertEqual(request.url?.absoluteString,
                        "http://127.0.0.1:52124/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories")
@@ -28,7 +28,7 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "x-codeium-csrf-token"), "fixture-token")
         let body = try XCTUnwrap(request.httpBody)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Bool])
-        XCTAssertEqual(object, ["excludeSubtrajectories": true])
+        XCTAssertEqual(object, ["excludeSubtrajectories": false])
     }
 
     /// Refuses unsafe ports, empty tokens and header injection before creating a network task.

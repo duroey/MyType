@@ -219,18 +219,19 @@ enum AntigravityLocalRuntime {
         try requireAccess()
     }
 
-    /// Builds a fixed loopback read request without accepting a caller-supplied API path.
+    /// Builds a fixed loopback read request for the complete native summary list.
     ///
     /// Args:
     ///   httpPort: Verified loopback listener port.
     ///   csrfToken: Native token retained only in memory.
     ///   timeout: Request deadline in seconds.
     /// Returns:
-    ///   A JSON request for top-level conversation summaries.
+    ///   A JSON request for all conversation summaries so callers can filter native parent relationships locally.
     /// Raises:
     ///   AntigravityRuntimeError: Port, timeout or header value is malformed.
     static func summaryRequest(httpPort: Int, csrfToken: String, timeout: TimeInterval) throws -> URLRequest {
-        try observationRequest(.summaries, body: ["excludeSubtrajectories": true],
+        // The native filter can omit top-level conversations started directly by the user.
+        try observationRequest(.summaries, body: ["excludeSubtrajectories": false],
                                httpPort: httpPort, csrfToken: csrfToken, timeout: timeout)
     }
 
