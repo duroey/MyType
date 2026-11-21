@@ -7,6 +7,8 @@ struct AntigravityNativeSummary: Decodable, Sendable {
         let title: String?
         let lastUserViewTime: String?
         let markedAsUnread: Bool?
+        let sideQuestionCascadeIds: [String]?
+        let sideQuestionTitles: [String: String]?
     }
     struct Workspace: Decodable, Sendable { let workspaceFolderAbsoluteUri: String? }
     struct Metadata: Decodable, Sendable {
@@ -42,6 +44,7 @@ struct AntigravityNativeSummary: Decodable, Sendable {
     }
     let summary: String?
     let trajectoryId: String?
+    let trajectoryType: String?
     let stepCount: Int?
     let lastModifiedTime: String?
     let lastUserInputTime: String?

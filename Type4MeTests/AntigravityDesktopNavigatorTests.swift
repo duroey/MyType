@@ -113,11 +113,11 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
         XCTAssertTrue(endpoint.isCurrent())
     }
 
-    /// Exercises the queue's production navigation path on an existing already-read conversation.
+    /// Exercises the queue's production navigation path on an explicitly selected local conversation.
     func testOptedInNormalLaunchOpensExistingConversation() async throws {
         guard let id = ProcessInfo.processInfo.environment["MYTYPE_ANTIGRAVITY_NAVIGATION_TEST_ID"],
               UUID(uuidString: id) != nil else {
-            throw XCTSkip("Provide the ID of an already-read local Antigravity conversation for native navigation.")
+            throw XCTSkip("Provide the ID of an authorized local Antigravity conversation for native navigation.")
         }
         let defaults = UserDefaults.standard
         let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -135,10 +135,26 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
         let received = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
         let summaries = try AntigravityInboxProjection.decodeSummaries(received)
         let target = try XCTUnwrap(summaries.first { UUID(uuidString: $0.key) == UUID(uuidString: id) }?.value)
+        try XCTSkipUnless(!target.isWorking && target.waitingSteps?.isEmpty != false,
+                          "Select an idle conversation without pending requests.")
+        if let sideQuestion = try AntigravitySideQuestionRoute.resolve(sessionID: id, summaries: summaries,
+                                                                      maximumRows: configuration.maximumSessions) {
+            let storage = debugger.deletingLastPathComponent().appendingPathComponent("app_storage.json")
+            let initial = try AntigravityLocalRuntime.readOwnedFile(storage,
+                maximumBytes: configuration.maximumAntigravityResponseBytes, privatePermissions: false)
+            XCTAssertFalse(try sideQuestion.confirmsActiveTab(initial), "Start with a different active side pane.")
+            try await AgentDesktopLauncherService.shared.open(application: .antigravity, sessionID: id,
+                                                              waitForReadReceipt: true)
+            let opened = try AntigravityLocalRuntime.readOwnedFile(storage,
+                maximumBytes: configuration.maximumAntigravityResponseBytes, privatePermissions: false)
+            XCTAssertTrue(try sideQuestion.confirmsActiveTab(opened))
+            XCTAssertTrue(endpoint.isCurrent())
+            return
+        }
         let viewed = try XCTUnwrap(AntigravityInboxProjection.date(target.annotations?.lastUserViewTime))
         let modified = try XCTUnwrap(AntigravityInboxProjection.date(target.lastModifiedTime))
-        try XCTSkipUnless(viewed >= modified && !target.isWorking && target.annotations?.markedAsUnread != true
-            && target.waitingSteps?.isEmpty != false, "Select an already-read idle conversation without pending requests.")
+        try XCTSkipUnless(viewed >= modified && target.annotations?.markedAsUnread != true,
+                          "Select an already-read standard conversation.")
         try await AgentDesktopLauncherService.shared.open(application: .antigravity, sessionID: id,
                                                           waitForReadReceipt: true)
         XCTAssertTrue(endpoint.isCurrent())

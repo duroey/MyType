@@ -247,3 +247,211 @@ enum AntigravityAccessibilityNavigator {
         return (value as? URL) ?? (value as? String).flatMap { URL(string: $0) }
     }
 }
+
+extension AntigravityAccessibilityNavigator {
+    private struct SideQuestionSection {
+        let header: AXUIElement
+        let rows: [(element: AXUIElement, label: String)]
+        let seeAll: AXUIElement?
+
+        var labels: [String] { rows.map(\.label) }
+    }
+
+    /// Opens the exact side question in the verified owner's native Overview and side panel.
+    ///
+    /// Args:
+    ///   route: Target UUID and expected row order from the native owner's annotations.
+    ///   endpoint: Verified current local Antigravity runtime.
+    ///   configuration: Bounds on native reads, accessibility inspection and polling.
+    ///   storageDirectory: Standard local Antigravity app data directory.
+    static func openSideQuestion(_ route: AntigravitySideQuestionRoute, endpoint: AntigravityLocalRuntime.Endpoint,
+                                 configuration: AgentNotificationConfiguration, storageDirectory: URL) async throws {
+        try AntigravityLocalRuntime.validateDirectoryTree(home: FileManager.default.homeDirectoryForCurrentUser,
+                                                          directory: storageDirectory)
+        let storage = storageDirectory.appendingPathComponent("app_storage.json")
+        let application = AXUIElementCreateApplication(endpoint.appProcessID)
+        AXUIElementSetMessagingTimeout(application, Float(configuration.socketPollSeconds))
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(configuration.ioTimeoutSeconds * Double(configuration.maximumSnapshotRetries))
+        let limit = configuration.maximumAntigravityNavigationElements
+        var openedOverview = false
+        var expandedSection = false
+        var expandedList = false
+        var selected = false
+
+        while clock.now < deadline {
+            try await requireActiveRuntime(endpoint)
+            if let page = focusedOwnerPage(application, route: route, endpoint: endpoint, deadline: deadline, limit: limit) {
+                let nodes = accessibleChildren(of: page, limit: limit, deadline: deadline)
+                if selected {
+                    if showsSideQuestion(route, in: nodes),
+                       let data = try? AntigravityLocalRuntime.readOwnedFile(storage,
+                            maximumBytes: configuration.maximumAntigravityResponseBytes, privatePermissions: false),
+                       (try? route.confirmsActiveTab(data)) == true {
+                        try await requireActiveRuntime(endpoint)
+                        guard focusedOwnerPage(application, route: route, endpoint: endpoint, deadline: deadline,
+                                               limit: limit) == page else {
+                            throw AntigravityRuntimeError.navigationUnavailable
+                        }
+                        return
+                    }
+                } else if let section = sideQuestionSection(in: nodes, rowCount: route.count) {
+                    if route.matchingRowIndex(section.labels) != nil {
+                        try await selectSideQuestion(route, application: application, endpoint: endpoint,
+                                                     configuration: configuration, deadline: deadline)
+                        selected = true
+                    } else if !expandedSection, section.rows.isEmpty {
+                        try await requireActiveRuntime(endpoint)
+                        try press(section.header)
+                        expandedSection = true
+                    } else if !expandedList, route.matchesVisibleRows(section.labels), let seeAll = section.seeAll {
+                        try await requireActiveRuntime(endpoint)
+                        try press(seeAll)
+                        expandedList = true
+                    }
+                } else if !openedOverview, let toggle = overviewToggle(in: nodes) {
+                    try await requireActiveRuntime(endpoint)
+                    try press(toggle)
+                    openedOverview = true
+                }
+            }
+            try await clock.sleep(until: min(deadline, clock.now + .seconds(configuration.socketPollSeconds)))
+        }
+        throw AntigravityRuntimeError.navigationUnavailable
+    }
+
+    /// Reloads the native list and checks the current overview again before pressing one mapped row.
+    private static func selectSideQuestion(_ route: AntigravitySideQuestionRoute, application: AXUIElement,
+                                           endpoint: AntigravityLocalRuntime.Endpoint,
+                                           configuration: AgentNotificationConfiguration,
+                                           deadline: ContinuousClock.Instant) async throws {
+        let data = try await AntigravityLocalRuntime.summaries(endpoint: endpoint, configuration: configuration)
+        let summaries = try AntigravityInboxProjection.decodeSummaries(data)
+        let limit = configuration.maximumAntigravityNavigationElements
+        try await requireActiveRuntime(endpoint)
+        guard try AntigravitySideQuestionRoute.resolve(sessionID: route.sessionID, summaries: summaries,
+                                                     maximumRows: configuration.maximumSessions) == route,
+              let page = focusedOwnerPage(application, route: route, endpoint: endpoint, deadline: deadline, limit: limit),
+              let section = sideQuestionSection(in: accessibleChildren(of: page, limit: limit, deadline: deadline),
+                                               rowCount: route.count),
+              let index = route.matchingRowIndex(section.labels), ContinuousClock.now < deadline else {
+            throw AntigravityRuntimeError.navigationUnavailable
+        }
+        try await requireActiveRuntime(endpoint)
+        guard focusedOwnerPage(application, route: route, endpoint: endpoint, deadline: deadline, limit: limit) == page else {
+            throw AntigravityRuntimeError.navigationUnavailable
+        }
+        try press(section.rows[index].element)
+    }
+
+    /// Requires current consent and the same active signed app before using a native UI control.
+    private static func requireActiveRuntime(_ endpoint: AntigravityLocalRuntime.Endpoint) async throws {
+        try Task.checkCancellation()
+        try AntigravityLocalRuntime.requireAccess()
+        guard endpoint.isCurrent(), await isActive(endpoint) else {
+            throw AntigravityRuntimeError.navigationUnavailable
+        }
+    }
+
+    /// Finds the exact owner route in the active window, outside embedded browser documents.
+    private static func focusedOwnerPage(_ application: AXUIElement, route: AntigravitySideQuestionRoute,
+                                         endpoint: AntigravityLocalRuntime.Endpoint, deadline: ContinuousClock.Instant,
+                                         limit: Int) -> AXUIElement? {
+        guard let window = attribute(application, kAXFocusedWindowAttribute),
+              CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        return accessibleChildren(of: window as! AXUIElement, limit: limit, deadline: deadline).first { node in
+            guard attribute(node, kAXRoleAttribute) as? String == "AXWebArea", let url = url(of: node) else {
+                return false
+            }
+            return AntigravityDesktopNavigator.matchesConversationURL(url, sessionID: route.ownerID,
+                                                                     httpsPort: endpoint.httpsPort)
+        }
+    }
+
+    /// Inspects a bounded AX subtree without descending into another web document.
+    private static func accessibleChildren(of root: AXUIElement, limit: Int,
+                                           deadline: ContinuousClock.Instant) -> [AXUIElement] {
+        var found: [AXUIElement] = []
+        var nodes = [root]
+        var seen: Set<AXUIElement> = []
+        var cursor = 0
+        while cursor < nodes.count, ContinuousClock.now < deadline, !Task.isCancelled {
+            let node = nodes[cursor]
+            cursor += 1
+            guard seen.insert(node).inserted else { continue }
+            let role = attribute(node, kAXRoleAttribute) as? String
+            if node != root, role == "AXWebArea" {
+                // Only a window scan returns document roots. A page scan excludes nested documents.
+                if attribute(root, kAXRoleAttribute) as? String != "AXWebArea" { found.append(node) }
+                continue
+            }
+            found.append(node)
+            if nodes.count < limit, let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+                nodes.append(contentsOf: children.prefix(limit - nodes.count))
+            }
+        }
+        return found
+    }
+
+    /// Identifies the native Overview toggle only while the popover is closed.
+    private static func overviewToggle(in nodes: [AXUIElement]) -> AXUIElement? {
+        let matches = nodes.filter { node in
+            guard let role = attribute(node, kAXRoleAttribute) as? String,
+                  [kAXButtonRole, kAXCheckBoxRole].contains(role), label(of: node) == "Toggle Overview Panel" else {
+                return false
+            }
+            return (attribute(node, kAXValueAttribute) as? NSNumber)?.boolValue != true && canPress(node)
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Reads native row controls immediately after the Side Questions header for this owner.
+    private static func sideQuestionSection(in nodes: [AXUIElement], rowCount: Int) -> SideQuestionSection? {
+        let heading = "Side Questions \(rowCount)"
+        let headers = nodes.filter { node in
+            attribute(node, kAXRoleAttribute) as? String == kAXButtonRole && label(of: node) == heading && canPress(node)
+        }
+        guard headers.count == 1, let header = headers.first,
+              let group = attribute(header, kAXParentAttribute), CFGetTypeID(group) == AXUIElementGetTypeID(),
+              let overview = attribute(group as! AXUIElement, kAXParentAttribute),
+              CFGetTypeID(overview) == AXUIElementGetTypeID(), label(of: overview as! AXUIElement) == "Overview",
+              let siblings = attribute(group as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement],
+              let headerIndex = siblings.firstIndex(of: header) else { return nil }
+
+        var rows: [(element: AXUIElement, label: String)] = []
+        var seeAll: AXUIElement?
+        for sibling in siblings.dropFirst(headerIndex + 1) {
+            if label(of: sibling) == "See all", canPress(sibling) { seeAll = sibling; break }
+            guard rows.count < rowCount, let title = sideQuestionRowLabel(sibling) else { break }
+            rows.append((element: sibling, label: title))
+        }
+        return SideQuestionSection(header: header, rows: rows, seeAll: seeAll)
+    }
+
+    /// Recognizes native question rows without using their delete controls as navigation actions.
+    private static func sideQuestionRowLabel(_ element: AXUIElement) -> String? {
+        guard attribute(element, kAXRoleAttribute) as? String == kAXButtonRole, canPress(element),
+              let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement],
+              let first = children.first, attribute(first, kAXRoleAttribute) as? String == kAXStaticTextRole,
+              let title = attribute(first, kAXValueAttribute) as? String else { return nil }
+        let deleteLabel = "Delete side question: " + title
+        let hasQuestionActions = children.contains { child in
+            guard attribute(child, kAXRoleAttribute) as? String == kAXGroupRole,
+                  let actions = attribute(child, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+            return actions.contains { label(of: $0) == deleteLabel }
+        }
+        return hasQuestionActions ? title : nil
+    }
+
+    /// Verifies the active side pane is visibly rendering a Side Question heading.
+    private static func showsSideQuestion(_ route: AntigravitySideQuestionRoute, in nodes: [AXUIElement]) -> Bool {
+        nodes.contains { node in
+            guard let role = attribute(node, kAXRoleAttribute) as? String, let title = label(of: node) else { return false }
+            if role == kAXButtonRole,
+               AntigravitySideQuestionRoute.normalizedLabel(title) == "Edit side question title: " + route.selectedLabel {
+                return true
+            }
+            return role == kAXGroupRole && route.selectedLabel == "Side Question" && title == "Side Question"
+        }
+    }
+}

@@ -1,0 +1,89 @@
+import Foundation
+import XCTest
+@testable import Type4Me
+
+final class AntigravitySideQuestionRouteTests: XCTestCase {
+    private let ownerID = "00000000-0000-4000-8000-000000000001"
+    private let otherID = "00000000-0000-4000-8000-000000000002"
+    private let selectedID = "00000000-0000-4000-8000-000000000003"
+
+    /// Resolves the owner and overview row by ID even when both questions share a title.
+    func testSideQuestionsWithIdenticalTitlesUseNativeIDOrder() throws {
+        let route = try XCTUnwrap(AntigravitySideQuestionRoute.resolve(
+            sessionID: selectedID, summaries: catalog(), maximumRows: 20
+        ))
+        XCTAssertEqual(route.ownerID, ownerID)
+        XCTAssertEqual(route.sessionID, selectedID)
+        XCTAssertEqual(route.matchingRowIndex(["Same  title", "Same title"]), 1)
+        XCTAssertNil(route.matchingRowIndex(["Same title"]))
+        XCTAssertNil(route.matchingRowIndex(["An unexpected title", "Same title"]))
+        XCTAssertNil(route.matchingRowIndex(["Same title", "Same title", "Another row"]))
+    }
+
+    /// Rejects missing, ambiguous and remote owners before touching the desktop.
+    func testSideQuestionRequiresUniqueLocalOwner() throws {
+        for summaries in [
+            try catalog().filter { $0.key != ownerID },
+            try catalog(additionalOwner: true),
+            try catalog(ownerIsCloud: true),
+        ] {
+            XCTAssertThrowsError(try AntigravitySideQuestionRoute.resolve(
+                sessionID: selectedID, summaries: summaries, maximumRows: 20
+            ))
+        }
+        XCTAssertNil(try AntigravitySideQuestionRoute.resolve(
+            sessionID: ownerID, summaries: catalog(), maximumRows: 20
+        ))
+    }
+
+    /// Checks the exact active native tab and its content rather than a matching title or an inactive tab.
+    func testReceiptRequiresActiveTabForExactSideQuestionAndOwner() throws {
+        let route = try XCTUnwrap(AntigravitySideQuestionRoute.resolve(
+            sessionID: selectedID, summaries: catalog(), maximumRows: 20
+        ))
+        XCTAssertTrue(try route.confirmsActiveTab(layout(activeID: selectedID)))
+        XCTAssertFalse(try route.confirmsActiveTab(layout(activeID: otherID)))
+        XCTAssertFalse(try route.confirmsActiveTab(layout(activeID: selectedID, misboundContent: true)))
+        XCTAssertFalse(try route.confirmsActiveTab(layout(activeID: selectedID, storedOwner: otherID)))
+        XCTAssertFalse(try route.confirmsActiveTab(layout(activeID: selectedID, version: 2)))
+    }
+
+    /// Makes native summary fixtures with the same title on both questions and the owner.
+    private func catalog(additionalOwner: Bool = false, ownerIsCloud: Bool = false) throws -> [String: AntigravityNativeSummary] {
+        let annotations = """
+            {"sideQuestionCascadeIds":["\(selectedID)","\(otherID)"],
+             "sideQuestionTitles":{"\(selectedID)":"Same title","\(otherID)":"Same title"}}
+            """
+        let thirdOwner = additionalOwner ? """
+            , "00000000-0000-4000-8000-000000000004":{"annotations":\(annotations)}
+            """ : ""
+        return try AntigravityInboxProjection.decodeSummaries(Data("""
+            {"trajectorySummaries":{
+             "\(ownerID)":{"summary":"Same title","cloud":\(ownerIsCloud),"annotations":\(annotations)},
+             "\(selectedID)":{"summary":"Same title","trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"},
+             "\(otherID)":{"summary":"Same title","trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"}
+             \(thirdOwner)
+            }}
+            """.utf8))
+    }
+
+    /// Encodes a native auxiliary-pane receipt with independent owner, tab and conversation identities.
+    private func layout(activeID: String, misboundContent: Bool = false, storedOwner: String? = nil,
+                        version: Int = 1) throws -> Data {
+        let tabs = [otherID, selectedID].map { id -> [String: Any] in
+            let conversation = id == selectedID && misboundContent ? otherID : id
+            return [
+                "id": "side_question__" + id,
+                "content": [
+                    "type": "sideQuestionView",
+                    "sideQuestionView": ["cascadeId": conversation, "parentCascadeId": ownerID],
+                ],
+            ]
+        }
+        let inner = try JSONSerialization.data(withJSONObject: [
+            "version": version,
+            "conversationPanes": [storedOwner ?? ownerID: ["activeTabId": "side_question__" + activeID, "tabs": tabs]],
+        ])
+        return try JSONSerialization.data(withJSONObject: ["aux-pane-v2-session": String(decoding: inner, as: UTF8.self)])
+    }
+}

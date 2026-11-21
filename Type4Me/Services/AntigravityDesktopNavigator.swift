@@ -47,10 +47,21 @@ enum AntigravityDesktopNavigator {
         let directory = home.appendingPathComponent("Library/Application Support/Antigravity", isDirectory: true)
         let debuggerRecord = directory.appendingPathComponent("DevToolsActivePort")
         if !FileManager.default.fileExists(atPath: debuggerRecord.path) {
-            let title = uniqueSearchTitle(sessionID: identifier, summaries: summaries,
+            let sideQuestion = try AntigravitySideQuestionRoute.resolve(sessionID: identifier, summaries: summaries,
+                                                                        maximumRows: configuration.maximumSessions)
+            let nativeRoute = sideQuestion?.ownerID ?? identifier
+            let searchable = sideQuestion == nil ? summaries : summaries.filter {
+                $0.value.trajectoryType != AntigravitySideQuestionRoute.trajectoryType
+            }
+            let title = uniqueSearchTitle(sessionID: nativeRoute, summaries: searchable,
                                           maximumCharacters: configuration.maximumPreviewCharacters)
-            try await AntigravityAccessibilityNavigator.open(sessionID: identifier, searchTitle: title, endpoint: endpoint,
+            try await AntigravityAccessibilityNavigator.open(sessionID: nativeRoute, searchTitle: title, endpoint: endpoint,
                                                                configuration: configuration)
+            if let sideQuestion {
+                try await AntigravityAccessibilityNavigator.openSideQuestion(sideQuestion, endpoint: endpoint,
+                                                                             configuration: configuration,
+                                                                             storageDirectory: directory)
+            }
             return
         }
         try AntigravityLocalRuntime.validateDirectoryTree(home: home, directory: directory)
