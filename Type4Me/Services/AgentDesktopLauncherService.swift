@@ -267,6 +267,32 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         return supportsClaudeNativeSessionNavigation(at: applicationURL)
     }
 
+    /// Opens a selected existing conversation and acknowledges its pending completion.
+    ///
+    /// Args:
+    ///   session: Exact native conversation selected from outside the inbox.
+    ///   inbox: Memory-only store, replaceable for isolated navigation tests.
+    ///   sessionAccessAllowed: Current consent, checked before and after opening.
+    /// Raises:
+    ///   AgentDesktopLauncherError: The native route could not be opened.
+    @MainActor
+    func openExistingConversation(
+        _ session: AgentSessionDescriptor,
+        inbox: AgentInboxStore? = nil,
+        sessionAccessAllowed: () -> Bool = { AgentSessionPrivacy.isAllowed }
+    ) async throws {
+        // WorkBuddy's native observer consumes the completion on its read transition.
+        let store = session.application != .workBuddy && sessionAccessAllowed() ? (inbox ?? .shared) : nil
+        let completion = store?.items.first {
+            $0.id == session.id && $0.status == .completed && $0.pendingRequests.isEmpty
+        }
+        try await open(application: session.application, sessionID: session.sessionID,
+                       waitForReadReceipt: completion != nil)
+        try Task.checkCancellation()
+        guard let completion, sessionAccessAllowed() else { return }
+        store?.acknowledgeOpened(completion)
+    }
+
     /// Opens the chosen desktop agent, project, or supported existing chat.
     ///
     /// Args:

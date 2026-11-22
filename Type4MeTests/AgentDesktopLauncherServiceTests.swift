@@ -605,6 +605,101 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         XCTAssertEqual(url?.absoluteString, "codex://threads/thread-abc_123")
     }
 
+    /// Opening from search or handoff consumes the completed update for the exact native session.
+    @MainActor
+    func testExistingConversationOpenConsumesItsExactCompletion() async throws {
+        _ = try makeApplication(named: "Codex.app", application: .codex)
+        let recorder = Recorder()
+        let service = makeService(recorder: recorder)
+        let inbox = AgentInboxStore()
+        let selected = inboxSession()
+        let sameTitle = inboxSession(id: "other-chat")
+        let sameID = inboxSession(application: .claudeCode)
+        for session in [selected, sameTitle, sameID] {
+            inbox.apply(.init(session: session, status: .completed, completionID: "turn"))
+        }
+
+        try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true })
+
+        XCTAssertEqual(recorder.opens.map { $0.1?.absoluteString }, ["codex://threads/inbox-chat"])
+        XCTAssertEqual(Set(inbox.items.map(\.id)), Set([sameTitle.id, sameID.id]))
+        inbox.cancelCompletionAlerts()
+    }
+
+    /// An open leaves the selected conversation's unanswered question and approval in the queue.
+    @MainActor
+    func testExistingConversationOpenRetainsPendingActions() async throws {
+        _ = try makeApplication(named: "Codex.app", application: .codex)
+        let service = makeService()
+        let inbox = AgentInboxStore()
+        let selected = inboxSession()
+        let requests: [AgentInboxRequest] = [
+            .init(id: "question", kind: .input, text: "Which branch?"),
+            .init(id: "approval", kind: .approval, text: "Approve changes?"),
+        ]
+        inbox.apply(.init(session: selected, status: .completed, pendingRequests: requests, completionID: "turn"))
+
+        try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true })
+
+        XCTAssertEqual(inbox.items.first?.pendingRequests, requests)
+        XCTAssertEqual(inbox.items.count, 1)
+        XCTAssertTrue(inbox.items.first?.needsAttention == true)
+    }
+
+    /// A failed navigation preserves the original unread completion.
+    @MainActor
+    func testExistingConversationOpenFailureRetainsCompletion() async throws {
+        _ = try makeApplication(named: "Codex.app", application: .codex)
+        let service = makeService(applicationOpener: { _, _ in throw StubError.rejected })
+        let inbox = AgentInboxStore()
+        let selected = inboxSession()
+        inbox.apply(.init(session: selected, status: .completed, completionID: "turn"))
+
+        do {
+            try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true })
+            XCTFail("The rejected native route must report a launch failure.")
+        } catch {
+            XCTAssertEqual(error as? AgentDesktopLauncherError, .launchFailed(.codex))
+        }
+
+        XCTAssertEqual(inbox.items.first?.id, selected.id)
+        XCTAssertTrue(inbox.items.first?.isUnread == true)
+        inbox.cancelCompletionAlerts()
+    }
+
+    /// A navigation receipt applies to the completion present when the user opened the conversation.
+    @MainActor
+    func testExistingConversationOpenPreservesCompletionArrivingDuringLaunch() async throws {
+        _ = try makeApplication(named: "Codex.app", application: .codex)
+        let inbox = AgentInboxStore()
+        let selected = inboxSession()
+        inbox.apply(.init(session: selected, status: .completed, preview: "Previous answer", completionID: "first"))
+        let service = makeService(applicationOpener: { _, _ in
+            await inbox.apply(.init(session: selected, status: .completed,
+                                   preview: "New answer", completionID: "second"))
+        })
+
+        try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true })
+
+        XCTAssertEqual(inbox.items.first?.preview, "New answer")
+        XCTAssertTrue(inbox.items.first?.isUnread == true)
+        inbox.cancelCompletionAlerts()
+    }
+
+    /// Builds same-title synthetic sessions for exact application and session matching.
+    ///
+    /// Args:
+    ///   id: Native session ID in the fake application.
+    ///   application: Desktop source owning the test session.
+    /// Returns:
+    ///   The descriptor passed to normal existing-session navigation.
+    private func inboxSession(id: String = "inbox-chat", application: AgentDesktopApplication = .codex)
+        -> AgentSessionDescriptor {
+        .init(sessionID: id, application: application, title: "Same title", workspacePath: nil,
+              updatedAt: 1, matchTexts: [],
+              openCapability: application == .codex ? .codexDeepLink : .claudeNativeDeepLink)
+    }
+
     /// Verifies an existing native Claude chat keeps its identifier as query data.
     ///
     /// Raises:

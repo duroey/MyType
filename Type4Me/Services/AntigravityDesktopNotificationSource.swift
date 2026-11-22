@@ -226,12 +226,14 @@ struct AntigravityInboxProjection {
     ///   summaries: Bounded, top-level desktop conversations.
     ///   tails: User-visible reply evidence read from exact native paths.
     ///   timers: Verified or unresolved background timers by conversation, or nil when unavailable.
+    ///   viewedConversationID: Exact conversation visible in the verified foreground window.
     ///   runtimeIdentity: Verified PID and kernel start identity; changes discard old active cycles.
     ///   observedAt: Receipt time used by the shared queue to reject late updates.
     /// Returns:
     ///   State updates containing no tool, thinking, or credential payloads.
     mutating func apply(summaries: [String: AntigravityNativeSummary], tails: [String: AntigravityTranscriptTail],
                         timers: [String: AntigravityTimerStatus]? = [:],
+                        viewedConversationID: String? = nil,
                         runtimeIdentity: String, observedAt: Date = Date()) -> [AgentInboxUpdate] {
         var updates: [AgentInboxUpdate] = []
         let restarting = self.runtimeIdentity != nil && self.runtimeIdentity != runtimeIdentity
@@ -318,14 +320,29 @@ struct AntigravityInboxProjection {
             entry.status = status
             entries[id] = entry
             let tail = tails[id]
+            // The foreground probe targets a completion already in the queue. A completion
+            // discovered in this same poll must receive its own viewing evidence.
+            let viewedRetainedCompletion = id == viewedConversationID && status == .idle
             updates.append(AgentInboxUpdate(session: session, status: status,
                 pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
                 preview: tail?.text ?? "", completionID: completion,
                 nativeHasUnreadTurn: Self.nativeReadState(native, awaitingTimerResult: hasActiveTimer
-                    || timerStatusUncertain || entry.timerReplyFloor != nil),
+                    || timerStatusUncertain || entry.timerReplyFloor != nil,
+                    viewedInForeground: viewedRetainedCompletion),
                 observedAt: observedAt))
         }
         return updates
+    }
+
+    /// Determines whether a quiescent summary needs separate foreground viewing evidence.
+    ///
+    /// Args:
+    ///   native: Current signed runtime summary for a retained completion.
+    /// Returns:
+    ///   True when the native summary supplies no read decision.
+    static func needsForegroundRead(_ native: AntigravityNativeSummary) -> Bool {
+        native.status == "CASCADE_RUN_STATUS_IDLE" && !native.isWorking
+            && nativeReadState(native, awaitingTimerResult: false) == nil
     }
 
     /// Derives an exact conversation's read receipt independently of its cached reply transcript.
@@ -333,15 +350,17 @@ struct AntigravityInboxProjection {
     /// Args:
     ///   native: Fresh native summary containing the current turn and viewing annotations.
     ///   awaitingTimerResult: Whether a newer reply is still required after background work.
+    ///   viewedInForeground: Whether the exact completed conversation was verified on screen.
     /// Returns:
     ///   Explicit unread, verified viewing after the latest quiescent update, or nil without evidence.
-    private static func nativeReadState(_ native: AntigravityNativeSummary, awaitingTimerResult: Bool) -> Bool? {
+    private static func nativeReadState(_ native: AntigravityNativeSummary, awaitingTimerResult: Bool,
+                                        viewedInForeground: Bool = false) -> Bool? {
         if native.annotations?.markedAsUnread == true { return true }
         guard !awaitingTimerResult, native.status == "CASCADE_RUN_STATUS_IDLE", !native.isWorking, native.turnID != nil,
               let inputAt = Self.date(native.lastUserInputTime),
-              let modifiedAt = Self.date(native.lastModifiedTime), modifiedAt >= inputAt,
-              let viewedAt = Self.date(native.annotations?.lastUserViewTime), viewedAt >= modifiedAt else { return nil }
-        return false
+              let modifiedAt = Self.date(native.lastModifiedTime), modifiedAt >= inputAt else { return nil }
+        if viewedInForeground { return false }
+        return Self.date(native.annotations?.lastUserViewTime).map { $0 >= modifiedAt } == true ? false : nil
     }
 
     /// Emits loss of observation once, preserving successful notifications and pending requests in the store.
@@ -408,6 +427,7 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     private let configuration: AgentNotificationConfiguration
     private let home: URL
     private let accessCheck: @Sendable () -> Bool
+    private let completionCandidates: @MainActor @Sendable () -> Set<String>
 
     /// Creates an observer governed by the same conversation permission as the other sources.
     ///
@@ -415,11 +435,14 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     ///   configuration: Polling, network and transcript bounds.
     ///   home: User home, replaceable for isolated filesystem fixtures.
     ///   accessCheck: Permission gate checked before and after every asynchronous read.
+    ///   completionCandidates: Current Antigravity completions that may need a viewing receipt.
     init(configuration: AgentNotificationConfiguration = .init(), home: URL = FileManager.default.homeDirectoryForCurrentUser,
-         accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed }) {
+         accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed },
+         completionCandidates: @escaping @MainActor @Sendable () -> Set<String> = { [] }) {
         self.configuration = configuration
         self.home = home
         self.accessCheck = accessCheck
+        self.completionCandidates = completionCandidates
     }
 
     /// Reconciles native snapshots until cancellation or permission withdrawal.
@@ -474,10 +497,20 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
                         }
                         tailCursor = (tailCursor + count) % needed.count
                     }
+                    let completedIDs = await completionCandidates()
+                    guard !Task.isCancelled, accessCheck() else { break }
+                    let candidates = Set(selected.lazy.filter {
+                        completedIDs.contains($0.key) && AntigravityInboxProjection.needsForegroundRead($0.value)
+                    }.map(\.key))
+                    let viewedID = await AntigravityAccessibilityNavigator.viewedConversationID(
+                        candidates: candidates, summaries: summaries, endpoint: endpoint,
+                        configuration: configuration, home: home
+                    )
                     guard !Task.isCancelled, accessCheck() else { break }
                     guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
                     lastFailureCategory = nil
                     for update in projection.apply(summaries: summaries, tails: tails, timers: timers,
+                                                   viewedConversationID: viewedID,
                                                    runtimeIdentity: endpoint.identity) {
                         guard !Task.isCancelled, accessCheck() else { return }
                         await emit(update)

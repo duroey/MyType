@@ -197,7 +197,7 @@ final class AgentHandoffViewModel {
         historyLoader: @escaping HistoryLoader = { try await AgentHandoffHistoryService.shared.load(source: $0) },
         sender: @escaping Sender = { try await AgentHandoffDeliveryService.shared.send(history: $0, target: $1, instruction: $2) },
         opener: @escaping Opener = {
-            try await AgentDesktopLauncherService.shared.open(application: $0.application, sessionID: $0.sessionID)
+            try await AgentDesktopLauncherService.shared.openExistingConversation($0)
         },
         discarder: @escaping Discarder = { await AgentHandoffHistoryService.shared.discardUnsent($0) },
         suggester: @escaping Suggester = { try await AgentHandoffSuggestionService.shared.suggest($0, sessions: $1) }

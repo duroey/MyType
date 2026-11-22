@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import os
 
@@ -14,6 +15,65 @@ enum AntigravityAccessibilityNavigator {
         var searchField: AXUIElement?
         var matchingPickerItem: AXUIElement?
         var ambiguousPickerItems = false
+    }
+
+    /// Reads the exact conversation displayed by the frontmost Antigravity window.
+    ///
+    /// Args:
+    ///   candidates: Retained completed sessions without a native view receipt.
+    ///   summaries: Current native catalog for verifying conversation and side-pane identity.
+    ///   endpoint: Verified Antigravity runtime and renderer origin.
+    ///   configuration: Bounds for the local layout and accessibility inspection.
+    ///   home: User home containing Antigravity's verified layout directory.
+    /// Returns:
+    ///   The exact visible candidate ID when the focused window and native identity agree.
+    static func viewedConversationID(candidates: Set<String>, summaries: [String: AntigravityNativeSummary],
+                                     endpoint: AntigravityLocalRuntime.Endpoint,
+                                     configuration: AgentNotificationConfiguration, home: URL) async -> String? {
+        guard !candidates.isEmpty, !Task.isCancelled, AgentSessionPrivacy.isAllowed, AXIsProcessTrusted(),
+              await isForegroundOnUnlockedConsole(endpoint.appProcessID), endpoint.isCurrent() else { return nil }
+
+        let application = AXUIElementCreateApplication(endpoint.appProcessID)
+        AXUIElementSetMessagingTimeout(application, Float(configuration.socketPollSeconds))
+        guard let window = axElement(attribute(application, kAXFocusedWindowAttribute)),
+              attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
+              attribute(window, kAXMinimizedAttribute) as? Bool != true else { return nil }
+
+        let deadline = ContinuousClock.now + .seconds(configuration.viewingEvidenceMaxAgeSeconds)
+        let limit = configuration.maximumAntigravityNavigationElements
+        let pages = accessibleChildren(of: window, limit: limit, deadline: deadline).filter { node in
+            guard ContinuousClock.now < deadline, attribute(node, kAXRoleAttribute) as? String == "AXWebArea",
+                  let address = url(of: node) else { return false }
+            return AntigravityDesktopNavigator.isNativePage(address, httpsPort: endpoint.httpsPort)
+        }
+        guard pages.count == 1, let page = pages.first, let address = url(of: page) else { return nil }
+        let pageID = address.lastPathComponent
+        guard AntigravityDesktopNavigator.matchesConversationURL(address, sessionID: pageID, httpsPort: endpoint.httpsPort),
+              let summary = summaries[pageID], summary.isTopLevelLocal else { return nil }
+
+        let viewedID: String
+        if summary.annotations?.sideQuestionCascadeIds?.isEmpty == false {
+            // The owner's page remains loaded while a side question is displayed in its auxiliary pane.
+            let directory = home.appendingPathComponent("Library/Application Support/Antigravity", isDirectory: true)
+            let layout = directory.appendingPathComponent("app_storage.json")
+            guard (try? AntigravityLocalRuntime.validateDirectoryTree(home: home, directory: directory)) != nil,
+                  let data = try? AntigravityLocalRuntime.readOwnedFile(layout,
+                      maximumBytes: configuration.maximumAntigravityResponseBytes, privatePermissions: false),
+                  let route = try? AntigravitySideQuestionRoute.activeViewingRoute(ownerID: pageID, data: data,
+                      summaries: summaries, maximumRows: configuration.maximumSessions),
+                  candidates.contains(route.sessionID),
+                  showsSideQuestion(route, in: accessibleChildren(of: page, limit: limit, deadline: deadline),
+                                    deadline: deadline) else { return nil }
+            viewedID = route.sessionID
+        } else {
+            viewedID = pageID
+        }
+
+        guard candidates.contains(viewedID),
+              axElement(attribute(application, kAXFocusedWindowAttribute)) == window, url(of: page) == address,
+              await isForegroundOnUnlockedConsole(endpoint.appProcessID), endpoint.isCurrent(),
+              ContinuousClock.now < deadline, !Task.isCancelled, AgentSessionPrivacy.isAllowed else { return nil }
+        return viewedID
     }
 
     /// Activates the signed app and opens its exact local conversation link.
@@ -393,7 +453,7 @@ extension AntigravityAccessibilityNavigator {
         try await context.requireForeground(foreground)
         guard let page = context.page(), let tab = context.tabState() else { return false }
         let nodes = accessibleChildren(of: page, limit: context.limit, deadline: context.deadline)
-        if tab.active, showsSideQuestion(context.route, in: nodes) { return true }
+        if tab.active, showsSideQuestion(context.route, in: nodes, deadline: context.deadline) { return true }
         guard let title = tab.directTitle, let control = mountedTabControl(in: nodes, title: title, deadline: context.deadline)
             else { return false }
         try await context.requireForeground(foreground)
@@ -535,7 +595,7 @@ extension AntigravityAccessibilityNavigator {
             try await context.requireForeground(foreground)
             if context.tabState()?.active == true, let page = context.page() {
                 let nodes = accessibleChildren(of: page, limit: context.limit, deadline: context.deadline)
-                if showsSideQuestion(context.route, in: nodes) { return }
+                if showsSideQuestion(context.route, in: nodes, deadline: context.deadline) { return }
             }
             try await context.poll()
         }
@@ -548,7 +608,8 @@ extension AntigravityAccessibilityNavigator {
         try await context.requireForeground(foreground)
         guard context.tabState()?.active == true, let page = context.page(),
               showsSideQuestion(context.route, in: accessibleChildren(of: page, limit: context.limit,
-                                                                       deadline: context.deadline)) else {
+                                                                       deadline: context.deadline),
+                                deadline: context.deadline) else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
         if foreground != context.runtime.appProcessID {
@@ -572,6 +633,15 @@ extension AntigravityAccessibilityNavigator {
     @MainActor
     private static func foregroundPID() -> pid_t? {
         NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    /// Checks that the verified process owns the active unlocked console.
+    @MainActor
+    private static func isForegroundOnUnlockedConsole(_ pid: pid_t) -> Bool {
+        guard foregroundPID() == pid else { return false }
+        let console = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return console?["kCGSSessionOnConsoleKey"] as? Bool == true
+            && console?["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
     /// Applies temporary macOS app visibility to the verified application.
@@ -664,18 +734,20 @@ extension AntigravityAccessibilityNavigator {
     }
 
     /// Verifies the active side pane is visibly rendering a Side Question heading.
-    private static func showsSideQuestion(_ route: AntigravitySideQuestionRoute, in nodes: [AXUIElement]) -> Bool {
-        let showsOverview = nodes.contains { node in
-            attribute(node, kAXRoleAttribute) as? String == kAXGroupRole && label(of: node) == "Overview"
-        }
-        guard !showsOverview else { return false }
-        return nodes.contains { node in
-            guard let role = attribute(node, kAXRoleAttribute) as? String, let title = label(of: node) else { return false }
-            if role == kAXButtonRole,
-               AntigravitySideQuestionRoute.normalizedLabel(title) == "Edit side question title: " + route.selectedLabel {
-                return true
+    private static func showsSideQuestion(_ route: AntigravitySideQuestionRoute, in nodes: [AXUIElement],
+                                          deadline: ContinuousClock.Instant) -> Bool {
+        var headingVisible = false
+        for node in nodes {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
+            guard let role = attribute(node, kAXRoleAttribute) as? String,
+                  role == kAXGroupRole || role == kAXButtonRole, let title = label(of: node) else { continue }
+            if role == kAXGroupRole {
+                if title == "Overview" { return false }
+                if route.selectedLabel == "Side Question", title == "Side Question" { headingVisible = true }
+            } else if AntigravitySideQuestionRoute.normalizedLabel(title) == "Edit side question title: " + route.selectedLabel {
+                headingVisible = true
             }
-            return role == kAXGroupRole && route.selectedLabel == "Side Question" && title == "Side Question"
         }
+        return headingVisible
     }
 }

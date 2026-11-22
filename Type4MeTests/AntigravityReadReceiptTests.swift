@@ -28,6 +28,24 @@ final class AntigravityReadReceiptTests: XCTestCase {
         XCTAssertEqual(popups, 2)
     }
 
+    /// A verified foreground conversation consumes its own result when the native view time is stale.
+    func testForegroundConversationConsumesItsExactCompletionWithoutNativeReceipt() throws {
+        let inbox = store()
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let finished = try native(viewedAt: 5)
+        observe(try native("RUNNING"), projection: &projection, inbox: inbox)
+        observe(finished, projection: &projection, inbox: inbox, tail: finalReply())
+        observe(finished, projection: &projection, inbox: inbox,
+                viewedConversationID: "00000000-0000-4000-8000-000000000002")
+        XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
+
+        observe(finished, projection: &projection, inbox: inbox, viewedConversationID: identifier)
+
+        XCTAssertTrue(inbox.items.isEmpty)
+        observe(finished, projection: &projection, inbox: inbox)
+        XCTAssertTrue(inbox.items.isEmpty)
+    }
+
     /// Native restart may discard reply caches but cannot prevent a subsequent direct read receipt.
     func testDirectViewAfterNativeRestartWorksWithoutTranscriptCache() throws {
         let inbox = store()
@@ -56,7 +74,8 @@ final class AntigravityReadReceiptTests: XCTestCase {
             var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
             let fields: [String: Any] = ["waitingSteps": [["stepIndex": 3,
                 "step": ["status": "CORTEX_STEP_STATUS_WAITING", "requestedInteraction": [field: interaction]]]]]
-            observe(try native(extra: fields), projection: &projection, inbox: inbox)
+            observe(try native(extra: fields), projection: &projection, inbox: inbox,
+                    viewedConversationID: identifier)
             let pending = try XCTUnwrap(inbox.items.first)
             XCTAssertTrue(pending.isUnread)
 
@@ -94,7 +113,8 @@ final class AntigravityReadReceiptTests: XCTestCase {
                                    "lastUserInputStepIndex": 5, "stepCount": 9]
         observe(try native("RUNNING", viewedAt: 11.125, extra: next), projection: &projection, inbox: inbox)
         let reply = AntigravityTranscriptTail(stepIndex: 8, date: start.addingTimeInterval(22), text: "New result")
-        observe(try native(viewedAt: 11.125, extra: next), projection: &projection, inbox: inbox, tail: reply)
+        observe(try native(viewedAt: 11.125, extra: next), projection: &projection, inbox: inbox, tail: reply,
+                viewedConversationID: identifier)
         XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
     }
 
@@ -104,7 +124,8 @@ final class AntigravityReadReceiptTests: XCTestCase {
         var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
         observe(try native("RUNNING"), projection: &projection, inbox: inbox)
         let unread: [String: Any] = ["annotations": ["lastUserViewTime": timestamp(11.125), "markedAsUnread": true]]
-        observe(try native(extra: unread), projection: &projection, inbox: inbox, tail: finalReply())
+        observe(try native(extra: unread), projection: &projection, inbox: inbox, tail: finalReply(),
+                viewedConversationID: identifier)
         XCTAssertTrue(try XCTUnwrap(inbox.items.first).isUnread)
         observe(try native(viewedAt: 11.125), projection: &projection, inbox: inbox)
         XCTAssertTrue(inbox.items.isEmpty)
@@ -158,10 +179,13 @@ final class AntigravityReadReceiptTests: XCTestCase {
     ///   inbox: Memory-only inbox receiving the projected updates.
     ///   tail: Optional cached final reply, omitted after a native process restart.
     ///   runtime: Synthetic verified runtime identity.
+    ///   viewedConversationID: Exact synthetic foreground conversation, if verified.
     private func observe(_ native: AntigravityNativeSummary, projection: inout AntigravityInboxProjection,
-                         inbox: AgentInboxStore, tail: AntigravityTranscriptTail? = nil, runtime: String = "one") {
+                         inbox: AgentInboxStore, tail: AntigravityTranscriptTail? = nil, runtime: String = "one",
+                         viewedConversationID: String? = nil) {
         let tails = tail.map { [identifier: $0] } ?? [:]
-        for update in projection.apply(summaries: [identifier: native], tails: tails, runtimeIdentity: runtime) {
+        for update in projection.apply(summaries: [identifier: native], tails: tails,
+                                       viewedConversationID: viewedConversationID, runtimeIdentity: runtime) {
             inbox.apply(update)
         }
     }

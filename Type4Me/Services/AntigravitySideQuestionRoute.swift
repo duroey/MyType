@@ -82,6 +82,27 @@ struct AntigravitySideQuestionRoute: Equatable, Sendable {
             && labels.map(Self.normalizedLabel) == rows.prefix(labels.count).map(\.label)
     }
 
+    /// Identifies the active saved side question to corroborate against its visible heading.
+    ///
+    /// Args:
+    ///   ownerID: Conversation ID from the focused window's native page.
+    ///   data: Bounded native layout data.
+    ///   summaries: Current catalog of native conversation identities.
+    ///   maximumRows: Maximum size of the owner's side question list.
+    /// Returns:
+    ///   A route with an exact active tab and an unambiguous heading, if available.
+    static func activeViewingRoute(ownerID: String, data: Data,
+                                   summaries: [String: AntigravityNativeSummary], maximumRows: Int) throws -> Self? {
+        guard let pane = try pane(ownerID: ownerID, from: data),
+              let tab = pane.tabs.first(where: { $0.id == pane.activeTabId }),
+              let id = boundID(tab, ownerID: ownerID),
+              let route = try resolve(sessionID: id, summaries: summaries, maximumRows: maximumRows),
+              route.ownerID == ownerID,
+              route.rows.lazy.filter({ $0.label == route.selectedLabel }).count == 1 else { return nil }
+        let tabState = route.tabState(in: pane)
+        return tabState.active && tabState.directTitle != nil ? route : nil
+    }
+
     /// Confirms that the persisted active tab is bound to this exact owner and side question.
     ///
     /// Args:
@@ -99,30 +120,41 @@ struct AntigravitySideQuestionRoute: Equatable, Sendable {
     /// Returns:
     ///   The active-ID receipt and any label suitable for selecting the existing tab.
     func tabState(_ data: Data) throws -> TabState {
-        let unavailable = TabState(active: false, directTitle: nil)
-        let decoder = JSONDecoder()
-        guard let stored = try decoder.decode(Preferences.self, from: data).auxiliaryPane else { return unavailable }
-        let layout = try decoder.decode(Layout.self, from: Data(stored.utf8))
+        guard let pane = try Self.pane(ownerID: ownerID, from: data) else {
+            return TabState(active: false, directTitle: nil)
+        }
+        return tabState(in: pane)
+    }
+
+    /// Checks the decoded owner's pane for an exact tab identity and unique rendered label.
+    private func tabState(in pane: Layout.Pane) -> TabState {
         let target = "side_question__" + sessionID
-        guard layout.version == 1, let pane = layout.conversationPanes[ownerID] else { return unavailable }
         let matches = pane.tabs.filter { $0.id == target }
-        guard matches.count == 1, let tab = matches.first, boundID(tab) == sessionID else {
-            return unavailable
+        guard matches.count == 1, let tab = matches.first, Self.boundID(tab, ownerID: ownerID) == sessionID else {
+            return TabState(active: false, directTitle: nil)
         }
         let mounted = pane.tabs.filter { $0.content.type == "sideQuestionView" }
         let labels = mounted.compactMap { tab in
-            boundID(tab).flatMap { id in rows.first(where: { $0.id == id })?.label }
+            Self.boundID(tab, ownerID: ownerID).flatMap { id in rows.first(where: { $0.id == id })?.label }
         }
         let title = labels.count == mounted.count && labels.filter { $0 == selectedLabel }.count == 1
             ? selectedLabel : nil
         return TabState(active: pane.activeTabId == target, directTitle: title)
     }
 
+    /// Selects the requested owner's pane from the known layout version.
+    private static func pane(ownerID: String, from data: Data) throws -> Layout.Pane? {
+        let decoder = JSONDecoder()
+        guard let stored = try decoder.decode(Preferences.self, from: data).auxiliaryPane else { return nil }
+        let layout = try decoder.decode(Layout.self, from: Data(stored.utf8))
+        return layout.version == 1 ? layout.conversationPanes[ownerID] : nil
+    }
+
     /// Accepts only a saved side-question tab whose content agrees with its key and owner.
-    private func boundID(_ tab: Layout.Pane.Tab) -> String? {
+    private static func boundID(_ tab: Layout.Pane.Tab, ownerID: String) -> String? {
         guard tab.content.type == "sideQuestionView", let question = tab.content.sideQuestionView,
-              let id = Self.canonicalID(question.cascadeId), tab.id == "side_question__" + id,
-              question.parentCascadeId == nil || Self.canonicalID(question.parentCascadeId) == ownerID else { return nil }
+              let id = canonicalID(question.cascadeId), tab.id == "side_question__" + id,
+              question.parentCascadeId == nil || canonicalID(question.parentCascadeId) == ownerID else { return nil }
         return id
     }
 

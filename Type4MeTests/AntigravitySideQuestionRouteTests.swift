@@ -65,6 +65,30 @@ final class AntigravitySideQuestionRouteTests: XCTestCase {
         XCTAssertEqual(try ambiguous.tabState(layout(activeID: selectedID, onlyTarget: true)).directTitle, "Same title")
     }
 
+    /// Passive viewing identifies the active side tab only when its owner, ID and heading are corroborated.
+    func testActiveViewingRouteRequiresExactOwnerAndUnambiguousMountedTab() throws {
+        let summaries = try catalog(otherTitle: "Neighbor")
+        let target = try AntigravitySideQuestionRoute.activeViewingRoute(ownerID: ownerID,
+            data: layout(activeID: selectedID), summaries: summaries, maximumRows: 20)
+        XCTAssertEqual(target?.sessionID, selectedID)
+        let neighbor = try AntigravitySideQuestionRoute.activeViewingRoute(ownerID: ownerID,
+            data: layout(activeID: otherID), summaries: summaries, maximumRows: 20)
+        XCTAssertEqual(neighbor?.sessionID, otherID)
+
+        for unverified in [
+            try layout(activeID: selectedID, misboundContent: true),
+            try layout(activeID: selectedID, storedOwner: otherID),
+            try layout(activeID: selectedID, version: 2),
+        ] {
+            XCTAssertNil(try AntigravitySideQuestionRoute.activeViewingRoute(ownerID: ownerID,
+                data: unverified, summaries: summaries, maximumRows: 20))
+        }
+        XCTAssertNil(try AntigravitySideQuestionRoute.activeViewingRoute(ownerID: ownerID,
+            data: layout(activeID: selectedID), summaries: catalog(), maximumRows: 20))
+        XCTAssertNil(try AntigravitySideQuestionRoute.activeViewingRoute(ownerID: ownerID,
+            data: layout(activeID: selectedID, onlyTarget: true), summaries: catalog(), maximumRows: 20))
+    }
+
     /// Makes native summary fixtures with the same title on both questions and the owner.
     private func catalog(additionalOwner: Bool = false, ownerIsCloud: Bool = false,
                          otherTitle: String = "Same title") throws -> [String: AntigravityNativeSummary] {

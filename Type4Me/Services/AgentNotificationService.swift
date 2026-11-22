@@ -47,7 +47,19 @@ final class AgentNotificationService {
                     }
                 }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
-                group.addTask { await AntigravityDesktopNotificationSource(configuration: configuration).run(emit: emit) }
+                group.addTask { [weak self] in
+                    let source = AntigravityDesktopNotificationSource(
+                        configuration: configuration,
+                        completionCandidates: { [weak self] in
+                            guard self?.generation == token, AgentSessionPrivacy.isAllowed else { return [] }
+                            return Set(AgentInboxStore.shared.items.lazy.filter {
+                                $0.session.application == .antigravity
+                                    && $0.status == .completed && $0.pendingRequests.isEmpty
+                            }.map(\.session.sessionID))
+                        }
+                    )
+                    await source.run(emit: emit)
+                }
                 group.addTask { await WorkBuddyDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { [weak self] in
                     await ClaudeSessionViewingSource(configuration: configuration).run { [weak self] observation in

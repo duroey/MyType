@@ -316,7 +316,7 @@ actor AgentRouterService {
             return try await AntigravitySessionCatalog().enrich(snapshot)
         },
         opener: @escaping SessionOpener = { session in
-            try await AgentDesktopLauncherService.shared.open(application: session.application, sessionID: session.sessionID)
+            try await AgentDesktopLauncherService.shared.openExistingConversation(session)
         },
         chooser: @escaping CandidateChooser = { query, candidates, rename, link in
             await AgentActivityPickerPanelController.shared.choose(
