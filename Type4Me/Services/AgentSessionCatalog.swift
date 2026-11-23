@@ -297,6 +297,7 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         var databaseQueryTimeout: TimeInterval = 1
         var maximumDatabaseSnapshotBytes = 64 * 1024 * 1024
         var millisecondsPerSecond: Double = 1000
+        var excludesSubagents = false
     }
 
     private struct TitleRecord: Decodable {
@@ -402,6 +403,8 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
             }
         }
         guard hasTitleIndex else { throw AgentSessionCatalogError.metadataUnavailable }
+        // The title index can also contain subagents and has no source field.
+        guard !configuration.excludesSubagents else { return [] }
         guard !titleIndexFailed else { throw AgentSessionCatalogError.metadataReadFailed }
         return Array(titles.map { id, record in
             AgentSessionDescriptor(
@@ -672,7 +675,8 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
                    \(nameExpression), substr(cwd, 1, \(AgentSessionMetadataValidation.maximumWorkspaceCharacters + 1)),
                    \(timestampExpression), \(legacyTitleExpression),
                    CASE WHEN \(legacyCondition) THEN 1 ELSE 0 END, \(transcriptExpression)
-            FROM threads WHERE archived = 0 ORDER BY \(timestampExpression) DESC, id DESC LIMIT ?;
+            FROM threads WHERE archived = 0 AND \(inboxOriginPredicate(columns: columns))
+            ORDER BY \(timestampExpression) DESC, id DESC LIMIT ?;
             """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -708,6 +712,28 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
             if sessions.count >= configuration.maximumSessions { break }
         }
         return sessions
+    }
+
+    /// Filters inbox candidates by the source metadata supported by the current database.
+    ///
+    /// Args:
+    ///   columns: Available columns of the threads table.
+    ///
+    /// Returns:
+    ///   SQLite predicate evaluated before applying the candidate limit.
+    private func inboxOriginPredicate(columns: Set<String>) -> String {
+        guard configuration.excludesSubagents else { return "1" }
+        let hasThreadSource = columns.contains("thread_source")
+        let hasLegacySource = columns.contains("source")
+        guard hasThreadSource || hasLegacySource else { return "0" }
+
+        let threadSource = hasThreadSource ? "thread_source IS NOT 'subagent'" : "1"
+        let legacySource = hasLegacySource ? """
+            CASE WHEN json_valid(source)
+                 THEN COALESCE(json_type(source, '$.subagent') NOT IN ('object', 'text'), 1)
+                 ELSE 1 END
+            """ : "1"
+        return "\(threadSource) AND \(legacySource)"
     }
 
     /// Introspects column names so an upstream metadata migration cannot silently change meaning.

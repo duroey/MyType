@@ -361,6 +361,68 @@ final class AgentSessionCatalogTests: XCTestCase {
         XCTAssertNil(result.first?.workspacePath)
     }
 
+    /// Requires source metadata before following a title-only conversation in the inbox.
+    ///
+    /// Raises:
+    ///   Error: The synthetic metadata could not be written or read.
+    func testInboxSkipsTitleIndexWithoutOriginMetadata() throws {
+        try writeIndex([["id": "indexed", "thread_name": "Indexed conversation", "updated_at": "2026-10-01T00:00:00Z"]])
+        let inbox = CodexMetadataSessionCatalog(metadataDirectory: rootURL, configuration: .init(excludesSubagents: true))
+
+        XCTAssertTrue(try inbox.loadSessions().isEmpty)
+        XCTAssertEqual(try CodexMetadataSessionCatalog(metadataDirectory: rootURL).loadSessions().map(\.sessionID), ["indexed"])
+
+        try writeDatabase("""
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, updated_at INTEGER, archived INTEGER);
+            INSERT INTO threads VALUES('indexed', NULL, '/workspace', 100, 0);
+            """)
+
+        XCTAssertTrue(try inbox.loadSessions().isEmpty)
+    }
+
+    /// Keeps the normal conversation budget available even when newer child agents are active.
+    ///
+    /// Raises:
+    ///   Error: The synthetic state database could not be written or read.
+    func testInboxFiltersSubagentOriginsBeforeCandidateLimits() throws {
+        try writeDatabase("""
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, updated_at INTEGER, archived INTEGER,
+                                 source TEXT, thread_source TEXT, attached_thread_parent_id TEXT);
+            INSERT INTO threads VALUES
+              ('spawned', 'Child agent', '/workspace', 500, 0, 'vscode', 'subagent', NULL),
+              ('nested', 'Nested agent', '/workspace', 400, 0,
+               '{"subagent": {"thread_spawn": {"parent_thread_id": "spawned", "depth": 2}}}', NULL, NULL),
+              ('helper', 'Background agent', '/workspace', 300, 0, '{"subagent":"review"}', NULL, NULL),
+              ('manual_fork', 'Manual fork', '/workspace', 200, 0, '{"custom":"chatgpt"}', 'user', 'main'),
+              ('main', 'Main conversation', '/workspace', 100, 0, 'vscode', 'user', NULL);
+            """)
+        let inbox = CodexMetadataSessionCatalog(metadataDirectory: rootURL, configuration: .init(
+            maximumSessions: 2, maximumDatabaseRows: 2, excludesSubagents: true
+        ))
+
+        XCTAssertEqual(try inbox.loadSessions().map(\.sessionID), ["manual_fork", "main"])
+        XCTAssertEqual(try CodexMetadataSessionCatalog(metadataDirectory: rootURL).loadSessions().map(\.sessionID),
+                       ["spawned", "nested", "helper", "manual_fork", "main"])
+    }
+
+    /// Uses the legacy source field on databases without a separate thread source column.
+    ///
+    /// Raises:
+    ///   Error: The synthetic state database could not be written or read.
+    func testInboxReadsLegacySubagentOrigins() throws {
+        try writeDatabase("""
+            CREATE TABLE threads(id TEXT, name TEXT, cwd TEXT, updated_at INTEGER, archived INTEGER, source TEXT);
+            INSERT INTO threads VALUES
+              ('child', 'Child agent', '/workspace', 300, 0,
+               '{"subagent":{"thread_spawn":{"parent_thread_id":"main","depth":1}}}'),
+              ('unrecognized', 'Other source', '/workspace', 200, 0, '{unrecognized'),
+              ('main', 'Main conversation', '/workspace', 100, 0, 'cli');
+            """)
+        let inbox = CodexMetadataSessionCatalog(metadataDirectory: rootURL, configuration: .init(excludesSubagents: true))
+
+        XCTAssertEqual(try inbox.loadSessions().map(\.sessionID), ["unrecognized", "main"])
+    }
+
     /// Verifies a record-count bound keeps recent renames instead of the oldest tail records.
     ///
     /// Raises:

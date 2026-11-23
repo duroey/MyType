@@ -122,7 +122,7 @@ struct CodexRolloutActivity {
                     emit: @escaping @Sendable (Snapshot) async -> Void) async {
         let worker = Task.detached(priority: .utility) {
             var activity = Self(configuration: configuration)
-            let catalog = CodexMetadataSessionCatalog()
+            let catalog = CodexMetadataSessionCatalog(configuration: .init(excludesSubagents: true))
             while !Task.isCancelled && AgentSessionPrivacy.isAllowed {
                 let snapshot = activity.snapshot(loadSessions: catalog.loadSessions)
                 guard !Task.isCancelled, AgentSessionPrivacy.isAllowed else { return }

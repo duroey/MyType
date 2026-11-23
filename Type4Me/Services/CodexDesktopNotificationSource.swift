@@ -17,7 +17,9 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
     ///   loadSessions: Optional metadata reader for isolated tests; metadata alone never proves ownership.
     init(configuration: AgentNotificationConfiguration = .init(), loadSessions: SessionLoader? = nil) {
         self.configuration = configuration
-        self.loadSessions = loadSessions ?? { try CodexMetadataSessionCatalog().loadSessions() }
+        self.loadSessions = loadSessions ?? {
+            try CodexMetadataSessionCatalog(configuration: .init(excludesSubagents: true)).loadSessions()
+        }
     }
 
     /// Observes until cancellation, reconnecting without replaying historical completion alerts.
