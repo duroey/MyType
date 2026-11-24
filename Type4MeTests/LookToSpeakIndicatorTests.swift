@@ -16,6 +16,21 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: .attentive, preparing: false), .ready)
     }
 
+    /// Readiness and capture each get one finite enlargement even as the owner republishes state.
+    func testAttentionExpansionIsNotRenewedByRepeatedUpdates() throws {
+        let ready = LookToSpeakIndicatorPresentation.ready
+        let listening = LookToSpeakIndicatorPresentation.listening
+        let first = try XCTUnwrap(ready.expansionDeadline(after: .waiting, existing: nil, now: 10))
+        XCTAssertEqual(first, 11.6, accuracy: 0.001)
+        XCTAssertEqual(ready.expansionDeadline(after: ready, existing: first, now: 11), first)
+        XCTAssertNil(ready.expansionDeadline(after: ready, existing: first, now: first))
+        XCTAssertNil(ready.expansionDeadline(after: ready, existing: nil, now: 12))
+        let second = try XCTUnwrap(listening.expansionDeadline(after: ready, existing: first, now: 11))
+        XCTAssertEqual(second, 12.6, accuracy: 0.001)
+        XCTAssertNil(LookToSpeakIndicatorPresentation.thinking.expansionDeadline(after: listening, existing: second, now: 11.1))
+        XCTAssertNil(LookToSpeakIndicatorPresentation.hidden.expansionDeadline(after: ready, existing: first, now: 11))
+    }
+
     /// Keeps a quiet full-size resting pose while Look is off and no audio work is active.
     func testLookOffRestsWithoutHidingActualRecordingOrProcessing() {
         for state in states {

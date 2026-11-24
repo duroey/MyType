@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import ImageIO
 import QuartzCore
 
@@ -11,13 +12,19 @@ enum CameraCompanionPuppyStyle {
     static let idleInterval: ClosedRange<TimeInterval> = 6...10
     static let minimumBackingScale: CGFloat = 1
     static let texturePixelSize = 512
-    static let motionInset: CGFloat = 0.7
+    static let motionInset: CGFloat = 0.9
     static let compactInset: CGFloat = 0.4
-    static let compactSignalSpace: CGFloat = 6.4
-    static let fullSignalSpace: CGFloat = 9
     static let portraitBottomCornerRatio: CGFloat = 0.34
+    static let portraitPaper = CGColor(srgbRed: 0.94, green: 0.90, blue: 0.82, alpha: 1)
+    static let portraitEdge = CGColor(srgbRed: 0.43, green: 0.38, blue: 0.32, alpha: 1)
+    static let portraitBorder: CGFloat = 0.65
+    static let portraitShadowGamma: Float = 0.70
     // Normalized top-down source coordinates preserve the same dog in both layouts.
     static let headCrop = CGRect(x: 0.17, y: 0, width: 0.48, height: 0.53)
+    static let eyeHighlights = [CGPoint(x: 0.309, y: 0.301), CGPoint(x: 0.459, y: 0.337)]
+    static let sourceHighlightDiameter: CGFloat = 0.014
+    static let minimumHighlightPixels: CGFloat = 1.4
+    static let minimumHighlightPoints: CGFloat = 0.85
     static let eyelidRegions = [
         CGRect(x: 0.238, y: 0.268, width: 0.112, height: 0.108),
         CGRect(x: 0.410, y: 0.302, width: 0.112, height: 0.108),
@@ -33,7 +40,7 @@ enum CameraCompanionPuppyStyle {
     static let listeningDuration: TimeInterval = 1.12
     static let listeningTimes: [NSNumber] = [0, 0.25, 0.5, 0.75, 1]
     static let listeningBarValues: [[NSNumber]] = [
-        [1, 0.5, 0.8, 0.6, 1], [1, 0.75, 0.45, 0.85, 1], [1, 0.55, 0.95, 0.5, 1],
+        [1, 0.7, 0.9, 0.75, 1], [1, 0.80, 0.70, 0.88, 1], [1, 0.55, 0.95, 0.5, 1],
     ]
     static let blinkDuration: TimeInterval = 0.28
     static let blinkTimes: [NSNumber] = [0, 0.28, 0.40, 1]
@@ -46,15 +53,23 @@ enum CameraCompanionPuppyStyle {
     static let restingTransitionDuration: TimeInterval = 0.36
     static let eyeTransitionDuration: TimeInterval = 0.22
     static let signalTransitionDuration: TimeInterval = 0.14
-    static let fullSignalSize = CGSize(width: 8, height: 8)
-    static let compactSignalSize = CGSize(width: 6, height: 6)
     static let signalCanvas = CGSize(width: 8, height: 8)
+    static let compactSignalSide: CGFloat = 5.8
+    static let maximumSignalSide: CGFloat = 12
+    static let compactSignalPadding: CGFloat = 0.85
+    static let fullSignalPadding: CGFloat = 1.35
+    static let signalCornerRatio: CGFloat = 0.36
+    static let signalEdgeInset: CGFloat = 0.2
+    static let signalBorder: CGFloat = 0.8
+    static let signalInk = CGColor(srgbRed: 0.13, green: 0.12, blue: 0.11, alpha: 1)
+    static let signalPaper = CGColor(srgbRed: 1, green: 0.98, blue: 0.94, alpha: 1)
     static let glyphLineWidth: CGFloat = 1.4
     static let compactGlyphLineWidth: CGFloat = 1.5
+    // Three centered amplitudes also identify listening when motion is reduced.
     static let signalBarRects = [
-        CGRect(x: 0.4, y: 2, width: 1.6, height: 4),
-        CGRect(x: 3.2, y: 0.3, width: 1.6, height: 7.4),
-        CGRect(x: 6, y: 1.3, width: 1.6, height: 5.4),
+        CGRect(x: 0.3, y: 3, width: 1.6, height: 2),
+        CGRect(x: 3.2, y: 0.25, width: 1.6, height: 7.5),
+        CGRect(x: 6.1, y: 2, width: 1.6, height: 4),
     ]
     static let dotRects = [
         CGRect(x: 0.1, y: 3, width: 1.8, height: 1.8),
@@ -63,8 +78,6 @@ enum CameraCompanionPuppyStyle {
     ]
     static let thinkingDuration: TimeInterval = 0.9
     static let thinkingDelay: TimeInterval = 0.15
-    static let silhouetteShadowRadius: CGFloat = 0.4
-    static let silhouetteShadowOpacity: Float = 0.65
     static let reactionPulseDuration: TimeInterval = 0.42
 }
 
@@ -104,6 +117,10 @@ private enum CameraCompanionPuppyArtwork {
     /// Returns:
     ///   Matching alert and resting textures; only resting eye patches are displayed.
     private static func cropped(to rect: CGRect) -> (alert: CGImage?, resting: CGImage?) {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        // Recover shadow detail once in each cached image, keeping idle display free of filters.
+        let context = CIContext(options: [.useSoftwareRenderer: true, .workingColorSpace: colorSpace,
+                                          .cacheIntermediates: false])
         /// Crops one decoded texture using the shared normalized bounds.
         /// Args:
         ///   image: Optional decoded artwork.
@@ -111,10 +128,20 @@ private enum CameraCompanionPuppyArtwork {
         ///   The requested crop, or nil if decoding failed.
         func crop(_ image: CGImage?) -> CGImage? {
             guard let image else { return nil }
-            return image.cropping(to: CGRect(
+            guard let head = image.cropping(to: CGRect(
                 x: rect.minX * CGFloat(image.width), y: rect.minY * CGFloat(image.height),
                 width: rect.width * CGFloat(image.width), height: rect.height * CGFloat(image.height)
-            ).integral)
+            ).integral) else { return nil }
+            let contrast = CIFilter.gammaAdjust()
+            contrast.inputImage = CIImage(cgImage: head)
+            contrast.power = CameraCompanionPuppyStyle.portraitShadowGamma
+            guard let output = contrast.outputImage,
+                  let adjusted = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: colorSpace)
+            else {
+                DebugFileLogger.log("Companion portrait shadow adjustment unavailable")
+                return head
+            }
+            return adjusted
         }
         return (crop(alert), crop(resting))
     }
@@ -124,11 +151,14 @@ private enum CameraCompanionPuppyArtwork {
 @MainActor
 final class CameraCompanionPuppyView: NSView {
     var onPrimaryAction: (() -> Void)?
+    private let portraitBacking = CALayer()
     private let puppyLayer = CALayer()
     private let portrait = CALayer()
+    private let eyeHighlights = CAShapeLayer()
     private let eyelids = CALayer()
     private let eyelidMask = CAShapeLayer()
     private let signalLayer = CALayer()
+    private let signalBacking = CALayer()
     private let signalBars = [CALayer(), CALayer(), CALayer()]
     private let glyph = CAShapeLayer()
     private let thinkingDots = [CALayer(), CALayer(), CALayer()]
@@ -149,14 +179,20 @@ final class CameraCompanionPuppyView: NSView {
         let signal: Float
     }
 
-    /// Builds one transparent dog and two local eyelid patches.
+    /// Builds the puppy and signal on fixed, opaque backgrounds that withstand tinted menu bars.
     init() {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.opacity = 0
         layer?.masksToBounds = true
+        layer?.addSublayer(portraitBacking)
+        portraitBacking.backgroundColor = CameraCompanionPuppyStyle.portraitPaper
+        portraitBacking.borderColor = CameraCompanionPuppyStyle.portraitEdge
+        portraitBacking.borderWidth = CameraCompanionPuppyStyle.portraitBorder
         layer?.addSublayer(puppyLayer)
         puppyLayer.addSublayer(portrait)
+        portrait.addSublayer(eyeHighlights)
+        eyeHighlights.fillColor = CameraCompanionPuppyStyle.signalPaper
         puppyLayer.addSublayer(eyelids)
         portrait.masksToBounds = true
         portrait.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
@@ -168,8 +204,17 @@ final class CameraCompanionPuppyView: NSView {
             image.magnificationFilter = .linear
         }
         layer?.addSublayer(signalLayer)
-        for bar in signalBars + thinkingDots { signalLayer.addSublayer(bar) }
+        signalLayer.addSublayer(signalBacking)
+        signalBacking.backgroundColor = CameraCompanionPuppyStyle.signalInk
+        signalBacking.borderColor = CameraCompanionPuppyStyle.signalPaper
+        signalBacking.borderWidth = CameraCompanionPuppyStyle.signalBorder
+        for bar in signalBars + thinkingDots {
+            signalLayer.addSublayer(bar)
+            bar.backgroundColor = CameraCompanionPuppyStyle.signalPaper
+        }
         signalLayer.addSublayer(glyph)
+        glyph.fillColor = nil
+        glyph.strokeColor = CameraCompanionPuppyStyle.signalPaper
         glyph.lineCap = .round
         glyph.lineJoin = .round
         setAccessibilityRole(.button)
@@ -240,7 +285,7 @@ final class CameraCompanionPuppyView: NSView {
         setAccessibilityElement(presentation != .hidden)
         setAccessibilityLabel([presentation.accessibilityLabel(language: language), signal?.label(language: language) ?? ""]
             .filter { !$0.isEmpty }.joined(separator: ". "))
-        if changed || layoutChanged { layoutPuppy(); refreshColors() }
+        if changed || layoutChanged { layoutPuppy() }
         let animate = (changed || stopMotion || layoutChanged) && isVisible && !reduceMotion && presentation != .hidden
         if animate {
             animatePoseTransition(from: previous, acknowledge: acknowledge && presentation == .ready && !compact)
@@ -252,7 +297,7 @@ final class CameraCompanionPuppyView: NSView {
     /// Gives a new result a finite, interruptible acknowledgment without moving the layout.
     private func playActivityReaction() {
         let pulse = CAKeyframeAnimation(keyPath: "opacity")
-        pulse.values = [1, 0.35, 1]
+        pulse.values = [1, 0.75, 1]
         pulse.keyTimes = [0, 0.35, 1]
         pulse.duration = CameraCompanionPuppyStyle.reactionPulseDuration
         signalLayer.add(pulse, forKey: "activityReceipt")
@@ -338,7 +383,7 @@ final class CameraCompanionPuppyView: NSView {
         } else {
             for index in thinkingDots.indices {
                 let pulse = CAKeyframeAnimation(keyPath: "opacity")
-                pulse.values = [0.3, 1, 0.3]
+                pulse.values = [0.60, 1, 0.60]
                 pulse.keyTimes = [0, 0.5, 1]
                 pulse.duration = CameraCompanionPuppyStyle.thinkingDuration
                 pulse.beginTime = thinkingDots[index].convertTime(CACurrentMediaTime(), from: nil)
@@ -355,25 +400,17 @@ final class CameraCompanionPuppyView: NSView {
         guard renderedSize != bounds.size else { return }
         stopCueMotion()
         layoutPuppy()
-        refreshColors()
         updateStateMotion(reduceMotion: reduceMotion)
     }
 
-    /// Keeps black fur readable on both menu appearances without recoloring the artwork.
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        refreshColors()
-    }
-
-    /// Enlarges the same approved dog's face in both layouts, reserving a separate status area.
+    /// Fits the portrait to the available height, with the compact signal below its trailing cheek.
     private func layoutPuppy() {
         renderedSize = bounds.size
         let crop = CameraCompanionPuppyStyle.headCrop
         let images = CameraCompanionPuppyArtwork.head
         let inset = compact ? CameraCompanionPuppyStyle.compactInset : CameraCompanionPuppyStyle.motionInset
-        let reserved = compact ? CameraCompanionPuppyStyle.compactSignalSpace : CameraCompanionPuppyStyle.fullSignalSpace
-        let available = CGSize(width: max(0, bounds.width - inset * 2 - (compact ? 0 : reserved)),
-                               height: max(0, bounds.height - inset * 2 - (compact ? reserved : 0)))
+        let available = CGSize(width: max(0, bounds.width - inset * 2),
+                               height: max(0, bounds.height - inset * 2))
         let unit = min(available.width / crop.width, available.height / crop.height)
         let size = CGSize(width: crop.width * unit, height: crop.height * unit)
         CATransaction.begin()
@@ -381,14 +418,30 @@ final class CameraCompanionPuppyView: NSView {
         puppyLayer.transform = CATransform3DIdentity
         puppyLayer.bounds = CGRect(origin: .zero, size: size)
         puppyLayer.position = compact
-            ? CGPoint(x: bounds.midX, y: reserved + (bounds.height - reserved) / 2)
-            : CGPoint(x: (bounds.width - reserved) / 2, y: bounds.midY)
+            ? CGPoint(x: bounds.midX, y: bounds.maxY - inset - size.height / 2)
+            : CGPoint(x: bounds.minX + inset + size.width / 2, y: bounds.midY)
+        portraitBacking.frame = puppyLayer.frame.insetBy(dx: -inset / 2, dy: -inset / 2)
+        portraitBacking.cornerRadius = size.width * CameraCompanionPuppyStyle.portraitBottomCornerRatio
+        portraitBacking.isHidden = presentation == .hidden
         puppyLayer.isHidden = presentation == .hidden
         portrait.frame = puppyLayer.bounds
         portrait.cornerRadius = size.width * CameraCompanionPuppyStyle.portraitBottomCornerRatio
         eyelids.frame = puppyLayer.bounds
         portrait.contents = images.alert
         eyelids.contents = images.resting
+        // Keep each original catchlight visible when downsampled; the closing eyelid covers it.
+        eyeHighlights.frame = puppyLayer.bounds
+        let catchlights = CGMutablePath()
+        let diameter = max(unit * CameraCompanionPuppyStyle.sourceHighlightDiameter,
+                           max(CameraCompanionPuppyStyle.minimumHighlightPoints,
+                               CameraCompanionPuppyStyle.minimumHighlightPixels / scale))
+        for point in CameraCompanionPuppyStyle.eyeHighlights {
+            let center = CGPoint(x: (point.x - crop.minX) * unit, y: (crop.maxY - point.y) * unit)
+            catchlights.addEllipse(in: CGRect(x: center.x - diameter / 2, y: center.y - diameter / 2,
+                                              width: diameter, height: diameter))
+        }
+        eyeHighlights.path = catchlights
+        eyeHighlights.isHidden = images.alert == nil
         eyelidMask.frame = puppyLayer.bounds
         let mask = CGMutablePath()
         for region in CameraCompanionPuppyStyle.eyelidRegions {
@@ -425,19 +478,29 @@ final class CameraCompanionPuppyView: NSView {
         }
         puppyLayer.setAffineTransform(pose)
         layoutSignal()
+        layer?.contentsScale = scale
+        for mark in [portraitBacking, puppyLayer, portrait, eyeHighlights, eyelids, eyelidMask] { mark.contentsScale = scale }
         CATransaction.commit()
     }
 
     /// Draws a non-color semantic glyph; recording is never inferred from an animated face.
     private func layoutSignal() {
-        let size = compact ? CameraCompanionPuppyStyle.compactSignalSize : CameraCompanionPuppyStyle.fullSignalSize
         let design = CameraCompanionPuppyStyle.signalCanvas
+        let growth = max(1, bounds.height / CameraCompanionPuppyStyle.preferredSize.height)
+        let side = compact ? CameraCompanionPuppyStyle.compactSignalSide
+            : min(CameraCompanionPuppyStyle.maximumSignalSide, design.width * growth)
+        let padding = compact ? CameraCompanionPuppyStyle.compactSignalPadding : CameraCompanionPuppyStyle.fullSignalPadding
+        let factor = side / design.width
+        let badge = CGRect(origin: .zero, size: design).insetBy(dx: -padding, dy: -padding)
+        let edge = CameraCompanionPuppyStyle.signalEdgeInset + badge.width * factor / 2
         signalLayer.transform = CATransform3DIdentity
         signalLayer.bounds = CGRect(origin: .zero, size: design)
-        signalLayer.position = compact ? CGPoint(x: bounds.midX, y: size.height / 2 + 0.3)
-            : CGPoint(x: bounds.maxX - size.width / 2 - 0.3, y: bounds.midY)
-        signalLayer.setAffineTransform(CGAffineTransform(scaleX: size.width / design.width, y: size.height / design.height))
+        signalLayer.position = CGPoint(x: bounds.maxX - edge, y: compact ? bounds.minY + edge : bounds.midY)
+        signalBacking.frame = badge
+        signalBacking.cornerRadius = badge.width * CameraCompanionPuppyStyle.signalCornerRatio
+        signalLayer.setAffineTransform(CGAffineTransform(scaleX: factor, y: factor))
         signalLayer.isHidden = presentation == .hidden
+        for mark in [signalLayer, signalBacking, glyph] + signalBars + thinkingDots { mark.contentsScale = scale * max(1, factor) }
         glyph.frame = signalLayer.bounds
         glyph.lineWidth = compact ? CameraCompanionPuppyStyle.compactGlyphLineWidth : CameraCompanionPuppyStyle.glyphLineWidth
         for index in signalBars.indices {
@@ -519,25 +582,6 @@ final class CameraCompanionPuppyView: NSView {
             path.move(to: CGPoint(x: 4, y: 1)); path.addLine(to: CGPoint(x: 4, y: 1.1))
         case .running: break
         }
-    }
-
-    /// Updates high-DPI rendering and contrast aids while retaining the chosen fur colors.
-    private func refreshColors() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        layer?.contentsScale = scale
-        for mark in [puppyLayer, portrait, eyelids, eyelidMask, signalLayer, glyph] + signalBars + thinkingDots { mark.contentsScale = scale }
-        puppyLayer.shadowColor = (dark ? NSColor.white : NSColor.black).cgColor
-        puppyLayer.shadowOpacity = dark ? CameraCompanionPuppyStyle.silhouetteShadowOpacity : 0
-        puppyLayer.shadowOffset = .zero
-        puppyLayer.shadowRadius = CameraCompanionPuppyStyle.silhouetteShadowRadius
-        let foreground = dark ? NSColor.white : NSColor.black
-        for mark in signalBars + thinkingDots { mark.backgroundColor = foreground.cgColor }
-        glyph.fillColor = nil
-        glyph.strokeColor = foreground.cgColor
-        glyph.lineWidth = compact ? CameraCompanionPuppyStyle.compactGlyphLineWidth : CameraCompanionPuppyStyle.glyphLineWidth
-        CATransaction.commit()
     }
 
     /// Uses a short listening response and a quieter return to rest.

@@ -5,6 +5,43 @@ import XCTest
 
 @MainActor
 final class CompanionActivityArtworkTests: XCTestCase {
+    /// Listening needs both its own bright waveform and dark backing on a transparent menu.
+    func testListeningBadgeCarriesBothTonesInEitherAppearance() throws {
+        for compact in [false, true] {
+            let size = compact ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                for scale in [1, 2] {
+                    let view = CameraCompanionPuppyView()
+                    view.frame = CGRect(origin: .zero, size: size)
+                    view.appearance = NSAppearance(named: appearance)
+                    view.configure(presentation: .listening, language: .zh, compact: compact, scale: CGFloat(scale),
+                                   reduceMotion: true, acknowledge: false, stopMotion: true)
+                    view.setVisible(true, animated: false)
+                    view.layoutSubtreeIfNeeded()
+
+                    // Sample the trailing status symbol separately from the dog's fur and the wallpaper.
+                    let sampleSide = 8
+                    let pixels = sampleSide * scale
+                    let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+                    let context = try XCTUnwrap(CGContext(data: nil, width: pixels, height: pixels,
+                        bitsPerComponent: 8, bytesPerRow: pixels * 4, space: colorSpace,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+                    context.clear(CGRect(x: 0, y: 0, width: pixels, height: pixels))
+                    context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                    let bottom = compact ? 0 : (size.height - CGFloat(sampleSide)) / 2
+                    context.translateBy(x: CGFloat(sampleSide) - size.width, y: -bottom)
+                    try XCTUnwrap(view.layer).render(in: context)
+
+                    let rgba = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                    let opaque = stride(from: 0, to: pixels * pixels * 4, by: 4).filter { rgba[$0 + 3] >= 230 }
+                    let id = "\(appearance.rawValue), compact=\(compact), scale=\(scale)"
+                    XCTAssertTrue(opaque.contains { min(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) >= 200 }, id)
+                    XCTAssertTrue(opaque.contains { max(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) <= 70 }, id)
+                }
+            }
+        }
+    }
+
     /// Real occurrence animations stop completely when reduced motion or hidden is requested.
     func testReducedMotionAndHideStopEveryLayerAnimation() throws {
         let view = CameraCompanionPuppyView()
