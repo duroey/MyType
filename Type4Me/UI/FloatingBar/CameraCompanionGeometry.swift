@@ -5,10 +5,9 @@ struct CameraCompanionLayout: Equatable {
     let compact: Bool
 }
 
-/// Anchors the companion to free menu space immediately left of the camera.
+/// Keeps the companion inside the menu strip, immediately left of the camera.
 enum CameraCompanionGeometry {
     private enum Configuration {
-        static let expandedPuppySize = NSSize(width: 56, height: 50)
         static let cameraGap: CGFloat = 8
         static let edgeInset: CGFloat = 4
         static let notchedVerticalInset: CGFloat = 2
@@ -88,33 +87,5 @@ enum CameraCompanionGeometry {
 
         if let preferred = candidate(preferredSize, compact: false) { return preferred }
         return candidate(compactSize, compact: true)
-    }
-
-    /// Extends a verified, full-sized placement downward for a short acknowledgment.
-    ///
-    /// Args:
-    ///   menuLayout: Resting placement including the badge that actually fits.
-    ///   badge: Badge currently displayed beside the puppy.
-    ///   screenFrame: Bounds of the same display in AppKit coordinates.
-    ///   visibleFrame: Display area available to applications.
-    ///   menuBarHeight: Normal system menu height used to recognize a hidden strip.
-    ///   occupiedMenuFrames: Fresh menu bounds, or nil while the menu owner is unknown.
-    /// Returns:
-    ///   A larger panel with the same top-right anchor, or nil when space is unavailable.
-    static func expandedLayout(
-        from menuLayout: CameraCompanionLayout, badge: CameraCompanionBadge,
-        screenFrame: NSRect, visibleFrame: NSRect, menuBarHeight: CGFloat,
-        occupiedMenuFrames: [NSRect]?
-    ) -> CameraCompanionLayout? {
-        guard !menuLayout.compact, let occupiedMenuFrames,
-              screenFrame.maxY - visibleFrame.maxY >= menuBarHeight * Configuration.visibleMenuFraction else { return nil }
-        let size = CameraCompanionSurfaceLayout.panelSize(puppySize: Configuration.expandedPuppySize, badge: badge)
-        let frame = NSRect(x: menuLayout.frame.maxX - size.width, y: menuLayout.frame.maxY - size.height,
-                           width: size.width, height: size.height)
-        guard screenFrame.contains(frame), frame.minX >= screenFrame.minX + Configuration.edgeInset,
-              !occupiedMenuFrames.contains(where: {
-                  $0.insetBy(dx: -Configuration.menuClearance, dy: -Configuration.menuClearance).intersects(frame)
-              }) else { return nil }
-        return CameraCompanionLayout(frame: frame, compact: false)
     }
 }

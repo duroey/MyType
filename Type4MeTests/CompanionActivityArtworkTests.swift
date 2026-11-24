@@ -5,8 +5,8 @@ import XCTest
 
 @MainActor
 final class CompanionActivityArtworkTests: XCTestCase {
-    /// Listening needs both its own bright waveform and dark backing on a transparent menu.
-    func testListeningBadgeCarriesBothTonesInEitherAppearance() throws {
+    /// The fur stays transparent between the ears and the signal carries its own contrast.
+    func testTransparentPortraitAndListeningWaveformAcrossAppearances() throws {
         for compact in [false, true] {
             let size = compact ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -20,26 +20,43 @@ final class CompanionActivityArtworkTests: XCTestCase {
                     view.layoutSubtreeIfNeeded()
 
                     // Sample the trailing status symbol separately from the dog's fur and the wallpaper.
-                    let sampleSide = 8
-                    let pixels = sampleSide * scale
-                    let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
-                    let context = try XCTUnwrap(CGContext(data: nil, width: pixels, height: pixels,
-                        bitsPerComponent: 8, bytesPerRow: pixels * 4, space: colorSpace,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
-                    context.clear(CGRect(x: 0, y: 0, width: pixels, height: pixels))
-                    context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-                    let bottom = compact ? 0 : (size.height - CGFloat(sampleSide)) / 2
-                    context.translateBy(x: CGFloat(sampleSide) - size.width, y: -bottom)
-                    try XCTUnwrap(view.layer).render(in: context)
-
-                    let rgba = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
-                    let opaque = stride(from: 0, to: pixels * pixels * 4, by: 4).filter { rgba[$0 + 3] >= 230 }
+                    let side: CGFloat = 8
+                    let bottom = compact ? 0 : (size.height - side) / 2
+                    let signal = CGRect(x: size.width - side, y: bottom, width: side, height: side)
+                    let rgba = try render(view, in: signal, scale: scale)
+                    let opaque = stride(from: 0, to: rgba.count, by: 4).filter { rgba[$0 + 3] >= 230 }
                     let id = "\(appearance.rawValue), compact=\(compact), scale=\(scale)"
                     XCTAssertTrue(opaque.contains { min(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) >= 200 }, id)
                     XCTAssertTrue(opaque.contains { max(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) <= 70 }, id)
+                    if !compact {
+                        let earGap = CGRect(x: 12, y: size.height - 7, width: 3, height: 3)
+                        let gap = try render(view, in: earGap, scale: scale)
+                        XCTAssertTrue(stride(from: 3, to: gap.count, by: 4).allSatisfy { gap[$0] < 64 }, id)
+                    }
                 }
             }
         }
+    }
+
+    /// Captures a small native layer region on a transparent surface.
+    /// Args:
+    ///   view: Configured puppy in its actual menu layout.
+    ///   rect: Sample rectangle in the view's point coordinates.
+    ///   scale: Device pixels per point.
+    /// Returns: Premultiplied RGBA bytes in sRGB.
+    private func render(_ view: CameraCompanionPuppyView, in rect: CGRect, scale: Int) throws -> [UInt8] {
+        let width = Int(rect.width) * scale
+        let height = Int(rect.height) * scale
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        context.translateBy(x: -rect.minX, y: -rect.minY)
+        try XCTUnwrap(view.layer).render(in: context)
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        return Array(UnsafeBufferPointer(start: bytes, count: width * height * 4))
     }
 
     /// Real occurrence animations stop completely when reduced motion or hidden is requested.

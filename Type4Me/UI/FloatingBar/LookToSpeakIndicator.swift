@@ -62,23 +62,6 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case thinking
     case notice(LookToSpeakIndicatorNotice)
 
-    private static let expansionDuration: TimeInterval = 1.6
-
-    /// Computes a fixed deadline when the face first becomes ready or starts listening.
-    ///
-    /// Args:
-    ///   previous: The preceding semantic state, including states whose placement was unavailable.
-    ///   existing: Deadline from an enlargement still on screen.
-    ///   now: Monotonic uptime in seconds.
-    /// Returns:
-    ///   A new or continuing deadline, or nil once the cue ends.
-    func expansionDeadline(after previous: Self?, existing: TimeInterval?, now: TimeInterval) -> TimeInterval? {
-        guard self == .ready || self == .listening else { return nil }
-        if self != previous { return now + Self.expansionDuration }
-        guard let existing, now < existing else { return nil }
-        return existing
-    }
-
     /// Classifies capture and actionable notices while keeping the puppy's identity visible.
     var visualCue: LookToSpeakIndicatorCue {
         switch self {
@@ -197,9 +180,6 @@ final class LookToSpeakIndicatorController {
     private let workspaceNotifications = NSWorkspace.shared.notificationCenter
     private var requestedPresentation: LookToSpeakIndicatorPresentation?
     private var requestedLayout: CameraCompanionLayout?
-    private var menuLayout: CameraCompanionLayout?
-    private var expansionDeadline: TimeInterval?
-    private var expansionTask: Task<Void, Never>?
     private var compact = true
     private var reduceMotion = false
     private var isPresented = false
@@ -214,6 +194,8 @@ final class LookToSpeakIndicatorController {
     private var menuContent: AnyView?
     private var currentBadge = CameraCompanionBadge.none
     private var requestedBadge = CameraCompanionBadge.none
+    private var surfaceBadge = CameraCompanionBadge.none
+    private var surfacePuppySize = NSSize.zero
     private var onPrimaryAction: (() -> Void)?
 
     /// Creates the companion without starting a camera, recording, or idle task.
@@ -253,12 +235,10 @@ final class LookToSpeakIndicatorController {
         let puppySize = requestedLayout.map {
             CameraCompanionSurfaceLayout.puppyFrame(panelFrame: $0.frame, badge: currentBadge).size
         } ?? (compact ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize)
-        let menuRowHeight = menuLayout?.frame.height ?? puppySize.height
-        guard let menuContent else { return }
-        if !force, let root = surface?.rootView, root.badge == currentBadge,
-           root.puppySize == puppySize, root.menuRowHeight == menuRowHeight { return }
+        guard let menuContent,
+              force || surface == nil || surfaceBadge != currentBadge || surfacePuppySize != puppySize else { return }
         let root = CameraCompanionSurface(
-            puppy: indicatorView, badge: currentBadge, puppySize: puppySize, menuRowHeight: menuRowHeight, menu: menuContent,
+            puppy: indicatorView, badge: currentBadge, puppySize: puppySize, menu: menuContent,
             onBadgePress: { [weak self] in self?.performPrimaryAction() }
         )
         if let surface {
@@ -270,13 +250,14 @@ final class LookToSpeakIndicatorController {
             panel.contentView = host
             surface = host
         }
+        surfaceBadge = currentBadge
+        surfacePuppySize = puppySize
     }
 
     deinit {
         idleTask?.cancel()
         visibilityTask?.cancel()
         placementExpiryTask?.cancel()
-        expansionTask?.cancel()
         if let motionObserver { workspaceNotifications.removeObserver(motionObserver) }
     }
 
@@ -315,12 +296,6 @@ final class LookToSpeakIndicatorController {
             state: state, preparing: preparing, paused: paused, lookEnabled: lookEnabled,
             recording: recording, processing: processing
         )
-        guard presentation != .hidden else {
-            hide(animated: false)
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        let cueDeadline = presentation.expansionDeadline(after: requestedPresentation, existing: expansionDeadline, now: now)
         requestedBadge = badge
         let changed = requestedPresentation != presentation
         let newReduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -359,7 +334,7 @@ final class LookToSpeakIndicatorController {
             candidate: candidate.map { .init(layout: $0.layout, badge: $0.badge) }, context: context,
             menuGeometryUnknown: occupiedMenuFrames == nil,
             mayRetainVisiblePlacement: isPresented && panel.isVisible,
-            now: now
+            now: ProcessInfo.processInfo.systemUptime
         )
         synchronizePlacementExpiry()
         guard let placement else {
@@ -368,28 +343,20 @@ final class LookToSpeakIndicatorController {
             CameraCompanionControlState.shared.publish(frame: nil)
             return
         }
-        menuLayout = placement.layout
+        let layout = placement.layout
         currentBadge = placement.badge
-        let layout: CameraCompanionLayout
-        if let cueDeadline,
-           NSApplication.shared.currentSystemPresentationOptions.isDisjoint(with: [.hideMenuBar, .autoHideMenuBar]),
-           let expanded = CameraCompanionGeometry.expandedLayout(
-               from: placement.layout, badge: currentBadge, screenFrame: screen.frame, visibleFrame: screen.visibleFrame,
-               menuBarHeight: menuBarHeight, occupiedMenuFrames: occupiedMenuFrames
-           ) {
-            setExpansionDeadline(cueDeadline)
-            layout = expanded
-        } else {
-            setExpansionDeadline(nil)
-            layout = placement.layout
-        }
 
         // WindowServer may round half-point origins; compare requested geometry
         // so repeated state updates do not restart an unchanged listening cue.
         let layoutChanged = requestedLayout != layout
         if layoutChanged || motionChanged { invalidatePendingWork() }
+        requestedLayout = layout
+        compact = layout.compact
+        updateSurface()
         panel.title = "Personal Agent"
-        applyLayout(layout)
+        if layoutChanged { panel.setFrame(layout.frame, display: false) }
+        let puppySize = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge).size
+        indicatorView.frame = NSRect(origin: .zero, size: puppySize)
         indicatorView.configure(
             presentation: presentation, language: language, compact: compact, scale: screen.backingScaleFactor,
             reduceMotion: reduceMotion,
@@ -435,42 +402,6 @@ final class LookToSpeakIndicatorController {
             )
         }
         scheduleIdleIfNeeded()
-    }
-
-    /// Sizes the same interactive puppy for menu placement and temporary attention feedback.
-    ///
-    /// Args:
-    ///   layout: The panel bounds validated for the current display and menu occupancy.
-    private func applyLayout(_ layout: CameraCompanionLayout) {
-        let frameChanged = requestedLayout != layout
-        requestedLayout = layout
-        compact = layout.compact
-        updateSurface()
-        if frameChanged { panel.setFrame(layout.frame, display: false) }
-        let puppy = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: layout.frame, badge: currentBadge)
-        indicatorView.frame = NSRect(origin: .zero, size: puppy.size)
-    }
-
-    /// Restores the latest menu placement even if no further semantic updates arrive.
-    ///
-    /// Args:
-    ///   deadline: Monotonic expiry shared by repeated observations, or nil to cancel.
-    private func setExpansionDeadline(_ deadline: TimeInterval?) {
-        guard expansionDeadline != deadline else { return }
-        expansionTask?.cancel()
-        expansionTask = nil
-        expansionDeadline = deadline
-        guard let deadline else { return }
-        expansionTask = Task { @MainActor [weak self] in
-            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
-            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
-            guard !Task.isCancelled, let self, self.expansionDeadline == deadline else { return }
-            self.expansionTask = nil
-            self.expansionDeadline = nil
-            guard self.isPresented, let menuLayout = self.menuLayout else { return }
-            self.applyLayout(menuLayout)
-            _ = self.publishVisibleAnchor()
-        }
     }
 
     /// Uses the actual placed window for feedback and the shared control surface.
@@ -595,12 +526,9 @@ final class LookToSpeakIndicatorController {
     ///   animated: Whether a visible companion should use the finite exit fade.
     private func dismissPanel(animated: Bool) {
         let wasPresented = isPresented
-        let wasExpanded = expansionDeadline != nil
-        setExpansionDeadline(nil)
-        menuLayout = nil
         isPresented = false
         guard panel.isVisible else { return }
-        guard animated, !wasExpanded, !reduceMotion, wasPresented else {
+        guard animated, !reduceMotion, wasPresented else {
             indicatorView.setVisible(false, animated: false)
             panel.orderOut(nil)
             return

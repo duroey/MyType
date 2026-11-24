@@ -81,42 +81,6 @@ final class CameraCompanionGeometryTests: XCTestCase {
         ))
     }
 
-    /// A larger face grows downward and leftward from the same camera edge, with its count intact.
-    func testAttentionExpansionKeepsTheCameraEdgeAndCount() throws {
-        let screen = NSRect(x: -1600, y: 100, width: 1600, height: 900)
-        let visible = NSRect(x: -1600, y: 100, width: 1600, height: 876)
-        let resting = CameraCompanionLayout(frame: NSRect(x: -868, y: 976.5, width: 60, height: 23), compact: false)
-        let badge = CameraCompanionBadge.sessions(3)
-        let expanded = try XCTUnwrap(CameraCompanionGeometry.expandedLayout(
-            from: resting, badge: badge, screenFrame: screen, visibleFrame: visible,
-            menuBarHeight: 24, occupiedMenuFrames: []
-        ))
-        let puppy = CameraCompanionSurfaceLayout.puppyFrame(panelFrame: expanded.frame, badge: badge)
-        XCTAssertEqual(puppy.size, NSSize(width: 56, height: 50))
-        XCTAssertEqual(puppy.maxX, resting.frame.maxX)
-        XCTAssertEqual(puppy.maxY, resting.frame.maxY)
-        XCTAssertEqual(expanded.frame.width - puppy.width, CameraCompanionSurfaceLayout.statusWidth(for: badge))
-        XCTAssertTrue(screen.contains(expanded.frame))
-    }
-
-    /// Compact, crowded, hidden or unknown menus never grant extra space below the menu strip.
-    func testAttentionExpansionRequiresFreshSpaceForBothPuppyAndVisibleBadge() {
-        let screen = NSRect(x: 0, y: 0, width: 1600, height: 1000)
-        let visible = NSRect(x: 0, y: 0, width: 1600, height: 962)
-        let resting = NSRect(x: 632, y: 967, width: 60, height: 28)
-        let menu = NSRect(x: 0, y: 962, width: 620, height: 38)
-        func expansion(compact: Bool = false, visibleFrame: NSRect, menus: [NSRect]?) -> CameraCompanionLayout? {
-            CameraCompanionGeometry.expandedLayout(
-                from: CameraCompanionLayout(frame: resting, compact: compact), badge: .sessions(3),
-                screenFrame: screen, visibleFrame: visibleFrame, menuBarHeight: 24, occupiedMenuFrames: menus
-            )
-        }
-        XCTAssertNil(expansion(visibleFrame: visible, menus: [menu]))
-        XCTAssertNil(expansion(compact: true, visibleFrame: visible, menus: []))
-        XCTAssertNil(expansion(visibleFrame: visible, menus: nil))
-        XCTAssertNil(expansion(visibleFrame: screen, menus: []))
-    }
-
     /// Provides a fixed notched-display fixture without opening a native window.
     private func placement(menus: [NSRect]?) -> CameraCompanionLayout? {
         CameraCompanionGeometry.layout(

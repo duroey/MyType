@@ -242,14 +242,13 @@ struct CameraCompanionSurface: View {
     let puppy: CameraCompanionPuppyView
     let badge: CameraCompanionBadge
     let puppySize: NSSize
-    let menuRowHeight: CGFloat
     let menu: AnyView
     let onBadgePress: () -> Void
     @AppStorage("tf_language") private var languageRaw = AppLanguage.systemDefault
 
     var body: some View {
         let language = AppLanguage(rawValue: languageRaw) ?? .en
-        HStack(alignment: .top, spacing: 0) {
+        HStack(spacing: 0) {
             if badge.isVisible {
                 Text(badge.text(language: language))
                     .font(.system(size: CameraCompanionSurfaceLayout.badgeFontSize, weight: .bold, design: .rounded))
@@ -260,7 +259,7 @@ struct CameraCompanionSurface: View {
                     .padding(.horizontal, CameraCompanionSurfaceLayout.badgeHorizontalPadding)
                     .padding(.vertical, CameraCompanionSurfaceLayout.badgeVerticalPadding)
                     .background(.white, in: Capsule())
-                    .frame(width: CameraCompanionSurfaceLayout.statusWidth(for: badge), height: menuRowHeight)
+                    .frame(width: CameraCompanionSurfaceLayout.statusWidth(for: badge))
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onBadgePress)
                     .help(badge.accessibilityLabel(language: language))
