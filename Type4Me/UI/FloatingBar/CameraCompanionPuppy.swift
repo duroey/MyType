@@ -14,6 +14,7 @@ enum CameraCompanionPuppyStyle {
     static let texturePixelSize = 512
     static let motionInset: CGFloat = 0.9
     static let compactInset: CGFloat = 0.4
+    static let faceBackplateColor = CGColor(srgbRed: 227 / 255, green: 223 / 255, blue: 214 / 255, alpha: 0.97)
     static let portraitShadowGamma: Float = 0.86
     // Normalized top-down source coordinates preserve the same dog in both layouts.
     static let headCrop = CGRect(x: 0.16, y: 0, width: 0.505, height: 0.585)
@@ -221,6 +222,7 @@ private enum CameraCompanionPuppyArtwork {
 @MainActor
 final class CameraCompanionPuppyView: NSView {
     var onPrimaryAction: (() -> Void)?
+    private let faceBackplate = CAShapeLayer()
     private let puppyLayer = CALayer()
     private let portrait = CALayer()
     private let eyeHighlights = CAShapeLayer()
@@ -248,12 +250,14 @@ final class CameraCompanionPuppyView: NSView {
         let signal: Float
     }
 
-    /// Composes the transparent dog, its moving eyelids and free-standing two-tone signals.
+    /// Places a stationary oat-gray oval behind the dog and its moving eyelids.
     init() {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.opacity = 0
         layer?.masksToBounds = true
+        faceBackplate.fillColor = CameraCompanionPuppyStyle.faceBackplateColor
+        layer?.addSublayer(faceBackplate)
         layer?.addSublayer(puppyLayer)
         puppyLayer.addSublayer(portrait)
         portrait.addSublayer(eyeHighlights)
@@ -485,6 +489,16 @@ final class CameraCompanionPuppyView: NSView {
             ? CGPoint(x: bounds.midX, y: bounds.maxY - inset - size.height / 2)
             : CGPoint(x: bounds.minX + inset + size.width / 2, y: bounds.midY)
         puppyLayer.isHidden = presentation == .hidden
+        // Use the resting portrait frame before applying any tilt or nod.
+        var oval = puppyLayer.frame.insetBy(dx: -inset, dy: -inset / 2)
+        if compact {
+            // Fit the whole ellipse above the signals to keep their surrounding wallpaper visible.
+            let bottom = max(oval.minY, bounds.minY + CameraCompanionPuppyStyle.signalCanvas.height)
+            oval = CGRect(x: oval.minX, y: bottom, width: oval.width, height: max(0, oval.maxY - bottom))
+        }
+        faceBackplate.frame = oval
+        faceBackplate.path = CGPath(ellipseIn: faceBackplate.bounds, transform: nil)
+        faceBackplate.isHidden = puppyLayer.isHidden || images.alert == nil
         portrait.frame = puppyLayer.bounds
         eyelids.frame = puppyLayer.bounds
         portrait.contents = images.alert
@@ -540,7 +554,7 @@ final class CameraCompanionPuppyView: NSView {
         puppyLayer.setAffineTransform(pose)
         layoutSignal()
         layer?.contentsScale = scale
-        for mark in [puppyLayer, portrait, eyeHighlights, eyelids, eyelidMask] { mark.contentsScale = scale }
+        for mark in [faceBackplate, puppyLayer, portrait, eyeHighlights, eyelids, eyelidMask] { mark.contentsScale = scale }
         CATransaction.commit()
     }
 

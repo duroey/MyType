@@ -5,8 +5,8 @@ import XCTest
 
 @MainActor
 final class CompanionActivityArtworkTests: XCTestCase {
-    /// The fur stays transparent between the ears and the signal carries its own contrast.
-    func testTransparentPortraitAndListeningWaveformAcrossAppearances() throws {
+    /// The oval shows through the ear gap while the waveform keeps its own contrast and clear margin.
+    func testLightPortraitBackplateAndSeparateWaveformAcrossAppearances() throws {
         for compact in [false, true] {
             let size = compact ? CameraCompanionPuppyStyle.compactSize : CameraCompanionPuppyStyle.preferredSize
             for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -19,19 +19,34 @@ final class CompanionActivityArtworkTests: XCTestCase {
                     view.setVisible(true, animated: false)
                     view.layoutSubtreeIfNeeded()
 
-                    // Sample the trailing status symbol separately from the dog's fur and the wallpaper.
+                    let id = "\(appearance.rawValue), compact=\(compact), scale=\(scale)"
+                    XCTAssertEqual(view.bounds.size, compact ? CGSize(width: 14, height: 18) : CGSize(width: 36, height: 28), id)
+                    let earGap = compact ? CGRect(x: 7, y: 15, width: 2, height: 1)
+                                         : CGRect(x: 12, y: 21, width: 3, height: 3)
+                    let gap = try render(view, in: earGap, scale: scale)
+                    XCTAssertTrue(stride(from: 0, to: gap.count, by: 4).allSatisfy { offset in
+                        let channels = gap[offset..<(offset + 3)]
+                        return gap[offset + 3] >= 220 && channels.allSatisfy { $0 >= 180 }
+                    }, "Light backplate between the ears: \(id)")
+
                     let side: CGFloat = 8
                     let bottom = compact ? 0 : (size.height - side) / 2
                     let signal = CGRect(x: size.width - side, y: bottom, width: side, height: side)
                     let rgba = try render(view, in: signal, scale: scale)
-                    let opaque = stride(from: 0, to: rgba.count, by: 4).filter { rgba[$0 + 3] >= 230 }
-                    let id = "\(appearance.rawValue), compact=\(compact), scale=\(scale)"
+                    let pixels = stride(from: 0, to: rgba.count, by: 4)
+                    let opaque = pixels.filter { rgba[$0 + 3] >= 230 }
                     XCTAssertTrue(opaque.contains { min(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) >= 200 }, id)
                     XCTAssertTrue(opaque.contains { max(rgba[$0], rgba[$0 + 1], rgba[$0 + 2]) <= 70 }, id)
-                    if !compact {
-                        let earGap = CGRect(x: 12, y: size.height - 7, width: 3, height: 3)
-                        let gap = try render(view, in: earGap, scale: scale)
-                        XCTAssertTrue(stride(from: 3, to: gap.count, by: 4).allSatisfy { gap[$0] < 64 }, id)
+                    let clearPixels = pixels.filter { rgba[$0 + 3] < 64 }.count
+                    let clearFraction = Double(clearPixels) / Double(rgba.count / 4)
+                    XCTAssertGreaterThanOrEqual(clearFraction, 0.25, "Wallpaper around the waveform: \(id)")
+                    let upperCorner = CGRect(x: 0, y: size.height - 2, width: 1, height: 2)
+                    let lowerCorner = CGRect(x: 0, y: 0, width: 1, height: 2)
+                    let besideWave = CGRect(x: signal.maxX - 1, y: signal.maxY - 1, width: 1, height: 1)
+                    for clearRegion in [upperCorner, lowerCorner, besideWave] {
+                        let sample = try render(view, in: clearRegion, scale: scale)
+                        XCTAssertTrue(stride(from: 3, to: sample.count, by: 4).allSatisfy { sample[$0] < 64 },
+                                      "Wallpaper at \(clearRegion): \(id)")
                     }
                 }
             }
