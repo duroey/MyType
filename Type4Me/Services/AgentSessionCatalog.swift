@@ -330,6 +330,18 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         case unavailable
     }
 
+    private enum MetadataTable: String {
+        case threads
+        case receipts = "thread_read_receipts"
+    }
+
+    private struct ClosedReceiptProjection {
+        let url: URL
+        let fingerprint: stat
+        let targets: [String: String]
+        let read: [String: String]
+    }
+
     private final class QueryDeadline {
         let expiresAt: TimeInterval
 
@@ -347,6 +359,8 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     private let metadataDirectory: URL
     private let configuration: Configuration
     private let fileManager: FileManager
+    private let receiptLock = NSLock()
+    private var closedReceiptProjection: ClosedReceiptProjection?
 
     /// Creates a read-only adapter for Codex's local metadata files.
     ///
@@ -396,8 +410,11 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         }
         if let databaseURL = try newestDatabaseURL() {
             do {
-                return try readAvailableDatabase(at: databaseURL, indexedTitles: titles)
+                return try withAvailableDatabase(at: databaseURL) { database in
+                    try readSessions(in: database, indexedTitles: titles)
+                }.value
             } catch let failure as SQLiteReadFailure {
+                try Task.checkCancellation()
                 DebugFileLogger.log("agent catalog provider=codex sqlite_code=\(failure.code) stage=\(failure.stage)")
                 throw AgentSessionCatalogError.databaseReadFailed
             }
@@ -417,14 +434,57 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         }.prefix(configuration.maximumSessions))
     }
 
+    /// Reads positive native acknowledgements for the completed turns currently in the inbox.
+    ///
+    /// Args:
+    ///   turns: Local Codex thread IDs mapped to the exact completion the inbox still displays.
+    ///
+    /// Returns:
+    ///   Matching thread and turn IDs. Missing or older receipt schemas provide no acknowledgements.
+    ///
+    /// Raises:
+    ///   Error: The metadata could not be read safely or the caller cancelled the poll.
+    func readCompletionReceipts(for turns: [String: String]) throws -> [String: String] {
+        receiptLock.lock()
+        defer { receiptLock.unlock() }
+        let previous = closedReceiptProjection
+        closedReceiptProjection = nil
+        try Task.checkCancellation()
+        guard !turns.isEmpty, turns.count <= configuration.maximumDatabaseRows else { return [:] }
+        let targets = turns.filter {
+            AgentSessionMetadataValidation.isValidIdentifier($0.key) && AgentSessionMetadataValidation.isValidIdentifier($0.value)
+        }
+        guard !targets.isEmpty, let url = try newestDatabaseURL(requiresCompleteEnumeration: true) else { return [:] }
+        if let previous, previous.url == url, previous.targets == targets,
+           matchesClosedReceiptSource(url, fingerprint: previous.fingerprint) {
+            closedReceiptProjection = previous
+            return previous.read
+        }
+        do {
+            let projection = try withAvailableDatabase(at: url) { database in
+                try readCompletionReceipts(in: database, targets: targets)
+            }
+            if let fingerprint = projection.closedSource {
+                closedReceiptProjection = .init(url: url, fingerprint: fingerprint, targets: targets, read: projection.value)
+            }
+            return projection.value
+        } catch is SQLiteReadFailure {
+            try Task.checkCancellation()
+            throw AgentSessionCatalogError.databaseReadFailed
+        }
+    }
+
     /// Finds the newest versioned database using bounded, shallow enumeration.
+    ///
+    /// Args:
+    ///   requiresCompleteEnumeration: Fails closed if an unexamined entry could be a newer database.
     ///
     /// Returns:
     ///   Latest existing state database, or nil when no database is present.
     ///
     /// Raises:
     ///   AgentSessionCatalogError: Metadata directory cannot be enumerated.
-    private func newestDatabaseURL() throws -> URL? {
+    private func newestDatabaseURL(requiresCompleteEnumeration: Bool = false) throws -> URL? {
         guard fileManager.fileExists(atPath: metadataDirectory.path) else { return nil }
         guard let enumerator = fileManager.enumerator(
             at: metadataDirectory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
@@ -433,7 +493,10 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         var latest: (version: Int, url: URL)?
         for (offset, item) in enumerator.enumerated() {
             try Task.checkCancellation()
-            guard offset < configuration.maximumDirectoryEntries else { break }
+            guard offset < configuration.maximumDirectoryEntries else {
+                if requiresCompleteEnumeration { throw AgentSessionCatalogError.metadataReadFailed }
+                break
+            }
             guard let url = item as? URL, url.pathExtension == "sqlite" else { continue }
             let name = url.deletingPathExtension().lastPathComponent
             guard name.hasPrefix("state_"), let version = Int(name.dropFirst("state_".count)), version >= 0,
@@ -493,25 +556,27 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///
     /// Args:
     ///   url: Latest state database, which this adapter never opens for writing.
-    ///   indexedTitles: Independent title-only metadata.
+    ///   query: Metadata projection to perform on the read-only connection.
     ///
     /// Returns:
-    ///   Conversations from a normal SQLite read or a stable offline snapshot.
+    ///   The requested metadata, with the original file fingerprint only for a verified offline snapshot.
     ///
     /// Raises:
     ///   Error: Neither bounded read is safe, the schema is incompatible, or routing was cancelled.
-    private func readAvailableDatabase(at url: URL, indexedTitles: [String: IndexedTitle]) throws -> [AgentSessionDescriptor] {
+    private func withAvailableDatabase<Result>(
+        at url: URL, _ query: (OpaquePointer) throws -> Result
+    ) throws -> (value: Result, closedSource: stat?) {
         do {
-            return try readDatabase(at: url, indexedTitles: indexedTitles)
+            return (try withReadOnlyDatabase(at: url, query), nil)
         } catch let failure as SQLiteReadFailure where (failure.code & 0xff) == SQLITE_CANTOPEN {
             DebugFileLogger.log("agent catalog provider=codex sqlite_code=\(failure.code) stage=\(failure.stage) checking_closed_database=true")
             do {
-                return try readClosedDatabase(at: url, indexedTitles: indexedTitles)
+                return try withClosedDatabase(at: url, query)
             } catch SnapshotError.unavailable {
                 // The owning app may have reopened during the copy. Retry its normal WAL-aware
                 // connection once; never declare a changing source immutable.
                 try Task.checkCancellation()
-                return try readDatabase(at: url, indexedTitles: indexedTitles)
+                return (try withReadOnlyDatabase(at: url, query), nil)
             }
         }
     }
@@ -520,15 +585,17 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///
     /// Args:
     ///   url: Original database whose bytes and sidecars remain untouched.
-    ///   indexedTitles: Independent title-only metadata.
+    ///   query: Metadata projection to perform on the verified copy.
     ///
     /// Returns:
-    ///   Conversations read from an owned immutable copy, removed before returning.
+    ///   Metadata from the temporary immutable copy, and the fingerprint of the source it represents.
     ///
     /// Raises:
     ///   SnapshotError: The source is changing, too large, inaccessible, or has sidecars.
     ///   Error: The snapshot query failed or routing was cancelled.
-    private func readClosedDatabase(at url: URL, indexedTitles: [String: IndexedTitle]) throws -> [AgentSessionDescriptor] {
+    private func withClosedDatabase<Result>(
+        at url: URL, _ query: (OpaquePointer) throws -> Result
+    ) throws -> (value: Result, closedSource: stat) {
         try Task.checkCancellation()
         let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw SnapshotError.unavailable }
@@ -571,9 +638,28 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         }
         // immutable is safe only for this private copy. Using it on the live source would
         // silently omit transactions committed to WAL by a running Codex app.
-        let sessions = try readDatabase(at: snapshotURL, indexedTitles: indexedTitles, immutableSnapshot: true)
-        DebugFileLogger.log("agent catalog provider=codex closed_database_snapshot=true sessions=\(sessions.count)")
-        return sessions
+        let result = try withReadOnlyDatabase(at: snapshotURL, immutableSnapshot: true, query)
+        guard sourceMatches(url, fingerprint: before), transactionSidecarsAreAbsent(at: url) else {
+            throw SnapshotError.unavailable
+        }
+        DebugFileLogger.log("agent catalog provider=codex closed_database_snapshot=true")
+        return (result, before)
+    }
+
+    /// Checks that a previously copied database is still accessible, stable and free of live transactions.
+    ///
+    /// Args:
+    ///   url: Current metadata database path.
+    ///   fingerprint: Original file identity, size and modification/change times at the verified copy.
+    /// Returns:
+    ///   Whether the previous exact projection can be reused without copying any database pages.
+    private func matchesClosedReceiptSource(_ url: URL, fingerprint: stat) -> Bool {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { Darwin.close(descriptor) }
+        var current = stat()
+        return fstat(descriptor, &current) == 0 && sameFile(fingerprint, current)
+            && sourceMatches(url, fingerprint: fingerprint) && transactionSidecarsAreAbsent(at: url)
     }
 
     /// Checks sidecar absence without treating inaccessible files or dangling links as absent.
@@ -617,23 +703,22 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
             && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
     }
 
-    /// Projects identity, mode-specific display titles, workspace and time from a read-only connection.
+    /// Opens a bounded read-only connection shared by catalog and receipt queries.
     ///
     /// Args:
     ///   url: Latest known state database.
-    ///   indexedTitles: Independent UI names used according to the persisted history contract.
     ///   immutableSnapshot: True only for this adapter's private, verified offline copy.
+    ///   query: Metadata projection executed before the connection closes.
     ///
     /// Returns:
-    ///   Non-archived conversations. Missing titles do not invalidate native session identities.
-    ///   Message previews and first-user-message fields are never queried.
+    ///   The requested metadata.
     ///
     /// Raises:
     ///   AgentSessionCatalogError: SQLite cannot safely read the expected metadata schema.
     ///   CancellationError: The routing task was cancelled.
-    private func readDatabase(
-        at url: URL, indexedTitles: [String: IndexedTitle], immutableSnapshot: Bool = false
-    ) throws -> [AgentSessionDescriptor] {
+    private func withReadOnlyDatabase<Result>(
+        at url: URL, immutableSnapshot: Bool = false, _ query: (OpaquePointer) throws -> Result
+    ) throws -> Result {
         var database: OpaquePointer?
         let location = immutableSnapshot ? url.absoluteString + "?mode=ro&immutable=1" : url.path
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | (immutableSnapshot ? SQLITE_OPEN_URI : 0)
@@ -649,12 +734,25 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         sqlite3_progress_handler(database, Self.queryProgressInterval, { pointer in
             guard let pointer else { return 1 }
             let deadline = Unmanaged<QueryDeadline>.fromOpaque(pointer).takeUnretainedValue()
-            return ProcessInfo.processInfo.systemUptime >= deadline.expiresAt ? 1 : 0
+            return Task.isCancelled || ProcessInfo.processInfo.systemUptime >= deadline.expiresAt ? 1 : 0
         }, Unmanaged.passUnretained(deadline).toOpaque())
         defer {
             sqlite3_progress_handler(database, 0, nil, nil)
             withExtendedLifetime(deadline) {}
         }
+        return try query(database)
+    }
+
+    /// Projects native identities, display titles, workspaces and timestamps for session navigation.
+    ///
+    /// Args:
+    ///   database: Bounded read-only connection.
+    ///   indexedTitles: Independent UI names, used according to the persisted history contract.
+    /// Returns:
+    ///   Non-archived conversations, including unnamed ones.
+    /// Raises:
+    ///   Error: The schema or query failed, or the caller cancelled.
+    private func readSessions(in database: OpaquePointer, indexedTitles: [String: IndexedTitle]) throws -> [AgentSessionDescriptor] {
         let columns = try databaseColumns(database)
         guard Set(["id", "cwd", "updated_at", "archived"]).isSubset(of: columns) else {
             throw AgentSessionCatalogError.incompatibleSchema
@@ -714,6 +812,49 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         return sessions
     }
 
+    /// Checks one indexed native receipt per candidate without reading conversation or turn content.
+    ///
+    /// Args:
+    ///   database: Read-only connection to the owning Codex state database.
+    ///   targets: Exact thread and published turn identities still eligible for acknowledgement.
+    /// Returns:
+    ///   Only explicit read receipts whose latest publication is the requested turn.
+    /// Raises:
+    ///   Error: SQLite could not finish the lookup or the caller cancelled.
+    private func readCompletionReceipts(in database: OpaquePointer, targets: [String: String]) throws -> [String: String] {
+        let columns = try databaseColumns(database, for: .receipts)
+        guard Set(["thread_id", "first_unread_turn", "last_published_turn", "revision"]).isSubset(of: columns) else { return [:] }
+        // Keep the primary key's collation for its index seek, then require the exact thread and turn bytes.
+        let sql = """
+            SELECT 1 FROM thread_read_receipts
+            WHERE thread_id = ?1 AND thread_id = ?1 COLLATE BINARY AND typeof(thread_id) = 'text'
+              AND first_unread_turn IS NULL AND last_published_turn = ?2 COLLATE BINARY
+              AND typeof(last_published_turn) = 'text' AND typeof(revision) = 'text'
+              AND revision <> '' COLLATE BINARY;
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw SQLiteReadFailure(database, stage: "receipt_prepare")
+        }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var read: [String: String] = [:]
+        for (threadID, turnID) in targets {
+            try Task.checkCancellation()
+            guard sqlite3_reset(statement) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 1, threadID, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 2, turnID, -1, transient) == SQLITE_OK else {
+                throw SQLiteReadFailure(database, stage: "receipt_bind")
+            }
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { continue }
+            guard result == SQLITE_ROW else { throw SQLiteReadFailure(database, stage: "receipt_step") }
+            read[threadID] = turnID
+        }
+        try Task.checkCancellation()
+        return read
+    }
+
     /// Filters inbox candidates by the source metadata supported by the current database.
     ///
     /// Args:
@@ -740,25 +881,32 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///
     /// Args:
     ///   database: Read-only SQLite connection.
+    ///   table: Known schema to inspect.
     ///
     /// Returns:
-    ///   Available columns of the threads table.
+    ///   Available columns, or an empty set if receipts lack a unique thread lookup.
     ///
     /// Raises:
     ///   AgentSessionCatalogError: SQLite schema introspection failed.
-    private func databaseColumns(_ database: OpaquePointer) throws -> Set<String> {
+    private func databaseColumns(_ database: OpaquePointer, for table: MetadataTable = .threads) throws -> Set<String> {
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, "PRAGMA table_info(threads);", -1, &statement, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(database, "PRAGMA table_info(\(table.rawValue));", -1, &statement, nil) == SQLITE_OK else {
             throw SQLiteReadFailure(database, stage: "schema_prepare")
         }
         defer { sqlite3_finalize(statement) }
         var columns: Set<String> = []
+        var primaryKey: Set<String> = []
         while true {
+            try Task.checkCancellation()
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { break }
             guard status == SQLITE_ROW else { throw SQLiteReadFailure(database, stage: "schema_step") }
-            if let column = textColumn(statement, index: 1) { columns.insert(column) }
+            if let column = textColumn(statement, index: 1) {
+                columns.insert(column)
+                if sqlite3_column_int(statement, 5) > 0 { primaryKey.insert(column) }
+            }
         }
+        if table == .receipts, primaryKey != ["thread_id"] { return [] }
         return columns
     }
 

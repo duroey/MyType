@@ -125,9 +125,10 @@ final class AgentInboxStore: ObservableObject {
                                          previewTurn: turn))
         let receipt = update.completionID.map { update.session.id + "|" + $0 }
         // A turn ending with a question still needs the user; only finished work pops the queue.
-        let newCompletion = update.status == .completed && next.pendingRequests.isEmpty
-            && receipt.map { !receipts.contains($0) } == true
-        if let receipt, update.status == .completed, !receipts.contains(receipt) {
+        let newReceipt = update.status == .completed && receipt.map { !receipts.contains($0) } == true
+        let newCompletion = newReceipt && next.pendingRequests.isEmpty
+        next.codexCompletion = codexCompletion(for: update, previous: old, newReceipt: newReceipt)
+        if newReceipt, let receipt {
             receipts.append(receipt)
             receipts = Array(receipts.suffix(configuration.maximumCompletionReceipts))
         }
@@ -142,6 +143,15 @@ final class AgentInboxStore: ObservableObject {
         if let old, !newCompletion, !newRequest,
            !hasMeaningfulStateChange(from: old, to: next) { next.updatedAt = old.updatedAt }
 
+        // A result hidden before its owner's read receipt stays hidden even if its preview changed.
+        if hidden != nil, !newCompletion, update.nativeHasUnreadTurn == false,
+           next.status == .completed, next.pendingRequests.isEmpty, let turnID = next.codexCompletion?.turnID,
+           (update.completionID ?? update.codexTurn?.id) == turnID {
+            next.codexCompletion?.acknowledged = true
+            dismissed[next.id] = next
+            lastObserved[next.id] = update.observedAt
+            return
+        }
         if hidden != nil, !semanticChange, !newCompletion {
             lastObserved[update.session.id] = update.observedAt
             return
@@ -175,8 +185,9 @@ final class AgentInboxStore: ObservableObject {
             }
         }
         // Native read state consumes only this observed result, never an unanswered request.
-        if update.nativeHasUnreadTurn == false, next.canAcknowledge {
-            dismiss(next.id)
+        let previouslyAcknowledged = next.status == .completed && next.codexCompletion?.acknowledged == true
+        if next.canAcknowledge, update.nativeHasUnreadTurn == false || previouslyAcknowledged {
+            dismiss(next.id, asRead: true)
             return
         }
         if newRequest { onRequest?(next) }
@@ -196,7 +207,27 @@ final class AgentInboxStore: ObservableObject {
               item.pendingRequests.isEmpty,
               item.session.engineSessionID?.lowercased() == observation.engineSessionID.lowercased(),
               let latest = lastObserved[id], observation.observedAt >= latest else { return }
-        dismiss(id)
+        dismiss(id, asRead: true)
+    }
+
+    /// Maps each eligible native Codex session ID to the exact turn that produced its unread result.
+    var unreadCodexCompletionTurns: [String: String] {
+        Dictionary(uniqueKeysWithValues: items.compactMap { item in
+            guard let turnID = item.unreadCodexCompletionTurnID else { return nil }
+            return (item.session.sessionID, turnID)
+        })
+    }
+
+    /// Consumes a native read receipt only while the same notification is still eligible.
+    ///
+    /// Args:
+    ///   turns: Native session IDs paired with the turn that each reader actually viewed.
+    func acknowledgeCodexReadReceipts(_ turns: [String: String]) {
+        guard !turns.isEmpty else { return }
+        for item in items {
+            guard let turnID = item.unreadCodexCompletionTurnID, turns[item.session.sessionID] == turnID else { continue }
+            acknowledgeOpened(item)
+        }
     }
 
     /// Cancels pending presentation when monitoring stops, without deleting any message.
@@ -253,7 +284,7 @@ final class AgentInboxStore: ObservableObject {
     func acknowledgeOpened(_ selected: AgentInboxItem) {
         guard items.first(where: { $0.id == selected.id }) == selected else { return }
         if selected.canAcknowledge || (selected.status == .idle && selected.pendingRequests.isEmpty) {
-            dismiss(selected.id)
+            dismiss(selected.id, asRead: true)
         } else {
             markRead(selected.id)
         }
@@ -263,12 +294,43 @@ final class AgentInboxStore: ObservableObject {
     ///
     /// Args:
     ///   id: Application-qualified native session identity.
-    func dismiss(_ id: String) {
+    ///   asRead: Whether a verified receipt or explicit acknowledgement consumed this notification.
+    func dismiss(_ id: String, asRead: Bool = false) {
         cancelCompletionAlert(id)
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        dismissed[id] = items.remove(at: index)
+        var hidden = items.remove(at: index)
+        if asRead {
+            hidden.isUnread = false
+            if hidden.status == .completed { hidden.codexCompletion?.acknowledged = true }
+        }
+        dismissed[id] = hidden
         trimBookkeeping()
         companionChanges.send(.init(state: CompanionActivity.Agent.resolve(items), events: []))
+    }
+
+    /// Tracks a verified completion through native state changes for that turn.
+    ///
+    /// Args:
+    ///   update: Native or rollout observation, with its own turn identity when available.
+    ///   previous: Last visible or dismissed row for this session.
+    ///   newReceipt: Whether this successful completion was just observed for the first time.
+    /// Returns:
+    ///   The completion and its read state when the incoming turn corroborates the binding.
+    private func codexCompletion(for update: AgentInboxUpdate, previous: AgentInboxItem?,
+                                 newReceipt: Bool) -> AgentInboxItem.CodexCompletion? {
+        guard update.session.application == .codex else { return nil }
+        if let completionID = update.completionID, let turn = update.codexTurn, turn.id != completionID { return nil }
+        if newReceipt, let id = update.completionID, AgentSessionMetadataValidation.isValidIdentifier(id) {
+            return .init(turnID: id)
+        }
+        guard let completion = previous?.codexCompletion else { return nil }
+        if let id = update.completionID ?? update.codexTurn?.id {
+            return id == completion.turnID ? completion : nil
+        }
+        // A quiet heartbeat may keep a completed result. Re-entering that state needs fresh
+        // turn evidence because the visible preview can survive a switch to a new turn.
+        if update.status == .completed, previous?.status != .completed { return nil }
+        return completion
     }
 
     /// Bounds retained visible data while keeping the exact navigation identity.

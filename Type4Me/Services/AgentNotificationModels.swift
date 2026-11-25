@@ -13,6 +13,11 @@ struct AgentInboxRequest: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
+    struct CodexCompletion: Codable, Equatable, Sendable {
+        let turnID: String
+        var acknowledged = false
+    }
+
     var session: AgentSessionDescriptor
     var status: AgentInboxStatus
     var pendingRequests: [AgentInboxRequest]
@@ -21,7 +26,16 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
     var updatedAt: Date
     var isUnread: Bool
     var previewTurn: CodexInboxTurn? = nil
+    /// The verified completion and its acknowledgement survive observations of the same turn.
+    var codexCompletion: CodexCompletion? = nil
     var id: String { session.id }
+
+    /// Turns eligible for a native Codex read receipt belong to unread, completed work without requests.
+    var unreadCodexCompletionTurnID: String? {
+        guard session.application == .codex, status == .completed, pendingRequests.isEmpty, isUnread,
+              let codexCompletion, !codexCompletion.acknowledged else { return nil }
+        return codexCompletion.turnID
+    }
 
     /// Whether this completed or failed update can be acknowledged without visiting its conversation.
     var canAcknowledge: Bool {

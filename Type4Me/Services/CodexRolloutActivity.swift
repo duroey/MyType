@@ -117,16 +117,36 @@ struct CodexRolloutActivity {
         self.monitoringStartedAt = monitoringStartedAt
     }
 
-    /// Polls the same user-authorized metadata as Desktop discovery, without launching or resuming a thread.
-    static func run(configuration: AgentNotificationConfiguration,
-                    emit: @escaping @Sendable (Snapshot) async -> Void) async {
+    /// Polls local turn activity and reconciles the exact unread completions retained by the inbox.
+    ///
+    /// Args:
+    ///   isAllowed: Whether the user currently allows access to agent sessions.
+    ///   applySnapshot: Applies activity and returns the session and turn IDs of pending completion notices.
+    ///   acknowledgeReads: Consumes matching, committed read receipts in the current inbox.
+    func run(isAllowed: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed },
+             applySnapshot: @escaping @MainActor @Sendable (Snapshot) -> [String: String],
+             acknowledgeReads: @escaping @MainActor @Sendable ([String: String]) -> Void) async {
         let worker = Task.detached(priority: .utility) {
-            var activity = Self(configuration: configuration)
-            let catalog = CodexMetadataSessionCatalog(configuration: .init(excludesSubagents: true))
-            while !Task.isCancelled && AgentSessionPrivacy.isAllowed {
+            var activity = self
+            let catalog = CodexMetadataSessionCatalog(metadataDirectory: home, configuration: .init(excludesSubagents: true))
+            var reportedReadFailure = false
+            while !Task.isCancelled && isAllowed() {
                 let snapshot = activity.snapshot(loadSessions: catalog.loadSessions)
-                guard !Task.isCancelled, AgentSessionPrivacy.isAllowed else { return }
-                await emit(snapshot)
+                guard !Task.isCancelled, isAllowed() else { return }
+                let pending = await applySnapshot(snapshot)
+                guard !Task.isCancelled, isAllowed() else { return }
+                do {
+                    let read = try catalog.readCompletionReceipts(for: pending)
+                    if !read.isEmpty, !Task.isCancelled, isAllowed() { await acknowledgeReads(read) }
+                    reportedReadFailure = false
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if !reportedReadFailure {
+                        DebugFileLogger.log("[AgentInbox] source=codex stage=readReceipts database=unavailable")
+                        reportedReadFailure = true
+                    }
+                }
                 do { try await Task.sleep(for: .seconds(configuration.codexReadReconcileIntervalSeconds)) }
                 catch { return }
             }

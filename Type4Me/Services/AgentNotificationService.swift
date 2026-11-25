@@ -32,6 +32,13 @@ final class AgentNotificationService {
                 guard !Task.isCancelled else { return }
                 await self?.receiveSourceIssue(issue, from: .codex, generation: token)
             }
+            let applyCodexSnapshot: @MainActor @Sendable (CodexRolloutActivity.Snapshot) -> [String: String] = { [weak self] snapshot in
+                self?.receiveCodexRollouts(snapshot, generation: token) ?? [:]
+            }
+            let acknowledgeCodexReads: @MainActor @Sendable ([String: String]) -> Void = { [weak self] receipts in
+                guard !Task.isCancelled, self?.generation == token, AgentSessionPrivacy.isAllowed else { return }
+                AgentInboxStore.shared.acknowledgeCodexReadReceipts(receipts)
+            }
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { [weak self] in
                     await CodexDesktopNotificationSource(configuration: configuration)
@@ -40,11 +47,10 @@ final class AgentNotificationService {
                             await self?.receiveCodexNative(update, generation: token)
                         }
                 }
-                group.addTask { [weak self] in
-                    await CodexRolloutActivity.run(configuration: configuration) { [weak self] snapshot in
-                        guard !Task.isCancelled else { return }
-                        await self?.receiveCodexRollouts(snapshot, generation: token)
-                    }
+                group.addTask {
+                    await CodexRolloutActivity(configuration: configuration).run(
+                        applySnapshot: applyCodexSnapshot, acknowledgeReads: acknowledgeCodexReads
+                    )
                 }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { [weak self] in
@@ -101,9 +107,17 @@ final class AgentNotificationService {
         receive(codexActivity.receiveNative(update), generation: token)
     }
 
-    private func receiveCodexRollouts(_ snapshot: CodexRolloutActivity.Snapshot, generation token: UUID) {
-        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
+    /// Applies local activity first so even a completion that just arrived can be checked in the same poll.
+    ///
+    /// Args:
+    ///   snapshot: Local turns observed during this poll.
+    ///   token: Monitoring generation that requested the snapshot.
+    /// Returns:
+    ///   Local Codex sessions and exact completed turns currently awaiting acknowledgment.
+    private func receiveCodexRollouts(_ snapshot: CodexRolloutActivity.Snapshot, generation token: UUID) -> [String: String] {
+        guard !Task.isCancelled, generation == token, AgentSessionPrivacy.isAllowed else { return [:] }
         for update in codexActivity.receiveRollouts(snapshot) { receive(update, generation: token) }
+        return AgentInboxStore.shared.unreadCodexCompletionTurns
     }
 
     /// Rejects callbacks from a stopped observer before changing the shared UI state.
