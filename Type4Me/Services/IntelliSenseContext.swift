@@ -82,6 +82,7 @@ enum IntelliSenseContextCapturer {
     ///   target: Expected application; a changed destination is never silently adopted.
     ///   settings: Privacy policy for the automatically captured input context.
     ///   focus: Optional exact input owner already resolved by the caller.
+    ///   expectedIdentity: Original document metadata required before reading any cursor text.
     ///   timeout: Caller budget, capped by the configuration's total timeout.
     /// Returns:
     ///   A snapshot with its in-memory binding, or a text-free degraded snapshot.
@@ -89,6 +90,7 @@ enum IntelliSenseContextCapturer {
         target: TargetApplicationContext,
         settings: IntelliSenseSettings,
         focus: FocusedInputResolver.Snapshot? = nil,
+        expectedIdentity: ContextInputIdentity? = nil,
         timeout: Duration? = nil
     ) async -> CapturedIntelliSenseContext {
         var base = IntelliSenseContextSnapshot.appOnly(target)
@@ -121,7 +123,7 @@ enum IntelliSenseContextCapturer {
         // AX and NSRunningApplication are passed only to the bounded synchronous worker.
         let original = ContextFocusReference(focus: focus)
         let result = await ContextCaptureExecutor.run(configuration: configuration, timeout: timeout) { budget in
-            captureSynchronously(target: target, focus: original.focus, budget: budget)
+            captureSynchronously(target: target, focus: original.focus, expectedIdentity: expectedIdentity, budget: budget)
         }
         switch result {
         case .value(let captured): return captured
@@ -136,6 +138,7 @@ enum IntelliSenseContextCapturer {
     private static func captureSynchronously(
         target: TargetApplicationContext,
         focus suppliedFocus: FocusedInputResolver.Snapshot?,
+        expectedIdentity: ContextInputIdentity?,
         budget: ContextCaptureBudget
     ) -> CapturedIntelliSenseContext {
         var snapshot = IntelliSenseContextSnapshot.appOnly(target)
@@ -159,6 +162,11 @@ enum IntelliSenseContextCapturer {
             snapshot.captureReason = .protectedControl
             return .init(snapshot: snapshot, binding: nil)
         }
+        let identity = ContextInputIdentity.read(from: element, reader: reader, resolvedWindow: focus.floatingWindow)
+        guard expectedIdentity?.matches(identity) != false else {
+            snapshot.captureReason = .targetChanged
+            return .init(snapshot: snapshot, binding: nil)
+        }
         snapshot.controlCategory = classifyControl(
             role: role, subrole: subrole,
             title: reader.string(kAXTitleAttribute, from: element),
@@ -169,7 +177,6 @@ enum IntelliSenseContextCapturer {
             appCategory: snapshot.appCategory
         )
         snapshot.availability = .appAndControl
-        let identity = ContextInputIdentity.read(from: element, reader: reader)
         let metadataBinding = InputContextBinding(
             focus: focus, identity: identity, selection: nil,
             revision: nil, configuration: budget.configuration

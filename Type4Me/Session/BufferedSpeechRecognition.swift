@@ -67,11 +67,10 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         case cancelled
     }
 
-    /// The same options are used by the live connection and a full-audio replay.
-    var setup: BufferedASRSetup { lock.withLock { frozenSetup } }
+    typealias OfflineOptionsLoader = @Sendable (ASRRequestOptions) async -> ASRRequestOptions
 
-    private var frozenSetup: BufferedASRSetup
-    private let doubaoOfflineTarget: ConcurrentRecordingTarget?
+    private let initialSetup: BufferedASRSetup
+    private let offlineOptionsTask: Task<ASRRequestOptions, Never>?
     private let client: any SpeechRecognizer
     private let configuration: Configuration
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
@@ -87,6 +86,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     private var terminalReceived = false
     private var transcript = RecognitionTranscript.empty
     private var outcome: Outcome?
+    private var discarded = false
     private var waiters: [CheckedContinuation<Outcome, Never>] = []
     private var tasks: [Task<Void, Never>] = []
     private var connected = false
@@ -101,17 +101,24 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     /// Args:
     ///   setup: Immutable provider, credentials, mode and request options.
     ///   client: A newly created recognizer owned exclusively by this segment.
-    ///   doubaoOfflineTarget: Input already bound to this capture, for local prompt hints.
+    ///   loadOfflineOptions: Reads the bound input using the existing AX capture deadline.
     ///   configuration: Memory, packet and timeout limits.
     ///   onTranscript: Live caption callback carrying only this segment's text.
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
-        doubaoOfflineTarget: ConcurrentRecordingTarget? = nil,
+        loadOfflineOptions: OfflineOptionsLoader? = nil,
         configuration: Configuration = .init(),
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
-        frozenSetup = setup
-        self.doubaoOfflineTarget = setup.provider == .doubaoOffline ? doubaoOfflineTarget : nil
+        initialSetup = setup
+        if setup.provider == .doubaoOffline, let loadOfflineOptions {
+            offlineOptionsTask = Task {
+                guard !Task.isCancelled else { return setup.options }
+                return await loadOfflineOptions(setup.options)
+            }
+        } else {
+            offlineOptionsTask = nil
+        }
         self.client = client
         var limits = configuration
         limits.maximumBytes = max(MemoryLayout<Int16>.size, min(
@@ -129,6 +136,17 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
             do { try await Task.sleep(for: configuration.connectionTimeout) } catch { return }
             if lock.withLock({ !connected }) { resolve(.replayRequired) }
         })
+    }
+
+    /// Resolves this segment's original settings for its live stream or replay.
+    ///
+    /// Returns:
+    ///   The frozen settings, or nil when the requesting task or the segment was cancelled.
+    func resolvedSetup() async -> BufferedASRSetup? {
+        var setup = initialSetup
+        if let offlineOptionsTask { setup.options = await offlineOptionsTask.value }
+        guard !Task.isCancelled, !lock.withLock({ discarded }) else { return nil }
+        return setup
     }
 
     /// Enqueues complete PCM samples, coalescing small frames into bounded upload packets.
@@ -172,7 +190,11 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     func requireReplay() { resolve(.replayRequired) }
 
     /// Cancels this segment only, promptly releasing any consumer waiting for its result.
-    func cancel() { resolve(.cancelled) }
+    func cancel() {
+        lock.withLock { discarded = true }
+        offlineOptionsTask?.cancel()
+        resolve(.cancelled)
+    }
 
     /// Waits for a terminal result without keeping the microphone or earlier output worker busy.
     func result() async -> Outcome {
@@ -201,12 +223,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         defer { lock.withLock { runFinished = true } }
         do {
             try Task.checkCancellation()
-            if let doubaoOfflineTarget {
-                let context = await doubaoOfflineTarget.captureDoubaoOfflineContext()
-                try Task.checkCancellation()
-                lock.withLock { frozenSetup.options.doubaoOfflineContext = context }
-            }
-            let setup = self.setup
+            guard let setup = await resolvedSetup(), lock.withLock({ outcome == nil }) else { return }
             try await client.connect(config: setup.config, options: setup.options)
             let stopped = lock.withLock { () -> Bool in connected = true; return outcome != nil }
             if stopped { await client.disconnect(); return }

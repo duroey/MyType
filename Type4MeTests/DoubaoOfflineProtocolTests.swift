@@ -121,6 +121,40 @@ final class DoubaoOfflineProtocolTests: XCTestCase {
         )
     }
 
+    /// A reused editor must still own its original document before contextual hints are prepared.
+    func testChangedDocumentDropsCursorAndSkipsVocabularyRead() {
+        let original = ContextInputIdentity(window: nil, controlIdentifier: "editor", controlDocument: "first",
+                                            windowDocument: nil, windowTitle: nil)
+        let next = ContextInputIdentity(window: nil, controlIdentifier: "editor", controlDocument: "second",
+                                        windowDocument: nil, windowTitle: nil)
+        let options = ASRRequestOptions(hotwords: ["previous"])
+        func unexpectedRead() -> ProperNounPromptReferences.Snapshot? {
+            XCTFail("A different document must not trigger a correction lookup")
+            return nil
+        }
+        for identity in [next, nil] {
+            XCTAssertEqual(DoubaoOfflineContext.requestOptions(
+                from: options, snapshot: cursorSnapshot(before: "other document"),
+                expectedIdentity: original, capturedIdentity: identity, vocabulary: unexpectedRead()
+            ), options)
+        }
+    }
+
+    /// A dictionary edit at startup must not mix old hotwords with newly accepted spelling pairs.
+    func testOfflineHotwordsAndCorrectionsUseOneVocabularySnapshot() {
+        let identity = ContextInputIdentity(window: nil, controlIdentifier: "editor", controlDocument: "first",
+                                            windowDocument: nil, windowTitle: nil)
+        let reference = LearnedCorrectionReference(wrongText: "麦泰普", correctedText: "MyType",
+                                                   bundleIdentifier: "com.example.editor")
+        let options = DoubaoOfflineContext.requestOptions(
+            from: .init(hotwords: ["withdrawn"]), snapshot: cursorSnapshot(before: "editor"),
+            expectedIdentity: identity, capturedIdentity: identity,
+            vocabulary: .init(references: [reference], hotwords: ["MyType"])
+        )
+        XCTAssertEqual(options.hotwords, ["MyType"])
+        XCTAssertEqual(options.doubaoOfflineContext?.corrections, [.init(originalWord: "麦泰普", modifiedWord: "MyType")])
+    }
+
     private func cursorSnapshot(
         before: String, after: String = "", availability: ContextAvailability = .full
     ) -> IntelliSenseContextSnapshot {

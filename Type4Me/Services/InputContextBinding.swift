@@ -41,7 +41,8 @@ struct InputContextBinding: @unchecked Sendable {
               let role = budget.reader.string(kAXRoleAttribute, from: element),
               let subrole = IntelliSenseContextCapturer.readOptionalSubrole(from: element, reader: budget.reader),
               !IntelliSenseContextCapturer.isProtectedControl(role: role, subrole: subrole),
-              identity.matches(ContextInputIdentity.read(from: element, reader: budget.reader)) else { return false }
+              identity.matches(ContextInputIdentity.read(from: element, reader: budget.reader,
+                                                        resolvedWindow: focus.floatingWindow)) else { return false }
         if let selection {
             guard ContextTextRevision.sameRange(selection, budget.reader.selectedRange(from: element)) else { return false }
         }
@@ -51,7 +52,8 @@ struct InputContextBinding: @unchecked Sendable {
         }
         guard !budget.expired,
               FocusedInputResolver.isCurrent(focus, configuration: budget.focusConfiguration),
-              identity.matches(ContextInputIdentity.read(from: element, reader: budget.reader)) else { return false }
+              identity.matches(ContextInputIdentity.read(from: element, reader: budget.reader,
+                                                        resolvedWindow: focus.floatingWindow)) else { return false }
         if let selection {
             guard ContextTextRevision.sameRange(selection, budget.reader.selectedRange(from: element)) else { return false }
         }
@@ -69,8 +71,15 @@ struct ContextInputIdentity: @unchecked Sendable {
     var document: String? { controlDocument ?? windowDocument }
 
     /// Captures metadata only, without requesting the control's value or selected text.
-    static func read(from element: AXUIElement, reader: ContextAXReader) -> Self {
-        let window = reader.element(kAXWindowAttribute, from: element)
+    ///
+    /// Args:
+    ///   element: The original focused input control.
+    ///   reader: AX reader bounded by the capture deadline.
+    ///   resolvedWindow: Independently identified floating window that owns this control.
+    /// Returns:
+    ///   The available control, document and window identifiers.
+    static func read(from element: AXUIElement, reader: ContextAXReader, resolvedWindow: AXUIElement? = nil) -> Self {
+        let window = resolvedWindow ?? reader.element(kAXWindowAttribute, from: element)
         return Self(
             window: window,
             controlIdentifier: reader.string(kAXIdentifierAttribute, from: element),

@@ -145,7 +145,13 @@ enum ProperNounPromptReferences {
     }
 
     /// Selects active same-app examples before the current utterance has been transcribed.
-    /// Conflicting spellings and removed vocabulary are omitted.
+    ///
+    /// Args:
+    ///   snapshot: Confirmed references and active words from one dictionary read.
+    ///   bundleIdentifier: Application that owned the input when recording began.
+    ///   configuration: Storage, spelling and prompt limits.
+    /// Returns:
+    ///   Recent, unambiguous examples still present in this app's active vocabulary.
     static func offlineASRReferences(
         in snapshot: Snapshot, bundleIdentifier: String,
         configuration: ProperNounReferenceConfiguration = .production

@@ -41,14 +41,14 @@ struct ConcurrentRecordingTarget: @unchecked Sendable {
         )
     }
 
-    /// Reads hints only from the input already bound to this recording.
-    func captureDoubaoOfflineContext() async -> DoubaoOfflineContext? {
-        let target = TargetApplicationContext(
-            processIdentifier: application.processIdentifier,
-            bundleIdentifier: application.bundleIdentifier,
-            displayName: application.localizedName
-        )
-        return await DoubaoOfflineContext.capture(target: target, focus: focus)
+    /// Uses the input and document bound to this recording to prepare its native request.
+    ///
+    /// Args:
+    ///   options: ASR settings captured at the start of the segment.
+    /// Returns:
+    ///   A request with permitted hints, or the original options if focus or privacy checks fail.
+    func doubaoOfflineOptions(from options: ASRRequestOptions) async -> ASRRequestOptions {
+        await DoubaoOfflineContext.capture(options: options, focus: focus, identity: identity)
     }
 
     /// Revalidates the captured owner and control without switching focus.

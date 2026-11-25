@@ -3,6 +3,41 @@ import os
 @testable import Type4Me
 
 final class RecordingCancellationTests: XCTestCase {
+    /// Both ways a live stream can fail must retry with the original dictation hints.
+    func testDoubaoFullAudioRetryPreservesTheRecordingOptions() async throws {
+        let term = "MyType"
+        let editor = "com.example.editor"
+        let context = try XCTUnwrap(DoubaoOfflineContext(
+            snapshot: .init(bundleIdentifier: editor, appName: "Editor", appCategory: .document,
+                            controlCategory: .multiLine, contextBeforeCursor: "左侧", contextAfterCursor: "右侧",
+                            availability: .full, wasTruncated: false),
+            vocabulary: .init(references: [.init(wrongText: "麦泰普", correctedText: term, bundleIdentifier: editor)],
+                              hotwords: [term])
+        ))
+        let original = ASRRequestOptions(hotwords: [term, "FrozenFixture"], doubaoOfflineContext: context)
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": "/fixture"]))
+
+        for interruptedWhileRecording in [true, false] {
+            let session = RecognitionSession()
+            let path = interruptedWhileRecording ? "stream interruption" : "stop"
+            let retried = expectation(description: "full-audio retry after \(path)")
+            let replay = FinishingASRStub(emitsError: true, onEndAudio: { retried.fulfill() })
+            await session.prepareRecordingStopForTesting(
+                client: FinishingASRStub(emitsError: true), config: config, provider: .doubaoOffline,
+                offlineOptions: original, offlineReplayClient: replay
+            )
+            if interruptedWhileRecording {
+                await session.ingestASREventForTesting(.error(DoubaoOfflineASRError.notReady))
+            } else {
+                await session.stopRecording()
+            }
+            await fulfillment(of: [retried], timeout: 2)
+            let options = await replay.lastOptions
+            XCTAssertEqual(options?.doubaoOfflineContext, context, path)
+            XCTAssertTrue(options?.hotwords == original.hotwords, "Hotwords changed on \(path)")
+        }
+    }
+
     /// A short capture with delayed first text must still finish input before deciding it was empty.
     func testShortRecordingWithoutInterimTextStillFinishesRecognition() async throws {
         let retryCount = OSAllocatedUnfairLock(initialState: 0)
@@ -361,7 +396,10 @@ private actor FinishingASRStub: SpeechRecognizer {
     private let sessionFinal: Bool
     private let finalDelay: Duration
     private let onEndAudio: @Sendable () -> Void
+    private let onFirstDisconnect: @Sendable () async -> Void
     private var finalTask: Task<Void, Never>?
+    private(set) var connectCount = 0
+    private(set) var lastOptions: ASRRequestOptions?
     private(set) var disconnectCount = 0
 
     init(
@@ -370,7 +408,8 @@ private actor FinishingASRStub: SpeechRecognizer {
         finalText: String? = nil,
         sessionFinal: Bool = true,
         finalDelay: Duration = .zero,
-        onEndAudio: @escaping @Sendable () -> Void = {}
+        onEndAudio: @escaping @Sendable () -> Void = {},
+        onFirstDisconnect: @escaping @Sendable () async -> Void = {}
     ) {
         (stream, continuation) = AsyncStream.makeStream()
         self.endAudioFails = endAudioFails
@@ -379,10 +418,14 @@ private actor FinishingASRStub: SpeechRecognizer {
         self.sessionFinal = sessionFinal
         self.finalDelay = finalDelay
         self.onEndAudio = onEndAudio
+        self.onFirstDisconnect = onFirstDisconnect
     }
 
     var events: AsyncStream<RecognitionEvent> { stream }
-    func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {}
+    func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
+        connectCount += 1
+        lastOptions = options
+    }
     func sendAudio(_ data: Data) async throws {}
     func endAudio() async throws {
         onEndAudio()
@@ -409,8 +452,108 @@ private actor FinishingASRStub: SpeechRecognizer {
     }
     func disconnect() async {
         disconnectCount += 1
+        if disconnectCount == 1 { await onFirstDisconnect() }
         finalTask?.cancel()
         finalTask = nil
         continuation.finish()
+    }
+}
+
+/// Uses the real replay loop and exclusive lease coordinator with isolated, scripted recognizers.
+final class DoubaoOfflineReplayCancellationTests: XCTestCase {
+    /// Interrupting a live-stream recovery withdraws its queued replay without acquiring the engine.
+    func testRecoveryInterruptionRemovesOnlyTheQueuedReplay() async throws {
+        let session = RecognitionSession()
+        let resources = ASRSessionResources()
+        let policy = DoubaoOfflineASRConfig.sessionPolicy
+        let held = try await resources.acquire(policy.resource, timeout: .seconds(1))
+        let adapter = FinishingASRStub()
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": "/fixture"]))
+        await session.setASRResourcesForTesting(resources)
+        await session.prepareRecordingStopForTesting(
+            client: FinishingASRStub(), config: config, provider: .doubaoOffline, offlineOptions: .init(),
+            offlineReplayClient: ManagedSpeechRecognizer(client: adapter, policy: policy, resources: resources)
+        )
+        await session.ingestASREventForTesting(.error(DoubaoOfflineASRError.notReady))
+        try await waitForQueuedClients(1, in: resources)
+        let prompted = await session.handleRecoveryHotkeyPress()
+        let interrupted = await session.handleRecoveryHotkeyPress()
+        XCTAssertEqual(prompted, .prompted)
+        XCTAssertEqual(interrupted, .interrupted)
+        try await waitForQueuedClients(0, in: resources)
+        await resources.release(held)
+        let next = try await resources.acquire(policy.resource, timeout: .seconds(1))
+        await resources.release(next)
+        let starts = await adapter.connectCount
+        XCTAssertEqual(starts, 0)
+    }
+
+    /// A cancelled finishing replay holds the lease until cleanup, then ignores its late completion.
+    func testResetReleasesRunningReplayWithoutAffectingNewRecording() async throws {
+        let session = RecognitionSession()
+        let resources = ASRSessionResources()
+        let policy = DoubaoOfflineASRConfig.sessionPolicy
+        let ended = expectation(description: "retry processed all audio")
+        let disconnecting = expectation(description: "retry closing")
+        let (cleanupGate, releaseCleanup) = AsyncStream<Void>.makeStream()
+        defer { releaseCleanup.finish() }
+        let adapter = FinishingASRStub(onEndAudio: { ended.fulfill() }, onFirstDisconnect: {
+            disconnecting.fulfill()
+            for await _ in cleanupGate { break }
+        })
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": "/fixture"]))
+        await session.setASRResourcesForTesting(resources)
+        await session.prepareRecordingStopForTesting(
+            client: FinishingASRStub(finalText: "first segment"), config: config, provider: .doubaoOffline,
+            uploadFailed: true, offlineOptions: .init(),
+            offlineReplayClient: ManagedSpeechRecognizer(client: adapter, policy: policy, resources: resources)
+        )
+        let stopping = Task { await session.stopRecording() }
+        await fulfillment(of: [ended], timeout: 3)
+        await session.cancelCurrentSession()
+        await fulfillment(of: [disconnecting], timeout: 2)
+        let nextEnded = expectation(description: "new recording replay received its entire audio")
+        let nextClosing = expectation(description: "new recording retained cancel ownership")
+        let nextAdapter = FinishingASRStub(onEndAudio: { nextEnded.fulfill() }, onFirstDisconnect: {
+            nextClosing.fulfill()
+        })
+        await session.prepareRecordingStopForTesting(
+            client: FinishingASRStub(finalText: "new prefix"), config: config, provider: .doubaoOffline,
+            uploadFailed: true, offlineOptions: .init(),
+            offlineReplayClient: ManagedSpeechRecognizer(client: nextAdapter, policy: policy, resources: resources)
+        )
+        let stoppingNext = Task { await session.stopRecording() }
+        try await waitForQueuedClients(1, in: resources)
+        let starts = await nextAdapter.connectCount
+        XCTAssertEqual(starts, 0, "A new replay must wait for the previous native disconnect")
+        releaseCleanup.finish()
+        await adapter.disconnect()
+        await stopping.value
+        await fulfillment(of: [nextEnded], timeout: 2)
+        let state = await session.state
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(state, .finishing)
+        XCTAssertNil(text)
+        await session.cancelCurrentSession()
+        await fulfillment(of: [nextClosing], timeout: 2)
+        // Also unblock the fixture on assertion failure, so a cancellation regression has a bounded test.
+        await nextAdapter.disconnect()
+        await stoppingNext.value
+        let lease = try await resources.acquire(policy.resource, timeout: .seconds(1))
+        await resources.release(lease)
+    }
+
+    /// Waits for the observed native queue boundary without contacting an ASR provider.
+    ///
+    /// Args:
+    ///   count: Number of clients expected to be waiting for the exclusive engine.
+    ///   resources: Lease coordinator isolated to this test.
+    private func waitForQueuedClients(_ count: Int, in resources: ASRSessionResources) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while await resources.waitingCount(for: "doubao-native") != count, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let actual = await resources.waitingCount(for: "doubao-native")
+        XCTAssertEqual(actual, count)
     }
 }

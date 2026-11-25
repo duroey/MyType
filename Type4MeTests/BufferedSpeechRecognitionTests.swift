@@ -3,6 +3,78 @@ import os
 @testable import Type4Me
 
 final class BufferedSpeechRecognitionTests: XCTestCase {
+    /// A truncated upload can require replay while this segment is still reading its cursor context.
+    func testEarlyReplayUsesThePendingOfflineOptionsOnce() async throws {
+        let started = expectation(description: "reading original input")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let client = ScriptedBufferedASR()
+        let expected = try offlineOptionsFixture()
+        let recognition = try makeOfflineRecognition(client) { original in
+            reads.withLock { $0 += 1 }
+            started.fulfill()
+            var iterator = gate.makeAsyncIterator()
+            guard await iterator.next() != nil, !Task.isCancelled else { return original }
+            return expected
+        }
+        await fulfillment(of: [started], timeout: 1)
+        recognition.requireReplay()
+        guard case .replayRequired = await recognition.result() else { return XCTFail("Expected full replay") }
+        release.yield(())
+        let first = await recognition.resolvedSetup()
+        let second = await recognition.resolvedSetup()
+        XCTAssertEqual(first?.options, expected)
+        XCTAssertEqual(second?.options, expected)
+        XCTAssertEqual(reads.withLock { $0 }, 1)
+        let calls = await client.calls
+        XCTAssertFalse(calls.contains("connect"))
+    }
+
+    /// Cancelling an already scheduled replay discards even a late result from its options reader.
+    func testCancellingEarlyReplayDiscardsPendingOfflineOptions() async throws {
+        let started = expectation(description: "reading original input")
+        let cancelled = expectation(description: "segment cancelled its reader")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let client = ScriptedBufferedASR()
+        let expected = try offlineOptionsFixture()
+        let recognition = try makeOfflineRecognition(client) { _ in
+            await withTaskCancellationHandler {
+                started.fulfill()
+                var iterator = gate.makeAsyncIterator()
+                _ = await iterator.next()
+                return expected
+            } onCancel: { cancelled.fulfill() }
+        }
+        await fulfillment(of: [started], timeout: 1)
+        recognition.requireReplay()
+        guard case .replayRequired = await recognition.result() else { return XCTFail("Expected full replay") }
+        let pending = Task { await recognition.resolvedSetup() }
+        recognition.cancel()
+        await fulfillment(of: [cancelled], timeout: 1)
+        release.finish()
+        let discarded = await pending.value
+        XCTAssertNil(discarded)
+        let calls = await client.calls
+        XCTAssertFalse(calls.contains("connect"))
+    }
+
+    /// Replay retains the vocabulary and cursor text received by the live connection.
+    func testLiveAndReplayUseTheSameOfflineOptions() async throws {
+        let connected = expectation(description: "live connection received the recording options")
+        let client = ScriptedBufferedASR(onConnect: { connected.fulfill() })
+        let expected = try offlineOptionsFixture()
+        let recognition = try makeOfflineRecognition(client) { _ in expected }
+        await fulfillment(of: [connected], timeout: 1)
+        recognition.requireReplay()
+        guard case .replayRequired = await recognition.result() else { return XCTFail("Expected full replay") }
+        let live = await client.connectedOptions
+        let replay = await recognition.resolvedSetup()
+        XCTAssertEqual(live, expected)
+        XCTAssertEqual(replay?.options, live)
+    }
+
     /// A cancelled result does not free the local-model handoff before disconnect completes.
     func testResolvedCancellationWaitsForResourceRelease() async throws {
         let uploaded = expectation(description: "uploaded before cancellation")
@@ -234,6 +306,42 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
         recognition.cancel()
     }
 
+    /// Supplies synthetic cursor text and vocabulary for one offline recording.
+    ///
+    /// Returns:
+    ///   Request options containing permitted text on both sides of the cursor.
+    /// Throws:
+    ///   An XCTest failure if the fixture is rejected as an unsupported input.
+    private func offlineOptionsFixture() throws -> ASRRequestOptions {
+        let context = try XCTUnwrap(DoubaoOfflineContext(snapshot: .init(
+            bundleIdentifier: "com.example.editor", appName: "Editor", appCategory: .document,
+            controlCategory: .multiLine, contextBeforeCursor: "左侧", contextAfterCursor: "右侧",
+            availability: .full, wasTruncated: false
+        )))
+        return ASRRequestOptions(hotwords: ["本段专名"], doubaoOfflineContext: context)
+    }
+
+    /// Creates an offline buffered segment with an isolated, controllable source of request options.
+    ///
+    /// Args:
+    ///   client: Scripted recipient of the live request.
+    ///   loadOptions: Reads synthetic options for the original recording.
+    /// Returns:
+    ///   A live buffered segment for driving cancellation and replay.
+    /// Throws:
+    ///   An XCTest failure if the offline adapter configuration is unavailable.
+    private func makeOfflineRecognition(
+        _ client: ScriptedBufferedASR,
+        loadOptions: @escaping BufferedSpeechRecognition.OfflineOptionsLoader
+    ) throws -> BufferedSpeechRecognition {
+        let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": "/fixture"]))
+        let setup = try XCTUnwrap(BufferedASRSetup(provider: .doubaoOffline, config: config,
+                                                   options: .init(hotwords: ["original vocabulary"])))
+        return BufferedSpeechRecognition(
+            setup: setup, client: client, loadOfflineOptions: loadOptions, onTranscript: { _ in }
+        )
+    }
+
     /// Builds an isolated provider connection with small packets and explicit test deadlines.
     private func makeRecognition(
         _ client: ScriptedBufferedASR, finishingTimeout: Duration = .seconds(1),
@@ -268,6 +376,7 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
     private var heldDisconnection = false
     private(set) var calls: [String] = []
     private(set) var audio = Data()
+    private(set) var connectedOptions: ASRRequestOptions?
 
     init(
         finalText: String? = nil, finalIsConfirmed: Bool = true,
@@ -291,6 +400,7 @@ private actor ScriptedBufferedASR: SpeechRecognizer {
 
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
         calls.append("connect")
+        connectedOptions = options
         if holdConnect {
             await withCheckedContinuation { connectWaiter = $0; onConnect() }
         } else { onConnect() }

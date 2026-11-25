@@ -67,8 +67,10 @@ actor RecognitionSession {
     private(set) var state: SessionState = .idle {
         didSet {
             if state == .idle || state == .resetting {
-                doubaoOfflineContextTask?.cancel()
-                doubaoOfflineContextTask = nil
+                doubaoOfflineOptionsTask?.cancel()
+                doubaoOfflineOptionsTask = nil
+                doubaoOfflineReplay?.task.cancel()
+                doubaoOfflineReplay = nil
             }
             if state == .idle {
                 Task { [weak self, historyStore] in
@@ -345,7 +347,8 @@ actor RecognitionSession {
     private let injectionEngine = TextInjectionEngine()
     let historyStore = HistoryStore.shared
     private var asrClient: (any SpeechRecognizer)?
-    private var doubaoOfflineContextTask: Task<DoubaoOfflineContext?, Never>?
+    private var doubaoOfflineOptionsTask: Task<ASRRequestOptions, Never>?
+    private var doubaoOfflineReplay: (generation: Int, task: Task<String?, Never>)?
     private var recognitionResources: ASRSessionResources {
         #if DEBUG
         if let asrResourcesForTesting { return asrResourcesForTesting }
@@ -857,6 +860,7 @@ actor RecognitionSession {
 
     private var recordedAudioForTesting: Data?
     private var batchFallbackForTesting: (@Sendable () async -> String?)?
+    private var offlineReplayClientForTesting: (any SpeechRecognizer)?
 
     /// Exercise stop/cancel with a scripted recognizer, without opening the
     /// microphone, contacting a provider, or injecting into the user's app.
@@ -868,7 +872,9 @@ actor RecognitionSession {
         uploadFailed: Bool = false,
         audioSender: Task<Void, Never>? = nil,
         recordingDuration: TimeInterval = 10,
-        batchFallback: @escaping @Sendable () async -> String?
+        offlineOptions: ASRRequestOptions? = nil,
+        offlineReplayClient: (any SpeechRecognizer)? = nil,
+        batchFallback: (@Sendable () async -> String?)? = nil
     ) async {
         sessionGeneration &+= 1
         state = .recording
@@ -892,7 +898,9 @@ actor RecognitionSession {
         // startup buffer instead of finalizing the stream under test.
         audioChunkContinuation = AsyncStream<Data>.makeStream().continuation
         recordedAudioForTesting = Data(repeating: 0, count: 320_000)
+        doubaoOfflineOptionsTask = offlineOptions.map { options in Task { options } }
         batchFallbackForTesting = batchFallback
+        offlineReplayClientForTesting = offlineReplayClient
         capturesTextOutputForTesting = true
         capturedTextOutputForTesting = nil
         let events = await client.events
@@ -1781,6 +1789,14 @@ actor RecognitionSession {
         // callback because the claim has not reached its first suspension yet.
         onClaimed?(myGeneration)
 
+        // Bind this dictation before correction learning or credential reads can suspend the actor.
+        let offlineTarget: ConcurrentRecordingTarget?
+        if !manualInput, replayingRecording == nil, case .input(let mode) = purpose,
+           mode.supportsOutputFormatting, (recognitionSetup?.provider ?? KeychainService.selectedASRProvider) == .doubaoOffline {
+            offlineTarget = ConcurrentRecordingTarget.capture()
+        } else {
+            offlineTarget = nil
+        }
         await CorrectionLearningCoordinator.shared.finalizeBeforeNextRecording()
         guard sessionGeneration == myGeneration else { return }
 
@@ -1808,7 +1824,8 @@ actor RecognitionSession {
         // than reusing a stale one, so we can never re-activate and paste into the
         // wrong application. In that case the natural frontmost app at paste time
         // receives the text, guarded by the frontmost confirmation below.
-        let frontmostApplication = replayingRecording?.target?.application ?? FocusedInputResolver.currentApplication()
+        let frontmostApplication = replayingRecording?.target?.application
+            ?? offlineTarget?.application ?? FocusedInputResolver.currentApplication()
         let isSelf = frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
         if isSelf {
             targetApplication = nil
@@ -2171,23 +2188,17 @@ actor RecognitionSession {
             bypassProxy: ProxyBypassMode.current.bypassASR
         )
 
-        // Prepare local hints beside microphone startup. The stop path can use
-        // the same snapshot if it needs to replay before the live connection is ready.
-        let localContextTask: Task<DoubaoOfflineContext?, Never>?
-        if let hints = requestOptions.doubaoOfflineContext {
-            localContextTask = Task { hints }
-        } else if provider == .doubaoOffline, replayingRecording == nil, case .input = purpose,
-                  currentMode.supportsOutputFormatting, let targetApplication {
-            let target = TargetApplicationContext(
-                processIdentifier: targetApplication.processIdentifier,
-                bundleIdentifier: targetApplication.bundleIdentifier,
-                displayName: targetApplication.localizedName
-            )
-            localContextTask = Task { await DoubaoOfflineContext.capture(target: target) }
+        // Freeze the complete offline request, including vocabulary, for live ASR and every replay.
+        let localOptionsTask: Task<ASRRequestOptions, Never>?
+        if provider == .doubaoOffline, requestOptions.doubaoOfflineContext == nil,
+           currentMode.supportsOutputFormatting, let offlineTarget {
+            localOptionsTask = Task { await offlineTarget.doubaoOfflineOptions(from: requestOptions) }
+        } else if provider == .doubaoOffline {
+            localOptionsTask = Task { requestOptions }
         } else {
-            localContextTask = nil
+            localOptionsTask = nil
         }
-        doubaoOfflineContextTask = localContextTask
+        doubaoOfflineOptionsTask = localOptionsTask
 
         // Reset text state and clean up previous pipeline
         currentTranscript = .empty
@@ -2291,8 +2302,8 @@ actor RecognitionSession {
 
         do {
             var options = requestOptions
-            if let localContextTask {
-                options.doubaoOfflineContext = await localContextTask.value
+            if let localOptionsTask {
+                options = await localOptionsTask.value
                 try Task.checkCancellation()
                 guard sessionGeneration == myGeneration, state == .recording else { return }
             }
@@ -3320,12 +3331,7 @@ actor RecognitionSession {
             DebugFileLogger.log(
                 "stop: streaming failed (partial=\(partialText.count) chars, uploadFailed=\(uploadFailed), hasStreamingError=\(lastStreamingError != nil)), attempting batch fallback"
             )
-            var fullAudio = usesExternalAudioInput
-                ? (externalFrameBuffer?.recordedAudio() ?? Data())
-                : audioEngine.getRecordedAudio()
-            #if DEBUG
-            if let recordedAudioForTesting { fullAudio = recordedAudioForTesting }
-            #endif
+            let fullAudio = audioForReplay()
             if !fullAudio.isEmpty, let config = currentConfig {
                 emitRecognitionEvent(
                     .processingResult(
@@ -3335,10 +3341,8 @@ actor RecognitionSession {
                     ),
                     ownerGeneration: myGeneration
                 )
-                let localContext = await doubaoOfflineContextTask?.value
-                guard ownsSession(myGeneration) else { return }
                 if let batchText = await attemptBatchFallback(
-                    audio: fullAudio, config: config, provider: activeProvider, doubaoOfflineContext: localContext
+                    audio: fullAudio, config: config, provider: activeProvider, generation: myGeneration
                 ) {
                     guard ownsSession(myGeneration) else { return }
                     currentTranscript = RecognitionTranscript(
@@ -4320,9 +4324,7 @@ actor RecognitionSession {
         audioEngine.onAudioLevel = nil
         await finishAudioChunkPipeline(timeout: .milliseconds(250))
         guard sessionGeneration == myGeneration, state == .recovering else { return }
-        let fullAudio = usesExternalAudioInput
-            ? (externalFrameBuffer?.recordedAudio() ?? Data())
-            : audioEngine.getRecordedAudio()
+        let fullAudio = audioForReplay()
 
         eventConsumptionTask?.cancel()
         eventConsumptionTask = nil
@@ -4371,7 +4373,8 @@ actor RecognitionSession {
             let recovered = await self.attemptBatchFallback(
                 audio: fullAudio,
                 config: config,
-                provider: provider
+                provider: provider,
+                generation: myGeneration
             )
             await self.finishRecovery(
                 recoveredText: recovered,
@@ -5914,21 +5917,49 @@ actor RecognitionSession {
 
     // MARK: - Batch Fallback
 
-    /// Try to transcribe full audio via the same provider.
-    /// Soniox uses its async REST API (faster for complete audio); others use a fresh streaming connection.
+    /// Returns the complete PCM retained by this recording's capture source.
+    ///
+    /// Returns:
+    ///   Audio for a full replay, or empty data when capture produced no samples.
+    private func audioForReplay() -> Data {
+        #if DEBUG
+        if let recordedAudioForTesting { return recordedAudioForTesting }
+        #endif
+        return usesExternalAudioInput
+            ? (externalFrameBuffer?.recordedAudio() ?? Data())
+            : audioEngine.getRecordedAudio()
+    }
+
+    /// Retries the entire recording with its original provider and offline dictation hints.
+    ///
+    /// Args:
+    ///   audio: All retained PCM samples from this recording.
+    ///   config: Provider configuration that was used for live recognition.
+    ///   provider: Adapter that owns the recording.
+    ///   generation: Recording that owns the audio and any pending context capture.
+    /// Returns:
+    ///   The completed transcript, or nil if recovery fails or ownership has changed.
     private func attemptBatchFallback(
         audio: Data,
         config: any ASRProviderConfig,
         provider: ASRProvider,
-        doubaoOfflineContext: DoubaoOfflineContext? = nil
+        generation: Int
     ) async -> String? {
+        guard ownsSession(generation), !Task.isCancelled else { return nil }
         #if DEBUG
         if let batchFallbackForTesting { return await batchFallbackForTesting() }
         #endif
+        let options: ASRRequestOptions
+        if provider == .doubaoOffline, let doubaoOfflineOptionsTask {
+            options = await doubaoOfflineOptionsTask.value
+            guard ownsSession(generation), !Task.isCancelled else { return nil }
+        } else {
+            options = ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective())
+        }
         // Soniox: use async REST API instead of re-streaming
         if provider == .soniox, let sonioxConfig = config as? SonioxASRConfig {
             let bypass = ProxyBypassMode.current.bypassASR
-            let hotwords = HotwordStorage.loadEffective()
+            let hotwords = options.hotwords
             let apiKey = sonioxConfig.apiKey
             DebugFileLogger.log("batch fallback: using Soniox async API (\(audio.count) bytes)")
             let resultTask = Task.detached {
@@ -5961,11 +5992,13 @@ actor RecognitionSession {
         // Replay uses the same resource pool, input format and terminal contract as live capture.
         let resources = recognitionResources
         let capabilities = ASRProviderRegistry.capabilities(for: provider, config: config)
-        let options = ASRRequestOptions(
-            enablePunc: true, hotwords: HotwordStorage.loadEffective(), doubaoOfflineContext: doubaoOfflineContext
-        )
+        #if DEBUG
+        let scriptedClient = offlineReplayClientForTesting
+        #else
+        let scriptedClient: (any SpeechRecognizer)? = nil
+        #endif
         let resultTask = Task.detached { () -> String? in
-            guard let client = ASRProviderRegistry.createSessionClient(
+            guard !Task.isCancelled, let client = scriptedClient ?? ASRProviderRegistry.createSessionClient(
                 for: provider, config: config, resources: resources
             ) else { return nil }
             do {
@@ -6012,22 +6045,33 @@ actor RecognitionSession {
         let policy = capabilities.sessionPolicy
         var fallbackTimeout = policy.connectionTimeout + policy.finalizationTimeout
         if case .exclusive = policy.resource { fallbackTimeout += policy.acquisitionTimeout }
-        return await withCheckedContinuation { continuation in
-            let finished = OSAllocatedUnfairLock(initialState: false)
-            Task.detached {
-                let result = await resultTask.value
-                if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                    continuation.resume(returning: result)
+        // The stop caller may outlive forceReset; cancelling only recoveryTask misses that replay.
+        let offlineReplay = provider == .doubaoOffline ? resultTask : nil
+        if let offlineReplay { doubaoOfflineReplay = (generation, offlineReplay) }
+        defer {
+            if offlineReplay != nil, doubaoOfflineReplay?.generation == generation { doubaoOfflineReplay = nil }
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let finished = OSAllocatedUnfairLock(initialState: false)
+                let deadline = Task.detached {
+                    do { try await Task.sleep(for: fallbackTimeout) } catch { return }
+                    if finished.withLock({ let old = $0; $0 = true; return !old }) {
+                        resultTask.cancel()
+                        DebugFileLogger.log("batch fallback timeout after \(fallbackTimeout)")
+                        continuation.resume(returning: nil)
+                    }
+                }
+                Task.detached {
+                    let result = await resultTask.value
+                    deadline.cancel()
+                    if finished.withLock({ let old = $0; $0 = true; return !old }) {
+                        continuation.resume(returning: result)
+                    }
                 }
             }
-            Task.detached {
-                try? await Task.sleep(for: fallbackTimeout)
-                if finished.withLock({ let old = $0; $0 = true; return !old }) {
-                    resultTask.cancel()
-                    DebugFileLogger.log("batch fallback timeout after \(fallbackTimeout)")
-                    continuation.resume(returning: nil)
-                }
-            }
+        } onCancel: {
+            offlineReplay?.cancel()
         }
     }
 
@@ -6541,8 +6585,11 @@ extension RecognitionSession {
         client = created
         #endif
         let queue = bufferedRecordings
+        let loadOfflineOptions: BufferedSpeechRecognition.OfflineOptionsLoader? = doubaoOfflineTarget.map { target in
+            { @Sendable options in await target.doubaoOfflineOptions(from: options) }
+        }
         return BufferedSpeechRecognition(
-            setup: setup, client: client, doubaoOfflineTarget: doubaoOfflineTarget,
+            setup: setup, client: client, loadOfflineOptions: loadOfflineOptions,
             configuration: .liveCapture(
                 policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
             )
@@ -6726,6 +6773,7 @@ extension RecognitionSession {
             replayingRecording = recording
             defer { replayingRecording = nil; bufferedAwaitingRecognitionID = nil }
             let recognizer = bufferedRecognizers[recording.id]
+            var recognitionSetup: BufferedASRSetup?
             var recognized: BufferedASRResult?
             if let recognizer {
                 bufferedAwaitingRecognitionID = recording.id
@@ -6736,10 +6784,14 @@ extension RecognitionSession {
                     do { try await Task.sleep(for: BufferedSpeechRecognition.Configuration.resourceReleasePollInterval) }
                     catch { return }
                 }
+                let resolvedSetup = await recognizer.resolvedSetup()
                 bufferedAwaitingRecognitionID = nil
-                // Cancellation can remove a dequeued segment while this await is suspended.
+                // A cancellation during either wait relinquishes this segment's queued audio and hints.
+                guard !Task.isCancelled else { return }
                 guard bufferedRecognizers[recording.id] === recognizer else { continue }
                 bufferedRecognizers.removeValue(forKey: recording.id)
+                guard let resolvedSetup else { continue }
+                recognitionSetup = resolvedSetup
                 switch outcome {
                 case .recognized(let result): recognized = result
                 case .replayRequired: DebugFileLogger.log("buffered ASR requires full replay owner=\(recording.id)")
@@ -6758,7 +6810,7 @@ extension RecognitionSession {
             #endif
             await startRecording(
                 purpose: .input(recording.mode),
-                recognitionSetup: recognizer?.setup,
+                recognitionSetup: recognitionSetup,
                 preparedRecognition: recognized,
                 initialAudioChunks: recognized == nil ? recording.chunks : [],
                 externalAudioInput: recognized == nil
