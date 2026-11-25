@@ -100,10 +100,8 @@ enum ProperNounPromptReferences {
         text: String, snapshot: Snapshot, bundleIdentifier: String? = nil,
         configuration: ProperNounReferenceConfiguration = .production
     ) -> String? {
-        let activeWords = Set(snapshot.hotwords.map(normalized))
-        let activeReferences = snapshot.references.filter { activeWords.contains(normalized($0.correctedText)) }
-        return data(text: text, references: activeReferences, bundleIdentifier: bundleIdentifier,
-                    configuration: configuration)
+        data(text: text, references: activeReferences(in: snapshot), bundleIdentifier: bundleIdentifier,
+             configuration: configuration)
     }
 
     /// Builds a bounded data block containing only unambiguous mistakes present in this transcript.
@@ -125,24 +123,14 @@ enum ProperNounPromptReferences {
               text.utf16.count <= configuration.maximumTranscriptUTF16Length,
               !text.isEmpty, references.count <= configuration.maximumStoredReferences else { return nil }
 
-        let valid = references.filter {
-            validTerm($0.wrongText, configuration: configuration)
-                && validTerm($0.correctedText, configuration: configuration)
-                && $0.wrongText != $0.correctedText
-        }
-        let grouped = Dictionary(grouping: valid, by: { normalized($0.wrongText) })
-        let candidates = grouped.values.compactMap { group -> LearnedCorrectionReference? in
-            guard Set(group.map(\.correctedText)).count == 1,
-                  let recent = group.max(by: { $0.createdAt < $1.createdAt }),
-                  containsTerm(recent.wrongText, in: text) else { return nil }
-            return recent
-        }.sorted { lhs, rhs in
-            let lhsLocal = lhs.bundleIdentifier == bundleIdentifier
-            let rhsLocal = rhs.bundleIdentifier == bundleIdentifier
-            if lhsLocal != rhsLocal { return lhsLocal }
-            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
+        let candidates = unambiguousReferences(references, configuration: configuration)
+            .filter { containsTerm($0.wrongText, in: text) }
+            .sorted { lhs, rhs in
+                let lhsLocal = lhs.bundleIdentifier == bundleIdentifier
+                let rhsLocal = rhs.bundleIdentifier == bundleIdentifier
+                if lhsLocal != rhsLocal { return lhsLocal }
+                return newestFirst(lhs, rhs)
+            }
 
         var selected: [Hint] = []
         var encoded: String?
@@ -154,6 +142,46 @@ enum ProperNounPromptReferences {
             encoded = block
         }
         return encoded
+    }
+
+    /// Selects active same-app examples before the current utterance has been transcribed.
+    /// Conflicting spellings and removed vocabulary are omitted.
+    static func offlineASRReferences(
+        in snapshot: Snapshot, bundleIdentifier: String,
+        configuration: ProperNounReferenceConfiguration = .production
+    ) -> [LearnedCorrectionReference] {
+        guard configuration.isValid, !bundleIdentifier.isEmpty,
+              snapshot.references.count <= configuration.maximumStoredReferences else { return [] }
+        let local = activeReferences(in: snapshot).filter {
+            $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+        }
+        return Array(unambiguousReferences(local, configuration: configuration)
+            .sorted(by: newestFirst)
+            .prefix(configuration.maximumPromptReferences))
+    }
+
+    private static func activeReferences(in snapshot: Snapshot) -> [LearnedCorrectionReference] {
+        let activeWords = Set(snapshot.hotwords.map(normalized))
+        return snapshot.references.filter { activeWords.contains(normalized($0.correctedText)) }
+    }
+
+    private static func unambiguousReferences(
+        _ references: [LearnedCorrectionReference], configuration: ProperNounReferenceConfiguration
+    ) -> [LearnedCorrectionReference] {
+        let valid = references.filter {
+            validTerm($0.wrongText, configuration: configuration)
+                && validTerm($0.correctedText, configuration: configuration)
+                && $0.wrongText != $0.correctedText
+        }
+        return Dictionary(grouping: valid, by: { normalized($0.wrongText) }).values.compactMap { group in
+            guard Set(group.map(\.correctedText)).count == 1 else { return nil }
+            return group.max(by: { $0.createdAt < $1.createdAt })
+        }
+    }
+
+    private static func newestFirst(_ lhs: LearnedCorrectionReference, _ rhs: LearnedCorrectionReference) -> Bool {
+        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+        return lhs.id.uuidString < rhs.id.uuidString
     }
 
     /// Rejects empty, single-character, oversized and multiline terms before serialization.

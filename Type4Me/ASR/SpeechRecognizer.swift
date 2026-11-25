@@ -11,6 +11,7 @@ struct ASRRequestOptions: Sendable, Equatable {
     /// When set, ASR clients connect to this URL instead of their default endpoint.
     var cloudProxyURL: String?
     var customURLSessionConfiguration: URLSessionConfiguration?
+    var doubaoOfflineContext: DoubaoOfflineContext?
 
     var urlSessionConfiguration: URLSessionConfiguration {
         if let custom = customURLSessionConfiguration {
@@ -31,6 +32,7 @@ struct ASRRequestOptions: Sendable, Equatable {
             && lhs.bypassProxy == rhs.bypassProxy
             && lhs.cloudProxyURL == rhs.cloudProxyURL
             && lhs.customURLSessionConfiguration === rhs.customURLSessionConfiguration
+            && lhs.doubaoOfflineContext == rhs.doubaoOfflineContext
     }
 }
 

@@ -4,7 +4,7 @@ import Foundation
 struct BufferedASRSetup: Sendable {
     let provider: ASRProvider
     let config: any ASRProviderConfig
-    let options: ASRRequestOptions
+    var options: ASRRequestOptions
     let capabilities: ASRProviderCapabilities
 
     /// Freezes a supported streaming setup using the same gate in production and isolated tests.
@@ -67,7 +67,11 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         case cancelled
     }
 
-    let setup: BufferedASRSetup
+    /// The same options are used by the live connection and a full-audio replay.
+    var setup: BufferedASRSetup { lock.withLock { frozenSetup } }
+
+    private var frozenSetup: BufferedASRSetup
+    private let doubaoOfflineTarget: ConcurrentRecordingTarget?
     private let client: any SpeechRecognizer
     private let configuration: Configuration
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
@@ -97,14 +101,17 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     /// Args:
     ///   setup: Immutable provider, credentials, mode and request options.
     ///   client: A newly created recognizer owned exclusively by this segment.
+    ///   doubaoOfflineTarget: Input already bound to this capture, for local prompt hints.
     ///   configuration: Memory, packet and timeout limits.
     ///   onTranscript: Live caption callback carrying only this segment's text.
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
+        doubaoOfflineTarget: ConcurrentRecordingTarget? = nil,
         configuration: Configuration = .init(),
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
-        self.setup = setup
+        frozenSetup = setup
+        self.doubaoOfflineTarget = setup.provider == .doubaoOffline ? doubaoOfflineTarget : nil
         self.client = client
         var limits = configuration
         limits.maximumBytes = max(MemoryLayout<Int16>.size, min(
@@ -194,6 +201,12 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         defer { lock.withLock { runFinished = true } }
         do {
             try Task.checkCancellation()
+            if let doubaoOfflineTarget {
+                let context = await doubaoOfflineTarget.captureDoubaoOfflineContext()
+                try Task.checkCancellation()
+                lock.withLock { frozenSetup.options.doubaoOfflineContext = context }
+            }
+            let setup = self.setup
             try await client.connect(config: setup.config, options: setup.options)
             let stopped = lock.withLock { () -> Bool in connected = true; return outcome != nil }
             if stopped { await client.disconnect(); return }

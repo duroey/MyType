@@ -52,13 +52,15 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
     ///
     /// Args:
     ///   config: Local runtime directory captured when recording began.
-    ///   options: Recognition settings; only the verified hotword context is forwarded.
+    ///   options: Hotwords and any input context captured for this offline session.
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {
         guard !connected, let config = config as? DoubaoOfflineASRConfig else {
             throw DoubaoOfflineASRError.invalidConfiguration
         }
         let runtime = try config.validatedRuntime()
-        let context = try DoubaoOfflineProtocol.beginPayload(hotwords: options.hotwords)
+        let context = try DoubaoOfflineProtocol.beginPayload(
+            hotwords: options.hotwords, inputContext: options.doubaoOfflineContext
+        )
         _ = makeEventStream()
         guard let continuation else { throw DoubaoOfflineASRError.notReady }
         ending = false

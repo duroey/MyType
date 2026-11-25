@@ -1,4 +1,5 @@
 import XCTest
+import Type4MeIntelliSenseCore
 @testable import Type4Me
 
 final class DoubaoOfflineProtocolTests: XCTestCase {
@@ -57,6 +58,81 @@ final class DoubaoOfflineProtocolTests: XCTestCase {
         XCTAssertEqual(context.count, 1)
         let empty = try JSONSerialization.jsonObject(with: DoubaoOfflineProtocol.beginPayload()) as? [String: Any]
         XCTAssertEqual((empty?["set_context"] as? [String: Any])?.count, 0)
+    }
+
+    func testBeginIncludesCursorAndOnlyActiveUnambiguousCorrectionsFromTheSameApp() throws {
+        let local = LearnedCorrectionReference(
+            wrongText: "扣戴克斯", correctedText: "Codex", bundleIdentifier: "com.example.editor"
+        )
+        let otherApp = LearnedCorrectionReference(
+            wrongText: "误识别", correctedText: "OtherApp", bundleIdentifier: "com.example.notes"
+        )
+        let removed = LearnedCorrectionReference(
+            wrongText: "旧拼写", correctedText: "Removed", bundleIdentifier: "com.example.editor"
+        )
+        let conflict = ["Aster", "Astor"].map {
+            LearnedCorrectionReference(wrongText: "阿斯特", correctedText: $0, bundleIdentifier: "com.example.editor")
+        }
+        let snapshot = ProperNounPromptReferences.Snapshot(
+            references: [local, otherApp, removed] + conflict,
+            hotwords: ["Codex", "OtherApp", "Aster", "Astor"]
+        )
+        let hints = try XCTUnwrap(DoubaoOfflineContext(
+            snapshot: cursorSnapshot(before: "准备检查 ", after: " 的日志。"), vocabulary: snapshot
+        ))
+        let context = try beginContext(hotwords: ["Codex"], hints: hints)
+        XCTAssertEqual(context["bot_id"] as? String, "lr_context")
+        XCTAssertEqual(context["current_chat"] as? [String: [String: String]], [
+            "data": ["left_text": "准备检查 ", "right_text": " 的日志。"],
+        ])
+        XCTAssertEqual(context["modify_pair_info"] as? [String: [[String: String]]], [
+            "history_pair": [["original_word": "扣戴克斯", "modify_word": "Codex"]],
+        ])
+        XCTAssertEqual(context["hotwords"] as? [[String: String]], [["word": "Codex", "class": "other"]])
+    }
+
+    func testCorrectionsCanUseDefaultTemplateAndExcludedInputOmitsHints() throws {
+        let snapshot = ProperNounPromptReferences.Snapshot(
+            references: [.init(wrongText: "扣戴克斯", correctedText: "Codex", bundleIdentifier: "com.example.editor")],
+            hotwords: ["Codex"]
+        )
+        let hints = try XCTUnwrap(DoubaoOfflineContext(
+            snapshot: cursorSnapshot(before: "[EOS]", after: "   "), vocabulary: snapshot
+        ))
+        let context = try beginContext(hints: hints)
+        XCTAssertNil(context["bot_id"])
+        XCTAssertNil(context["current_chat"])
+        XCTAssertNotNil(context["modify_pair_info"])
+
+        for excluded in [ContextAvailability.sensitive, .blacklisted, .unavailable] {
+            XCTAssertNil(DoubaoOfflineContext(
+                snapshot: cursorSnapshot(before: "ABC", availability: excluded), vocabulary: snapshot
+            ))
+        }
+    }
+
+    func testOversizedOptionalContextFallsBackToHotwords() throws {
+        let hints = try XCTUnwrap(DoubaoOfflineContext(
+            snapshot: cursorSnapshot(before: String(repeating: "字", count: DoubaoOfflineLimits.maximumContextBytes))
+        ))
+        XCTAssertEqual(
+            try DoubaoOfflineProtocol.beginPayload(hotwords: ["Codex"], inputContext: hints),
+            try DoubaoOfflineProtocol.beginPayload(hotwords: ["Codex"])
+        )
+    }
+
+    private func cursorSnapshot(
+        before: String, after: String = "", availability: ContextAvailability = .full
+    ) -> IntelliSenseContextSnapshot {
+        .init(bundleIdentifier: "com.example.editor", appName: "Editor", appCategory: .document,
+              controlCategory: .multiLine, contextBeforeCursor: before, contextAfterCursor: after,
+              availability: availability, wasTruncated: false)
+    }
+
+    private func beginContext(hotwords: [String] = [], hints: DoubaoOfflineContext) throws -> [String: Any] {
+        let data = try DoubaoOfflineProtocol.beginPayload(hotwords: hotwords, inputContext: hints)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try XCTUnwrap(root["set_context"] as? [String: Any])
     }
 
     /// Final segments accumulate by timestamp even when native indices all equal zero.

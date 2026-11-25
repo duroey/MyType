@@ -66,6 +66,10 @@ actor RecognitionSession {
 
     private(set) var state: SessionState = .idle {
         didSet {
+            if state == .idle || state == .resetting {
+                doubaoOfflineContextTask?.cancel()
+                doubaoOfflineContextTask = nil
+            }
             if state == .idle {
                 Task { [weak self, historyStore] in
                     await historyStore.shrinkMemory()
@@ -341,6 +345,7 @@ actor RecognitionSession {
     private let injectionEngine = TextInjectionEngine()
     let historyStore = HistoryStore.shared
     private var asrClient: (any SpeechRecognizer)?
+    private var doubaoOfflineContextTask: Task<DoubaoOfflineContext?, Never>?
     private var recognitionResources: ASRSessionResources {
         #if DEBUG
         if let asrResourcesForTesting { return asrResourcesForTesting }
@@ -2166,6 +2171,24 @@ actor RecognitionSession {
             bypassProxy: ProxyBypassMode.current.bypassASR
         )
 
+        // Prepare local hints beside microphone startup. The stop path can use
+        // the same snapshot if it needs to replay before the live connection is ready.
+        let localContextTask: Task<DoubaoOfflineContext?, Never>?
+        if let hints = requestOptions.doubaoOfflineContext {
+            localContextTask = Task { hints }
+        } else if provider == .doubaoOffline, replayingRecording == nil, case .input = purpose,
+                  currentMode.supportsOutputFormatting, let targetApplication {
+            let target = TargetApplicationContext(
+                processIdentifier: targetApplication.processIdentifier,
+                bundleIdentifier: targetApplication.bundleIdentifier,
+                displayName: targetApplication.localizedName
+            )
+            localContextTask = Task { await DoubaoOfflineContext.capture(target: target) }
+        } else {
+            localContextTask = nil
+        }
+        doubaoOfflineContextTask = localContextTask
+
         // Reset text state and clean up previous pipeline
         currentTranscript = .empty
         await finishAudioChunkPipeline(timeout: .milliseconds(100))
@@ -2267,8 +2290,14 @@ actor RecognitionSession {
         // ── Phase 2: Connect ASR (audio is already recording) ──
 
         do {
+            var options = requestOptions
+            if let localContextTask {
+                options.doubaoOfflineContext = await localContextTask.value
+                try Task.checkCancellation()
+                guard sessionGeneration == myGeneration, state == .recording else { return }
+            }
             DebugFileLogger.log("ASR connecting provider=\(provider.rawValue)")
-            try await client.connect(config: config, options: requestOptions)
+            try await client.connect(config: config, options: options)
             NSLog(
                 "[Session] ASR connected OK (streaming, hotwords=%d, history=%d)",
                 hotwords.count,
@@ -3306,7 +3335,11 @@ actor RecognitionSession {
                     ),
                     ownerGeneration: myGeneration
                 )
-                if let batchText = await attemptBatchFallback(audio: fullAudio, config: config, provider: activeProvider) {
+                let localContext = await doubaoOfflineContextTask?.value
+                guard ownsSession(myGeneration) else { return }
+                if let batchText = await attemptBatchFallback(
+                    audio: fullAudio, config: config, provider: activeProvider, doubaoOfflineContext: localContext
+                ) {
                     guard ownsSession(myGeneration) else { return }
                     currentTranscript = RecognitionTranscript(
                         confirmedSegments: [batchText],
@@ -5886,7 +5919,8 @@ actor RecognitionSession {
     private func attemptBatchFallback(
         audio: Data,
         config: any ASRProviderConfig,
-        provider: ASRProvider
+        provider: ASRProvider,
+        doubaoOfflineContext: DoubaoOfflineContext? = nil
     ) async -> String? {
         #if DEBUG
         if let batchFallbackForTesting { return await batchFallbackForTesting() }
@@ -5927,7 +5961,9 @@ actor RecognitionSession {
         // Replay uses the same resource pool, input format and terminal contract as live capture.
         let resources = recognitionResources
         let capabilities = ASRProviderRegistry.capabilities(for: provider, config: config)
-        let options = ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective())
+        let options = ASRRequestOptions(
+            enablePunc: true, hotwords: HotwordStorage.loadEffective(), doubaoOfflineContext: doubaoOfflineContext
+        )
         let resultTask = Task.detached { () -> String? in
             guard let client = ASRProviderRegistry.createSessionClient(
                 for: provider, config: config, resources: resources
@@ -6393,7 +6429,7 @@ extension RecognitionSession {
                 return false
             }
         }
-        let recognizer = makeBufferedRecognizer(id: id)
+        let recognizer = makeBufferedRecognizer(id: id, doubaoOfflineTarget: target)
         if let recognizer {
             bufferedRecognizers[id] = recognizer
             for chunk in initialAudioChunks { recognizer.append(chunk) }
@@ -6467,9 +6503,12 @@ extension RecognitionSession {
     ///
     /// Args:
     ///   id: Capture identity used to reject late captions after cancellation or replacement.
+    ///   doubaoOfflineTarget: Input owned by the new capture for local prompt hints.
     /// Returns:
     ///   An independent recognizer, or nil for modes that require serial resource ownership.
-    private func makeBufferedRecognizer(id: Int) -> BufferedSpeechRecognition? {
+    private func makeBufferedRecognizer(
+        id: Int, doubaoOfflineTarget: ConcurrentRecordingTarget?
+    ) -> BufferedSpeechRecognition? {
         let setup: BufferedASRSetup
         let client: any SpeechRecognizer
         #if DEBUG
@@ -6503,7 +6542,7 @@ extension RecognitionSession {
         #endif
         let queue = bufferedRecordings
         return BufferedSpeechRecognition(
-            setup: setup, client: client,
+            setup: setup, client: client, doubaoOfflineTarget: doubaoOfflineTarget,
             configuration: .liveCapture(
                 policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
             )

@@ -43,21 +43,41 @@ enum DoubaoOfflineProtocol {
         return data
     }
 
-    /// Build the native context using the hotword schema verified against the worker.
+    /// Encode optional hints for the native session prompt before streaming PCM.
     ///
     /// Args:
-    ///   hotwords: Existing request hotwords; no additional application context is collected.
+    ///   hotwords: Existing vocabulary for this recognition.
+    ///   inputContext: Cursor text and learned corrections from the recording's input.
     /// Returns:
-    ///   UTF-8 JSON with an empty context or word/class entries.
-    static func beginPayload(hotwords: [String] = []) throws -> Data {
+    ///   A bounded UTF-8 context object. Oversized optional hints fall back to hotwords.
+    static func beginPayload(hotwords: [String] = [], inputContext: DoubaoOfflineContext? = nil) throws -> Data {
         var seen = Set<String>()
         let words = hotwords.compactMap { word -> [String: String]? in
             let word = word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !word.isEmpty, seen.insert(word).inserted else { return nil }
             return ["word": word, "class": "other"]
         }
-        let context: [String: Any] = words.isEmpty ? [:] : ["hotwords": words]
-        let data = try JSONSerialization.data(withJSONObject: ["set_context": context], options: [.sortedKeys])
+        let vocabulary: [String: Any] = words.isEmpty ? [:] : ["hotwords": words]
+        if let inputContext {
+            var context = vocabulary
+            if !inputContext.leftText.isEmpty || !inputContext.rightText.isEmpty {
+                context["bot_id"] = "lr_context"
+                context["current_chat"] = ["data": [
+                    "left_text": inputContext.leftText,
+                    "right_text": inputContext.rightText,
+                ]]
+            }
+            if !inputContext.corrections.isEmpty {
+                context["modify_pair_info"] = ["history_pair": inputContext.corrections.map {
+                    ["original_word": $0.originalWord, "modify_word": $0.modifiedWord]
+                }]
+            }
+            let enriched = try JSONSerialization.data(
+                withJSONObject: ["set_context": context], options: [.sortedKeys]
+            )
+            if enriched.count <= DoubaoOfflineLimits.maximumContextBytes { return enriched }
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["set_context": vocabulary], options: [.sortedKeys])
         guard data.count <= DoubaoOfflineLimits.maximumContextBytes else {
             throw DoubaoOfflineASRError.invalidConfiguration
         }

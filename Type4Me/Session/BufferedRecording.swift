@@ -41,6 +41,16 @@ struct ConcurrentRecordingTarget: @unchecked Sendable {
         )
     }
 
+    /// Reads hints only from the input already bound to this recording.
+    func captureDoubaoOfflineContext() async -> DoubaoOfflineContext? {
+        let target = TargetApplicationContext(
+            processIdentifier: application.processIdentifier,
+            bundleIdentifier: application.bundleIdentifier,
+            displayName: application.localizedName
+        )
+        return await DoubaoOfflineContext.capture(target: target, focus: focus)
+    }
+
     /// Revalidates the captured owner and control without switching focus.
     ///
     /// Returns:
