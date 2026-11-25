@@ -231,7 +231,8 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary]
+        // Keep the panel in desktop Spaces so a full-screen switch preserves its open state.
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenNone]
         panel.isReleasedWhenClosed = false
         panel.delegate = self
         self.model = model

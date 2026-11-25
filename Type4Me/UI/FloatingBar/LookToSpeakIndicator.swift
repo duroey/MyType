@@ -164,7 +164,8 @@ private final class LookToSpeakIndicatorPanel: NSPanel {
         ignoresMouseEvents = false
         hidesOnDeactivate = false
         isMovableByWindowBackground = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        // Follow desktop Spaces while leaving full-screen applications unobstructed.
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenNone, .stationary, .ignoresCycle]
         animationBehavior = .none
     }
 
