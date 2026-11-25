@@ -52,6 +52,7 @@ final class AgentNotificationService {
                         applySnapshot: applyCodexSnapshot, acknowledgeReads: acknowledgeCodexReads
                     )
                 }
+                group.addTask { await ChatGPTDesktopActivitySource(configuration: configuration).run(emit: emit) }
                 group.addTask { await ClaudeDesktopNotificationSource(configuration: configuration).run(emit: emit) }
                 group.addTask { [weak self] in
                     let source = AntigravityDesktopNotificationSource(
@@ -85,6 +86,7 @@ final class AgentNotificationService {
         task = nil
         for update in codexActivity.receiveRollouts(.init()) { AgentInboxStore.shared.apply(update) }
         codexActivity = CodexInboxActivity()
+        AgentInboxStore.shared.withdrawChatGPTRuns()
         AgentInboxStore.shared.clearSourceIssues()
         AgentInboxStore.shared.cancelCompletionAlerts()
     }
@@ -132,7 +134,8 @@ final class AgentNotificationService {
         store.apply(update)
         let current = store.items.first { $0.id == update.session.id }
         if previous?.status != current?.status || previous?.pendingRequests.count != current?.pendingRequests.count {
-            DebugFileLogger.log("[AgentInbox] source=\(update.session.application.rawValue) observed=\(update.status.rawValue) "
+            let source = update.session.isChatGPTConversation ? "chatgpt" : update.session.application.rawValue
+            DebugFileLogger.log("[AgentInbox] source=\(source) observed=\(update.status.rawValue) "
                 + "retained=\(current?.status.rawValue ?? "none") items=\(store.items.count) "
                 + "running=\(store.items.filter { $0.status == .running }.count)")
         }

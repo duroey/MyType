@@ -141,6 +141,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     typealias ApplicationValidator = @Sendable (URL, String) -> Bool
     typealias ExecutableValidator = @Sendable (URL) -> Bool
     typealias ApplicationOpener = @Sendable (URL, URL?) async throws -> Void
+    typealias HTTPSOpener = @MainActor @Sendable (URL) -> Bool
     typealias NativeNoFolderOpener = @Sendable (URL, String) async throws -> Void
     typealias CommandRunner = @Sendable (URL, [String], URL?, TimeInterval) async throws -> CommandResult
 
@@ -153,6 +154,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     private let applicationValidator: ApplicationValidator
     private let executableValidator: ExecutableValidator
     private let applicationOpener: ApplicationOpener
+    private let httpsOpener: HTTPSOpener
     private let nativeNoFolderOpener: NativeNoFolderOpener
     private let commandRunner: CommandRunner
     private let fileManager: FileManager
@@ -168,6 +170,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///   applicationValidator: Validator for existing apps and their bundle identity.
     ///   executableValidator: Validator for optional command executables.
     ///   applicationOpener: Opener that targets the detected app explicitly.
+    ///   httpsOpener: System handler for a verified ChatGPT conversation URL.
     ///   nativeNoFolderOpener: Verified native Codex folderless draft route.
     ///   commandRunner: Optional bounded command runner injected by tests.
     init(
@@ -194,6 +197,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 destinationURL: destinationURL
             )
         },
+        httpsOpener: @escaping HTTPSOpener = { NSWorkspace.shared.open($0) },
         nativeNoFolderOpener: @escaping NativeNoFolderOpener = {
             try await CodexNativeNoFolderService.shared.open(applicationURL: $0, prompt: $1)
         },
@@ -210,6 +214,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         self.applicationValidator = applicationValidator
         self.executableValidator = executableValidator
         self.applicationOpener = applicationOpener
+        self.httpsOpener = httpsOpener
         self.nativeNoFolderOpener = nativeNoFolderOpener
         self.commandRunner = commandRunner ?? { executable, arguments, projectURL, timeout in
             await AgentDesktopLauncherService.runCommand(
@@ -286,11 +291,29 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         let completion = store?.items.first {
             $0.id == session.id && $0.status == .completed && $0.pendingRequests.isEmpty
         }
-        try await open(application: session.application, sessionID: session.sessionID,
-                       waitForReadReceipt: completion != nil)
+        try await open(session, waitForReadReceipt: completion != nil)
         try Task.checkCancellation()
         guard let completion, sessionAccessAllowed() else { return }
         store?.acknowledgeOpened(completion)
+    }
+
+    /// Opens the selected conversation through the route that owns its identity.
+    ///
+    /// Args:
+    ///   session: The specific conversation to open in its source application.
+    ///   waitForReadReceipt: Whether the selected desktop adapter should wait for native read evidence.
+    /// Raises:
+    ///   AgentDesktopLauncherError: The identity is invalid or macOS could not open the destination.
+    @MainActor
+    func open(_ session: AgentSessionDescriptor, waitForReadReceipt: Bool) async throws {
+        try Task.checkCancellation()
+        if session.openCapability == .chatGPTConversation {
+            guard let url = session.chatGPTConversationURL else { throw AgentDesktopLauncherError.invalidSessionIdentifier }
+            guard httpsOpener(url) else { throw AgentDesktopLauncherError.launchFailed(session.application) }
+            return
+        }
+        try await open(application: session.application, sessionID: session.sessionID,
+                       waitForReadReceipt: waitForReadReceipt)
     }
 
     /// Opens the chosen desktop agent, project, or supported existing chat.

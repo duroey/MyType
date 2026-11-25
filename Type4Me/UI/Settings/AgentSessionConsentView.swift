@@ -74,8 +74,8 @@ enum AgentSessionPrivacyCopy {
         case .title:
             return zh ? "允许整理本地会话？" : "Allow access to local conversations?"
         case .purpose:
-            return zh ? "MyType 将整理这台 Mac 上 Codex、Claude、Antigravity 和当前账号的 WorkBuddy 本地会话，帮你找回之前的工作，并读取运行状态和可见助手回复，在消息队列中提醒。不会扫描整个磁盘。"
-                : "MyType organizes local Codex, Claude, Antigravity, and the current account's WorkBuddy conversations on this Mac to help you find past work, and reads activity status and visible assistant replies for inbox updates. It does not scan the whole disk."
+            return zh ? "MyType 将整理这台 Mac 上 Codex、Claude、Antigravity 和当前账号的 WorkBuddy 会话，用于搜索和消息提醒。消息队列会显示这些来源的运行状态和可见助手回复，以及 ChatGPT 桌面端提供的会话标题和运行状态。"
+                : "MyType organizes local Codex, Claude, Antigravity, and the current account’s WorkBuddy conversations for search and inbox updates. The inbox shows activity and visible assistant replies from these sources, as well as conversation titles and running status from ChatGPT on this Mac."
         case .localProcessing:
             return zh ? "会话内容在本机整理、搜索和推荐，不会自动上传。可选的“按意思查找”也只在这台 Mac 上运行。"
                 : "Your conversations are organized, searched, and suggested on this Mac, without automatic uploads. Optional search by meaning also runs locally."
@@ -83,8 +83,8 @@ enum AgentSessionPrivacyCopy {
             return zh ? "你可以随时在 Agent 中关闭。关闭后停止读取和更新，已整理的记录仍会保留在本机。"
                 : "You can turn this off anytime in Agent. Reading and updates will stop; records already organized will remain on this Mac."
         case .sources:
-            return zh ? "四家共用“整理本地会话”开关：Codex、Claude、Antigravity 和当前账号的 WorkBuddy 均用于会话搜索与消息提醒。"
-                : "The Organize local conversations switch controls all four sources for search and inbox updates: Codex, Claude, Antigravity, and the current account's WorkBuddy conversations."
+            return zh ? "开启后可搜索 Codex、Claude、Antigravity 和当前账号的 WorkBuddy 会话，并接收消息提醒。消息队列也会显示 ChatGPT 桌面端在这台 Mac 上提供的会话标题和运行状态。"
+                : "Enable this to search Codex, Claude, Antigravity, and the current account’s WorkBuddy conversations and receive inbox updates. The inbox also shows conversation titles and running status available from ChatGPT on this Mac."
         case .searchSourcesDetail:
             return zh ? "搜索使用已有的本地对话内容。原生记录缺失或不完整时，部分对话可能无法找到；未提供标题的会话显示为“未命名会话”。"
                 : "Search uses available local conversation text. Missing or incomplete native records can limit results. Conversations without a native title appear as Untitled conversation."

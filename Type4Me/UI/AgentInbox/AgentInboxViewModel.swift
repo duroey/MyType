@@ -25,7 +25,7 @@ enum AgentInboxCopy {
         case .entryDetail: values = ("查看 Agent 进度、完成消息和待办请求", "View agent progress, results, and requests")
         case .close: values = ("收起消息队列", "Hide inbox")
         case .emptyTitle: values = ("消息会出现在这里", "Your agents’ updates appear here")
-        case .emptyDetail: values = ("开启本地会话后，Codex、Claude、Antigravity 和 WorkBuddy 会自动更新工作状态，完成或需要你处理时提醒。", "With local conversations enabled, Codex, Claude, Antigravity, and WorkBuddy activity updates appear here when work finishes or needs your attention.")
+        case .emptyDetail: values = ("开启本地会话后，这里会显示 ChatGPT、Codex、Claude、Antigravity 和 WorkBuddy 的工作进度，以及需要你处理的消息。", "With local conversations enabled, see progress from ChatGPT, Codex, Claude, Antigravity, and WorkBuddy, along with updates that need your attention.")
         case .unread: values = ("未读", "Unread")
         case .open: values = ("打开会话继续回复", "Open conversation to reply")
         case .opening: values = ("正在打开会话…", "Opening conversation…")
@@ -101,7 +101,7 @@ enum AgentInboxCopy {
     /// Returns:
     ///   Provider, title, statuses and unread information.
     static func accessibilityLabel(for item: AgentInboxItem, language: AppLanguage) -> String {
-        var parts = [item.session.application.displayName,
+        var parts = [item.session.sourceDisplayName,
                      AgentSessionDescriptor.displayTitle(item.session.title, language: language)]
         parts += statusLabels(for: item).map { text($0, language: language) }
         if item.isUnread { parts.append(text(.unread, language: language)) }
@@ -128,10 +128,7 @@ final class AgentInboxViewModel: ObservableObject {
     ///   markRead: Acknowledges the selected snapshot after navigation or an explicit Got it action.
     init(
         opener: @escaping Opener = { session in
-            try await AgentDesktopLauncherService.shared.open(
-                application: session.application, projectURL: nil, sessionID: session.sessionID,
-                waitForReadReceipt: true
-            )
+            try await AgentDesktopLauncherService.shared.open(session, waitForReadReceipt: true)
         },
         markRead: @escaping (AgentInboxItem) -> Void
     ) {

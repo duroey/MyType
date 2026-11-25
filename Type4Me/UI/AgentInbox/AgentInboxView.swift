@@ -214,7 +214,7 @@ private struct AgentInboxRow: View {
                         .foregroundStyle(TF.settingsTextTertiary).accessibilityHidden(true)
                 }
                 HStack(spacing: TF.spacingSM) {
-                    Text(item.session.application.displayName)
+                    Text(item.session.sourceDisplayName)
                         .foregroundStyle(TF.settingsTextSecondary)
                     Spacer(minLength: 0)
                     Text(item.updatedAt, style: .relative).foregroundStyle(TF.settingsTextTertiary)

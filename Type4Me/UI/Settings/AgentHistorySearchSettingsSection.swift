@@ -47,7 +47,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
                     recordStatus
                 } else {
                     SettingsDivider()
-                    Text(copy("由你决定是否开启。开启后，可搜索本地会话，并接收 Codex、Claude、Antigravity、WorkBuddy 的消息提醒。", "It's your choice. Enable this to search local conversations and receive updates from Codex, Claude, Antigravity, and WorkBuddy."))
+                    Text(AgentSessionPrivacyCopy.text(.sources, language: currentLanguage))
                         .font(.system(size: 11))
                         .foregroundStyle(TF.settingsTextSecondary)
                         .fixedSize(horizontal: false, vertical: true)

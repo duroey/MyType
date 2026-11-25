@@ -1,0 +1,303 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import Type4Me
+
+final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
+    private var directory: URL!
+    private var db: OpaquePointer!
+    private var file: URL { directory.appendingPathComponent("codex.db") }
+    private var catalog: ChatGPTDesktopActivityCatalog { .init(database: file, profile: "/fixture") }
+    private let launch = "11111111-1111-4111-8111-111111111111"
+    private let one = "22222222-2222-4222-8222-222222222222"
+    private let two = "33333333-3333-4333-8333-333333333333"
+    private let three = "44444444-4444-4444-8444-444444444444"
+    private let host = "chatgpt:a:user-x"
+    private let other = "chatgpt:b:user-y"
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        try sql("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE active_chat_turns(profile TEXT, account_id TEXT, user_id TEXT, thread_id TEXT, launch_id TEXT);
+            CREATE TABLE local_thread_catalog_hosts(host_id TEXT PRIMARY KEY, host_kind TEXT);
+            CREATE TABLE local_thread_catalog(host_id TEXT, thread_id TEXT, display_title TEXT COLLATE NOCASE, source_kind TEXT,
+                missing_candidate INTEGER DEFAULT 0, thread_source TEXT, chatgpt_async_status INTEGER,
+                observation_sequence INTEGER, PRIMARY KEY(host_id,thread_id));
+            INSERT INTO local_thread_catalog_hosts VALUES ('\(host)','chatgpt'),('\(other)','chatgpt'),('local','local');
+            """)
+    }
+
+    override func tearDownWithError() throws {
+        if let db { sqlite3_close(db) }
+        try FileManager.default.removeItem(at: directory)
+    }
+
+    /// Executes fixture setup only on the test's private writer.
+    private func sql(_ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+            throw NSError(domain: "ChatGPTFixture", code: Int(sqlite3_errcode(db)))
+        }
+    }
+
+    /// Scopes activity to the exact launch and profile, returning requested end states without inferring a completion.
+    func testLaunchScopesActiveRowsAndReadsCommittedWALChangesWithoutWrites() throws {
+        try sql("""
+            INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','local-work','\(launch)'),
+                ('/fixture','b','user-y','old','old-launch'),('/elsewhere','b','user-y','other','\(launch)');
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Ongoing','chatgpt',0,NULL,3,11),
+                ('\(host)','\(two)','Observed','chatgpt',0,NULL,NULL,12),
+                ('\(host)','\(three)','Unknown history','chatgpt',0,NULL,NULL,1),
+                ('\(other)','\(one)','Other account','chatgpt',0,NULL,5,20),
+                ('local','\(three)','Local','chatgpt',0,NULL,1,9);
+            """)
+        let reader = catalog
+        let before = try reader.snapshot(launchID: launch, eventIDs: [], trackedIDs: [two], previousHost: nil)
+        XCTAssertEqual(before.host, host)
+        XCTAssertEqual(Set(before.rows.keys), [one, two])
+        XCTAssertEqual(before.rows[one]?.title, "Ongoing")
+        XCTAssertEqual(before.rows[one]?.revision, 11)
+        XCTAssertNil(before.rows[two]?.asyncStatus)
+        try sql("UPDATE local_thread_catalog SET chatgpt_async_status=4, observation_sequence=13 WHERE host_id='\(host)' AND thread_id='\(one)'")
+        let wal = URL(fileURLWithPath: file.path + "-wal")
+        let files = try [Data(contentsOf: file), Data(contentsOf: wal)]
+        let after = try reader.snapshot(launchID: launch, eventIDs: [], trackedIDs: [one], previousHost: host)
+        XCTAssertEqual(after.rows[one]?.asyncStatus, 4)
+        XCTAssertEqual(after.rows[one]?.revision, 13)
+        XCTAssertEqual(try [Data(contentsOf: file), Data(contentsOf: wal)], files)
+    }
+
+    /// Historical accounts can coexist. Only an unambiguous observation or an already verified scope authorizes titles.
+    func testEventsRecoverUniqueScopeAndAmbiguousEvidenceClearsIt() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Only A','chatgpt',0,NULL,NULL,2),
+                ('\(host)','\(two)','A','chatgpt',0,NULL,6,3),
+                ('\(other)','\(two)','B','chatgpt',0,NULL,7,7),
+                ('\(other)','\(three)','Only B','chatgpt',0,NULL,1,8);
+            """)
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: [], trackedIDs: [one], previousHost: nil).host)
+        let first = try catalog.snapshot(launchID: launch, eventIDs: [one], trackedIDs: [], previousHost: nil)
+        XCTAssertEqual(first.host, host)
+        XCTAssertEqual(Set(first.rows.keys), [one, two])
+        let remembered = try catalog.snapshot(launchID: launch, eventIDs: [], trackedIDs: [one], previousHost: host)
+        XCTAssertEqual(remembered.host, host)
+        XCTAssertEqual(Set(remembered.rows.keys), [one])
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: [two], trackedIDs: [], previousHost: nil).host)
+        XCTAssertEqual(try catalog.snapshot(launchID: launch, eventIDs: [three], trackedIDs: [], previousHost: host).host, other)
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: [one, three], trackedIDs: [], previousHost: host).host)
+        try sql("INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','local','\(launch)')")
+        let scopedShared = try catalog.snapshot(launchID: launch, eventIDs: [two], trackedIDs: [], previousHost: nil)
+        XCTAssertEqual(scopedShared.host, host)
+        XCTAssertEqual(scopedShared.rows[two]?.title, "A")
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: [three], trackedIDs: [], previousHost: nil).host)
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: [one, three], trackedIDs: [], previousHost: nil).host)
+    }
+
+    /// A fresh visible conversation can prove the host when the desktop's diagnostic launch ID is unavailable.
+    func testFreshEventWithoutLogLaunchRecoversTheExactVisibleConversation() throws {
+        try sql("""
+            DROP TABLE active_chat_turns;
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Visible Chat','chatgpt',0,NULL,NULL,2),
+                ('\(other)','\(two)','Another account','chatgpt',0,NULL,6,3);
+            """)
+        let reader = catalog
+        XCTAssertNil(try reader.snapshot(launchID: nil, eventIDs: [], trackedIDs: [], previousHost: nil).host)
+        let snapshot = try reader.snapshot(launchID: nil, eventIDs: [one], trackedIDs: [], previousHost: nil)
+        XCTAssertEqual(snapshot.host, host)
+        XCTAssertEqual(snapshot.rows[one]?.title, "Visible Chat")
+        XCTAssertEqual(Set(snapshot.rows.keys), [one])
+        XCTAssertThrowsError(try reader.snapshot(launchID: "bad", eventIDs: [one], trackedIDs: [], previousHost: nil))
+    }
+
+    /// Ignores archived, child, automated, malformed and non-ChatGPT activity even when an exact ID is requested.
+    func testIrrelevantRowsCannotEstablishAccountOrBecomeActivity() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Hidden','chatgpt',1,NULL,1,1),
+                ('\(host)','\(two)','Child','chatgpt',0,'subagent',1,2),
+                ('\(host)','\(three)','Automation','chatgpt',0,'automation',1,3),
+                ('\(host)','bad-id','Invalid','chatgpt',0,NULL,1,4),
+                ('\(other)','\(three)','Other source','cli',0,NULL,1,5);
+            """)
+        let ids = [one, two, three]
+        XCTAssertNil(try catalog.snapshot(launchID: launch, eventIDs: ids, trackedIDs: [], previousHost: nil).host)
+        try sql("INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','local','\(launch)')")
+        XCTAssertTrue(try catalog.snapshot(launchID: launch, eventIDs: ids, trackedIDs: Set(ids), previousHost: nil).rows.isEmpty)
+        try sql("DROP TABLE local_thread_catalog")
+        XCTAssertThrowsError(try catalog.snapshot(launchID: launch, eventIDs: ids, trackedIDs: [], previousHost: nil))
+    }
+
+    /// Requests exact visible titles from the fixture profile without publishing their contents.
+    private func sidebarSnapshot(_ titles: [String], launchID: String? = nil, events: [String] = [],
+                                 previous: String? = nil) throws -> ChatGPTDesktopActivityCatalog.Snapshot {
+        try catalog.snapshot(launchID: launchID, eventIDs: events, trackedIDs: [], previousHost: previous, sidebarTitles: titles)
+    }
+
+    /// Adds a confirmed local work title and its independent profile, launch, and account evidence.
+    private func establishSidebarAccount() throws {
+        try sql("""
+            INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','\(launch)','\(launch)');
+            INSERT INTO local_thread_catalog VALUES ('local','\(launch)','Local work','vscode',0,NULL,NULL,1);
+            ALTER TABLE local_thread_catalog ADD COLUMN pending_observed_title INTEGER NOT NULL DEFAULT 0;
+            """)
+    }
+
+    /// A visible title can identify a cataloged ordinary chat even while its cached async status is NULL.
+    func testSidebarExactTitleResolvesInactiveChatAndFollowsOnlyTheCurrentName() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Paper draft','chatgpt',0,NULL,NULL,11),
+                ('\(other)','\(two)','paper draft','chatgpt',0,NULL,NULL,22),
+                ('\(host)','\(three)','\(three)','chatgpt',0,NULL,NULL,1);
+            """)
+        try establishSidebarAccount()
+        let first = try sidebarSnapshot(["Paper draft", "paper draft", "PAPER DRAFT", "Paper", " Paper draft", "", three], launchID: launch)
+        XCTAssertEqual(first.resolvedSidebarTitles, ["Paper draft": one])
+        XCTAssertEqual(Set(first.rows.keys), [one])
+        XCTAssertEqual(first.rows[one]?.title, "Paper draft")
+        XCTAssertNil(first.rows[one]?.asyncStatus)
+        try sql("UPDATE local_thread_catalog SET display_title='New name' WHERE host_id='\(host)' AND thread_id='\(one)'")
+        let renamed = try sidebarSnapshot(["Paper draft", "New name"], launchID: launch)
+        XCTAssertEqual(renamed.resolvedSidebarTitles, ["New name": one])
+        try sql("UPDATE local_thread_catalog SET pending_observed_title=1 WHERE host_id='\(host)' AND thread_id='\(one)'")
+        XCTAssertTrue(try sidebarSnapshot(["New name"], launchID: launch).resolvedSidebarTitles.isEmpty)
+    }
+
+    /// Every catalog namespace participates in ambiguity checks before current-host and visibility filters.
+    func testSidebarDuplicateLocalArchivedAndSameAccountTitlesAreRejected() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Same local','chatgpt',0,NULL,NULL,1),
+                ('local','\(three)','Same local','cli',0,NULL,NULL,1),
+                ('\(host)','\(two)','Same archived','chatgpt',0,NULL,NULL,1),
+                ('\(other)','\(one)','Same archived','chatgpt',1,NULL,NULL,1),
+                ('\(host)','\(three)','Same account','chatgpt',0,NULL,NULL,1),
+                ('\(host)','\(launch)','Same account','chatgpt',0,'subagent',NULL,1),
+                ('\(other)','\(two)','Only other','chatgpt',0,NULL,NULL,1);
+            """)
+        try establishSidebarAccount()
+        let result = try sidebarSnapshot(["Same local", "Same archived", "Same account", "Only other", "Unknown"], launchID: launch)
+        XCTAssertTrue(result.resolvedSidebarTitles.isEmpty)
+        XCTAssertTrue(result.rows.isEmpty)
+    }
+
+    /// A different launch, remembered account or UUID-only host proof cannot authorize a title-only association.
+    func testSidebarNeedsCurrentLaunchAndConfirmedLocalWorkTitles() throws {
+        try sql("INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Paper','chatgpt',0,NULL,NULL,1)")
+        try establishSidebarAccount()
+        XCTAssertTrue(try sidebarSnapshot(["Paper"], events: [one], previous: host).resolvedSidebarTitles.isEmpty)
+        XCTAssertTrue(try sidebarSnapshot(["Paper"], launchID: two, previous: host).resolvedSidebarTitles.isEmpty)
+        try sql("INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','\(two)','\(launch)')")
+        XCTAssertTrue(try sidebarSnapshot(["Paper"], launchID: launch).resolvedSidebarTitles.isEmpty)
+        try sql("INSERT INTO local_thread_catalog VALUES ('local','\(two)','Draft title','cli',0,NULL,NULL,1,1)")
+        XCTAssertTrue(try sidebarSnapshot(["Paper"], launchID: launch).resolvedSidebarTitles.isEmpty)
+        try sql("UPDATE local_thread_catalog SET pending_observed_title=0 WHERE host_id='local' AND thread_id='\(two)'")
+        XCTAssertEqual(try sidebarSnapshot(["Paper"], launchID: launch).resolvedSidebarTitles, ["Paper": one])
+    }
+
+    /// A closed-cache request and a Swift lookup cannot alias two visually equal titles with different UTF-8 bytes.
+    func testSidebarPreservesExactTitleBytesAcrossClosedCacheAndSamePoll() throws {
+        let composed = "Caf\u{e9}"
+        let decomposed = "Cafe\u{301}"
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','\(composed)','chatgpt',0,NULL,NULL,1),
+                ('\(other)','\(two)','\(decomposed)','chatgpt',0,NULL,NULL,2);
+            """)
+        try establishSidebarAccount()
+        try closeFixtureWAL()
+        let reader = catalog
+        func lookup(_ titles: [String]) throws -> [String: String] {
+            try reader.snapshot(launchID: launch, eventIDs: [], trackedIDs: [], previousHost: nil,
+                                sidebarTitles: titles).resolvedSidebarTitles
+        }
+        XCTAssertEqual(try lookup([composed]), [composed: one])
+        XCTAssertTrue(try lookup([decomposed]).isEmpty)
+        XCTAssertTrue(try lookup([composed, decomposed]).isEmpty)
+    }
+
+    /// An older catalog without title confirmation metadata still supplies independently evidenced IDs and async state.
+    func testSidebarWithoutTitleConfirmationSchemaKeepsIndependentActivity() throws {
+        try sql("""
+            INSERT INTO active_chat_turns VALUES ('/fixture','a','user-x','\(launch)','\(launch)');
+            INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Indexed','chatgpt',0,NULL,3,1);
+            """)
+        let snapshot = try sidebarSnapshot(["Indexed"], launchID: launch)
+        XCTAssertTrue(snapshot.resolvedSidebarTitles.isEmpty)
+        XCTAssertEqual(snapshot.rows[one]?.asyncStatus, 3)
+    }
+
+    /// Fails closed when the catalog path or its transaction sidecar is a symbolic link.
+    func testSymlinkedDatabaseAndSidecarAreRejected() throws {
+        let link = directory.appendingPathComponent("linked.db")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let unsafe = ChatGPTDesktopActivityCatalog(database: link, profile: "/fixture")
+        XCTAssertThrowsError(try unsafe.snapshot(launchID: launch, eventIDs: [], trackedIDs: [], previousHost: nil))
+        let journal = URL(fileURLWithPath: file.path + "-journal")
+        try FileManager.default.createSymbolicLink(at: journal, withDestinationURL: file)
+        XCTAssertThrowsError(try catalog.snapshot(launchID: launch, eventIDs: [], trackedIDs: [], previousHost: nil))
+    }
+
+    /// Checkpoints and closes this test's writer, including persistent sidecars kept by Apple's SQLite.
+    private func closeFixtureWAL() throws {
+        try sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        db = nil
+        for suffix in ["-wal", "-shm"] {
+            let url = URL(fileURLWithPath: file.path + suffix)
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    /// A closed WAL catalog can be queried on its pinned file descriptor without creating a temporary copy or sidecars.
+    func testClosedWALUsesOnlyThePinnedSourceOrItsUnchangedResult() throws {
+        final class NoCopyFileManager: FileManager {
+            override func createDirectory(
+                at url: URL, withIntermediateDirectories createIntermediates: Bool,
+                attributes: [FileAttributeKey: Any]? = nil
+            ) throws {
+                XCTFail("The activity reader attempted to create a temporary snapshot directory")
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Closed catalog','chatgpt',0,NULL,3,9)
+            """)
+        try closeFixtureWAL()
+        let reader = CodexMetadataSessionCatalog(metadataDirectory: directory, fileManager: NoCopyFileManager())
+        let before = try Data(contentsOf: file)
+        let first = try reader.readActivitySnapshot(at: file, cachedClosed: nil) { database -> String in
+            String(cString: sqlite3_db_filename(database, "main"))
+        }
+        XCTAssertTrue(first.value.hasPrefix("/dev/fd/"))
+        guard let fingerprint = first.closedSource else { return XCTFail("Closed metadata must be reusable") }
+        let cached = try reader.readActivitySnapshot(at: file, cachedClosed: (first.value, fingerprint)) { _ in
+            XCTFail("An unchanged closed catalog was queried again")
+            return "unexpected"
+        }
+        XCTAssertEqual(cached.value, first.value)
+        let snapshot = try catalog.snapshot(launchID: nil, eventIDs: [one], trackedIDs: [], previousHost: nil)
+        XCTAssertEqual(snapshot.rows[one]?.title, "Closed catalog")
+        XCTAssertEqual(snapshot.rows[one]?.asyncStatus, 3)
+        XCTAssertEqual(try Data(contentsOf: file), before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["codex.db"])
+    }
+
+    /// Discards offline metadata if the desktop opens a new WAL while the pinned snapshot is being read.
+    func testClosedSnapshotIsRejectedWhenWALAppearsDuringProjection() throws {
+        try closeFixtureWAL()
+        let reader = CodexMetadataSessionCatalog(metadataDirectory: directory)
+        XCTAssertThrowsError(try reader.readActivitySnapshot(at: file, cachedClosed: nil) { _ -> Bool in
+            XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+            try sql("INSERT INTO local_thread_catalog_hosts VALUES ('changed', 'local')")
+            return true
+        })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path + "-wal"))
+    }
+}

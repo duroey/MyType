@@ -4,6 +4,7 @@ import SQLite3
 
 enum AgentSessionOpenCapability: String, Codable, Sendable {
     case codexDeepLink
+    case chatGPTConversation
     case claudeNativeDeepLink
     case antigravityLocalNavigation
     case workBuddyNativeNavigation
@@ -41,7 +42,8 @@ struct AgentSessionDescriptor: Codable, Equatable, Identifiable, Sendable {
     ) {
         self.sessionID = sessionID
         self.application = application
-        self.title = title
+        // The ChatGPT catalog uses its own UUID when the conversation has no title yet.
+        self.title = application == .codex && openCapability == .chatGPTConversation && title == sessionID ? "" : title
         self.workspacePath = workspacePath
         self.updatedAt = updatedAt
         self.matchTexts = matchTexts
@@ -50,7 +52,21 @@ struct AgentSessionDescriptor: Codable, Equatable, Identifiable, Sendable {
         self.transcriptPath = transcriptPath
     }
 
-    var id: String { application.rawValue + ":" + sessionID }
+    var isChatGPTConversation: Bool { application == .codex && openCapability == .chatGPTConversation }
+
+    /// Distinguishes ChatGPT history from Codex sessions shown in the same desktop application.
+    var id: String {
+        isChatGPTConversation ? "chatgpt:" + sessionID.lowercased() : application.rawValue + ":" + sessionID
+    }
+
+    var sourceDisplayName: String { isChatGPTConversation ? "ChatGPT" : application.displayName }
+
+    /// ChatGPT conversation URL assembled from its exact, hyphenated server UUID.
+    var chatGPTConversationURL: URL? {
+        guard isChatGPTConversation, let uuid = UUID(uuidString: sessionID),
+              uuid.uuidString.lowercased() == sessionID.lowercased() else { return nil }
+        return URL(string: "https://chatgpt.com/c/" + uuid.uuidString.lowercased())
+    }
 
     /// Renders an unnamed conversation without persisting or matching a translated placeholder.
     ///
@@ -67,6 +83,7 @@ struct AgentSessionDescriptor: Codable, Equatable, Identifiable, Sendable {
     // Navigation is supported by the matching app; acceptance is not a GUI location receipt.
     var canOpenExistingConversation: Bool {
         switch (application, openCapability) {
+        case (.codex, .chatGPTConversation): return chatGPTConversationURL != nil
         case (.codex, .codexDeepLink), (.claudeCode, .claudeNativeDeepLink),
              (.antigravity, .antigravityLocalNavigation), (.workBuddy, .workBuddyNativeNavigation): return true
         default: return false
@@ -707,7 +724,8 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///
     /// Args:
     ///   url: Latest known state database.
-    ///   immutableSnapshot: True only for this adapter's private, verified offline copy.
+    ///   immutableSnapshot: Enables SQLite's immutable view for a verified offline source.
+    ///   noFollow: Rejects filesystem symlinks when opening a regular database path.
     ///   query: Metadata projection executed before the connection closes.
     ///
     /// Returns:
@@ -717,11 +735,12 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///   AgentSessionCatalogError: SQLite cannot safely read the expected metadata schema.
     ///   CancellationError: The routing task was cancelled.
     private func withReadOnlyDatabase<Result>(
-        at url: URL, immutableSnapshot: Bool = false, _ query: (OpaquePointer) throws -> Result
+        at url: URL, immutableSnapshot: Bool = false, noFollow: Bool = false, _ query: (OpaquePointer) throws -> Result
     ) throws -> Result {
         var database: OpaquePointer?
         let location = immutableSnapshot ? url.absoluteString + "?mode=ro&immutable=1" : url.path
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | (immutableSnapshot ? SQLITE_OPEN_URI : 0)
+            | (noFollow ? SQLITE_OPEN_NOFOLLOW : 0)
         guard sqlite3_open_v2(location, &database, flags, nil) == SQLITE_OK,
               let database else {
             let failure = SQLiteReadFailure(database, stage: "open")
@@ -920,5 +939,107 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///   UTF-8 text, or nil for SQL NULL.
     private func textColumn(_ statement: OpaquePointer?, index: Int32) -> String? {
         sqlite3_column_text(statement, index).map { String(cString: $0) }
+    }
+}
+
+extension CodexMetadataSessionCatalog {
+    private struct ActivityFile: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private struct ActivitySidecars: Equatable {
+        let wal: ActivityFile?
+        let sharedMemory: ActivityFile?
+        let journal: ActivityFile?
+        var isClosed: Bool { wal == nil && sharedMemory == nil && journal == nil }
+    }
+
+    /// Reads account membership and activity rows from the same SQLite transaction.
+    ///
+    /// Args:
+    ///   url: The desktop's metadata database.
+    ///   cachedClosed: A result for these same query inputs from a verified, unchanged closed database.
+    ///   query: The bounded projection to run on one read-only connection.
+    /// Returns:
+    ///   Projected metadata and an optional fingerprint for offline reuse.
+    func readActivitySnapshot<Result>(
+        at url: URL, cachedClosed: (value: Result, closedSource: stat)?,
+        _ query: (OpaquePointer) throws -> Result
+    ) throws -> (value: Result, closedSource: stat?) {
+        try Task.checkCancellation()
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard descriptor >= 0 else { throw AgentSessionCatalogError.metadataUnavailable }
+        defer { Darwin.close(descriptor) }
+        var before = stat()
+        guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+              before.st_uid == getuid() else { throw AgentSessionCatalogError.databaseReadFailed }
+        let sidecars = try activitySidecars(at: url)
+        let header = sidecars.isClosed ? try activityHeader(descriptor) : nil
+        let result: Result
+        if sidecars.isClosed, let cachedClosed, sameFile(before, cachedClosed.closedSource) {
+            result = cachedClosed.value
+        } else {
+            let source: URL
+            if sidecars.isClosed {
+                // /dev/fd is Darwin's kernel-owned alias for the pinned inode. The original path used O_NOFOLLOW.
+                source = URL(fileURLWithPath: "/dev/fd/\(descriptor)")
+            } else {
+                // Use the kernel path so SQLite can reject symlinks even under macOS's standard /var alias.
+                var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+                guard fcntl(descriptor, F_GETPATH, &path) == 0 else { throw AgentSessionCatalogError.databaseReadFailed }
+                source = URL(fileURLWithFileSystemRepresentation: path, isDirectory: false, relativeTo: nil)
+            }
+            result = try withReadOnlyDatabase(at: source, immutableSnapshot: sidecars.isClosed, noFollow: !sidecars.isClosed) { database in
+                guard sqlite3_exec(database, "PRAGMA temp_store=MEMORY; BEGIN", nil, nil, nil) == SQLITE_OK else {
+                    throw SQLiteReadFailure(database, stage: "activity_begin")
+                }
+                defer { sqlite3_exec(database, "ROLLBACK", nil, nil, nil) }
+                return try query(database)
+            }
+        }
+        var current = stat()
+        guard try activitySidecars(at: url) == sidecars, lstat(url.path, &current) == 0, current.st_dev == before.st_dev,
+              current.st_ino == before.st_ino, current.st_uid == getuid(), current.st_mode & S_IFMT == S_IFREG else {
+            throw AgentSessionCatalogError.databaseReadFailed
+        }
+        if let header {
+            var pinned = stat()
+            guard fstat(descriptor, &pinned) == 0, sameFile(before, pinned), sameFile(before, current),
+                  try activityHeader(descriptor) == header, try activitySidecars(at: url).isClosed else {
+                throw AgentSessionCatalogError.databaseReadFailed
+            }
+        }
+        return (result, sidecars.isClosed ? before : nil)
+    }
+
+    /// Refuses symlinks, incomplete WAL pairs and journal-mode transitions; the next poll can retry.
+    private func activitySidecars(at url: URL) throws -> ActivitySidecars {
+        func file(_ suffix: String) throws -> ActivityFile? {
+            var info = stat()
+            guard lstat(url.path + suffix, &info) == 0 else {
+                if errno == ENOENT { return nil }
+                throw AgentSessionCatalogError.databaseReadFailed
+            }
+            guard info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG else {
+                throw AgentSessionCatalogError.databaseReadFailed
+            }
+            return ActivityFile(device: info.st_dev, inode: info.st_ino)
+        }
+        let result = try ActivitySidecars(wal: file("-wal"), sharedMemory: file("-shm"), journal: file("-journal"))
+        guard (result.wal == nil) == (result.sharedMemory == nil), result.wal == nil || result.journal == nil else {
+            throw AgentSessionCatalogError.databaseReadFailed
+        }
+        return result
+    }
+
+    /// Reads SQLite's 100-byte database header to detect commits or journal-mode changes during an offline projection.
+    private func activityHeader(_ descriptor: Int32) throws -> Data {
+        var header = Data(count: 100)
+        let count = header.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, $0.count, 0) }
+        guard count == header.count, header.starts(with: Data("SQLite format 3\0".utf8)) else {
+            throw AgentSessionCatalogError.databaseReadFailed
+        }
+        return header
     }
 }
