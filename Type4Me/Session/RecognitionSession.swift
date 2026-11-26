@@ -1526,10 +1526,12 @@ actor RecognitionSession {
         quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
+        preparedDoubao: PreparedDoubaoFocusRecording? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
         await startRecording(
             purpose: .input(mode),
+            recognitionSetup: preparedDoubao?.setup,
             requestedAt: requestedAt,
             isAutomation: isAutomation,
             autoStopOnSilence: autoStopOnSilence,
@@ -1539,6 +1541,7 @@ actor RecognitionSession {
             quietWakeup: quietWakeup,
             externalAudioInput: externalAudioInput,
             selectionAskRequestContext: selectionAskRequestContext,
+            preparedDoubao: preparedDoubao,
             onClaimed: onClaimed
         )
     }
@@ -1687,6 +1690,7 @@ actor RecognitionSession {
         quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
+        preparedDoubao: PreparedDoubaoFocusRecording? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
         guard !Task.isCancelled else {
@@ -1735,6 +1739,7 @@ actor RecognitionSession {
         recordingEndTime = replayingRecording?.endedAt
         state = .starting
         hasReceivedASRText = false
+        if let preparedDoubao { asrClient = preparedDoubao.client }
 
         // Focus wakeup already owns a live capture stream. Install its pending
         // buffers before the first suspension so every frame after the trigger,
@@ -1744,14 +1749,17 @@ actor RecognitionSession {
             : AudioChunkBuffer()
         if externalAudioInput {
             usesExternalAudioInput = true
-            externalFrameBuffer = ExternalAudioFrameBuffer()
+            externalFrameBuffer = ExternalAudioFrameBuffer(
+                chunkByteSize: preparedDoubao == nil ? AudioCaptureEngine.chunkByteSize : AudioCaptureEngine.frameByteSize
+            )
             externalPendingAudioBuffer = audioBuffer
         } else {
             clearExternalAudioInputState()
         }
         var queuedInitialBytes = 0
         for chunk in initialAudioChunks {
-            audioBuffer.append(chunk)
+            // The native wakeup session already received these original frames.
+            if preparedDoubao == nil { audioBuffer.append(chunk) }
             externalFrameBuffer?.appendRecordedChunk(chunk)
             queuedInitialBytes += chunk.count
         }
@@ -1760,7 +1768,7 @@ actor RecognitionSession {
                 "focus wakeup: queued pre-roll chunks=\(initialAudioChunks.count) bytes=\(queuedInitialBytes)"
             )
         }
-        speechDetected = externalAudioInput && !initialAudioChunks.isEmpty
+        speechDetected = externalAudioInput && (preparedDoubao != nil || !initialAudioChunks.isEmpty)
         self.autoStopOnSilence = autoStopOnSilence
         self.allowsFalseStartCancellation = allowsFalseStartCancellation
         // Explicit starts finish speech normally, including batch ASR that cannot
@@ -1791,8 +1799,11 @@ actor RecognitionSession {
 
         // Bind this dictation before correction learning or credential reads can suspend the actor.
         let offlineTarget: ConcurrentRecordingTarget?
-        if !manualInput, replayingRecording == nil, case .input(let mode) = purpose,
-           mode.supportsOutputFormatting, (recognitionSetup?.provider ?? KeychainService.selectedASRProvider) == .doubaoOffline {
+        if let preparedDoubao {
+            offlineTarget = preparedDoubao.target
+        } else if !manualInput, replayingRecording == nil, case .input(let mode) = purpose,
+                  mode.supportsOutputFormatting,
+                  (recognitionSetup?.provider ?? KeychainService.selectedASRProvider) == .doubaoOffline {
             offlineTarget = ConcurrentRecordingTarget.capture()
         } else {
             offlineTarget = nil
@@ -2156,7 +2167,7 @@ actor RecognitionSession {
         self.currentConfig = config
         sessionASRModelLabel = Self.asrModelLabel(for: provider, config: config)
 
-        guard let client = ASRProviderRegistry.createSessionClient(
+        guard let client = (preparedDoubao?.client as (any SpeechRecognizer)?) ?? ASRProviderRegistry.createSessionClient(
             for: provider, config: config, resources: recognitionResources
         ) else {
             NSLog("[Session] No client implementation for provider=%@", provider.rawValue)
@@ -2190,8 +2201,10 @@ actor RecognitionSession {
 
         // Freeze the complete offline request, including vocabulary, for live ASR and every replay.
         let localOptionsTask: Task<ASRRequestOptions, Never>?
-        if provider == .doubaoOffline, requestOptions.doubaoOfflineContext == nil,
-           currentMode.supportsOutputFormatting, let offlineTarget {
+        if let preparedDoubao {
+            localOptionsTask = preparedDoubao.options
+        } else if provider == .doubaoOffline, requestOptions.doubaoOfflineContext == nil,
+                  currentMode.supportsOutputFormatting, let offlineTarget {
             localOptionsTask = Task { await offlineTarget.doubaoOfflineOptions(from: requestOptions) }
         } else if provider == .doubaoOffline {
             localOptionsTask = Task { requestOptions }
@@ -2308,7 +2321,12 @@ actor RecognitionSession {
                 guard sessionGeneration == myGeneration, state == .recording else { return }
             }
             DebugFileLogger.log("ASR connecting provider=\(provider.rawValue)")
-            try await client.connect(config: config, options: options)
+            if let preparedDoubao {
+                try await preparedDoubao.waitingUpload.value
+                try Task.checkCancellation()
+            } else {
+                try await client.connect(config: config, options: options)
+            }
             NSLog(
                 "[Session] ASR connected OK (streaming, hotwords=%d, history=%d)",
                 hotwords.count,
@@ -2393,6 +2411,7 @@ actor RecognitionSession {
             }
         }
 
+        if preparedDoubao != nil { markReadyIfNeeded(ownerGeneration: myGeneration) }
         let chunkContinuation = setupAudioChunkPipeline()
 
         // Flush all chunks buffered during connect
@@ -2622,7 +2641,7 @@ actor RecognitionSession {
             }
         }
         let chunks = frameBuffer.appendFrame(data)
-        if Self.rms16(data) >= max(autoStopEffectiveThreshold, Self.autoStopMinRMSThreshold) {
+        if !speechDetected, Self.rms16(data) >= max(autoStopEffectiveThreshold, Self.autoStopMinRMSThreshold) {
             markSpeechDetected()
         }
 
@@ -2645,6 +2664,17 @@ actor RecognitionSession {
     }
 
     // MARK: - Stop
+
+    /// Finishes only the Focus recording whose native recognizer reported a pause.
+    func stopAfterDoubaoSilence(expectedGeneration: Int) async {
+        if bufferedRecordings.snapshot().activeID == expectedGeneration {
+            autoStopBufferedCapture(id: expectedGeneration)
+            return
+        }
+        guard usesExternalAudioInput, sessionGeneration == expectedGeneration, state == .recording else { return }
+        onAutoStop?(workerPresentationID)
+        await stopRecording(expectedGeneration: expectedGeneration)
+    }
 
     /// Rejects a failed external microphone only for the segment that claimed its stream.
     ///
@@ -6439,6 +6469,7 @@ extension RecognitionSession {
     func startBufferedRecording(
         mode: ProcessingMode, initialAudioChunks: [Data] = [], externalAudioInput: Bool = false,
         stopPolicy: RecordingStopPolicy? = nil, autoStopThresholdOverride: Float? = nil,
+        preparedDoubao: PreparedDoubaoFocusRecording? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async -> Bool {
         guard !Task.isCancelled, Self.supportsBufferedRecording(mode), !isManualInput,
@@ -6449,9 +6480,9 @@ extension RecognitionSession {
                 || (replayingRecording != nil && (state == .starting || state == .recording)) else { return false }
         let target: ConcurrentRecordingTarget?
         #if DEBUG
-        target = bypassBufferedHardwareForTesting ? nil : ConcurrentRecordingTarget.capture()
+        target = bypassBufferedHardwareForTesting ? nil : preparedDoubao?.target ?? ConcurrentRecordingTarget.capture()
         #else
-        target = ConcurrentRecordingTarget.capture()
+        target = preparedDoubao?.target ?? ConcurrentRecordingTarget.capture()
         #endif
         guard case .success(let id) = bufferedRecordings.start(mode: mode, target: target) else { return false }
         // An older result must no longer follow focus into the new segment's destination.
@@ -6473,10 +6504,12 @@ extension RecognitionSession {
                 return false
             }
         }
-        let recognizer = makeBufferedRecognizer(id: id, doubaoOfflineTarget: target)
+        let recognizer = makeBufferedRecognizer(id: id, doubaoOfflineTarget: target, preparedDoubao: preparedDoubao)
         if let recognizer {
             bufferedRecognizers[id] = recognizer
-            for chunk in initialAudioChunks { recognizer.append(chunk) }
+            if preparedDoubao == nil {
+                for chunk in initialAudioChunks { recognizer.append(chunk) }
+            }
         }
         if externalAudioInput {
             onClaimed?(id)
@@ -6551,48 +6584,56 @@ extension RecognitionSession {
     /// Returns:
     ///   An independent recognizer, or nil for modes that require serial resource ownership.
     private func makeBufferedRecognizer(
-        id: Int, doubaoOfflineTarget: ConcurrentRecordingTarget?
+        id: Int, doubaoOfflineTarget: ConcurrentRecordingTarget?,
+        preparedDoubao: PreparedDoubaoFocusRecording?
     ) -> BufferedSpeechRecognition? {
         let setup: BufferedASRSetup
         let client: any SpeechRecognizer
-        #if DEBUG
-        if let factory = bufferedRecognizerForTesting {
-            let (scriptedClient, config) = factory()
-            guard let loaded = BufferedASRSetup(
-                provider: type(of: config).provider, config: config, options: .init()
-            ) else { return nil }
-            setup = loaded
-            client = ManagedSpeechRecognizer(
-                client: scriptedClient, policy: loaded.capabilities.sessionPolicy,
-                resources: recognitionResources
-            )
-        } else if bypassBufferedHardwareForTesting {
-            return nil
+        if let preparedDoubao {
+            setup = preparedDoubao.setup
+            client = preparedDoubao.client
         } else {
+            #if DEBUG
+            if let factory = bufferedRecognizerForTesting {
+                let (scriptedClient, config) = factory()
+                guard let loaded = BufferedASRSetup(
+                    provider: type(of: config).provider, config: config, options: .init()
+                ) else { return nil }
+                setup = loaded
+                client = ManagedSpeechRecognizer(
+                    client: scriptedClient, policy: loaded.capabilities.sessionPolicy,
+                    resources: recognitionResources
+                )
+            } else if bypassBufferedHardwareForTesting {
+                return nil
+            } else {
+                guard let loaded = loadBufferedASRSetup(),
+                      let created = ASRProviderRegistry.createSessionClient(
+                        for: loaded.provider, config: loaded.config, resources: recognitionResources
+                      ) else { return nil }
+                setup = loaded
+                client = created
+            }
+            #else
             guard let loaded = loadBufferedASRSetup(),
                   let created = ASRProviderRegistry.createSessionClient(
                     for: loaded.provider, config: loaded.config, resources: recognitionResources
                   ) else { return nil }
             setup = loaded
             client = created
+            #endif
         }
-        #else
-        guard let loaded = loadBufferedASRSetup(),
-              let created = ASRProviderRegistry.createSessionClient(
-                for: loaded.provider, config: loaded.config, resources: recognitionResources
-              ) else { return nil }
-        setup = loaded
-        client = created
-        #endif
         let queue = bufferedRecordings
         let loadOfflineOptions: BufferedSpeechRecognition.OfflineOptionsLoader? = doubaoOfflineTarget.map { target in
             { @Sendable options in await target.doubaoOfflineOptions(from: options) }
         }
+        var configuration = BufferedSpeechRecognition.Configuration.liveCapture(
+            policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
+        )
+        if preparedDoubao != nil { configuration.chunkBytes = AudioCaptureEngine.frameByteSize }
         return BufferedSpeechRecognition(
             setup: setup, client: client, loadOfflineOptions: loadOfflineOptions,
-            configuration: .liveCapture(
-                policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
-            )
+            preparedDoubao: preparedDoubao, configuration: configuration
         ) { [weak self] transcript in
             if !transcript.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 queue.markSpeech(for: id)

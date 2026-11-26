@@ -8,6 +8,11 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
     private var continuation: AsyncStream<RecognitionEvent>.Continuation?
     private var connected = false
     private var ending = false
+    private let onVoiceActivity: (@Sendable (DoubaoOfflineProtocol.VoiceActivity) -> Void)?
+
+    init(onVoiceActivity: (@Sendable (DoubaoOfflineProtocol.VoiceActivity) -> Void)? = nil) {
+        self.onVoiceActivity = onVoiceActivity
+    }
 
     deinit {
         let owner = owner
@@ -70,7 +75,8 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
             try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 try await DoubaoOfflineWorker.shared.begin(
-                    owner: owner, runtime: runtime, context: context, events: continuation
+                    owner: owner, runtime: runtime, context: context, events: continuation,
+                    onVoiceActivity: onVoiceActivity
                 )
             } onCancel: {
                 Task { await DoubaoOfflineWorker.shared.release(owner: owner) }
@@ -228,6 +234,9 @@ private actor DoubaoOfflineWorker {
     private var transcript = DoubaoOfflineTranscriptAccumulator()
     private var stdoutBuffer = Data()
     private var stderrBuffer = Data()
+    private var voiceActivityLine = Data()
+    private var voiceActivityAudioBytes = 0
+    private var onVoiceActivity: (@Sendable (DoubaoOfflineProtocol.VoiceActivity) -> Void)?
     private var pendingWrites: [PendingWrite] = []
     private var queuedBytes = 0
     private var lastFailure: Error?
@@ -298,7 +307,8 @@ private actor DoubaoOfflineWorker {
     ///   events: Bounded recognition event destination.
     func begin(
         owner: UUID, runtime: DoubaoOfflineRuntime, context: Data,
-        events: AsyncStream<RecognitionEvent>.Continuation
+        events: AsyncStream<RecognitionEvent>.Continuation,
+        onVoiceActivity: (@Sendable (DoubaoOfflineProtocol.VoiceActivity) -> Void)?
     ) async throws {
         try Task.checkCancellation()
         guard self.owner == nil || phase == .completed else { throw DoubaoOfflineASRError.busy }
@@ -306,6 +316,9 @@ private actor DoubaoOfflineWorker {
         let readiness = Milestone(generation: initialization.generation)
         self.owner = owner
         sessionEvents = events
+        self.onVoiceActivity = onVoiceActivity
+        voiceActivityLine.removeAll(keepingCapacity: true)
+        voiceActivityAudioBytes = 0
         transcript = DoubaoOfflineTranscriptAccumulator()
         lastFailure = nil
         ready = false
@@ -336,6 +349,7 @@ private actor DoubaoOfflineWorker {
         try checkOwner(owner)
         guard phase == .recording else { throw DoubaoOfflineASRError.notReady }
         guard !data.isEmpty else { return }
+        if onVoiceActivity != nil { voiceActivityAudioBytes += data.count }
         do { try await enqueue(.audio, payload: data) }
         catch {
             if self.owner == owner {
@@ -374,6 +388,7 @@ private actor DoubaoOfflineWorker {
     /// Release recording ownership; selected models remain loaded after normal completion.
     func release(owner: UUID) {
         guard self.owner == owner else { return }
+        onVoiceActivity = nil
         if phase == .completed {
             self.owner = nil
             sessionEvents = nil
@@ -689,6 +704,19 @@ private actor DoubaoOfflineWorker {
         if stderrBuffer.count > DoubaoOfflineLimits.maximumStderrBytes {
             stderrBuffer = Data(stderrBuffer.suffix(DoubaoOfflineLimits.maximumStderrBytes))
         }
+        guard phase == .recording, let onVoiceActivity else { return }
+        voiceActivityLine.append(data)
+        while let newline = voiceActivityLine.firstIndex(of: 10) {
+            let line = String(decoding: voiceActivityLine[..<newline], as: UTF8.self)
+            voiceActivityLine.removeSubrange(...newline)
+            guard let activity = DoubaoOfflineProtocol.VoiceActivity.parse(line),
+                  activity.processedMilliseconds <= voiceActivityAudioBytes / (DoubaoOfflineLimits.bytesPerSecond / 1000)
+            else { continue }
+            onVoiceActivity(activity)
+        }
+        if voiceActivityLine.count > DoubaoOfflineLimits.maximumStderrBytes {
+            voiceActivityLine.removeAll(keepingCapacity: true)
+        }
     }
 
     /// Treat missing stdout as worker failure rather than fabricated successful completion.
@@ -781,6 +809,9 @@ private actor DoubaoOfflineWorker {
         errorHandle = nil
         stdoutBuffer.removeAll(keepingCapacity: false)
         stderrBuffer.removeAll(keepingCapacity: false)
+        voiceActivityLine.removeAll(keepingCapacity: false)
+        voiceActivityAudioBytes = 0
+        onVoiceActivity = nil
         transcript = DoubaoOfflineTranscriptAccumulator()
         sessionEvents?.finish()
         sessionEvents = nil

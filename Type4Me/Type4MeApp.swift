@@ -335,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await askAnythingCoordinator.restoreAfterLaunch() }
         let appState = self.appState
         let focusWakeupController = FocusWakeupController(appState: appState, session: session)
-        focusWakeupController.onRecordingStartRequested = { [weak self] mode, chunks, threshold, quiet in
+        focusWakeupController.onRecordingStartRequested = { [weak self] mode, chunks, threshold, quiet, preparedDoubao in
             self?.requestRecordingStart(
                 mode: mode,
                 source: .focusWakeup,
@@ -343,7 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 initialAudioChunks: chunks,
                 autoStopThresholdOverride: threshold,
                 quietWakeup: quiet,
-                externalAudioInput: true
+                externalAudioInput: true,
+                preparedDoubao: preparedDoubao
             ) ?? false
         }
         focusWakeupController.onRecordingCancellationRequested = { [weak self] in
@@ -1692,7 +1693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         initialAudioChunks: [Data] = [],
         autoStopThresholdOverride: Float? = nil,
         quietWakeup: Bool = false,
-        externalAudioInput: Bool = false
+        externalAudioInput: Bool = false,
+        preparedDoubao: PreparedDoubaoFocusRecording? = nil
     ) -> Bool {
         guard !isEditingManualInput, !hardwareCompanionInputTransitionInProgress else { return false }
         switch appState.barPhase {
@@ -1707,7 +1709,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
-        let selectedProvider = KeychainService.selectedASRProvider
+        let selectedProvider = preparedDoubao?.setup.provider ?? KeychainService.selectedASRProvider
         let resolvedMode = ASRProviderRegistry.resolvedMode(for: mode, provider: selectedProvider)
         let effectiveMode = appState.availableModes.first(where: { $0.id == resolvedMode.id }) ?? resolvedMode
         let isAutomation = (source == .urlScheme)
@@ -1720,7 +1722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let startToken = beginRecordingStartAttempt()
         let recordingRequestedAt = ContinuousClock.now
-        let requestedAutoStop = RMSGatePolicy.usesEndGateForPipelineStart(
+        let requestedAutoStop = preparedDoubao == nil && RMSGatePolicy.usesEndGateForPipelineStart(
             source: source,
             focusWakeupEnabled: Self.isFocusWakeupEnabledSetting(),
             autoStopOnSilenceOverride: autoStopOnSilenceOverride
@@ -1787,6 +1789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     mode: effectiveMode, initialAudioChunks: initialAudioChunks,
                     externalAudioInput: externalAudioInput, stopPolicy: stopPolicy,
                     autoStopThresholdOverride: autoStopThresholdOverride,
+                    preparedDoubao: preparedDoubao,
                     onClaimed: { id in
                         eventContinuation?.yield(.captureClaimed(
                             token: startToken, presentationID: id, externalAudio: externalAudioInput
@@ -1848,6 +1851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 autoStopThresholdOverride: stopPolicy.quietThreshold ?? autoStopThresholdOverride,
                 quietWakeup: stopPolicy.quietThreshold != nil,
                 externalAudioInput: externalAudioInput,
+                preparedDoubao: preparedDoubao,
                 onClaimed: onClaimed
             )
             self.finishRecordingStartAttempt(token: startToken)

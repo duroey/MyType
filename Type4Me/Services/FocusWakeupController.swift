@@ -328,7 +328,9 @@ final class FocusWakeupController {
 
     private weak var appState: AppState?
     private let session: RecognitionSession
-    var onRecordingStartRequested: ((ProcessingMode, [Data], Float, Bool) -> Bool)?
+    var onRecordingStartRequested: ((
+        ProcessingMode, [Data], Float?, Bool, PreparedDoubaoFocusRecording?
+    ) -> Bool)?
     var onRecordingCancellationRequested: (() -> Void)?
     private let monitorAudio = FocusAudioMonitor()
     private var microphonePermissionGate = FocusMicrophonePermissionGate()
@@ -370,6 +372,14 @@ final class FocusWakeupController {
     private var quietDeviceUID: String?
     private var lastRecordingWasQuiet = false
     private var pendingInputDeviceChange = false
+    private var waitingDoubaoCapture: DoubaoFocusCapture?
+    private var waitingDoubaoOnset: DoubaoOfflineProtocol.VoiceActivity?
+    private var doubaoRetryAt: TimeInterval = 0
+    private var pendingDoubaoRecording: PreparedDoubaoFocusRecording?
+    private var activeDoubaoCaptureID: UUID?
+    private var doubaoEndTask: Task<Void, Never>?
+
+    private var usesDoubaoWakeup: Bool { KeychainService.selectedASRProvider == .doubaoOffline }
 
     /// Installs a successful calibration from the shared settings button.
     ///
@@ -442,7 +452,7 @@ final class FocusWakeupController {
         if monitorAudio.state == .failed { return .audioFailed }
         guard currentFocus != nil else { return .noEditableFocus }
         guard isMonitoringAudio else { return .startingAudio }
-        if acousticMode == .quiet, quietGate.threshold == nil { return .calibratingAmbient }
+        if !usesDoubaoWakeup, acousticMode == .quiet, quietGate.threshold == nil { return .calibratingAmbient }
         guard LookToSpeakSettings.isEnabled() else { return .ready }
         switch attentionMonitor.state {
         case .permissionDenied, .cameraUnavailable, .speakerUnavailable: return .cameraUnavailable
@@ -751,6 +761,7 @@ final class FocusWakeupController {
     ///   constrains this utterance. Session claim subsequently transfers that audio.
     func commitPendingAutomaticStart() -> Bool {
         guard validatePendingAutomaticStart(),
+              pendingDoubaoRecording?.target?.isCurrent() != false,
               let automaticStartClaim, automaticStartClaim.claim() else { return false }
         appState?.isLookToSpeakStartPending = false
         attentionMonitor.didClaimUtterance()
@@ -908,6 +919,9 @@ final class FocusWakeupController {
         if !keepingPreRoll { preRollFrames.removeAll(keepingCapacity: true) }
         consecutiveSpeechFrames = 0
         waitingSpeechEvidenceStart = nil
+        waitingDoubaoCapture?.cancel()
+        waitingDoubaoCapture = nil
+        waitingDoubaoOnset = nil
         quietGate.rearm()
     }
 
@@ -916,7 +930,7 @@ final class FocusWakeupController {
     /// Args:
     ///   state: Actual attention state, retained unchanged by the authorization monitor.
     private func publishAttentionReadiness(_ state: LookToSpeakState) {
-        let collectingAmbient = acousticMode == .quiet && quietGate.threshold == nil
+        let collectingAmbient = !usesDoubaoWakeup && acousticMode == .quiet && quietGate.threshold == nil
         let presentation = state == .attentive && collectingAmbient ? LookToSpeakState.calibrating : state
         if appState?.lookToSpeakState != presentation { appState?.lookToSpeakState = presentation }
     }
@@ -952,7 +966,8 @@ final class FocusWakeupController {
     /// Args:
     ///   now: Current monotonic uptime for identifying a stopped microphone stream.
     private func publishQuietCalibrationProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let remaining = FocusWakeupSettings.isEnabled() && acousticMode == .quiet && quietGate.threshold == nil
+        let remaining = FocusWakeupSettings.isEnabled() && !usesDoubaoWakeup
+            && acousticMode == .quiet && quietGate.threshold == nil
             ? NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: quietGate.calibrationRemaining) : 0
         if appState?.quietCalibrationSecondsRemaining != remaining {
             appState?.quietCalibrationSecondsRemaining = remaining
@@ -1185,7 +1200,9 @@ final class FocusWakeupController {
     /// Opens one receiver's uptime window without carrying earlier wireless speech into it.
     /// Args: now: Monotonic focus-observation time, in the same domain as captured audio.
     private func beginFocusWindow(at now: TimeInterval) {
-        if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
+        if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() || usesDoubaoWakeup {
+            resetWaitingAudioState()
+        }
         focusBeganAt = now
     }
 
@@ -1277,6 +1294,10 @@ final class FocusWakeupController {
         monitorStartedAt = Date()
         publishQuietCalibrationProgress()
         if currentFocus != nil, appState?.barPhase != .processing { appState?.showFocusWaiting() }
+        if usesDoubaoWakeup {
+            DebugFileLogger.log("focus wakeup: microphone monitor ready for native voice activity")
+            return
+        }
         let threshold = resolveStartThreshold()
         let speechLow = threshold.speechLowRMS.map { String(Int($0)) } ?? "nil"
         let falseStartHigh = threshold.falseStartHighRMS.map { String(Int($0)) } ?? "nil"
@@ -1379,7 +1400,12 @@ final class FocusWakeupController {
         let startedAt = timing?.capturedAt ?? .nan
         lastFrameAt = Date()
         monitorFrameCount += 1
-        attentionMonitor.consumeSpeakerAudio(data, timing: timing)
+        let usesNativeVoiceActivity = usesDoubaoWakeup || activeDoubaoCaptureID != nil
+        // Keep the visual context warm, then score its existing frames as soon as
+        // the native detector opens. The Doubao route needs no energy threshold.
+        attentionMonitor.consumeSpeakerAudio(
+            data, timing: timing, nativeSpeechActivity: usesNativeVoiceActivity ? waitingDoubaoOnset != nil : nil
+        )
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                !pendingAttentionAuthorizationIsCurrent(now: now) {
@@ -1409,11 +1435,151 @@ final class FocusWakeupController {
         }
         publishQuietCalibrationProgress()
 
+        if usesNativeVoiceActivity {
+            processDoubaoWaitingAudio(data, timing: timing, startedAt: startedAt, now: now)
+            return
+        }
+        if waitingDoubaoCapture != nil { resetWaitingAudioState() }
         processWaitingMonitorAudio(
             data, startedAt: startedAt, now: now, requiresAttention: LookToSpeakSettings.isEnabled(), timing: timing,
             admission: { self.automaticAdmission(now: now, requiringSpeech: $0) },
             confirmedSpeechStartedAt: { self.attentionMonitor.confirmedSpeechStartedAt }
         )
+    }
+
+    /// Feeds the complete local recognizer only inside an eligible Focus window.
+    /// The same owner and its ordered PCM are later transferred to the recording.
+    private func processDoubaoWaitingAudio(
+        _ data: Data, timing: CapturedAudioFrameTiming?, startedAt: TimeInterval, now: TimeInterval
+    ) {
+        let requiresAttention = LookToSpeakSettings.isEnabled()
+        guard startedAt.isFinite, startedAt >= focusBeganAt, now >= startedAt,
+              now - startedAt <= maximumAdmissionAudioAge,
+              now >= doubaoRetryAt,
+              let admission = automaticAdmission(now: now, requiringSpeech: false)
+        else {
+            if waitingDoubaoCapture != nil { resetWaitingAudioState() }
+            return
+        }
+        if waitingAttentionEpoch != admission.attentionEpoch {
+            resetWaitingAudioState()
+            waitingAttentionEpoch = admission.attentionEpoch
+        }
+        if waitingDoubaoCapture == nil {
+            guard case .editable(let current, _) = currentFocusProbe(), current == admission.focus else { return }
+            let bias = ASRBiasSettingsStorage.load()
+            guard let config = try? KeychainService.loadASRConfigForUse(for: .doubaoOffline),
+                  let setup = BufferedASRSetup(
+                    provider: .doubaoOffline, config: config,
+                    options: ASRRequestOptions(
+                        enablePunc: true, hotwords: HotwordStorage.loadEffective(),
+                        boostingTableID: bias.boostingTableID, bypassProxy: ProxyBypassMode.current.bypassASR
+                    )
+                  ) else {
+                doubaoRetryAt = now + 1
+                return
+            }
+
+            let id = UUID()
+            waitingDoubaoCapture = DoubaoFocusCapture(
+                id: id, mode: resolvedFocusMode(provider: .doubaoOffline), setup: setup,
+                target: ConcurrentRecordingTarget.capture(), firstFrameAt: startedAt,
+                onVoiceActivity: { [weak self] activity in
+                    Task { @MainActor [weak self] in self?.receiveDoubaoVoiceActivity(activity, id: id) }
+                },
+                onFailure: { [weak self] in
+                    guard let self, self.waitingDoubaoCapture?.id == id else { return }
+                    self.resetWaitingAudioState()
+                    self.doubaoRetryAt = ProcessInfo.processInfo.systemUptime + 0.5
+                }
+            )
+            DebugFileLogger.log("focus wakeup: local recognition waiting for native voice activity")
+        }
+        guard waitingDoubaoCapture?.append(data, startedAt: startedAt) == true else {
+            resetWaitingAudioState()
+            doubaoRetryAt = now + 0.5
+            return
+        }
+        preRollFrames.append(PreRollFrame(
+            data: data, startedAt: startedAt, timing: timing,
+            speakerSourceGeneration: requiresAttention ? attentionMonitor.speakerSourceGeneration : nil
+        ))
+        if preRollFrames.count > effectivePreRollFrames {
+            preRollFrames.removeFirst(preRollFrames.count - effectivePreRollFrames)
+        }
+
+        tryDoubaoAutomaticStart(now: now)
+    }
+
+    private func receiveDoubaoVoiceActivity(_ activity: DoubaoOfflineProtocol.VoiceActivity, id: UUID) {
+        if activeDoubaoCaptureID == id {
+            doubaoEndTask?.cancel()
+            doubaoEndTask = nil
+            if let ended = activity.endedMilliseconds {
+                scheduleDoubaoSilenceStop(id: id, durationMilliseconds: ended - activity.startedMilliseconds)
+            }
+            return
+        }
+
+        guard waitingDoubaoCapture?.id == id else { return }
+        guard activity.endedMilliseconds == nil else {
+            resetWaitingAudioState()
+            return
+        }
+        waitingDoubaoOnset = activity
+        tryDoubaoAutomaticStart(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Authorizes the same native utterance against the existing attention and
+    /// mouth evidence, even when the decoder and the camera report out of order.
+    private func tryDoubaoAutomaticStart(now: TimeInterval) {
+        guard !isFocusRecording, let capture = waitingDoubaoCapture, let onset = waitingDoubaoOnset else { return }
+        let speechStart = capture.firstFrameAt + Double(onset.startedMilliseconds) / 1000
+        let detectedAt = capture.firstFrameAt + Double(onset.processedMilliseconds) / 1000
+        guard now - detectedAt <= 0.65 else {
+            resetWaitingAudioState()
+            return
+        }
+        let requiresAttention = LookToSpeakSettings.isEnabled()
+        guard automaticAdmission(now: now, requiringSpeech: requiresAttention) != nil else { return }
+        if requiresAttention {
+            guard attentionMonitor.speakerEvidenceFrameTimes.contains(where: {
+                $0 >= speechStart && $0 <= detectedAt + 0.12
+            }) else { return }
+        }
+        let initial = preRollFrames.filter {
+            $0.startedAt >= max(capture.firstFrameAt, speechStart - 0.04)
+        }
+        guard !initial.isEmpty else { return }
+        guard case .editable(let current, _) = currentFocusProbe(), current == currentFocus else {
+            resetWaitingAudioState()
+            return
+        }
+        let prepared = capture.takeForRecording()
+        waitingDoubaoCapture = nil
+        DebugFileLogger.log("focus wakeup: native voice activity confirmed; handing off local recognition")
+        startFocusRecording(
+            initialFrames: initial, triggerThreshold: nil, preparedDoubao: prepared, doubaoID: capture.id,
+            mode: capture.mode
+        )
+    }
+
+    /// The full graph also splits a long utterance for decoding. Leave room for
+    /// that split's immediately following start before closing the actual recording.
+    private func scheduleDoubaoSilenceStop(id: UUID, durationMilliseconds: Int) {
+        doubaoEndTask = Task { @MainActor [weak self] in
+            do {
+                if durationMilliseconds >= 18_000 { try await Task.sleep(for: .milliseconds(500)) }
+                while let self, self.activeDoubaoCaptureID == id, !Task.isCancelled {
+                    if let owner = self.externalAudioSessionGeneration, self.appState?.barPhase == .recording {
+                        self.doubaoEndTask = nil
+                        await self.session.stopAfterDoubaoSilence(expectedGeneration: owner)
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+            } catch {}
+        }
     }
 
     /// Processes waiting audio independently of hardware ownership and focus polling.
@@ -1554,7 +1720,7 @@ final class FocusWakeupController {
 
     /// Retains enough original PCM to cover one local audiovisual verification window.
     private var effectivePreRollFrames: Int {
-        LookToSpeakSettings.isEnabled()
+        LookToSpeakSettings.isEnabled() || usesDoubaoWakeup
             ? max(config.preRollFrames, ActiveSpeakerTiming.minimumPreRollFrames) : config.preRollFrames
     }
 
@@ -1661,13 +1827,21 @@ final class FocusWakeupController {
     /// Args:
     ///   initialFrames: Timestamped PCM16 frames captured immediately before RMS trigger.
     ///   triggerThreshold: RMS threshold that caused this focus recording to start.
-    private func startFocusRecording(initialFrames: [PreRollFrame], triggerThreshold: Float) {
-        guard !isFocusRecording, FocusWakeupSettings.isEnabled() else { return }
+    private func startFocusRecording(
+        initialFrames: [PreRollFrame], triggerThreshold: Float?,
+        preparedDoubao: PreparedDoubaoFocusRecording? = nil, doubaoID: UUID? = nil,
+        mode: ProcessingMode? = nil
+    ) {
+        guard !isFocusRecording, FocusWakeupSettings.isEnabled() else {
+            preparedDoubao?.discard()
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         guard let admission = automaticAdmission(
             now: now, requiringSpeech: LookToSpeakSettings.isEnabled()
         ) else {
             resetWaitingAudioState()
+            preparedDoubao?.discard()
             lastFocusTriggerRMS = nil
             return
         }
@@ -1675,10 +1849,14 @@ final class FocusWakeupController {
         if LookToSpeakSettings.isEnabled() {
             guard let evidenceStart = admission.speechEvidenceStart else {
                 resetWaitingAudioState()
+                preparedDoubao?.discard()
                 lastFocusTriggerRMS = nil
                 return
             }
-            guard let sourceGeneration = admission.speakerSourceGeneration else { return }
+            guard let sourceGeneration = admission.speakerSourceGeneration else {
+                preparedDoubao?.discard()
+                return
+            }
             initialAudio = speakerAuthorizedAudio(
                 initialFrames, notBefore: evidenceStart, sourceGeneration: sourceGeneration
             )
@@ -1688,8 +1866,10 @@ final class FocusWakeupController {
         let initialChunks = Self.chunkAudioFrames(initialAudio)
         resetWaitingAudioState()
         isFocusRecording = true
-        lastRecordingWasQuiet = acousticMode == .quiet
+        lastRecordingWasQuiet = preparedDoubao == nil && acousticMode == .quiet
         resetExternalAudioHandoff()
+        pendingDoubaoRecording = preparedDoubao
+        activeDoubaoCaptureID = doubaoID
         pendingAutomaticStart = PendingAutomaticStart(
             focus: admission.focus, attentionEpoch: admission.attentionEpoch,
             speakerSourceGeneration: admission.speakerSourceGeneration
@@ -1700,19 +1880,24 @@ final class FocusWakeupController {
         )
         externalAudioHandoff.beginBuffering(maxBufferedFrames: handoffCapacity)
 
-        let modes = ModeStorage().load()
-        let mode = Self.resolvedFocusWakeupMode(
-            modes: modes,
-            storedModeId: UserDefaults.standard.string(forKey: Self.focusWakeupModeIdKey),
-            provider: KeychainService.selectedASRProvider
-        )
-        guard onRecordingStartRequested?(mode, initialChunks, triggerThreshold, lastRecordingWasQuiet) == true else {
+        let recordingMode = mode ?? resolvedFocusMode(provider: KeychainService.selectedASRProvider)
+        guard onRecordingStartRequested?(
+            recordingMode, initialChunks, triggerThreshold, lastRecordingWasQuiet, preparedDoubao
+        ) == true else {
             DebugFileLogger.log("focus wakeup: shared recording start gate rejected request")
             sessionDidFinish()
             return
         }
         DebugFileLogger.log(
             "focus wakeup: external audio awaiting claim capacity=\(handoffCapacity) frames"
+        )
+    }
+
+    private func resolvedFocusMode(provider: ASRProvider) -> ProcessingMode {
+        Self.resolvedFocusWakeupMode(
+            modes: ModeStorage().load(),
+            storedModeId: UserDefaults.standard.string(forKey: Self.focusWakeupModeIdKey),
+            provider: provider
         )
     }
 
@@ -1730,6 +1915,7 @@ final class FocusWakeupController {
             return
         }
         guard externalAudioHandoff.claimDirectDelivery() != nil else { return }
+        pendingDoubaoRecording = nil
         pendingAutomaticStart = nil
         externalAudioSessionGeneration = sessionGeneration
         startExternalAudioDeliveryIfNeeded()
@@ -1784,6 +1970,11 @@ final class FocusWakeupController {
     ///   cancelDelivery: False on normal capture release, because the delivery task may
     ///     still be finishing recognition and polishing. Owner checks stop it taking new frames.
     private func resetExternalAudioHandoff(cancelDelivery: Bool = true) {
+        pendingDoubaoRecording?.discard()
+        pendingDoubaoRecording = nil
+        activeDoubaoCaptureID = nil
+        doubaoEndTask?.cancel()
+        doubaoEndTask = nil
         pendingAutomaticStart = nil
         _ = automaticStartClaim?.cancelUnlessClaimed()
         automaticStartClaim = nil

@@ -93,6 +93,7 @@ final class ActiveSpeakerMonitor {
     private var cameraDeviceID: String?
     private var gate = ActiveSpeakerEvidenceGate(expectedWindow: ActiveSpeakerTiming.modelWindow)
     private var running = false
+    private var nativeSpeechActivity: Bool?
     private var scoringEnabled = true
     private var predictingGeneration: Int?
     private var lastPredictionRequest: TimeInterval = 0
@@ -242,7 +243,10 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   data: Existing 16 kHz PCM16 bytes from the shared monitor, never another microphone.
     ///   timing: Source PTS and capture-time correlation, preserved through actor delivery.
-    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
+    func consumeAudio(
+        _ data: Data, timing: CapturedAudioFrameTiming?, nativeSpeechActivity: Bool? = nil
+    ) {
+        self.nativeSpeechActivity = nativeSpeechActivity
         guard running else { return }
         receivedAudioFrames += 1
         let now = uptime()
@@ -366,13 +370,14 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   now: Current monotonic uptime used to bound dispatch cadence.
     private func schedulePrediction(now: TimeInterval) {
-        guard running, scoringEnabled, availability == true, predictingGeneration == nil,
+        guard running, scoringEnabled, nativeSpeechActivity != false,
+              availability == true, predictingGeneration == nil,
               now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
               audio.count >= inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow),
               let audioSourceEnd, let clock = audioClockSnapshot else { return }
         let inputTiming = self.inputTiming
         let samples = Array(audio.suffix(inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)))
-        guard ActiveSpeakerInputSelection.hasSustainedEnergy(
+        guard nativeSpeechActivity == true || ActiveSpeakerInputSelection.hasSustainedEnergy(
             samples, configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
         ) else {
             quietAudioWindows += 1
