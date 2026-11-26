@@ -24,6 +24,7 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         let trackedIDs: Set<String>
         let previousHost: String?
         let sidebarTitles: Set<Data>
+        let sidebarEvidenceIDs: Set<String>
     }
 
     private struct ClosedSnapshot {
@@ -68,19 +69,22 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
     ///   trackedIDs: Previously displayed conversations whose end state needs checking.
     ///   previousHost: An account previously confirmed for this same launch.
     ///   sidebarTitles: Exact product titles on visible rows with an explicit activity indicator.
+    ///   sidebarEvidenceIDs: Exact IDs corroborated by this desktop's events or a previously bound visible row.
     /// Returns:
     ///   A scoped snapshot, or no account or titles when the available evidence conflicts.
     func snapshot(launchID: String?, eventIDs: [String], trackedIDs: Set<String>, previousHost: String?,
-                  sidebarTitles: [String] = []) throws -> Snapshot {
+                  sidebarTitles: [String] = [], sidebarEvidenceIDs: Set<String> = []) throws -> Snapshot {
         try Task.checkCancellation()
         let launch = launchID.flatMap(Self.uuid)
         guard launchID == nil || launch != nil, profile.hasPrefix("/"), !profile.contains("\0"),
-              eventIDs.count <= maximumSessions, trackedIDs.count <= maximumSessions, sidebarTitles.count <= maximumSessions else {
+              eventIDs.count <= maximumSessions, trackedIDs.count <= maximumSessions,
+              sidebarTitles.count <= maximumSessions, sidebarEvidenceIDs.count <= maximumSessions else {
             throw AgentSessionCatalogError.metadataReadFailed
         }
         let request = Request(launchID: launch, eventIDs: Set(eventIDs.compactMap(Self.uuid)),
                               trackedIDs: Set(trackedIDs.compactMap(Self.uuid)), previousHost: previousHost,
-                              sidebarTitles: Set(sidebarTitles.filter(Self.validSidebarTitle).map { Data($0.utf8) }))
+                              sidebarTitles: Set(sidebarTitles.filter(Self.validSidebarTitle).map { Data($0.utf8) }),
+                              sidebarEvidenceIDs: Set(sidebarEvidenceIDs.compactMap(Self.uuid)))
         let identity = try databaseIdentity()
         let prior = closedSnapshot.withLock { $0?.request == request ? $0 : nil }
         let result = try reader.readActivitySnapshot(at: database, cachedClosed: prior.map { ($0.snapshot, $0.fingerprint) }) {
@@ -127,7 +131,12 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         }
         guard !conflictsWithLaunch, launchHost != nil || eventHosts.count <= 1 else { return Snapshot(host: nil, rows: [:]) }
         let confirmedHost = launchHost ?? eventHosts.first
-        guard let host = confirmedHost ?? request.previousHost, Self.validHost(host) else {
+        let sidebarMatches = try resolveSidebarTitles(request.sidebarTitles,
+            launchID: launchHost == nil ? nil : request.launchID, host: confirmedHost,
+            evidenceIDs: request.sidebarEvidenceIDs, db: db)
+        let sidebarHosts = Set(sidebarMatches.values.map { $0.host })
+        guard sidebarHosts.count <= 1, let host = confirmedHost ?? sidebarHosts.first ?? request.previousHost,
+              Self.validHost(host) else {
             return Snapshot(host: nil, rows: [:])
         }
         var known = false
@@ -135,14 +144,9 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
                  values: [host]) { _ in known = true }
         guard known else { return Snapshot(host: nil, rows: [:]) }
 
-        let sidebarIDs: [String: String]
-        if let launchHost, let launch = request.launchID, !request.sidebarTitles.isEmpty {
-            sidebarIDs = try resolveSidebarTitles(request.sidebarTitles, launchID: launch, host: launchHost, db: db)
-        } else {
-            sidebarIDs = [:]
-        }
+        let sidebarIDs = sidebarMatches.mapValues { $0.id }
         var matches: [String: Row] = [:]
-        // Without fresh account evidence, only reconcile conversations that were already displayed.
+        // Sidebar evidence covers its exact conversations. Only independent account evidence permits discovery.
         let exactIDs = confirmedHost == nil ? request.trackedIDs : request.eventIDs.union(request.trackedIDs)
         let targets = try Self.stringsJSON(exactIDs.union(sidebarIDs.values))
         let additionalActiveRows = confirmedHost == nil ? "" : " OR c.chatgpt_async_status IN (\(ChatGPTAsyncActivity.sqlRunningCodes))"
@@ -166,15 +170,17 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
                         resolvedSidebarTitles: sidebarIDs.filter { matches[$0.value]?.title == $0.key })
     }
 
-    /// Returns exact, globally unambiguous titles only after the launch and profile established the current host.
+    /// Matches visible titles to exact native IDs or to the account independently confirmed for this launch.
     ///
     /// Args:
     ///   titles: Bounded visible titles supplied by the signed desktop.
-    ///   launchID: Verified launch containing this profile's active local work.
-    ///   host: The single independently confirmed ChatGPT account.
+    ///   launchID: Verified launch when the profile has active local work.
+    ///   host: Independently confirmed ChatGPT account, when available.
+    ///   evidenceIDs: Allowed conversation IDs when a visible title has no independently confirmed account.
     ///   db: Read-only transaction shared with the identity and activity projections.
-    private func resolveSidebarTitles(_ titles: Set<Data>, launchID: String, host: String,
-                                      db: OpaquePointer) throws -> [String: String] {
+    private func resolveSidebarTitles(_ titles: Set<Data>, launchID: String?, host: String?,
+                                      evidenceIDs: Set<String>, db: OpaquePointer) throws -> [String: (id: String, host: String)] {
+        guard !titles.isEmpty, launchID != nil || !evidenceIDs.isEmpty else { return [:] }
         // The public Swift dictionary cannot distinguish canonically equivalent names. Keep only representable exact keys.
         let groups = Dictionary(grouping: titles) { String(decoding: $0, as: UTF8.self) }
         let exactTitles = Set(groups.compactMap { $0.value.count == 1 ? $0.key : nil })
@@ -184,33 +190,44 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
                  values: []) { _ in supportsTitleConfirmation = true }
         guard supportsTitleConfirmation else { return [:] }
 
-        // A just-started local Codex row without a confirmed catalog title could own the sidebar spinner.
-        var unindexedLocalWork = false
-        try rows(db, sql: """
+        // An unindexed local Codex row could own the spinner. Its title alone cannot prove a ChatGPT match.
+        var canMatchByTitle = launchID != nil
+        if let launchID {
+            try rows(db, sql: """
             SELECT 1 FROM active_chat_turns AS t WHERE t.profile=? AND t.launch_id=? AND NOT EXISTS (
                 SELECT 1 FROM local_thread_catalog AS c JOIN local_thread_catalog_hosts AS h ON h.host_id=c.host_id
                 WHERE c.thread_id=t.thread_id AND h.host_kind='local' AND c.source_kind<>'chatgpt'
                   AND c.missing_candidate=0 AND c.pending_observed_title=0 AND typeof(c.display_title)='text'
                   AND length(trim(c.display_title))>0 AND c.display_title COLLATE BINARY <> c.thread_id
             ) LIMIT 1
-            """, values: [profile, launchID]) { _ in unindexedLocalWork = true }
-        guard !unindexedLocalWork else { return [:] }
+            """, values: [profile, launchID]) { _ in canMatchByTitle = false }
+        }
+        guard canMatchByTitle || !evidenceIDs.isEmpty else { return [:] }
 
-        var result: [String: String] = [:]
+        var result: [String: (id: String, host: String)] = [:]
         try rows(db, sql: """
             WITH unique_titles(title) AS (
                 SELECT display_title COLLATE BINARY FROM local_thread_catalog
                 WHERE display_title COLLATE BINARY IN (SELECT value FROM json_each(?1))
                 GROUP BY display_title COLLATE BINARY HAVING count(*)=1
             )
-            SELECT c.display_title, c.thread_id \(Self.rowScope) AND c.host_id=?2 AND c.pending_observed_title=0
+            SELECT c.display_title, c.thread_id, c.host_id \(Self.rowScope)
+              AND (?2='' OR c.host_id=?2) AND c.pending_observed_title=0
               AND c.display_title COLLATE BINARY IN unique_titles
+              AND (?3='1' OR c.thread_id IN (SELECT value FROM json_each(?4)))
+              AND (?2<>'' OR NOT EXISTS (
+                  SELECT 1 FROM local_thread_catalog AS other
+                  JOIN local_thread_catalog_hosts AS other_host ON other.host_id=other_host.host_id
+                  WHERE other.thread_id=c.thread_id AND other.host_id<>c.host_id AND other_host.host_kind='chatgpt'
+              ))
               AND typeof(c.thread_id)='text' AND length(CAST(c.thread_id AS BLOB))=36
             LIMIT \(maximumSessions)
-            """, values: [try Self.stringsJSON(exactTitles), host]) { row in
+            """, values: [try Self.stringsJSON(exactTitles), host ?? "", canMatchByTitle ? "1" : "0",
+                          try Self.stringsJSON(evidenceIDs)]) { row in
             guard let title = Self.text(row, 0, Self.maximumTitle * 4),
-                  let raw = Self.text(row, 1, 36), let id = Self.uuid(raw) else { return }
-            result[title] = id
+                  let raw = Self.text(row, 1, 36), let id = Self.uuid(raw),
+                  let owner = Self.text(row, 2, Self.maximumHostBytes), Self.validHost(owner) else { return }
+            result[title] = (id, owner)
         }
         return result
     }

@@ -8,12 +8,13 @@ struct ChatGPTDesktopSidebarActivity {
 
     struct TitleObservation: Equatable, Sendable {
         let title: String
+        let row: RenderedRow
         let timestamp: Date
         let activity: ChatGPTDesktopActivityLog.Activity
     }
 
     /// Identifies one rendered row, never a conversation. Chromium's node number is local to its window.
-    struct RenderedRow: Equatable {
+    struct RenderedRow: Equatable, Sendable {
         let window: CFHashCode
         let node: Int64
     }
@@ -179,11 +180,11 @@ struct ChatGPTDesktopSidebarActivity {
             switch result.state {
             case .working:
                 workingTitles[title] = .init(row: result.row, observedAt: now)
-                titleObservations.append(.init(title: title, timestamp: now, activity: .running))
+                titleObservations.append(.init(title: title, row: result.row, timestamp: now, activity: .running))
             case .absent where workingTitles[title]?.row == result.row:
                 if absentTitles.contains(title) {
                     workingTitles.removeValue(forKey: title)
-                    titleObservations.append(.init(title: title, timestamp: now, activity: .idle))
+                    titleObservations.append(.init(title: title, row: result.row, timestamp: now, activity: .idle))
                 } else { absent.insert(title) }
             default: break
             }

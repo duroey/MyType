@@ -5,6 +5,7 @@ import Foundation
 struct ChatGPTInboxActivity {
     private typealias Observation = ChatGPTDesktopActivityLog.Observation
     private typealias Row = ChatGPTDesktopActivityCatalog.Row
+    private typealias TitleObservation = ChatGPTDesktopSidebarActivity.TitleObservation
     private let maximumSessions: Int
     private let evidenceLifetime: TimeInterval
     private var observations: [String: Observation] = [:]
@@ -14,7 +15,8 @@ struct ChatGPTInboxActivity {
     private var restarted: Set<String> = []
     private var suppressedNative: Set<String> = []
     private var displayed: [String: AgentSessionDescriptor] = [:]
-    private var sidebarTitlesByID: [String: String] = [:]
+    private var nativeEvidence: [String: Date] = [:]
+    private var sidebarBindings: [String: TitleObservation] = [:]
     private(set) var host: String?
     private var lastScopeEvidence: Date?
 
@@ -34,6 +36,22 @@ struct ChatGPTInboxActivity {
 
     var trackedIDs: Set<String> { Set(displayed.keys).union(suppressedNative) }
 
+    /// Provides exact IDs from recent native events or from the same previously bound sidebar row.
+    func sidebarEvidenceIDs(for samples: [ChatGPTDesktopSidebarActivity.TitleObservation], now: Date) -> Set<String> {
+        guard !samples.isEmpty else { return [] }
+        let cutoff = now.addingTimeInterval(-evidenceLifetime)
+        let visibleRows = Dictionary(grouping: samples, by: \.title)
+        let bound = sidebarBindings.compactMap { id, binding -> String? in
+            guard binding.timestamp >= cutoff,
+                  visibleRows[binding.title]?.contains(where: { $0.row == binding.row }) == true else { return nil }
+            return id
+        }
+        let boundIDs = Set(bound)
+        let recent = nativeEvidence.filter { $0.value >= cutoff && !boundIDs.contains($0.key) }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        return Set((bound + recent.map(\.key)).prefix(maximumSessions))
+    }
+
     /// Allows a brief gap between native account evidence without indefinitely reusing a signed-out account.
     func previousHost(at now: Date) -> String? {
         guard let lastScopeEvidence, now.timeIntervalSince(lastScopeEvidence) < evidenceLifetime else { return nil }
@@ -46,6 +64,20 @@ struct ChatGPTInboxActivity {
     ///   events: Native conversation phase observations from the current desktop process.
     ///   now: Current poll time.
     mutating func observe(_ events: [ChatGPTDesktopActivityLog.Observation], now: Date) {
+        let cutoff = now.addingTimeInterval(-evidenceLifetime)
+        nativeEvidence = nativeEvidence.filter { $0.value >= cutoff }
+        for event in events where event.timestamp >= cutoff {
+            nativeEvidence[event.conversationID] = max(nativeEvidence[event.conversationID] ?? event.timestamp, event.timestamp)
+        }
+        if nativeEvidence.count > maximumSessions {
+            for (id, _) in nativeEvidence.sorted(by: { $0.value < $1.value }).prefix(nativeEvidence.count - maximumSessions) {
+                nativeEvidence.removeValue(forKey: id)
+            }
+        }
+        record(events, now: now)
+    }
+
+    private mutating func record(_ events: [Observation], now: Date) {
         let cutoff = now.addingTimeInterval(-evidenceLifetime)
         observations = observations.filter { $0.value.timestamp >= cutoff }
         for event in events where event.timestamp >= cutoff {
@@ -78,7 +110,7 @@ struct ChatGPTInboxActivity {
     mutating func reconcile(_ catalog: ChatGPTDesktopActivityCatalog.Snapshot,
                             sidebarTitles: [ChatGPTDesktopSidebarActivity.TitleObservation] = [],
                             now: Date) -> [AgentInboxUpdate] {
-        observe([], now: now)
+        record([], now: now)
         var updates: [AgentInboxUpdate] = []
         if let host, host != catalog.host {
             // A newly received event may be the only evidence for the first turn in the next account.
@@ -95,16 +127,16 @@ struct ChatGPTInboxActivity {
                   now.timeIntervalSince(sample.timestamp) <= evidenceLifetime else { continue }
             if let previous = observations[id], previous.timestamp > sample.timestamp { continue }
             if sample.activity == .running {
-                sidebarTitlesByID[id] = sample.title
+                sidebarBindings[id] = sample
             } else {
                 // A rename or account switch can give this title to a different conversation between polls.
-                guard sidebarTitlesByID[id] == sample.title else { continue }
-                sidebarTitlesByID.removeValue(forKey: id)
+                guard let binding = sidebarBindings[id], binding.title == sample.title, binding.row == sample.row else { continue }
+                sidebarBindings.removeValue(forKey: id)
             }
             resolved.append(.init(conversationID: id, timestamp: sample.timestamp, activity: sample.activity))
         }
-        if !resolved.isEmpty { observe(resolved, now: now) }
-        sidebarTitlesByID = sidebarTitlesByID.filter { observations[$0.key]?.activity == .running }
+        if !resolved.isEmpty { record(resolved, now: now) }
+        sidebarBindings = sidebarBindings.filter { observations[$0.key]?.activity == .running }
         var next: [String: AgentSessionDescriptor] = [:]
         for (id, row) in catalog.rows {
             if let previous = lastRows[id], previous.asyncStatus != row.asyncStatus {
@@ -208,10 +240,11 @@ struct ChatGPTDesktopActivitySource: Sendable {
                         activity.observe(events.sorted { $0.timestamp < $1.timestamp }, now: now)
                         let ids = activity.eventIDs
                         let sidebarTitles = Array(sidebar.titleObservations.prefix(configuration.maximumSessions))
-                        if log?.launchID != nil || !ids.isEmpty || !activity.trackedIDs.isEmpty {
+                        let sidebarEvidence = activity.sidebarEvidenceIDs(for: sidebarTitles, now: now)
+                        if log?.launchID != nil || !ids.isEmpty || !activity.trackedIDs.isEmpty || !sidebarEvidence.isEmpty {
                             let snapshot = try catalog.snapshot(launchID: log?.launchID, eventIDs: ids,
                                 trackedIDs: activity.trackedIDs, previousHost: activity.previousHost(at: now),
-                                sidebarTitles: sidebarTitles.map(\.title))
+                                sidebarTitles: sidebarTitles.map(\.title), sidebarEvidenceIDs: sidebarEvidence)
                             try Task.checkCancellation()
                             guard allowed() else { return }
                             if AgentIndexProcessIdentity.read(pid: current.pid) == current {

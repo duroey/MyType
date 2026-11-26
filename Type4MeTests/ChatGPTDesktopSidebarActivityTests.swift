@@ -207,13 +207,14 @@ final class ChatGPTDesktopSidebarActivityTests: XCTestCase {
         }
         XCTAssertEqual(read([idle.row], 0), [])
         XCTAssertEqual(idle.primary.titleReads, 0)
-        XCTAssertEqual(read([working.row], 1), [.init(title: title, timestamp: now.addingTimeInterval(1), activity: .running)])
+        let row = Sidebar.RenderedRow(window: 1, node: 6)
+        XCTAssertEqual(read([working.row], 1), [.init(title: title, row: row, timestamp: now.addingTimeInterval(1), activity: .running)])
         XCTAssertEqual(read([replacement.row], 2), [])
         XCTAssertEqual(read([replacement.row], 3), [])
         XCTAssertEqual(read([idle.row], 4), [])
         XCTAssertEqual(read([], 5), [])
         XCTAssertEqual(read([idle.row], 6), [])
-        XCTAssertEqual(read([idle.row], 7), [.init(title: title, timestamp: now.addingTimeInterval(7), activity: .idle)])
+        XCTAssertEqual(read([idle.row], 7), [.init(title: title, row: row, timestamp: now.addingTimeInterval(7), activity: .idle)])
         XCTAssertEqual(read([idle.row], 8), [])
     }
 
@@ -238,7 +239,7 @@ final class ChatGPTDesktopSidebarActivityTests: XCTestCase {
         let unreadable = Node("AXGroup")
         unreadable.readable = false
         XCTAssertEqual(read([working.row, unreadable]), [])
-        XCTAssertEqual(read([working.row]), [.init(title: "common", timestamp: now, activity: .running)])
+        XCTAssertEqual(read([working.row]), [.init(title: "common", row: .init(window: 1, node: 3), timestamp: now, activity: .running)])
     }
 
     func testOnlyAProvenOutOfWindowDuplicateCanBeIgnoredForAWorkingTitle() {
@@ -252,7 +253,9 @@ final class ChatGPTDesktopSidebarActivityTests: XCTestCase {
             _ = monitor.snapshot(windows: windows, pid: 17, now: now, access: reading)
             return monitor.titleObservations
         }
-        XCTAssertEqual(read(duplicate: .outsideWindow), [.init(title: "visible work", timestamp: now, activity: .running)])
+        XCTAssertEqual(read(duplicate: .outsideWindow), [
+            .init(title: "visible work", row: .init(window: 1, node: 4), timestamp: now, activity: .running)
+        ])
         XCTAssertEqual(read(duplicate: .unavailable), [])
         XCTAssertEqual(read(duplicate: .visible), [])
         XCTAssertEqual(read(duplicate: .visible, separateWindows: true), [])

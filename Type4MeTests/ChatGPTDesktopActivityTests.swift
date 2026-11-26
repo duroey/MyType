@@ -118,8 +118,8 @@ final class ChatGPTDesktopActivityTests: XCTestCase {
         var projection = ChatGPTInboxActivity()
         let store = AgentInboxStore()
         func apply(_ snapshot: Snapshot, idling: Bool, at time: Date) {
-            let sample = ChatGPTDesktopSidebarActivity.TitleObservation(title: title, timestamp: time,
-                                                                        activity: idling ? .idle : .running)
+            let sample = ChatGPTDesktopSidebarActivity.TitleObservation(title: title, row: .init(window: 1, node: 6),
+                                                                        timestamp: time, activity: idling ? .idle : .running)
             for update in projection.reconcile(snapshot, sidebarTitles: [sample], now: time) { store.apply(update) }
         }
         apply(.init(host: "one", rows: [session: first]), idling: false, at: clock)

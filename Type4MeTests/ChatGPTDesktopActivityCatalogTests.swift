@@ -201,6 +201,59 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
         XCTAssertEqual(try sidebarSnapshot(["Paper"], launchID: launch).resolvedSidebarTitles, ["Paper": one])
     }
 
+    func testProjectChatCanRestartFromItsSidebarAfterItsIdleEventWasApplied() throws {
+        let title = "整理审稿意见"
+        try sql("""
+            ALTER TABLE local_thread_catalog ADD COLUMN pending_observed_title INTEGER NOT NULL DEFAULT 0;
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','\(title)','chatgpt',0,NULL,NULL,1,0),
+                ('\(other)','\(two)','Other workspace','chatgpt',0,NULL,3,2,0);
+            """)
+
+        let reader = catalog
+        let initial = Date(timeIntervalSince1970: 1_800_000_000)
+        var activity = ChatGPTInboxActivity(evidenceLifetime: 20)
+        activity.observe([.init(conversationID: one, timestamp: initial, activity: .idle)], now: initial)
+        let idle = try reader.snapshot(launchID: launch, eventIDs: activity.eventIDs, trackedIDs: [], previousHost: nil)
+        XCTAssertTrue(activity.reconcile(idle, now: initial).isEmpty)
+        XCTAssertTrue(activity.eventIDs.isEmpty)
+        try sql("INSERT INTO local_thread_catalog VALUES ('\(host)','\(three)','Cached activity','chatgpt',0,NULL,3,3,0)")
+
+        func poll(_ offset: TimeInterval, _ status: ChatGPTDesktopActivityLog.Activity,
+                  node: Int64 = 8) throws -> [AgentInboxUpdate] {
+            let now = initial.addingTimeInterval(offset)
+            activity.observe([], now: now)
+            let sample = ChatGPTDesktopSidebarActivity.TitleObservation(
+                title: title, row: .init(window: 1, node: node), timestamp: now, activity: status)
+            let snapshot = try reader.snapshot(launchID: launch, eventIDs: activity.eventIDs,
+                trackedIDs: activity.trackedIDs, previousHost: activity.previousHost(at: now),
+                sidebarTitles: [title, "Other workspace"], sidebarEvidenceIDs: activity.sidebarEvidenceIDs(for: [sample], now: now))
+            XCTAssertEqual(Set(snapshot.rows.keys), [one])
+            return activity.reconcile(snapshot, sidebarTitles: [sample], now: now)
+        }
+
+        let running = try poll(12, .running)
+        XCTAssertEqual(running.map(\.status), [.running])
+        XCTAssertEqual(running.first?.session.sessionID, one)
+        XCTAssertTrue(try poll(24, .running).isEmpty)
+        XCTAssertTrue(try poll(25, .idle, node: 9).isEmpty)
+        XCTAssertEqual(try poll(26, .idle).map(\.status), [.idle])
+    }
+
+    func testExactSidebarEvidenceCannotBindAnAmbiguousIDOrUnrelatedTitle() throws {
+        try sql("""
+            ALTER TABLE local_thread_catalog ADD COLUMN pending_observed_title INTEGER NOT NULL DEFAULT 0;
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Paper','chatgpt',0,NULL,NULL,1,0),
+                ('\(other)','\(one)','Reused ID','chatgpt',0,NULL,NULL,2,0),
+                ('\(host)','\(two)','Unrelated','chatgpt',0,NULL,NULL,3,0);
+            """)
+        let snapshot = try catalog.snapshot(launchID: launch, eventIDs: [], trackedIDs: [], previousHost: nil,
+                                            sidebarTitles: ["Paper", "Unrelated"], sidebarEvidenceIDs: [one])
+        XCTAssertNil(snapshot.host)
+        XCTAssertTrue(snapshot.rows.isEmpty)
+    }
+
     /// A closed-cache request and a Swift lookup cannot alias two visually equal titles with different UTF-8 bytes.
     func testSidebarPreservesExactTitleBytesAcrossClosedCacheAndSamePoll() throws {
         let composed = "Caf\u{e9}"
