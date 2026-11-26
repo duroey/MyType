@@ -84,30 +84,6 @@ enum DoubaoOfflineProtocol {
         return data
     }
 
-    struct VoiceActivity: Equatable, Sendable {
-        let processedMilliseconds: Int
-        let startedMilliseconds: Int
-        let endedMilliseconds: Int?
-
-        /// Read the VAD transition emitted by the supported native decoder build.
-        /// Transcript updates and final flush markers are separate from live VAD.
-        static func parse(_ line: String) -> Self? {
-            let marker = "decoder_context_actor.cc:174 Get msg: type 2, time "
-            guard let markerRange = line.range(of: marker),
-                  let fields = line[markerRange.upperBound...].range(of: ", vad[") else { return nil }
-            let payload = line[fields.upperBound...]
-            guard let closing = payload.range(of: "], end[false]"),
-                  let processed = Int(line[markerRange.upperBound..<fields.lowerBound]), processed >= 0
-            else { return nil }
-            let interval = payload[..<closing.lowerBound].split(separator: "-", omittingEmptySubsequences: false)
-            guard interval.count == 2, let start = Int(interval[0]), let end = Int(interval[1]),
-                  start >= 0, start <= processed, end >= 0,
-                  end == 0 || (end >= start && end <= processed) else { return nil }
-            return Self(processedMilliseconds: processed, startedMilliseconds: start,
-                        endedMilliseconds: end == 0 ? nil : end)
-        }
-    }
-
     struct Message: Decodable, Sendable {
         let type: String
         let payload: TranscriptPayload?

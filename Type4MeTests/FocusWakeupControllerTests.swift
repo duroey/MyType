@@ -44,7 +44,7 @@ final class FocusWakeupControllerTests: XCTestCase {
     func testQuietCalibrationContinuesWhenAttentionDisappears() {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
-        controller.onRecordingStartRequested = { _, _, _, _, _ in recordingRequests += 1; return true }
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
         for index in 0..<75 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
@@ -61,7 +61,7 @@ final class FocusWakeupControllerTests: XCTestCase {
     func testQuietCalibrationWithoutAttentionCannotStartRecording() {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
-        controller.onRecordingStartRequested = { _, _, _, _, _ in recordingRequests += 1; return true }
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
         for index in 0..<100 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(
@@ -93,7 +93,7 @@ final class FocusWakeupControllerTests: XCTestCase {
     func testQuietCalibrationExcludesSpeechBeforeCheckingRecordingAdmission() {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
         var recordingRequests = 0
-        controller.onRecordingStartRequested = { _, _, _, _, _ in recordingRequests += 1; return true }
+        controller.onRecordingStartRequested = { _, _, _, _ in recordingRequests += 1; return true }
         for index in 0..<75 {
             let startedAt = Double(index) * 0.02
             controller.consumeQuietWaitingAudioForTesting(

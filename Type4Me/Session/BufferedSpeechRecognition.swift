@@ -71,7 +71,6 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
 
     private let initialSetup: BufferedASRSetup
     private let offlineOptionsTask: Task<ASRRequestOptions, Never>?
-    private let waitingUpload: Task<Void, Error>?
     private let client: any SpeechRecognizer
     private let configuration: Configuration
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
@@ -108,15 +107,11 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
         loadOfflineOptions: OfflineOptionsLoader? = nil,
-        preparedDoubao: PreparedDoubaoFocusRecording? = nil,
         configuration: Configuration = .init(),
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
         initialSetup = setup
-        waitingUpload = preparedDoubao?.waitingUpload
-        if let preparedDoubao {
-            offlineOptionsTask = preparedDoubao.options
-        } else if setup.provider == .doubaoOffline, let loadOfflineOptions {
+        if setup.provider == .doubaoOffline, let loadOfflineOptions {
             offlineOptionsTask = Task {
                 guard !Task.isCancelled else { return setup.options }
                 return await loadOfflineOptions(setup.options)
@@ -198,7 +193,6 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     func cancel() {
         lock.withLock { discarded = true }
         offlineOptionsTask?.cancel()
-        waitingUpload?.cancel()
         resolve(.cancelled)
     }
 
@@ -230,12 +224,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         do {
             try Task.checkCancellation()
             guard let setup = await resolvedSetup(), lock.withLock({ outcome == nil }) else { return }
-            if let waitingUpload {
-                try await waitingUpload.value
-                try Task.checkCancellation()
-            } else {
-                try await client.connect(config: setup.config, options: setup.options)
-            }
+            try await client.connect(config: setup.config, options: setup.options)
             let stopped = lock.withLock { () -> Bool in connected = true; return outcome != nil }
             if stopped { await client.disconnect(); return }
             // Some providers replace their event stream during connect.

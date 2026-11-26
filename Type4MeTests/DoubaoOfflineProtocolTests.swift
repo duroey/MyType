@@ -3,23 +3,6 @@ import Type4MeIntelliSenseCore
 @testable import Type4Me
 
 final class DoubaoOfflineProtocolTests: XCTestCase {
-
-    func testReadsOnlyLiveNativeVoiceActivityTransitions() {
-        typealias Activity = DoubaoOfflineProtocol.VoiceActivity
-        let log = "I decoder_context_actor.cc:174 Get msg: "
-        XCTAssertEqual(
-            Activity.parse(log + "type 2, time 2400, vad[1910-0], end[false]"),
-            Activity(processedMilliseconds: 2400, startedMilliseconds: 1910, endedMilliseconds: nil)
-        )
-        XCTAssertEqual(
-            Activity.parse(log + "type 2, time 7360, vad[1910-7350], end[false]"),
-            Activity(processedMilliseconds: 7360, startedMilliseconds: 1910, endedMilliseconds: 7350)
-        )
-        XCTAssertNil(Activity.parse(log + "type 3, time 7360, vad[1910-7350], end[false]"))
-        XCTAssertNil(Activity.parse(log + "type 2, time 7360, vad[1910-7350], end[true]"))
-        XCTAssertNil(Activity.parse(log + "type 2, time 7360, vad[1910-7400], end[false]"))
-        XCTAssertNil(Activity.parse("result text: type 2, time 7360, vad[1910-7350], end[false]"))
-    }
     /// Microphone tails keep their original indices after full chunks are removed.
     func testAudioChunksPreserveNonzeroIndexTail() {
         let original = Data((0..<16_000).map { UInt8(truncatingIfNeeded: $0 ^ ($0 >> 8) ^ ($0 >> 16)) })
