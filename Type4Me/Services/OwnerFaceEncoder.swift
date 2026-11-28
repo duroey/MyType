@@ -65,8 +65,15 @@ final class OwnerFaceEncoder {
                 landmarks: VNFaceLandmarks2D) throws -> [Float] {
         let size = CGSize(width: CVPixelBufferGetWidth(cvPixelBuffer), height: CVPixelBufferGetHeight(cvPixelBuffer))
         guard let points = OwnerFaceAlignment.imagePoints(face: face.boundingBox, landmarks: landmarks,
-                                                         imageSize: size),
-              let transform = OwnerFaceAlignment.similarityTransform(source: points) else {
+                                                         imageSize: size) else {
+            throw Failure.invalidLandmarks
+        }
+        return try encode(cvPixelBuffer: cvPixelBuffer, facePoints: points)
+    }
+
+    /// Encodes a face using image-space alignment points from this exact frame.
+    func encode(cvPixelBuffer: CVPixelBuffer, facePoints: [CGPoint]) throws -> [Float] {
+        guard let transform = OwnerFaceAlignment.similarityTransform(source: facePoints) else {
             throw Failure.invalidLandmarks
         }
         return try encode(alignedRGB: OwnerFaceAlignment.alignedRGB(

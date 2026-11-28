@@ -344,4 +344,20 @@ final class AudioInputDevicePreferenceTests: XCTestCase {
         XCTAssertEqual(AudioInputDevicePreferenceStore.mode(), .priority)
         XCTAssertEqual(AudioInputDevicePreferenceStore.priorityEntries(), entries)
     }
+
+    func testReadingConfiguredDeviceLeavesLegacyCleanupToMigration() {
+        let device = AudioInputDevice(uid: "built-in", name: "MacBook Pro Microphone", category: .builtIn)
+        let entry = AudioInputDevicePreferenceEntry(uid: device.uid, name: device.name)
+        AudioInputDevicePreferenceStore.savePriorityEntries([entry])
+        let legacyKey = AudioInputDevicePreferenceStore.selectedUIDKey
+        UserDefaults.standard.set("previous-device", forKey: legacyKey)
+
+        XCTAssertEqual(AudioInputDevicePreferenceStore.activeInputDevice(devices: [device], systemDefault: nil), device)
+        XCTAssertEqual(AudioInputDevicePreferenceStore.priorityEntries(), [entry])
+        XCTAssertEqual(UserDefaults.standard.string(forKey: legacyKey), "previous-device")
+
+        AudioInputDevicePreferenceStore.migrateIfNeeded()
+        XCTAssertNil(UserDefaults.standard.string(forKey: legacyKey))
+        XCTAssertEqual(AudioInputDevicePreferenceStore.priorityEntries(), [entry])
+    }
 }

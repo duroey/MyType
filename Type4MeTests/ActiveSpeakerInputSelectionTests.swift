@@ -129,6 +129,18 @@ final class ActiveSpeakerInputSelectionTests: XCTestCase {
         XCTAssertFalse(ActiveSpeakerInputSelection.hasSustainedEnergy(incompleteTail, configuration: energyConfiguration))
     }
 
+    func testEnergyUsesOnlyTheSuppliedAudioSlice() {
+        let samples = Array(repeating: Int16(0), count: 7)
+            + Array(repeating: Int16(100), count: 960)
+            + Array(repeating: Int16(0), count: 960)
+        XCTAssertTrue(ActiveSpeakerInputSelection.hasSustainedEnergy(
+            samples[7..<967], configuration: energyConfiguration
+        ))
+        XCTAssertFalse(ActiveSpeakerInputSelection.hasSustainedEnergy(
+            samples.suffix(960), configuration: energyConfiguration
+        ))
+    }
+
     /// Invalid energy policies and windows stay bounded and cannot bypass the screen.
     func testInvalidEnergyInputsReject() {
         XCTAssertFalse(ActiveSpeakerInputSelection.hasSustainedEnergy([], configuration: energyConfiguration))

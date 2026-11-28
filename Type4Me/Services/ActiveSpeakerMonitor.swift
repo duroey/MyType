@@ -97,6 +97,7 @@ final class ActiveSpeakerMonitor {
     private var predictingGeneration: Int?
     private var lastPredictionRequest: TimeInterval = 0
     private var audio: [Int16] = []
+    private var audioWindowHasEnergy: Bool?
     private var audioSourceEnd: TimeInterval?
     private var audioClockSnapshot: AudioCaptureClockSnapshot?
     private var audioClockEpoch = AudioCaptureClockEpochTracker()
@@ -226,6 +227,7 @@ final class ActiveSpeakerMonitor {
         // An old result loses authorization immediately. Keep its worker slot
         // occupied until completion so repeated source resets cannot queue work.
         audio.removeAll(keepingCapacity: true)
+        audioWindowHasEnergy = nil
         audioSourceEnd = nil
         audioClockSnapshot = nil
         evidenceClockSnapshot = nil
@@ -277,6 +279,7 @@ final class ActiveSpeakerMonitor {
             invalidateSource(reason: .audioContinuity)
         }
         audio.append(contentsOf: samples)
+        audioWindowHasEnergy = nil
         self.audioSourceEnd = timing.sourceStartedAt + Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
         audioClockSnapshot = timing.clock
         if audio.count > ActiveSpeakerTiming.maximumAudioSamples {
@@ -366,22 +369,27 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   now: Current monotonic uptime used to bound dispatch cadence.
     private func schedulePrediction(now: TimeInterval) {
+        let inputTiming = self.inputTiming
+        let sampleCount = inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
         guard running, scoringEnabled, availability == true, predictingGeneration == nil,
               now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
-              audio.count >= inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow),
+              audio.count >= sampleCount,
               let audioSourceEnd, let clock = audioClockSnapshot else { return }
-        let inputTiming = self.inputTiming
-        let samples = Array(audio.suffix(inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)))
-        guard ActiveSpeakerInputSelection.hasSustainedEnergy(
-            samples, configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
-        ) else {
-            quietAudioWindows += 1
-            logDiagnosticsIfNeeded(now: now)
-            return
+        // New video can complete a match for the same audio without rechecking its energy.
+        if audioWindowHasEnergy == nil {
+            let hasEnergy = ActiveSpeakerInputSelection.hasSustainedEnergy(
+                audio.suffix(sampleCount), configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
+            )
+            audioWindowHasEnergy = hasEnergy
+            if !hasEnergy {
+                quietAudioWindows += 1
+                logDiagnosticsIfNeeded(now: now)
+            }
         }
+        guard audioWindowHasEnergy == true else { return }
         // PCM continuity lives on the source clock. Project every point of this
         // window with one correlation, rather than mixing earlier calibrations.
-        let sourceStart = audioSourceEnd - Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
+        let sourceStart = audioSourceEnd - Double(sampleCount) / Double(ActiveSpeakerMFCC.sampleRate)
         guard let start = clock.uptime(for: sourceStart),
               let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval) else { return }
         let selection = ActiveSpeakerInputSelection.VideoConfiguration(
@@ -398,6 +406,7 @@ final class ActiveSpeakerMonitor {
             logDiagnosticsIfNeeded(now: now)
             return
         }
+        let samples = Array(audio.suffix(sampleCount))
         let crops = indices.map { video[$0].grayscale }
         let generation = sourceGeneration
         predictingGeneration = generation

@@ -85,6 +85,31 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         XCTAssertNil(monitor.evidenceClockSnapshot)
     }
 
+    @MainActor
+    func testEnergeticAudioAfterSilenceCanMatchLaterVideo() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
+        defer { monitor.stop() }
+        let audioStart = clock.now
+        for index in 0..<42 {
+            let packetStart = audioStart + Double(index) * 0.02
+            clock.now = packetStart + 0.02
+            monitor.consumeAudio(pcm(index < 21 ? 0 : 100),
+                                 timing: .init(sourceStartedAt: packetStart, clock: .uptime))
+        }
+        XCTAssertTrue(worker.jobs.isEmpty)
+
+        let sampleCount = monitor.inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
+        let windowStart = clock.now - Double(sampleCount) / Double(ActiveSpeakerMFCC.sampleRate)
+        for index in 0..<ActiveSpeakerTiming.modelWindow.rawValue {
+            monitor.consumeVideo(.init(timestamp: windowStart + Double(index) * monitor.inputTiming.videoFrameInterval,
+                                       grayscale: crop(UInt8(index)), sourceEpoch: 1))
+        }
+
+        let job = try XCTUnwrap(worker.jobs.first)
+        XCTAssertEqual(job.samples, Array(repeating: Int16(100), count: sampleCount))
+        XCTAssertEqual(job.faces.compactMap(\.first), (0..<10).map(UInt8.init))
+    }
+
     /// Creates a production monitor whose only external work is supplied by a deterministic fixture.
     ///
     /// Args:
@@ -142,11 +167,15 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         XCTAssertEqual(monitor.evidenceInputTiming, timing)
     }
 
-    /// Creates one unchanged energetic PCM packet without captured speech.
+    /// Creates one PCM packet with a constant sample value.
+    /// Args:
+    ///   value: Sample value used throughout the packet.
     ///
     /// Returns:
     ///   Exactly 320 mono PCM16 samples.
-    private func pcm() -> Data { Array(repeating: Int16(100), count: 320).withUnsafeBytes { Data($0) } }
+    private func pcm(_ value: Int16 = 100) -> Data {
+        Array(repeating: value, count: 320).withUnsafeBytes { Data($0) }
+    }
 
     /// Encodes a frame identity into a valid synthetic grayscale crop.
     ///

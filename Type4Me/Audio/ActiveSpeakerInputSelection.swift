@@ -155,7 +155,9 @@ enum ActiveSpeakerInputSelection {
     /// Returns:
     ///   Whether enough consecutive complete subframes contain energy to attempt inference.
     ///   This result never authorizes recording; audiovisual and recording-energy checks still apply.
-    static func hasSustainedEnergy(_ samples: [Int16], configuration: EnergyConfiguration) -> Bool {
+    static func hasSustainedEnergy<Samples: RandomAccessCollection>(
+        _ samples: Samples, configuration: EnergyConfiguration
+    ) -> Bool where Samples.Element == Int16 {
         guard configuration.isValid, samples.count <= configuration.maximumSamples,
               samples.count / configuration.frameSampleCount >= configuration.minimumConsecutiveFrames
         else { return false }
@@ -163,13 +165,15 @@ enum ActiveSpeakerInputSelection {
             * Double(configuration.frameSampleCount)
         guard requiredEnergy.isFinite else { return false }
         var consecutiveFrames = 0
-        let completeSampleCount = samples.count - samples.count % configuration.frameSampleCount
-        for start in stride(from: 0, to: completeSampleCount, by: configuration.frameSampleCount) {
-            let energy = samples[start..<start + configuration.frameSampleCount].reduce(0.0) {
+        var start = samples.startIndex
+        for _ in 0..<(samples.count / configuration.frameSampleCount) {
+            let end = samples.index(start, offsetBy: configuration.frameSampleCount)
+            let energy = samples[start..<end].reduce(0.0) {
                 $0 + Double($1) * Double($1)
             }
             consecutiveFrames = energy >= requiredEnergy ? consecutiveFrames + 1 : 0
             if consecutiveFrames >= configuration.minimumConsecutiveFrames { return true }
+            start = end
         }
         return false
     }

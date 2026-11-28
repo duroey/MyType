@@ -1161,7 +1161,15 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 ownerTracker.invalidate(now: timestamp)
             }
         }
-        scheduleIdentity(image, faces: faces, timestamp: timestamp)
+        let identitySourceEpoch = speakerSourceEpoch
+        let canScheduleIdentity = !enrollmentFinished
+        var landmarks: VNFaceLandmarks2D?
+        defer {
+            if canScheduleIdentity {
+                scheduleIdentity(image, faces: faces, timestamp: timestamp, sourceEpoch: identitySourceEpoch,
+                                 selectedFaceIndex: selectedIndex, selectedFaceLandmarks: landmarks)
+            }
+        }
         guard let selectedIndex, faces.indices.contains(selectedIndex) else {
             clearSpeakerTrack()
             return LookToSpeakObservation(timestamp: timestamp, faceCount: faces.count,
@@ -1203,11 +1211,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 enrollmentFinished = false
             }
         }
-        let request = VNDetectFaceLandmarksRequest()
-        request.revision = VNDetectFaceLandmarksRequestRevision3
-        request.inputFaceObservations = [face]
-        try handler.perform([request])
-        let landmarks = request.results?.first?.landmarks
+        landmarks = try Self.detectLandmarks(for: face, using: handler)
         let faceSize = CGSize(width: face.boundingBox.width * CGFloat(CVPixelBufferGetWidth(image)),
                               height: face.boundingBox.height * CGFloat(CVPixelBufferGetHeight(image)))
         let left = LookToSpeakLandmarkGeometry.pupilPosition(
@@ -1230,15 +1234,31 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         )
     }
 
+    private static func detectLandmarks(
+        for face: VNFaceObservation, using handler: VNImageRequestHandler
+    ) throws -> VNFaceLandmarks2D? {
+        let request = VNDetectFaceLandmarksRequest()
+        request.revision = VNDetectFaceLandmarksRequestRevision3
+        request.inputFaceObservations = [face]
+        try handler.perform([request])
+        return request.results?.first?.landmarks
+    }
+
     /// Encodes at most one bounded batch off the camera queue, without retaining bystander profiles.
     ///
     /// Args:
     ///   image: Immutable capture buffer retained only until this one analysis finishes.
-    ///   faces: Detections from that exact frame, before selecting the owner's landmarks.
+    ///   faces: Detections from that exact frame.
     ///   timestamp: Original capture uptime used to reject delayed results.
-    private func scheduleIdentity(_ image: CVPixelBuffer, faces: [VNFaceObservation], timestamp: TimeInterval) {
+    ///   sourceEpoch: Face track epoch at the start of frame analysis.
+    ///   selectedFaceIndex: Face whose landmarks were already computed for pose and mouth analysis.
+    ///   selectedFaceLandmarks: Landmarks available for reuse on that face alone.
+    private func scheduleIdentity(
+        _ image: CVPixelBuffer, faces: [VNFaceObservation], timestamp: TimeInterval, sourceEpoch: Int,
+        selectedFaceIndex: Int?, selectedFaceLandmarks: VNFaceLandmarks2D?
+    ) {
         guard let generation = activeGeneration, isCurrent(generation), !identityRequestPending,
-              reportedIdentityAvailability != false, !enrollmentFinished,
+              reportedIdentityAvailability != false,
               !faces.isEmpty, faces.count <= OwnerFaceSettings.maximumFaces,
               !enrollingOwner || faces.count == 1,
               timestamp - lastIdentityRequestAt >= OwnerFaceSettings.recognitionInterval else { return }
@@ -1246,8 +1266,16 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         identityRequestGeneration = generation
         if enrollingOwner { calibrationDiagnostics.identityRequests += 1 }
         lastIdentityRequestAt = timestamp
-        let sourceEpoch = speakerSourceEpoch
         let configuration = self.configuration
+        let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+        let reusablePoints: [CGPoint]?
+        if let selectedFaceIndex, faces.indices.contains(selectedFaceIndex), let selectedFaceLandmarks {
+            reusablePoints = OwnerFaceAlignment.imagePoints(
+                face: faces[selectedFaceIndex].boundingBox, landmarks: selectedFaceLandmarks, imageSize: size
+            )
+        } else {
+            reusablePoints = nil
+        }
         identityQueue.async { [self] in
             var candidates: [(CGRect, [Float])] = []
             var available = true
@@ -1257,26 +1285,20 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                     guard isCurrent(generation) else { return }
                     try identityEncoder.prepare()
                     let handler = VNImageRequestHandler(cvPixelBuffer: image, orientation: .up)
-                    for face in faces {
+                    for (index, face) in faces.enumerated() {
                         guard isCurrent(generation) else { break }
                         guard Double(face.confidence) >= configuration.confidenceFloor,
                               Double(face.boundingBox.height) >= configuration.minimumFaceHeight else { continue }
-                        let request = VNDetectFaceLandmarksRequest()
-                        request.revision = VNDetectFaceLandmarksRequestRevision3
-                        request.inputFaceObservations = [face]
-                        // An unusable face is not a model failure and cannot be a matching fallback.
                         do {
-                            try handler.perform([request])
-                        } catch {
-                            failures.alignment += 1
-                            continue
-                        }
-                        guard let landmarks = request.results?.first?.landmarks else {
-                            failures.alignment += 1
-                            continue
-                        }
-                        do {
-                            let vector = try identityEncoder.encode(cvPixelBuffer: image, face: face, landmarks: landmarks)
+                            let vector: [Float]
+                            if index == selectedFaceIndex, let reusablePoints {
+                                vector = try identityEncoder.encode(cvPixelBuffer: image, facePoints: reusablePoints)
+                            } else {
+                                guard let landmarks = try? Self.detectLandmarks(for: face, using: handler) else {
+                                    throw OwnerFaceEncoder.Failure.invalidLandmarks
+                                }
+                                vector = try identityEncoder.encode(cvPixelBuffer: image, face: face, landmarks: landmarks)
+                            }
                             candidates.append((face.boundingBox, vector))
                         } catch OwnerFaceEncoder.Failure.invalidLandmarks {
                             failures.alignment += 1

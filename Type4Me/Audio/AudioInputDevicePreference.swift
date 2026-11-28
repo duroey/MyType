@@ -60,10 +60,11 @@ enum AudioInputDevicePreferenceStore {
     private static let obsoletePriorityOrderKey = "tf_microphonePriorityOrder"
 
     static func migrateIfNeeded() {
-        if UserDefaults.standard.object(forKey: modeKey) == nil {
-            let storedEntries = priorityEntries(from: UserDefaults.standard.string(forKey: priorityEntriesKey))
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: modeKey) == nil {
+            let storedEntries = priorityEntries(from: defaults.string(forKey: priorityEntriesKey))
             if !storedEntries.isEmpty {
-                UserDefaults.standard.set(AudioInputDevicePreferenceMode.priority.rawValue, forKey: modeKey)
+                defaults.set(AudioInputDevicePreferenceMode.priority.rawValue, forKey: modeKey)
             } else {
                 let legacyEntries = [
                     legacyEntry(forKey: selectedUIDKey),
@@ -71,17 +72,17 @@ enum AudioInputDevicePreferenceStore {
                 ].compactMap { $0 }
 
                 if legacyEntries.isEmpty {
-                    UserDefaults.standard.set(AudioInputDevicePreferenceMode.systemDefault.rawValue, forKey: modeKey)
+                    defaults.set(AudioInputDevicePreferenceMode.systemDefault.rawValue, forKey: modeKey)
                 } else {
                     savePriorityEntries(legacyEntries)
                 }
             }
         }
 
-        UserDefaults.standard.removeObject(forKey: selectedUIDKey)
-        UserDefaults.standard.removeObject(forKey: backupUIDKey)
-        UserDefaults.standard.removeObject(forKey: obsoleteSelectionModeKey)
-        UserDefaults.standard.removeObject(forKey: obsoletePriorityOrderKey)
+        for key in [selectedUIDKey, backupUIDKey, obsoleteSelectionModeKey, obsoletePriorityOrderKey]
+            where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// Resolves an explicit source, respecting the companion requirement before ordinary priorities.
@@ -150,14 +151,16 @@ enum AudioInputDevicePreferenceStore {
     }
 
     static func mode() -> AudioInputDevicePreferenceMode {
-        migrateIfNeeded()
-        let rawValue = UserDefaults.standard.string(forKey: modeKey)
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: modeKey) == nil { migrateIfNeeded() }
+        let rawValue = defaults.string(forKey: modeKey)
         return rawValue.flatMap(AudioInputDevicePreferenceMode.init(rawValue:)) ?? .systemDefault
     }
 
     static func priorityEntries() -> [AudioInputDevicePreferenceEntry] {
-        migrateIfNeeded()
-        return priorityEntries(from: UserDefaults.standard.string(forKey: priorityEntriesKey))
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: modeKey) == nil { migrateIfNeeded() }
+        return priorityEntries(from: defaults.string(forKey: priorityEntriesKey))
     }
 
     static func priorityEntries(from rawValue: String?) -> [AudioInputDevicePreferenceEntry] {
@@ -236,7 +239,7 @@ enum AudioInputDevicePreferenceStore {
             return HardwareCompanionInputConfiguration.microphone(devices: devices)
         }
         guard mode() == .priority else { return systemDefault }
-        if let resolved = resolvedDevice(devices: devices) {
+        if let resolved = resolvedDevice(devices: devices, priorityEntries: priorityEntries()) {
             return resolved
         }
         guard systemDefault?.category != .bluetooth else { return nil }
