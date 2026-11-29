@@ -35,6 +35,61 @@ final class AudioCaptureEngineTests: XCTestCase {
         XCTAssertEqual(stats.rms, expectedRMS, accuracy: 0.001)
     }
 
+    func testVoiceMovingToTheRightChannelKeepsASRAudioAndRecordingActive() throws {
+        for interleaved in [false, true] {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                                     channels: 2, interleaved: interleaved))
+            let engine = AudioCaptureEngine()
+            var asrChunks: [Data] = []
+            var meter: Float = 0
+            var gate = BufferedRecordingEndGate(
+                policy: .freeze(autoStopEnabled: true, acousticMode: .quiet, calibratedQuietThreshold: 50,
+                                isAutomaticTrigger: true),
+                configuration: .init(silenceSeconds: 0.8, noisyThreshold: 500), hadSpeech: true
+            )
+            var stopped = false
+            engine.onAudioChunk = { asrChunks.append($0) }
+            engine.onAudioLevel = { meter = $0 }
+            engine.onAudioFrame = { stopped = gate.consume($0) }
+
+            for channel in 0..<2 {
+                let packet = try microphonePacket(format: format, activeChannel: channel)
+                asrChunks.removeAll()
+                meter = 0
+                for _ in 0..<50 { engine.appendMicrophoneAudio(packet, timing: nil) }
+                let lastChunk = try XCTUnwrap(asrChunks.last)
+                let soloRMS = 0.1 * Float(Int16.max) / sqrt(2)
+                XCTAssertEqual(AudioCaptureEngine.pcm16FrameStats(from: lastChunk).rms, soloRMS, accuracy: 10)
+                XCTAssertGreaterThan(meter, 0)
+                XCTAssertFalse(stopped)
+            }
+            let silence = try microphonePacket(format: format, activeChannel: nil)
+            for _ in 0..<50 { engine.appendMicrophoneAudio(silence, timing: nil) }
+            XCTAssertEqual(meter, 0)
+            XCTAssertTrue(stopped)
+        }
+    }
+
+    /// One 20 ms capture packet with a 1 kHz tone on the specified microphone channel.
+    private func microphonePacket(format: AVAudioFormat, activeChannel: Int?) throws -> CMSampleBuffer {
+        let frameCount = 960
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)))
+        buffer.frameLength = buffer.frameCapacity
+        let channels = try XCTUnwrap(buffer.floatChannelData)
+        for channel in 0..<Int(format.channelCount) {
+            for frame in 0..<frameCount {
+                channels[channel][frame * buffer.stride] = channel == activeChannel
+                    ? 0.1 * sin(2 * .pi * Float(frame) / 48) : 0
+            }
+        }
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
+                                        presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        let packet = try CMSampleBuffer(dataBuffer: nil, formatDescription: format.formatDescription,
+                                        numSamples: frameCount, sampleTimings: [timing], sampleSizes: [])
+        try packet.setDataBuffer(fromAudioBufferList: buffer.audioBufferList)
+        return packet
+    }
+
     /// Fractional rate conversion must retain every packet and its original sample order.
     func testFractionalRateConversionKeepsContinuousCaptureTimes() throws {
         for rate in [48_000.0, 44_100.0] {

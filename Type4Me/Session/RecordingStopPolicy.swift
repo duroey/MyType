@@ -94,6 +94,11 @@ struct BufferedRecordingEndGate: Sendable {
     /// its normalized UI meter level never reaches the legacy speech threshold.
     var hasDetectedSpeech: Bool { hadSpeech }
 
+    /// Frozen values for the stop-reason log, including the lower quiet-mode release threshold.
+    var silenceDescription: String {
+        "threshold=\(quietGate?.threshold ?? configuration.noisyThreshold) timeout=\(configuration.silenceSeconds)s"
+    }
+
     /// Creates an end gate using the capture engine's mono PCM16 frame format.
     ///
     /// Args:

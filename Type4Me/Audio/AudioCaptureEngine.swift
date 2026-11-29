@@ -662,20 +662,13 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         guard isActiveOutput else { return }
         let needsTimestamps = bufferLock.withLock { timestampedAudioFrameHandler != nil }
         let timing = needsTimestamps ? captureTiming(sampleBuffer, output: output) : nil
+        appendMicrophoneAudio(sampleBuffer, timing: timing)
+    }
+
+    /// Converts the selected microphone's channels into the mono stream shared by ASR and silence detection.
+    func appendMicrophoneAudio(_ sampleBuffer: CMSampleBuffer, timing: CapturedAudioFrameTiming?) {
         guard let pcmBuffer = sampleBuffer.toPCMBuffer() else { return }
-
-        // Emit audio level ~20 times/sec (every 3rd callback at typical 60Hz buffer rate)
-        levelCounter += 1
-        if levelCounter % 3 == 0, let onAudioLevel {
-            let level = Self.calculateLevel(from: pcmBuffer)
-            onAudioLevel(level)
-        }
-
-        // Heartbeat log every ~5s (300 callbacks at ~60Hz)
-        if levelCounter % 300 == 0 {
-            let level = Self.calculateLevel(from: pcmBuffer)
-            DebugFileLogger.log("audio heartbeat callback=\(levelCounter) bufferSize=\(buffer.count) level=\(String(format: "%.3f", level))")
-        }
+        pcmBuffer.preserveSoloMicrophoneLevel()
 
         // Create or recreate converter when source format changes
         bufferLock.lock()
@@ -685,6 +678,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 NSLog("[Audio] Input format changed, rebuilding converter: %@", sourceFormat.description)
             }
             converter = AVAudioConverter(from: sourceFormat, to: Self.targetFormat)
+            // The default stereo-to-mono channel map discards the right channel.
+            converter?.downmix = sourceFormat.channelCount > Self.channels
             frameTimestampTimeline.reset(bufferedByteCount: frameBuffer.count)
             NSLog("[Audio] Input format: %@", sourceFormat.description)
             DebugFileLogger.log(
@@ -729,12 +724,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         let timestampedHandler = timestampedAudioFrameHandler
         bufferLock.unlock()
         for frame in timestampedFrames { timestampedHandler?(frame.data, frame.timing) }
-        levelCounter += 1
-        if levelCounter % 3 == 0, let onAudioLevel {
-            let rms = Self.pcm16FrameStats(from: data).rms / Float(Int16.max)
-            let decibels = 20 * log10(max(rms, 1e-7))
-            onAudioLevel(max(0, min(1, (decibels + 50) / 50)))
-        }
+        publishAudioLevel(from: data)
         return true
     }
 
@@ -832,6 +822,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 for frame in timestampedFrames {
                     timestampedHandler?(frame.data, frame.timing)
                 }
+                publishAudioLevel(from: chunk)
             }
             if status == .inputRanDry, !hasData { return true }
             guard status == .haveData,
@@ -961,27 +952,20 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         return timestampedFrames
     }
 
-    /// RMS → normalized 0..1 level from float PCM buffer.
-    private static func calculateLevel(from buffer: AVAudioPCMBuffer) -> Float {
-        guard let channelData = buffer.floatChannelData else { return 0 }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return 0 }
+    /// Meters the PCM delivered to recognition, including speech on secondary microphone channels.
+    private func publishAudioLevel(from pcm: Data) {
+        levelCounter += 1
+        guard levelCounter.isMultiple(of: 3) else { return }
+        let heartbeat = levelCounter.isMultiple(of: 300)
+        guard onAudioLevel != nil || heartbeat else { return }
 
-        let ptr = channelData[0]
-        var sum: Float = 0
-        // Sample every 16th frame for efficiency (256 samples max)
-        let stride = max(1, frames / 256)
-        var count = 0
-        var i = 0
-        while i < frames {
-            sum += ptr[i] * ptr[i]
-            count += 1
-            i += stride
+        let rms = Self.pcm16FrameStats(from: pcm).rms
+        let decibels = 20 * log10(max(rms / Float(Int16.max), 1e-7))
+        let level = max(0, min(1, (decibels + 50) / 50))
+        onAudioLevel?(level)
+        if heartbeat {
+            DebugFileLogger.log("audio heartbeat callback=\(levelCounter) bufferSize=\(bufferSize()) rms=\(Int(rms)) level=\(String(format: "%.3f", level))")
         }
-        let rms = sqrt(sum / Float(count))
-        let db = 20 * log10(max(rms, 1e-7))
-        // Map -50dB..0dB → 0..1
-        return max(0, min(1, (db + 50) / 50))
     }
 
     private func bufferSize() -> Int {
@@ -1010,34 +994,40 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 }
 
+private extension AVAudioPCMBuffer {
+    /// A stereo receiver with one muted transmitter should retain its mono level after downmixing.
+    func preserveSoloMicrophoneLevel() {
+        guard format.channelCount == 2 else { return }
+        if let channels = floatChannelData { mirrorSoloChannel(channels) }
+        else if let channels = int16ChannelData { mirrorSoloChannel(channels) }
+        else if let channels = int32ChannelData { mirrorSoloChannel(channels) }
+    }
+
+    private func mirrorSoloChannel<Sample: Numeric>(_ channels: UnsafePointer<UnsafeMutablePointer<Sample>>) {
+        let offsets = Swift.stride(from: 0, to: Int(frameLength) * stride, by: stride)
+        let leftSilent = offsets.allSatisfy { channels[0][$0] == .zero }
+        let rightSilent = offsets.allSatisfy { channels[1][$0] == .zero }
+        guard leftSilent != rightSilent else { return }
+        let source = channels[leftSilent ? 1 : 0]
+        let destination = channels[leftSilent ? 0 : 1]
+        for offset in offsets { destination[offset] = source[offset] }
+    }
+}
+
 // MARK: - CMSampleBuffer → AVAudioPCMBuffer
 
 private extension CMSampleBuffer {
     func toPCMBuffer() -> AVAudioPCMBuffer? {
-        guard let formatDesc = CMSampleBufferGetFormatDescription(self),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc)
-        else { return nil }
-
-        guard let avFormat = AVAudioFormat(streamDescription: asbd) else { return nil }
-
-        let frameCount = CMSampleBufferGetNumSamples(self)
-        guard frameCount > 0,
-              let pcmBuffer = AVAudioPCMBuffer(pcmFormat: avFormat, frameCapacity: AVAudioFrameCount(frameCount))
-        else { return nil }
-
-        pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
-
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(self) else { return nil }
-        let length = CMBlockBufferGetDataLength(blockBuffer)
-
-        if let floatData = pcmBuffer.floatChannelData {
-            CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: floatData[0])
-        } else if let int16Data = pcmBuffer.int16ChannelData {
-            CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length, destination: int16Data[0])
-        } else {
+        guard let description = formatDescription, description.mediaSubType == .linearPCM,
+              let frameCount = AVAudioFrameCount(exactly: numSamples), frameCount > 0 else { return nil }
+        let format = AVAudioFormat(cmAudioFormatDescription: description)
+        guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        pcmBuffer.frameLength = frameCount
+        do {
+            try copyPCMData(fromRange: 0..<Int(frameCount), into: pcmBuffer.mutableAudioBufferList)
+            return pcmBuffer
+        } catch {
             return nil
         }
-
-        return pcmBuffer
     }
 }

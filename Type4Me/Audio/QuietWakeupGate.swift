@@ -145,7 +145,8 @@ struct QuietWakeupEndGate: Sendable {
         window.append(rms)
         if window.count > QuietWakeupConfiguration.windowFrames { window.removeFirst() }
         let average = window.reduce(0, +) / Float(window.count)
-        quietFrames = average < threshold ? quietFrames + 1 : 0
+        // A new syllable can cross the release threshold before the five-frame average catches up.
+        quietFrames = rms < threshold && average < threshold ? quietFrames + 1 : 0
         return Double(quietFrames) * Double(AudioCaptureEngine.frameDurationMs) / 1000 >= silenceSeconds
     }
 }

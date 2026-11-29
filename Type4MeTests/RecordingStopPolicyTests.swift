@@ -93,6 +93,15 @@ final class RecordingStopPolicyTests: XCTestCase {
         XCTAssertTrue(gate.consume(waveform(amplitude: 100, frames: 1)))
     }
 
+    func testSoftSyllableAtSilenceDeadlineKeepsRecording() {
+        var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration, hadSpeech: true)
+        // At 780 ms the next syllable crosses the release threshold (30 RMS), while the average is only 8.
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 39)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 40, frames: 1)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 39)))
+        XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
+    }
+
     /// Verifies manual starts can wait for speech, while an already-triggered capture can end in silence.
     func testInitialSpeechOwnershipDistinguishesManualAndAutomaticCapture() {
         var manual = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration)

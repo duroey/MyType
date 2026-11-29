@@ -5527,7 +5527,6 @@ actor RecognitionSession {
             return
         }
 
-        let rms = Self.rms16(data)
         if var gate = recordingEndGate {
             let ended = gate.consume(data)
             recordingEndGate = gate
@@ -5535,11 +5534,13 @@ actor RecognitionSession {
             guard ended else { return }
             // PCM or a changed transcript established speech. Finish normally even
             // when a batch recognizer has not yet produced text; do not cancel it.
+            DebugFileLogger.log("recording auto-stop: sustained PCM silence owner=\(expectedGeneration) \(gate.silenceDescription)")
             autoStopOnSilence = false
             onAutoStop?(workerPresentationID)
             await stopRecording(expectedGeneration: expectedGeneration)
             return
         }
+        let rms = Self.rms16(data)
         let defaults = UserDefaults.standard
         let windowFrames = max(
             1,
@@ -6657,7 +6658,10 @@ extension RecognitionSession {
         let ended = gate.consume(data)
         bufferedEndGate = gate
         if gate.hasDetectedSpeech { bufferedRecordings.markSpeech(for: id) }
-        if ended { autoStopBufferedCapture(id: id) }
+        if ended {
+            DebugFileLogger.log("buffered recording auto-stop: sustained PCM silence owner=\(id) \(gate.silenceDescription)")
+            autoStopBufferedCapture(id: id)
+        }
     }
 
     /// Stops only the buffer whose timer or byte limit fired.
