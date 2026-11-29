@@ -32,14 +32,14 @@ final class QuietWakeupGateTests: XCTestCase {
     }
 
     func testReleaseHysteresisAndScatteredDips() {
-        var gate = QuietWakeupEndGate(onsetThreshold: 50, silenceSeconds: 0.8)
-        XCTAssertEqual(gate.threshold, 30, accuracy: 0.0001)
-        for _ in 0..<100 { XCTAssertFalse(gate.consume(40)) }
-        for index in 0..<400 { XCTAssertFalse(gate.consume(index % 20 < 3 ? 10 : 110)) }
-        for _ in 0..<30 { XCTAssertFalse(gate.consume(20)) }
-        for _ in 0..<5 { XCTAssertFalse(gate.consume(110)) }
-        for _ in 0..<43 { XCTAssertFalse(gate.consume(20)) }
-        XCTAssertTrue(gate.consume(20))
+        var gate = endGate(seconds: 0.8)
+        XCTAssertEqual(gate.releaseThreshold, 30, accuracy: 0.0001)
+        for _ in 0..<100 { XCTAssertFalse(gate.consumeFrame(40)) }
+        for index in 0..<400 { XCTAssertFalse(gate.consumeFrame(index % 20 < 3 ? 10 : 110)) }
+        for _ in 0..<30 { XCTAssertFalse(gate.consumeFrame(20)) }
+        for _ in 0..<5 { XCTAssertFalse(gate.consumeFrame(110)) }
+        for _ in 0..<36 { XCTAssertFalse(gate.consumeFrame(20)) }
+        XCTAssertTrue(gate.consumeFrame(20))
     }
 
     /// A replacement gate needs its own complete calibration and preserves the legacy mode default.
@@ -58,11 +58,18 @@ final class QuietWakeupGateTests: XCTestCase {
 
     func testSharedDelayControlsRelease() {
         for seconds in [0.1, 0.8, 1.0, 2.0] {
-            var gate = QuietWakeupEndGate(onsetThreshold: 50, silenceSeconds: seconds)
+            var gate = endGate(seconds: seconds)
             let frames = Int(ceil(seconds * 50))
-            for _ in 0..<(frames - 1) { XCTAssertFalse(gate.consume(0)) }
-            XCTAssertTrue(gate.consume(0))
+            for _ in 0..<(frames - 1) { XCTAssertFalse(gate.consumeFrame(0)) }
+            XCTAssertTrue(gate.consumeFrame(0))
         }
+    }
+
+    private func endGate(seconds: Double) -> BufferedRecordingEndGate {
+        BufferedRecordingEndGate(
+            policy: .freeze(autoStopEnabled: true, acousticMode: .quiet, calibratedQuietThreshold: 50,
+                            isAutomaticTrigger: true),
+            configuration: .init(silenceSeconds: seconds, noisyThreshold: 500), hadSpeech: true)
     }
 
     /// Both calibration entry points use the same full ambient window and threshold calculation.

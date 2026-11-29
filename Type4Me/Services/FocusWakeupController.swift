@@ -44,11 +44,16 @@ struct FocusExternalAudioHandoffBuffer {
         case queuedForDirectDelivery
     }
 
+    enum Delivery: Equatable {
+        case audio(Data)
+        case facePresence(Bool?, capturedAt: TimeInterval, maximumAge: TimeInterval)
+    }
+
     private(set) var phase: Phase = .inactive
     private(set) var generation = 0
     private(set) var bufferedFrames: [Data] = []
     private var maxBufferedFrames = 0
-    private var deliveryFrames: [Data] = []
+    private var deliveryFrames: [Delivery] = []
     private var deliveryReadIndex = 0
 
     var hasPendingDelivery: Bool {
@@ -86,12 +91,19 @@ struct FocusExternalAudioHandoffBuffer {
             return .buffered
 
         case .direct:
-            deliveryFrames.append(frame)
+            deliveryFrames.append(.audio(frame))
             return .queuedForDirectDelivery
 
         case .inactive:
             return .ignored
         }
+    }
+
+    /// Queue visual observations behind any audio already captured for this recording.
+    mutating func routeFacePresence(_ present: Bool?, at time: TimeInterval, maximumAge: TimeInterval) -> Bool {
+        guard phase == .direct else { return false }
+        deliveryFrames.append(.facePresence(present, capturedAt: time, maximumAge: maximumAge))
+        return true
     }
 
     /// Atomically moves every retained claim frame into the ordered delivery queue.
@@ -100,7 +112,7 @@ struct FocusExternalAudioHandoffBuffer {
     ///   The generation that now owns direct delivery, or `nil` without a pending claim.
     mutating func claimDirectDelivery() -> Int? {
         guard phase == .buffering else { return nil }
-        deliveryFrames.append(contentsOf: bufferedFrames)
+        deliveryFrames.append(contentsOf: bufferedFrames.map(Delivery.audio))
         bufferedFrames.removeAll(keepingCapacity: true)
         phase = .direct
         return generation
@@ -113,7 +125,7 @@ struct FocusExternalAudioHandoffBuffer {
     ///
     /// Returns:
     ///   The next ordered frame, or `nil` when ownership changed or the queue drained.
-    mutating func takeNextDeliveryFrame(ownerGeneration: Int) -> Data? {
+    mutating func takeNextDelivery(ownerGeneration: Int) -> Delivery? {
         guard phase == .direct,
               generation == ownerGeneration,
               deliveryReadIndex < deliveryFrames.count else {
@@ -517,7 +529,8 @@ final class FocusWakeupController {
             resetExternalAudioHandoff()
         }
         handleMonitorAudio(data, timing: timing)
-        return externalAudioHandoff.takeNextDeliveryFrame(ownerGeneration: owner)
+        guard case .audio(let frame) = externalAudioHandoff.takeNextDelivery(ownerGeneration: owner) else { return nil }
+        return frame
     }
 
     /// Exercises interruption cleanup without starting or restarting physical capture.
@@ -636,6 +649,12 @@ final class FocusWakeupController {
         self.focusRetentionPolicy = FocusWakeupRetentionPolicy(config: config.focusRetentionConfig)
         self.appState = appState
         self.session = session
+        attentionMonitor.onFacePresence = { [weak self] present, capturedAt, maximumAge in
+            guard let self, self.isFocusRecording,
+                  self.externalAudioHandoff.routeFacePresence(present, at: capturedAt, maximumAge: maximumAge)
+            else { return }
+            self.startExternalAudioDeliveryIfNeeded()
+        }
         attentionMonitor.onStateChange = { [weak self] state in
             self?.attentionStateDidChange(state)
         }
@@ -1759,13 +1778,14 @@ final class FocusWakeupController {
         while !Task.isCancelled,
               isFocusRecording,
               externalAudioHandoff.generation == ownerGeneration,
-              let frame = externalAudioHandoff.takeNextDeliveryFrame(
-                  ownerGeneration: ownerGeneration
-              ) {
-            await session.acceptExternalAudioFrame(
-                frame,
-                expectedGeneration: sessionGeneration
-            )
+              let delivery = externalAudioHandoff.takeNextDelivery(ownerGeneration: ownerGeneration) {
+            switch delivery {
+            case .audio(let frame):
+                await session.acceptExternalAudioFrame(frame, expectedGeneration: sessionGeneration)
+            case .facePresence(let present, let time, let maximumAge):
+                await session.acceptFocusFacePresence(present, capturedAt: time, maximumAge: maximumAge,
+                                                      expectedGeneration: sessionGeneration)
+            }
         }
 
         guard externalAudioDeliveryTaskGeneration == ownerGeneration else { return }

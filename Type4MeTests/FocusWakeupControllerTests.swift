@@ -292,10 +292,10 @@ final class FocusWakeupControllerTests: XCTestCase {
         let generation = handoff.claimDirectDelivery()
         XCTAssertEqual(handoff.route(direct), .queuedForDirectDelivery)
         XCTAssertEqual(handoff.phase, .direct)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation!), first)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation!), second)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation!), direct)
-        XCTAssertNil(handoff.takeNextDeliveryFrame(ownerGeneration: generation!))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation!), .audio(first))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation!), .audio(second))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation!), .audio(direct))
+        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: generation!))
     }
 
     func testExternalAudioHandoffQueuesFramesAfterAtomicClaimExactlyOnce() {
@@ -310,10 +310,26 @@ final class FocusWakeupControllerTests: XCTestCase {
         XCTAssertEqual(handoff.route(afterClaim), .queuedForDirectDelivery)
         XCTAssertEqual(handoff.route(nextLiveFrame), .queuedForDirectDelivery)
 
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation), beforeClaim)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation), afterClaim)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation), nextLiveFrame)
-        XCTAssertNil(handoff.takeNextDeliveryFrame(ownerGeneration: generation))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation), .audio(beforeClaim))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation), .audio(afterClaim))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation), .audio(nextLiveFrame))
+        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: generation))
+    }
+
+    func testFacePresenceUsesTheClaimedGenerationAndSharesAudioDeliveryOrder() throws {
+        var handoff = FocusExternalAudioHandoffBuffer()
+        handoff.beginBuffering(maxBufferedFrames: 2)
+        XCTAssertFalse(handoff.routeFacePresence(false, at: 1, maximumAge: 0.45))
+        XCTAssertEqual(handoff.route(Data([1])), .buffered)
+        let owner = try XCTUnwrap(handoff.claimDirectDelivery())
+        XCTAssertTrue(handoff.routeFacePresence(false, at: 2, maximumAge: 0.45))
+        XCTAssertEqual(handoff.route(Data([2])), .queuedForDirectDelivery)
+        XCTAssertTrue(handoff.routeFacePresence(nil, at: 3, maximumAge: 0.45))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .audio(Data([1])))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .facePresence(false, capturedAt: 2, maximumAge: 0.45))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .audio(Data([2])))
+        handoff.reset()
+        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: owner))
     }
 
     func testExternalAudioHandoffUsesConfiguredFrameLimit() {
@@ -328,9 +344,9 @@ final class FocusWakeupControllerTests: XCTestCase {
         XCTAssertEqual(handoff.route(retainedSecond), .buffered)
 
         let generation = handoff.claimDirectDelivery()!
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation), retainedFirst)
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: generation), retainedSecond)
-        XCTAssertNil(handoff.takeNextDeliveryFrame(ownerGeneration: generation))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation), .audio(retainedFirst))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: generation), .audio(retainedSecond))
+        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: generation))
     }
 
     func testExternalAudioHandoffResetInvalidatesOldDeliveryGeneration() {
@@ -345,8 +361,8 @@ final class FocusWakeupControllerTests: XCTestCase {
         let newGeneration = handoff.claimDirectDelivery()!
 
         XCTAssertTrue(handoff.bufferedFrames.isEmpty)
-        XCTAssertNil(handoff.takeNextDeliveryFrame(ownerGeneration: oldGeneration))
-        XCTAssertEqual(handoff.takeNextDeliveryFrame(ownerGeneration: newGeneration), Data([2]))
+        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: oldGeneration))
+        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: newGeneration), .audio(Data([2])))
     }
 
     func testShouldRestoreFocusWaitingWhenMonitorIsRunningAndPanelHidden() {

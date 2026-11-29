@@ -87,19 +87,23 @@ final class RecordingStopPolicyTests: XCTestCase {
         XCTAssertTrue(gate.hasDetectedSpeech)
         XCTAssertFalse(gate.consume(waveform(amplitude: 123, frames: 100)))
         XCTAssertTrue(gate.hasDetectedSpeech)
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 42)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 36)))
         XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
         XCTAssertTrue(gate.hasDetectedSpeech)
         XCTAssertTrue(gate.consume(waveform(amplitude: 100, frames: 1)))
     }
 
-    func testSoftSyllableAtSilenceDeadlineKeepsRecording() {
-        var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration, hadSpeech: true)
-        // At 780 ms the next syllable crosses the release threshold (30 RMS), while the average is only 8.
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 39)))
-        XCTAssertFalse(gate.consume(waveform(amplitude: 40, frames: 1)))
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 39)))
-        XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
+    func testSlidingWindowAllowsThreeScatteredLoudFramesOutOfForty() {
+        for loud in [[1, 19, 39], [0, 10, 20, 30]] {
+            var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration, hadSpeech: true)
+            let threshold = gate.releaseThreshold
+            for index in 0..<40 {
+                let ended = gate.consumeFrame(loud.contains(index) ? threshold : 0)
+                XCTAssertEqual(ended, index == 39 && loud.count == 3)
+            }
+            // With four loud frames, the oldest loud reading falls out on the next frame.
+            XCTAssertTrue(gate.consumeFrame(0))
+        }
     }
 
     /// Verifies manual starts can wait for speech, while an already-triggered capture can end in silence.
@@ -142,8 +146,8 @@ final class RecordingStopPolicyTests: XCTestCase {
         XCTAssertTrue(incomplete.consume(silence.suffix(1)))
     }
 
-    /// Verifies the legacy noisy algorithm waits for speech and uses PCM duration instead of callback count.
-    func testNoisyGatePreservesConfiguredThresholdWindowAndDelay() {
+    /// Noisy-mode onset still requires speech. Its endpoint uses the same per-frame fraction.
+    func testNoisyGatePreservesOnsetAndCountsIndividualQuietFrames() {
         let policy = RecordingStopPolicy.freeze(
             autoStopEnabled: true, acousticMode: .noisy,
             calibratedQuietThreshold: nil, isAutomaticTrigger: false
@@ -154,12 +158,12 @@ final class RecordingStopPolicyTests: XCTestCase {
         var gate = BufferedRecordingEndGate(policy: policy, configuration: tuning)
         XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 100)))
         XCTAssertFalse(gate.consume(waveform(amplitude: 220, frames: 20)))
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 39)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 36)))
         XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
     }
 
-    /// Verifies positively identified speech restarts the silence budget in both algorithms.
-    func testSpeechEvidenceResetsTheSilenceBudget() {
+    /// Arrival of an ASR result cannot erase observed media time.
+    func testTranscriptUpdatesPreserveTheMeasuredWindow() {
         for mode in FocusAcousticMode.allCases {
             let policy = RecordingStopPolicy.freeze(
                 autoStopEnabled: true, acousticMode: mode,
@@ -168,9 +172,40 @@ final class RecordingStopPolicyTests: XCTestCase {
             var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
             XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 30)))
             gate.markSpeech()
-            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 30)))
-            XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 10)))
+            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 9)))
+            XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
         }
+    }
+
+    func testTimeWeightedFaceAbsenceCanEndLoudSpeech() {
+        for presentSeconds in [0.060, 0.061] {
+            var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration,
+                                                hadSpeech: true, startedAt: 100)
+            XCTAssertFalse(gate.consume(waveform(amplitude: 500, frames: 40)))
+            func face(_ present: Bool, _ offset: Double) -> Bool {
+                gate.consumeFace(present: present, at: 100 + offset, now: 100 + offset, maximumAge: 0.45)
+            }
+            XCTAssertFalse(face(true, 0))
+            for offset in [presentSeconds, 0.15, 0.39, 0.61, 0.79] { XCTAssertFalse(face(false, offset)) }
+            // The frame count is identical. Only the run with 740 ms of face absence qualifies.
+            XCTAssertEqual(face(true, 0.8), presentSeconds == 0.060)
+        }
+    }
+
+    func testQuietCanEndWithAVisibleFaceAndCameraInterruptionsCannotEndSpeech() {
+        var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration,
+                                            hadSpeech: true, startedAt: 10)
+        func face(_ present: Bool?, _ time: Double, deliveredAt: Double? = nil) -> Bool {
+            gate.consumeFace(present: present, at: time, now: deliveredAt ?? time, maximumAge: 0.3)
+        }
+        XCTAssertFalse(face(false, 9.9))
+        for t in [10.0, 10.2, 10.4] { XCTAssertFalse(face(false, t)) }
+        XCTAssertFalse(face(nil, 10.5))
+        XCTAssertFalse(face(false, 10.45))
+        XCTAssertFalse(face(false, 10.6, deliveredAt: 11.1))
+        for t in [11.2, 11.4, 12.0, 12.2, 12.4] { XCTAssertFalse(face(false, t)) }
+        for t in [12.5, 12.7, 12.9, 13.1, 13.3] { XCTAssertFalse(face(true, t)) }
+        XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 40)))
     }
 
     private var quietPolicy: RecordingStopPolicy {

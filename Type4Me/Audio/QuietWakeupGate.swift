@@ -117,36 +117,3 @@ struct QuietWakeupGate: Sendable {
     /// Clears onset history between utterances without repeating calibration.
     mutating func rearm() { window.removeAll(keepingCapacity: true); consecutive = 0 }
 }
-
-struct QuietWakeupEndGate: Sendable {
-    let threshold: Float
-    let silenceSeconds: Double
-    private var window: [Float] = []
-    private var quietFrames = 0
-
-    /// Freezes the lower release threshold for this recording session.
-    ///
-    /// Args:
-    ///   onsetThreshold: Calibrated threshold that actually triggered this session.
-    ///   silenceSeconds: Shared auto-submit delay, frozen for this session.
-    init(onsetThreshold: Float, silenceSeconds: Double = FocusAutoStopSilenceSetting.read()) {
-        threshold = onsetThreshold * QuietWakeupConfiguration.releaseRatio
-        self.silenceSeconds = FocusAutoStopSilenceSetting.normalized(silenceSeconds)
-    }
-
-    /// Checks sustained silence using the same smoothing as the prototype.
-    ///
-    /// Args:
-    ///   rms: RMS of one complete 20 ms frame.
-    /// Returns:
-    ///   True after the shared delay of smoothed audio below the release threshold.
-    mutating func consume(_ rms: Float) -> Bool {
-        guard rms.isFinite, rms >= 0 else { quietFrames = 0; return false }
-        window.append(rms)
-        if window.count > QuietWakeupConfiguration.windowFrames { window.removeFirst() }
-        let average = window.reduce(0, +) / Float(window.count)
-        // A new syllable can cross the release threshold before the five-frame average catches up.
-        quietFrames = rms < threshold && average < threshold ? quietFrames + 1 : 0
-        return Double(quietFrames) * Double(AudioCaptureEngine.frameDurationMs) / 1000 >= silenceSeconds
-    }
-}

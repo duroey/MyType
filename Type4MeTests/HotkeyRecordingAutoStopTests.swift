@@ -74,10 +74,73 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         let current = try XCTUnwrap(activeGeneration)
         await feed(fixture.session, amplitude: 1_000, frames: 10, generation: current)
         await feed(fixture.session, amplitude: 0, frames: 250, generation: current - 1)
+        await feedFaceAbsence(fixture.session, owner: current, duration: 0.8)
         await assertRecording(fixture.session)
         XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
         await feed(fixture.session, amplitude: 0, frames: 60, generation: current)
         await assertManualOutput(fixture)
+    }
+
+    func testFaceAbsenceEndsOnlyTheOwningAutomaticRecordingAndDeliversFinalASR() async throws {
+        let fixture = try await makeFixture(acousticMode: .quiet, quietThreshold: 50)
+        await fixture.session.configureRecordingEndGateForTesting(
+            policy: .freeze(autoStopEnabled: true, acousticMode: .quiet,
+                            calibratedQuietThreshold: 50, isAutomaticTrigger: true),
+            configuration: .init(silenceSeconds: 0.8, noisyThreshold: 183)
+        )
+        let active = await fixture.session.activeRecordingGenerationForStop()
+        let owner = try XCTUnwrap(active)
+        await feed(fixture.session, amplitude: 1_000, frames: 45, generation: owner)
+        await feedFaceAbsence(fixture.session, owner: owner - 1, duration: 0.8)
+        await assertRecording(fixture.session)
+        await feedFaceAbsence(fixture.session, owner: owner, duration: 0.8)
+        let text = await fixture.session.stoppedTextForTesting()
+        let ends = await fixture.client.endAudioCount
+        XCTAssertEqual(text, "苹果放在桌上")
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(fixture.autoStops.withLock { $0 }, 1)
+        XCTAssertEqual(fixture.autoCancels.withLock { $0 }, 0)
+    }
+
+    func testFaceAbsenceSealsOnlyTheOwningAutomaticBuffer() async throws {
+        let defaults = UserDefaults.standard
+        let key = FocusAutoStopSilenceSetting.storageKey
+        let savedDelay = defaults.object(forKey: key)
+        defaults.set(0.8, forKey: key)
+        defer {
+            if let savedDelay { defaults.set(savedDelay, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        let session = RecognitionSession()
+        let client = HotkeyFinalOnlyASR()
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "synthetic-not-used"]))
+        await session.prepareBufferedPipelineForTesting(processor: { _ in })
+        await session.setBufferedRecognizerForTesting { (client, config) }
+        let started = await session.startBufferedRecording(
+            mode: .direct, initialAudioChunks: [pcmFrame(amplitude: 1_000)], externalAudioInput: true,
+            stopPolicy: .freeze(autoStopEnabled: true, acousticMode: .quiet,
+                                calibratedQuietThreshold: 50, isAutomaticTrigger: true)
+        )
+        XCTAssertTrue(started)
+        let initial = await session.bufferedSnapshotForTesting()
+        let owner = try XCTUnwrap(initial.activeID)
+        await feedFaceAbsence(session, owner: owner - 1, duration: 0.8)
+        let ongoing = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(ongoing.activeID, owner)
+        await feedFaceAbsence(session, owner: owner, duration: 0.8)
+        let sealed = await session.bufferedSnapshotForTesting()
+        XCTAssertNil(sealed.activeID)
+        XCTAssertEqual(sealed.pendingIDs, [owner])
+    }
+
+    private func feedFaceAbsence(_ session: RecognitionSession, owner: Int, duration: TimeInterval) async {
+        let start = ProcessInfo.processInfo.systemUptime
+        let steps = Int(ceil(duration / 0.1))
+        for step in 0...steps {
+            let time = start + duration * Double(step) / Double(steps)
+            await session.acceptFocusFacePresence(false, capturedAt: time, maximumAge: 0.45,
+                                                  expectedGeneration: owner, now: time)
+        }
     }
 
     /// A shortcut remains manual when Auto Focus changes during the captured sentence.
@@ -183,7 +246,6 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         let config = try XCTUnwrap(StepFunASRConfig(credentials: [
             "apiKey": "synthetic-not-used", "recognitionMode": recognitionMode.rawValue,
         ]))
-        await session.prepareRecordingStopForTesting(client: client, config: config, recordingDuration: 2) { nil }
         let policy = RecordingStopPolicy.freeze(
             autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(
                 source: .hotkey, focusWakeupEnabled: focusEnabled
@@ -194,6 +256,8 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
             policy: policy,
             configuration: .init(silenceSeconds: 0.8, noisyThreshold: 183, noisyWindowFrames: 2)
         )
+        // The shortcut's microphone level independently established speech before this stop fixture.
+        await session.prepareRecordingStopForTesting(client: client, config: config, recordingDuration: 2) { nil }
         let stops = OSAllocatedUnfairLock(initialState: 0)
         let cancels = OSAllocatedUnfairLock(initialState: 0)
         await session.setOnAutoStop { _ in stops.withLock { $0 += 1 } }

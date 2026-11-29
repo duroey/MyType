@@ -56,6 +56,8 @@ struct LookToSpeakCalibrationDiagnostics: Equatable, Sendable {
 /// Owns optional camera attention sensing across waiting and automatic recording.
 @MainActor
 final class LookToSpeakMonitor {
+    /// Presence of any face in an analyzed camera frame. A missing reading breaks visual coverage.
+    var onFacePresence: ((_ present: Bool?, _ capturedAt: TimeInterval, _ maximumAge: TimeInterval) -> Void)?
     var onStateChange: ((LookToSpeakState) -> Void)?
     var onPresentationChange: ((LookToSpeakState) -> Void)?
     var onCalibrationChange: ((LookToSpeakCalibrationState) -> Void)?
@@ -247,6 +249,7 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   clearReference: Whether partial or invalid calibration must also be discarded.
     private func stopCapture(clearReference: Bool) {
+        invalidateFacePresence()
         let diagnosticAttempt = calibrationAttemptDiagnostics
         calibrationAttemptDiagnostics = nil
         let diagnosticPrefix = diagnosticAttempt.map { attempt in
@@ -590,6 +593,7 @@ final class LookToSpeakMonitor {
         }
         switch event {
         case .started(let deviceID, let inputTiming):
+            invalidateFacePresence()
             activeSpeaker.configureInput(deviceID: deviceID, inputTiming: inputTiming)
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
@@ -609,6 +613,9 @@ final class LookToSpeakMonitor {
             if let startedAt = calibration.startedAt, observation.timestamp < startedAt { return }
             let hadReference = gate.hasReference
             let now = ProcessInfo.processInfo.systemUptime
+            if !isCalibrating {
+                onFacePresence?(observation.faceCount > 0, observation.timestamp, configuration.visualMaximumAge)
+            }
             if isCalibrating {
                 enrollmentHandoff.observeSource(epoch: observation.sourceEpoch, hasSingleUsableFace:
                     observation.isUsableForOwnerEnrollment(configuration: configuration))
@@ -659,7 +666,10 @@ final class LookToSpeakMonitor {
             gate.invalidate(.waitingForOwner)
             speechAdmission = nil
             publish(.waitingForOwner)
+        case .facePresenceInterrupted:
+            invalidateFacePresence()
         case .unavailable(let unavailableState):
+            invalidateFacePresence()
             cameraSourceEpoch = nil
             enrollmentHandoff.reset()
             if isCalibrating,
@@ -695,6 +705,7 @@ final class LookToSpeakMonitor {
         guard state != .requestingPermission, state != .permissionDenied,
               state != .cameraUnavailable else { return }
         if AVCaptureDevice.authorizationStatus(for: .video) != .authorized {
+            invalidateFacePresence()
             gate.invalidate(.permissionDenied)
             camera?.stop()
             publish(.permissionDenied)
@@ -702,6 +713,10 @@ final class LookToSpeakMonitor {
         }
         gate.expire(now: now)
         publish(gate.state)
+    }
+
+    private func invalidateFacePresence() {
+        onFacePresence?(nil, ProcessInfo.processInfo.systemUptime, configuration.visualMaximumAge)
     }
 
     /// Publishes semantic state so every visible surface can localize it on demand.
@@ -787,6 +802,7 @@ final class LookToSpeakMonitor {
 private enum LookToSpeakCameraEvent: Sendable {
     case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming)
     case observation(LookToSpeakObservation)
+    case facePresenceInterrupted
     case speakerFrame(ActiveSpeakerVideoFrame)
     case speakerUnavailable
     case ownerLost
@@ -1041,6 +1057,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         let clockID = packet.timing?.clock.id
         if wirelessClockID != clockID {
             invalidateVisualSource(now: now)
+            receive(.facePresenceInterrupted, packet.generation)
             lastAnalysisAt = nil
             wirelessClockID = clockID
         }
