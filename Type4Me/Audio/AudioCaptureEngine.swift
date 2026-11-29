@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AudioToolbox
 
 enum AudioCaptureError: Error, LocalizedError, Sendable {
     case converterCreationFailed
@@ -204,7 +205,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     private var accumulatedAudio = Data()
     /// Disable before starting when a bounded external queue owns the complete audio.
     var retainsRecordedAudio = true
-    private var converter: AVAudioConverter?
+    private var converter: MicrophonePCMConverter?
     private let outputQueue = DispatchQueue(label: "com.mytype.audiocapture")
     private let outputQueueKey = DispatchSpecificKey<UInt8>()
     private let outputQueueTag: UInt8 = 1
@@ -668,7 +669,6 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// Converts the selected microphone's channels into the mono stream shared by ASR and silence detection.
     func appendMicrophoneAudio(_ sampleBuffer: CMSampleBuffer, timing: CapturedAudioFrameTiming?) {
         guard let pcmBuffer = sampleBuffer.toPCMBuffer() else { return }
-        pcmBuffer.preserveSoloMicrophoneLevel()
 
         // Create or recreate converter when source format changes
         bufferLock.lock()
@@ -677,9 +677,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             if converter != nil {
                 NSLog("[Audio] Input format changed, rebuilding converter: %@", sourceFormat.description)
             }
-            converter = AVAudioConverter(from: sourceFormat, to: Self.targetFormat)
-            // The default stereo-to-mono channel map discards the right channel.
-            converter?.downmix = sourceFormat.channelCount > Self.channels
+            converter = MicrophonePCMConverter(from: sourceFormat, to: Self.targetFormat)
             frameTimestampTimeline.reset(bufferedByteCount: frameBuffer.count)
             NSLog("[Audio] Input format: %@", sourceFormat.description)
             DebugFileLogger.log(
@@ -691,8 +689,14 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
             return
         }
         bufferLock.unlock()
-        if !convertCapturedAudio(pcmBuffer, using: conv, sourceTimestamp: timing?.sourceStartedAt,
-                                 sourceClock: timing?.clock ?? .uptime) {
+        let converted: Bool
+        if let mono = conv.monoBuffer(from: pcmBuffer) {
+            converted = convertCapturedAudio(mono, using: conv.resampler, sourceTimestamp: timing?.sourceStartedAt,
+                                             sourceClock: timing?.clock ?? .uptime)
+        } else {
+            converted = failConversion(reason: "channelMix")
+        }
+        if !converted {
             bufferLock.withLock {
                 if converter === conv { converter = nil }
             }
@@ -731,7 +735,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     /// Converts one captured PCM buffer and drains residual output before returning.
     ///
     /// Args:
-    ///   pcmBuffer: Unmodified source audio supplied by the existing capture path.
+    ///   pcmBuffer: Capture-rate PCM with the source packet's original frame count.
     ///   converter: Existing streaming converter, retaining its normal priming behavior.
     ///   sourceTimestamp: Original first-sample source PTS, or nil for unknown timing.
     ///   sourceClock: Frozen source-to-uptime correlation; synthetic conversion defaults to uptime.
@@ -994,23 +998,52 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 }
 
-private extension AVAudioPCMBuffer {
-    /// A stereo receiver with one muted transmitter should retain its mono level after downmixing.
-    func preserveSoloMicrophoneLevel() {
-        guard format.channelCount == 2 else { return }
-        if let channels = floatChannelData { mirrorSoloChannel(channels) }
-        else if let channels = int16ChannelData { mirrorSoloChannel(channels) }
-        else if let channels = int32ChannelData { mirrorSoloChannel(channels) }
+/// Averages microphone channels at the capture rate, then resamples a single stream for ASR.
+private final class MicrophonePCMConverter {
+    let inputFormat: AVAudioFormat
+    let resampler: AVAudioConverter
+    private let mixer: AudioConverterRef?
+
+    init?(from input: AVAudioFormat, to output: AVAudioFormat) {
+        let monoFormat = input.channelCount == 1 ? input
+            : AVAudioFormat(standardFormatWithSampleRate: input.sampleRate, channels: 1)
+        guard let monoFormat, let resampler = AVAudioConverter(from: monoFormat, to: output) else { return nil }
+        self.inputFormat = input
+        self.resampler = resampler
+        guard input.channelCount > 1 else {
+            mixer = nil
+            return
+        }
+
+        var nativeMixer: AudioConverterRef?
+        guard AudioConverterNew(input.streamDescription, monoFormat.streamDescription, &nativeMixer) == noErr,
+              let nativeMixer else { return nil }
+        // Each physical input contributes 1/N, including muted channels and labeled surround channels.
+        let gains = [Float32](repeating: 1 / Float32(input.channelCount), count: Int(input.channelCount))
+        var downmix: UInt32 = 1
+        guard AudioConverterSetProperty(nativeMixer, kAudioConverterPropertyPerformDownmix,
+                                        UInt32(MemoryLayout.size(ofValue: downmix)), &downmix) == noErr,
+              AudioConverterSetProperty(nativeMixer, kAudioConverterPropertyChannelMixMap,
+                                        UInt32(gains.count * MemoryLayout<Float32>.size), gains) == noErr else {
+            AudioConverterDispose(nativeMixer)
+            return nil
+        }
+        mixer = nativeMixer
     }
 
-    private func mirrorSoloChannel<Sample: Numeric>(_ channels: UnsafePointer<UnsafeMutablePointer<Sample>>) {
-        let offsets = Swift.stride(from: 0, to: Int(frameLength) * stride, by: stride)
-        let leftSilent = offsets.allSatisfy { channels[0][$0] == .zero }
-        let rightSilent = offsets.allSatisfy { channels[1][$0] == .zero }
-        guard leftSilent != rightSilent else { return }
-        let source = channels[leftSilent ? 1 : 0]
-        let destination = channels[leftSilent ? 0 : 1]
-        for offset in offsets { destination[offset] = source[offset] }
+    deinit {
+        if let mixer { AudioConverterDispose(mixer) }
+    }
+
+    func monoBuffer(from input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let mixer else { return input }
+        guard let mono = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: input.frameLength) else {
+            return nil
+        }
+        mono.frameLength = input.frameLength
+        guard AudioConverterConvertComplexBuffer(mixer, input.frameLength, input.audioBufferList,
+                                                 mono.mutableAudioBufferList) == noErr else { return nil }
+        return mono
     }
 }
 

@@ -58,8 +58,8 @@ final class AudioCaptureEngineTests: XCTestCase {
                 meter = 0
                 for _ in 0..<50 { engine.appendMicrophoneAudio(packet, timing: nil) }
                 let lastChunk = try XCTUnwrap(asrChunks.last)
-                let soloRMS = 0.1 * Float(Int16.max) / sqrt(2)
-                XCTAssertEqual(AudioCaptureEngine.pcm16FrameStats(from: lastChunk).rms, soloRMS, accuracy: 10)
+                let mixedRMS = (0.1 / 2) * Float(Int16.max) / sqrt(2)
+                XCTAssertEqual(AudioCaptureEngine.pcm16FrameStats(from: lastChunk).rms, mixedRMS, accuracy: 10)
                 XCTAssertGreaterThan(meter, 0)
                 XCTAssertFalse(stopped)
             }
@@ -67,6 +67,43 @@ final class AudioCaptureEngineTests: XCTestCase {
             for _ in 0..<50 { engine.appendMicrophoneAudio(silence, timing: nil) }
             XCTAssertEqual(meter, 0)
             XCTAssertTrue(stopped)
+        }
+    }
+
+    func testMicrophonePCMContainsTheMeanOfAllChannelsAtEachFrame() throws {
+        for tag in [kAudioChannelLayoutTag_Mono, kAudioChannelLayoutTag_Stereo,
+                    kAudioChannelLayoutTag_Quadraphonic, kAudioChannelLayoutTag_MPEG_5_1_A] {
+            let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: tag))
+            let count = Int(layout.channelCount)
+            var frames: [[Int16]] = (0..<count).map { active in
+                (0..<count).map { $0 == active ? 10_000 : 0 }
+            }
+            frames += [Array(repeating: 10_000, count: count), Array(repeating: .max, count: count),
+                       Array(repeating: .min, count: count), Array(repeating: 0, count: count),
+                       (0..<count).map { $0.isMultiple(of: 2) ? 10_000 : -10_000 },
+                       (0..<count).map { Int16(1_000 * ($0 + 1)) }]
+
+            for interleaved in [false, true] {
+                let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
+                                           interleaved: interleaved, channelLayout: layout)
+                let frameCount = AVAudioFrameCount(frames.count)
+                let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount))
+                pcm.frameLength = pcm.frameCapacity
+                let channels = try XCTUnwrap(pcm.int16ChannelData)
+                for (index, frame) in frames.enumerated() {
+                    for (channel, value) in frame.enumerated() {
+                        channels[channel][index * pcm.stride] = value
+                    }
+                }
+                let engine = AudioCaptureEngine()
+                engine.appendMicrophoneAudio(try capturePacket(pcm), timing: nil)
+                let samples = engine.getRecordedAudio().withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+                XCTAssertEqual(samples.count, frames.count)
+                for (frame, sample) in zip(frames, samples) {
+                    let mean = Double(frame.reduce(0) { $0 + Int($1) }) / Double(count)
+                    XCTAssertEqual(Double(sample), mean, accuracy: 1, "Channels \(frame), interleaved \(interleaved)")
+                }
+            }
         }
     }
 
@@ -82,10 +119,14 @@ final class AudioCaptureEngineTests: XCTestCase {
                     ? 0.1 * sin(2 * .pi * Float(frame) / 48) : 0
             }
         }
-        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000),
+        return try capturePacket(buffer)
+    }
+
+    private func capturePacket(_ buffer: AVAudioPCMBuffer) throws -> CMSampleBuffer {
+        let timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(buffer.format.sampleRate)),
                                         presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
-        let packet = try CMSampleBuffer(dataBuffer: nil, formatDescription: format.formatDescription,
-                                        numSamples: frameCount, sampleTimings: [timing], sampleSizes: [])
+        let packet = try CMSampleBuffer(dataBuffer: nil, formatDescription: buffer.format.formatDescription,
+                                        numSamples: Int(buffer.frameLength), sampleTimings: [timing], sampleSizes: [])
         try packet.setDataBuffer(fromAudioBufferList: buffer.audioBufferList)
         return packet
     }
