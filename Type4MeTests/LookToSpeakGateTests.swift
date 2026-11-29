@@ -23,6 +23,22 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertFalse(gate.isAttentive(now: 10.25))
     }
 
+    func testOwnerEnrollmentRequiresANewStablePoseAfterTheTrackedFaceChanges() {
+        var gate = LookToSpeakGate(configuration: testConfiguration())
+        gate.start(now: 10, enrollingOwner: true)
+        for epoch in 0...1 {
+            let start = 10 + Double(epoch) * 0.375
+            for index in 0...2 {
+                let time = start + Double(index) * 0.125
+                var face = observation(at: time)
+                face.sourceEpoch = epoch
+                face.ownerMatched = false
+                gate.consume(face, now: time)
+                XCTAssertEqual(gate.hasReference, index == 2)
+            }
+        }
+    }
+
     /// Missing or side-facing images never fill the calibration progress indicator.
     func testMissingAndSideFacingFramesCannotCompleteProgress() {
         var gate = LookToSpeakGate(configuration: testConfiguration())

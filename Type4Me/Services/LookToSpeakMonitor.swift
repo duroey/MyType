@@ -22,6 +22,9 @@ struct LookToSpeakCalibrationDiagnostics: Equatable, Sendable {
     var sourceRejections = 0
     var poseRejectedIdentityResults = 0
     var associationFailures = 0
+    var acceptedIdentitySamples = 0
+    var replacedFirstSamples = 0
+    var identityMismatches = 0
     var identityInFlightAtStop = false
 
     /// Merges one completed worker batch only into the attempt that dispatched it.
@@ -49,6 +52,8 @@ struct LookToSpeakCalibrationDiagnostics: Equatable, Sendable {
             + " encodingFailures=\(encodingFailures) modelFailures=\(modelFailures)"
             + " staleIdentityResults=\(staleIdentityResults) sourceRejections=\(sourceRejections)"
             + " poseRejectedIdentityResults=\(poseRejectedIdentityResults) associationFailures=\(associationFailures)"
+            + " acceptedIdentitySamples=\(acceptedIdentitySamples) replacedFirstSamples=\(replacedFirstSamples)"
+            + " identityMismatches=\(identityMismatches)"
             + " identityInFlight=\(identityInFlightAtStop)"
     }
 }
@@ -627,6 +632,10 @@ final class LookToSpeakMonitor {
             cameraSourceEpoch = observation.sourceEpoch
             gate.consume(observation, now: now)
             if isCalibrating {
+                if !hadReference, gate.hasReference {
+                    camera?.beginIdentityEnrollment(after: observation.timestamp, sourceEpoch: observation.sourceEpoch,
+                                                    generation: eventGeneration)
+                }
                 advanceCalibration(now: now)
                 guard requested else { return }
             } else if !hadReference, gate.hasReference {
@@ -847,6 +856,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private let identityEncoder = OwnerFaceEncoder()
     private var ownerProfile: OwnerFaceProfile?
     private var enrollingOwner = false
+    private var enrollmentPoseReadyAt: (timestamp: TimeInterval, sourceEpoch: Int)?
     private var ownerEnrollment = OwnerFaceEnrollment()
     private var ownerTracker = OwnerFaceTracker()
     private var latestFaces: [VNFaceObservation] = []
@@ -900,6 +910,15 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.reportedIdentityAvailability = nil
             self.calibrationDiagnostics = LookToSpeakCalibrationDiagnostics(generation: enrolling ? generation : nil)
             configure(generation: generation)
+        }
+    }
+
+    /// Only frames captured after a stable frontal pose may seed this attempt's identity.
+    func beginIdentityEnrollment(after timestamp: TimeInterval, sourceEpoch: Int, generation: Int) {
+        queue.async { [self] in
+            guard isCurrent(generation), activeGeneration == generation, enrollingOwner,
+                  speakerSourceEpoch == sourceEpoch else { return }
+            enrollmentPoseReadyAt = (timestamp, sourceEpoch)
         }
     }
 
@@ -1277,8 +1296,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         guard let generation = activeGeneration, isCurrent(generation), !identityRequestPending,
               reportedIdentityAvailability != false,
               !faces.isEmpty, faces.count <= OwnerFaceSettings.maximumFaces,
-              !enrollingOwner || faces.count == 1,
               timestamp - lastIdentityRequestAt >= OwnerFaceSettings.recognitionInterval else { return }
+        if enrollingOwner {
+            guard faces.count == 1, let pose = enrollmentPoseReadyAt,
+                  pose.sourceEpoch == sourceEpoch, sourceEpoch == speakerSourceEpoch,
+                  timestamp > pose.timestamp else { return }
+        }
         identityRequestPending = true
         identityRequestGeneration = generation
         if enrollingOwner { calibrationDiagnostics.identityRequests += 1 }
@@ -1396,7 +1419,13 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 calibrationDiagnostics.associationFailures += 1
                 return
             }
-            ownerEnrollment.consume(candidate.1, timestamp: timestamp, faceCount: faceCount)
+            switch ownerEnrollment.consume(candidate.1, timestamp: timestamp, faceCount: faceCount,
+                                           sourceEpoch: sourceEpoch) {
+            case .accepted: calibrationDiagnostics.acceptedIdentitySamples += 1
+            case .replacedFirstSample: calibrationDiagnostics.replacedFirstSamples += 1
+            case .rejectedIdentity: calibrationDiagnostics.identityMismatches += 1
+            case .ignored: break
+            }
             receive(.enrollmentProgress(ownerEnrollment.progress, sourceEpoch: speakerSourceEpoch), generation)
             if let profile = ownerEnrollment.profile {
                 enrollmentFinished = true
@@ -1566,6 +1595,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         session = nil
         output = nil
         activeGeneration = nil
+        enrollmentPoseReadyAt = nil
         lastAnalysisAt = nil
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0

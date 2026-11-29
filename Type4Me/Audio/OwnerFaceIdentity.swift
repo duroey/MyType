@@ -96,7 +96,12 @@ enum OwnerFaceMatcher {
 
 /// A bounded enrollment attempt whose first subject cannot silently become another person.
 struct OwnerFaceEnrollment: Sendable {
+    enum SampleResult: Equatable { case accepted, replacedFirstSample, rejectedIdentity, ignored }
+
     private var anchor: [Float]?
+    // A single embedding can be distorted by focus or exposure settling. Only the same
+    // uninterrupted camera track may replace it, and only until a second embedding agrees.
+    private var unconfirmedSourceEpoch: Int?
     private var samples: [[Float]] = []
     private var firstAt: TimeInterval?
     private var lastAt: TimeInterval?
@@ -114,6 +119,7 @@ struct OwnerFaceEnrollment: Sendable {
 
     /// Discards interrupted samples while preserving the attempt's original subject.
     mutating func interrupt() {
+        unconfirmedSourceEpoch = nil
         samples.removeAll(keepingCapacity: true)
         firstAt = nil
         lastAt = nil
@@ -125,22 +131,35 @@ struct OwnerFaceEnrollment: Sendable {
     ///   embedding: Model features from the single currently visible face.
     ///   timestamp: Original capture uptime, not inference completion time.
     ///   faceCount: Total scene population; enrollment requires one person.
-    mutating func consume(_ embedding: [Float], timestamp: TimeInterval, faceCount: Int) {
+    ///   sourceEpoch: Continuous face track verified by the camera. Unassociated samples cannot replace the first subject.
+    @discardableResult
+    mutating func consume(_ embedding: [Float], timestamp: TimeInterval, faceCount: Int,
+                          sourceEpoch: Int? = nil) -> SampleResult {
         guard faceCount == 1, timestamp.isFinite, timestamp >= 0,
-              let vector = OwnerFaceProfile.normalized(embedding) else { interrupt(); return }
+              let vector = OwnerFaceProfile.normalized(embedding) else { interrupt(); return .ignored }
         if let lastAt {
-            guard timestamp - lastAt >= OwnerFaceSettings.enrollmentSampleInterval else { return }
+            guard timestamp - lastAt >= OwnerFaceSettings.enrollmentSampleInterval else { return .ignored }
             if timestamp - lastAt > OwnerFaceSettings.enrollmentMaximumGap { interrupt() }
         }
+        var result = SampleResult.accepted
         if let anchor, OwnerFaceProfile.similarity(anchor, vector) < OwnerFaceSettings.enrollmentSimilarity {
+            let canReplace = unconfirmedSourceEpoch != nil && unconfirmedSourceEpoch == sourceEpoch
             interrupt()
-            return
+            guard canReplace else { return .rejectedIdentity }
+            self.anchor = nil
+            result = .replacedFirstSample
         }
-        if anchor == nil { anchor = vector }
+        if anchor == nil {
+            anchor = vector
+            unconfirmedSourceEpoch = sourceEpoch
+        } else {
+            unconfirmedSourceEpoch = nil
+        }
         if firstAt == nil { firstAt = timestamp }
         if samples.count == OwnerFaceSettings.enrollmentSampleCount { samples.removeFirst() }
         samples.append(vector)
         lastAt = timestamp
+        return result
     }
 }
 

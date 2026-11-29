@@ -57,6 +57,42 @@ final class OwnerFaceIdentityTests: XCTestCase {
         XCTAssertNotNil(enrollment.profile)
     }
 
+    func testUnconfirmedStartupSampleCanRecoverOnTheSameContinuousTrack() throws {
+        var enrollment = OwnerFaceEnrollment()
+        let warmup = vector(0), clear = vector(1)
+        XCTAssertEqual(enrollment.consume(warmup, timestamp: 10, faceCount: 1, sourceEpoch: 4), .accepted)
+        XCTAssertEqual(enrollment.consume(clear, timestamp: 10.01, faceCount: 1, sourceEpoch: 4), .ignored)
+        XCTAssertEqual(enrollment.consume(clear, timestamp: 10.25, faceCount: 1, sourceEpoch: 4),
+                       .replacedFirstSample)
+        XCTAssertEqual(enrollment.progress, 0)
+        for index in 2...7 {
+            XCTAssertEqual(enrollment.consume(clear, timestamp: 10 + Double(index) * 0.25,
+                                              faceCount: 1, sourceEpoch: 4), .accepted)
+        }
+        XCTAssertNil(enrollment.profile)
+        XCTAssertEqual(enrollment.consume(clear, timestamp: 12, faceCount: 1, sourceEpoch: 4), .accepted)
+        let profile = try XCTUnwrap(enrollment.profile)
+        XCTAssertEqual(profile.embeddings, Array(repeating: clear, count: OwnerFaceSettings.enrollmentSampleCount))
+    }
+
+    func testNewTrackInterruptionOrConfirmedIdentityPreventsReplacingTheFirstSubject() {
+        for transition in ["newTrack", "gap", "interruption", "confirmed"] {
+            var enrollment = OwnerFaceEnrollment()
+            _ = enrollment.consume(vector(0), timestamp: 10, faceCount: 1, sourceEpoch: 4)
+            if transition == "interruption" { enrollment.interrupt() }
+            if transition == "confirmed" {
+                _ = enrollment.consume(vector(0), timestamp: 10.25, faceCount: 1, sourceEpoch: 4)
+            }
+            let next = transition == "gap" ? 12.0 : 10.5
+            let epoch = transition == "newTrack" ? 5 : 4
+            for index in 0..<10 {
+                XCTAssertEqual(enrollment.consume(vector(1), timestamp: next + Double(index) * 0.25,
+                                                  faceCount: 1, sourceEpoch: epoch), .rejectedIdentity, transition)
+            }
+            XCTAssertNil(enrollment.profile, transition)
+        }
+    }
+
     /// A bystander entering or changing order does not invalidate the owner's live track.
     func testTrackKeepsOwnerWhenBystanderEntersAndOrderingChanges() {
         var tracker = OwnerFaceTracker()

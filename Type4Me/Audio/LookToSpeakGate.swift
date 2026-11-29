@@ -188,6 +188,9 @@ struct LookToSpeakGate: Sendable {
         if let lastObservationAt, observation.timestamp - lastObservationAt > configuration.visualMaximumAge {
             clearTransient(incrementEpoch: attentionAuthorized)
         }
+        if enrollingOwner, sourceEpoch != observation.sourceEpoch {
+            reference = nil
+        }
         if let sourceEpoch, sourceEpoch != observation.sourceEpoch {
             revokeAttention()
             calibrationReadings.removeAll(keepingCapacity: true)
