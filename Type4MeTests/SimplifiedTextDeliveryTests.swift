@@ -346,6 +346,53 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
     }
 
+    /// A failed clipboard snapshot previously left only the next single-line utterance in the field.
+    func testMultilineFallbackReachesOriginalEditorBeforeQueuedShortUtterance() async {
+        let backing = isolatedClipboard()
+        var configuration = TextDeliveryConfiguration()
+        configuration.maximumClipboardSnapshotBytes = 2
+        let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: configuration)
+        let queue = DispatchQueue(label: "MyType.tests.previous-utterance")
+        let delivery = TextDeliveryCoordinator(clipboard: board, configuration: configuration, queue: queue, wait: { _ in })
+        let first = SimpleDeliveryTarget()
+        let last = SimpleDeliveryTarget()
+        var field = ""
+        first.shortcut = {
+            field += board.pasteboard.string(forType: .string) ?? ""
+            return true
+        }
+        first.observe = { field.isEmpty ? .unchanged : .inserted }
+        last.onUnicode = { field += "最后一句。" }
+        let outcomes = await Task.detached {
+            let a = delivery.deliver("第一段。\n第二段。", retainResult: false) { first }
+            let b = delivery.deliver("最后一句。", retainResult: false) { last }
+            return [a, b]
+        }.value
+        queue.sync {}
+        XCTAssertEqual(outcomes, [.inputDispatched, .inputDispatched])
+        XCTAssertEqual(field, "第一段。\n第二段。最后一句。")
+        XCTAssertEqual(first.shortcutCalls, 1)
+        XCTAssertEqual(last.unicodeCalls, 1)
+    }
+
+    func testFallbackRequiresOriginalValueAndSelection() async {
+        for observation in [TextDeliveryObservation.changed, .selectionChanged, .targetChanged, .unavailable] {
+            let backing = isolatedClipboard()
+            var config = TextDeliveryConfiguration()
+            config.maximumClipboardSnapshotBytes = 2
+            let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: config)
+            let queue = DispatchQueue(label: "MyType.tests.unsent-paste")
+            let delivery = TextDeliveryCoordinator(clipboard: board, configuration: config, queue: queue, wait: { _ in })
+            let target = SimpleDeliveryTarget()
+            target.observe = { observation }
+            let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
+            queue.sync {}
+            XCTAssertEqual(result, .clipboardOnly)
+            XCTAssertEqual(target.shortcutCalls, 0)
+            XCTAssertEqual(board.pasteboard.string(forType: .string), "一\n二")
+        }
+    }
+
     /// A later target snapshots the field after the earlier paste has actually changed it.
     func testQueuedTargetCapturesContentAfterPreviousPaste() async {
         let board = isolatedClipboard()
@@ -446,6 +493,7 @@ private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextD
     var current = true
     var unicodeResult: TextDeliveryAttempt = .dispatched
     var unicodeCalls = 0
+    var onUnicode: () -> Void = {}
     var directCalls = 0
     var shortcutCalls = 0
     var shortcut: () -> Bool = { true }
@@ -456,6 +504,7 @@ private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextD
     func insertUsingUnicode(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {
         guard shouldDispatch() else { return .unavailable }
         unicodeCalls += 1
+        onUnicode()
         return unicodeResult
     }
     func insertDirectly(shouldDispatch: () -> Bool) -> TextDeliveryAttempt {

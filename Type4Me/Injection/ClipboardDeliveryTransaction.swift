@@ -165,18 +165,30 @@ final class ClipboardDeliveryTransaction {
     ///   text: Final dictated text to publish.
     ///   target: Original application and focused input control.
     ///   restoreOriginal: Whether every exit should restore this operation's clipboard write.
+    ///   retryingUnsentPaste: Recheck the original field and selection before using a retained fallback copy.
     ///   onDispatch: Reports dispatch immediately; clipboard cleanup continues on the delivery lane.
     /// Returns:
     ///   An observed result; posting an event alone never counts as inserted.
     func deliver(
         _ text: String, to target: TextDeliveryTarget, restoreOriginal: Bool,
+        retryingUnsentPaste: Bool = false,
         onDispatch: ((TextDeliveryResult) -> Void)? = nil
     ) -> TextDeliveryResult {
-        let unavailableResult: TextDeliveryResult = restoreOriginal ? .notDelivered : .clipboardOnly
         guard target.isCurrent() else { return .notDelivered }
-        let snapshot = restoreOriginal ? clipboard.capture() : nil
-        guard snapshot?.isComplete != false else { return .notDelivered }
-        guard let receipt = clipboard.write(text, transient: restoreOriginal, restoring: snapshot) else { return .clipboardWriteFailed }
+        if retryingUnsentPaste, target.observation() != .unchanged { return .notDelivered }
+        var snapshot = restoreOriginal ? clipboard.capture() : nil
+        if snapshot?.isComplete == false {
+            DebugFileLogger.log("injection: clipboard snapshot unavailable before paste")
+            guard retryingUnsentPaste else { return .notDelivered }
+            // At this point the coordinator would retain the result for manual paste.
+            // Offer that same copy to the verified original editor before giving up.
+            snapshot = nil
+        }
+        let unavailableResult: TextDeliveryResult = snapshot == nil ? .clipboardOnly : .notDelivered
+        guard let receipt = clipboard.write(text, transient: snapshot != nil, restoring: snapshot) else {
+            DebugFileLogger.log("injection: clipboard write unverified before paste")
+            return .clipboardWriteFailed
+        }
         let ownsClipboard = { self.clipboard.owns(text, receipt: receipt) }
         defer {
             if let snapshot, ownsClipboard() {
@@ -186,7 +198,8 @@ final class ClipboardDeliveryTransaction {
         let shouldDispatch = {
             guard target.isCurrent(), ownsClipboard() else { return false }
             switch target.observation() {
-            case .unchanged, .unavailable: return ownsClipboard()
+            case .unchanged: return ownsClipboard()
+            case .unavailable: return !retryingUnsentPaste && ownsClipboard()
             case .inserted, .changed, .selectionChanged, .targetChanged: return false
             }
         }
@@ -227,7 +240,7 @@ final class ClipboardDeliveryTransaction {
             guard attempt < maximumPolls, ProcessInfo.processInfo.systemUptime < deadline else { break }
             wait(configuration.verificationPollIntervalSeconds)
         }
-        return restoreOriginal ? dispatchResult : .pasteAttempted
+        return snapshot == nil ? .pasteAttempted : dispatchResult
     }
 }
 
@@ -331,10 +344,19 @@ final class TextDeliveryCoordinator {
         queue.async { [self] in
             let target = prepareTarget()
             if Self.requiresPaste(text) {
-                let outcome = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
-                    .deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: { dispatch in
-                        if dispatch == .inputDispatched { publish(dispatch) }
-                    })
+                let transaction = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
+                let reportDispatch: (TextDeliveryResult) -> Void = { dispatch in
+                    if dispatch == .inputDispatched { publish(dispatch) }
+                }
+                var outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: reportDispatch)
+                // These results are produced only before a shortcut or menu action was sent.
+                // Reuse the original target and selection, never a newly focused input.
+                if outcome == .notDelivered || outcome == .clipboardWriteFailed || outcome == .clipboardOnly {
+                    wait(configuration.pasteboardSettleSeconds)
+                    DebugFileLogger.log("injection: rechecking original editor for unsent multiline result=\(outcome)")
+                    outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult,
+                                                  retryingUnsentPaste: true, onDispatch: reportDispatch)
+                }
                 // A completed send already returned to the user. Its later cleanup
                 // must not overwrite a newer clipboard or change that feedback.
                 if result.withLock({ $0 == nil }) {

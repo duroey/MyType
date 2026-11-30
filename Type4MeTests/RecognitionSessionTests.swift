@@ -862,7 +862,7 @@ final class RecognitionSessionTests: XCTestCase {
 
     func testFinalizedEventPreservesLLMFailedFlag() {
         let successEvent = RecognitionEvent.finalized(text: "输出文本", injection: .inserted, llmFailed: false)
-        if case .finalized(let text, let injection, let llmFailed, _) = successEvent {
+        if case .finalized(let text, let injection, let llmFailed, _, _) = successEvent {
             XCTAssertEqual(text, "输出文本")
             XCTAssertEqual(injection, .inserted)
             XCTAssertFalse(llmFailed)
@@ -871,7 +871,7 @@ final class RecognitionSessionTests: XCTestCase {
         }
 
         let failedEvent = RecognitionEvent.finalized(text: "原文文本", injection: .copiedToClipboard, llmFailed: true)
-        if case .finalized(let text, let injection, let llmFailed, _) = failedEvent {
+        if case .finalized(let text, let injection, let llmFailed, _, _) = failedEvent {
             XCTAssertEqual(text, "原文文本")
             XCTAssertEqual(injection, .copiedToClipboard)
             XCTAssertTrue(llmFailed)

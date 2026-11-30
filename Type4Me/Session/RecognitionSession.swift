@@ -4047,7 +4047,7 @@ actor RecognitionSession {
             }
             emitRecognitionEvent(
                 .finalized(text: finalText, injection: injectionResult.outcome, llmFailed: llmFailed,
-                           failureReason: llmFailed ? pendingCredentialFailure : nil),
+                           failureReason: llmFailed ? pendingCredentialFailure : nil, wasCancelled: wasCancelled),
                 ownerGeneration: myGeneration
             )
             DebugFileLogger.log("stop: finalized emitted after generation check (llmFailed=\(llmFailed))")

@@ -1779,6 +1779,7 @@ final class AppState {
         didSet {
             agentRoutingResult = nil
             processingFailureFeedback = nil
+            if previousDeliveryNotice == .visible { previousDeliveryNotice = .none }
         }
     }
     private(set) var processingFailureFeedback: ProcessingFailureFeedback?
@@ -1795,6 +1796,8 @@ final class AppState {
 
     /// Keep only the newest, still relevant notice while a session owns the bar.
     private var pendingTransientNotification: TransientNotification?
+    private enum PreviousDeliveryNotice { case none, pending, visible }
+    private var previousDeliveryNotice = PreviousDeliveryNotice.none
     var activityKind: RecordingActivityKind = .standard
     var latestReviseUndoTicketID: UUID? = nil
     var isQwen3OnlyMode: Bool {
@@ -1907,13 +1910,14 @@ final class AppState {
     }
 
     func showFocusWaiting() {
+        if previousDeliveryNotice == .visible && barPhase == .done { return }
         segments = []
         audioLevel.current = 0
         recordingStartDate = nil
         feedbackMessage = L("已完成", "Done")
         processingLabelOverride = nil
         barPhase = .focusWaiting
-        onShowPanel?()
+        if !presentPendingDeliveryNotice() { onShowPanel?() }
     }
 
     func markRecordingReady() {
@@ -2133,11 +2137,7 @@ final class AppState {
         segments = []
         audioLevel.current = 0
         pinsTranscriptPopup = false
-        if let message = takePendingTransientNotification() {
-            presentTransientNotification(message, delay: .seconds(2))
-        } else {
-            onHidePanel?()
-        }
+        finishHidingPanel()
     }
 
     func showReviseProcessing() {
@@ -2316,8 +2316,40 @@ final class AppState {
     /// Returns:
     ///   Localized routing feedback, or the existing message for other feedback.
     func feedbackMessage(for language: AppLanguage) -> String {
-        processingFailureFeedback?.message(english: language == .en)
+        if previousDeliveryNotice == .visible { return Self.previousDeliveryMessage(for: language) }
+        return processingFailureFeedback?.message(english: language == .en)
             ?? agentRoutingResult?.message(language: language) ?? feedbackMessage
+    }
+
+    /// Preserve a failed earlier delivery while a newer recording owns the floating bar.
+    func notePreviousDictationNeedsAttention() {
+        if previousDeliveryNotice == .visible && barPhase == .done { return }
+        previousDeliveryNotice = .pending
+        if barPhase == .hidden || barPhase == .focusWaiting {
+            _ = presentPendingDeliveryNotice()
+        }
+    }
+
+    private static func previousDeliveryMessage(for language: AppLanguage) -> String {
+        language == .en ? "Previous input unconfirmed. Find it in History." : "上一段输入未确认，可在历史记录中找回"
+    }
+
+    private func presentPendingDeliveryNotice() -> Bool {
+        guard previousDeliveryNotice == .pending else { return false }
+        feedbackKind = .warning
+        showDone(message: Self.previousDeliveryMessage(for: .current), delay: .seconds(3), companionOutcome: .warning)
+        previousDeliveryNotice = .visible
+        onShowPanel?()
+        return true
+    }
+
+    private func finishHidingPanel() {
+        if presentPendingDeliveryNotice() { return }
+        if let message = takePendingTransientNotification() {
+            presentTransientNotification(message, delay: .seconds(2))
+        } else {
+            onHidePanel?()
+        }
     }
 
     // MARK: Computed
@@ -2407,11 +2439,7 @@ final class AppState {
             DebugFileLogger.log("autoHide: barPhase → .hidden (was \(phase))")
             barPhase = .hidden
             pinsTranscriptPopup = false
-            if let message = takePendingTransientNotification() {
-                presentTransientNotification(message, delay: .seconds(2))
-            } else {
-                onHidePanel?()
-            }
+            finishHidingPanel()
         }
     }
 }

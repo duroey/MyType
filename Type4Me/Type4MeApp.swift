@@ -537,7 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         self.hotkeyManager.isProcessing = false
                         self.hotkeyManager.resetActiveState()
-                    case .finalized(let text, let injection, let llmFailed, let failureReason):
+                    case .finalized(let text, let injection, let llmFailed, let failureReason, _):
                         appState.finalize(text: text, outcome: injection, llmFailed: llmFailed, failureReason: failureReason)
                         if injection == .inserted,
                            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1488,13 +1488,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recordSelectionAskRecordingDidEnd(.finish)
                 hotkeyManager.isProcessing = false
             }
-        case .finalized(let text, let injection, _, _):
+        case .finalized(let text, let injection, _, _, let wasCancelled):
+            if !wasCancelled, injection.requiresAttention, !text.isEmpty {
+                appState.notePreviousDictationNeedsAttention()
+            }
             if injection == .inserted,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 cmuxDefaultReplyController.markFocusedSurfaceUserInput()
             }
         default:
-            DebugFileLogger.log("recognition event suppressed for queued recording start: \(event)")
+            break
         }
     }
 

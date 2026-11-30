@@ -676,6 +676,22 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.feedbackMessage, "找不到麦克风")
     }
 
+    func testOlderUndeliveredDictationWaitsForNewRecordingAndLocalizesWhileVisible() {
+        let appState = AppState()
+        appState.barPhase = .recording
+        appState.notePreviousDictationNeedsAttention()
+        XCTAssertEqual(appState.barPhase, .recording)
+        appState.cancel()
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "上一段输入未确认，可在历史记录中找回")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "Previous input unconfirmed. Find it in History.")
+        appState.showFocusWaiting()
+        XCTAssertEqual(appState.barPhase, .done)
+        appState.showError("other")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "other")
+    }
+
     func testTransientNotificationUsesExistingCompletionPresentationWhenIdle() {
         let appState = AppState()
         var showCount = 0
