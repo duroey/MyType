@@ -58,6 +58,7 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(result, .clipboardOnly)
         XCTAssertEqual(board.pasteboard.string(forType: .string), "第一行\n第二行")
         XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
+        XCTAssertEqual(target.shortcutCalls, 1)
         XCTAssertEqual(target.unicodeCalls + target.directCalls, 0)
     }
 
@@ -346,12 +347,10 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
     }
 
-    /// A failed clipboard snapshot previously left only the next single-line utterance in the field.
-    func testMultilineFallbackReachesOriginalEditorBeforeQueuedShortUtterance() async {
+    func testMultilineAndFollowingShortUtteranceEachReachEditorOnce() async {
         let board = isolatedClipboard()
-        let flaky = FirstSnapshotUnavailableClipboard(base: board)
         let queue = DispatchQueue(label: "MyType.tests.previous-utterance")
-        let delivery = TextDeliveryCoordinator(clipboard: flaky, queue: queue, wait: { _ in })
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
         let first = SimpleDeliveryTarget()
         let last = SimpleDeliveryTarget()
         var field = ""
@@ -371,26 +370,21 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(field, "第一段。\n第二段。最后一句。")
         XCTAssertEqual(first.shortcutCalls, 1)
         XCTAssertEqual(last.unicodeCalls, 1)
-        XCTAssertEqual(flaky.captures, 2)
         XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 
-    func testUnavailableBackupLeavesClipboardIntactEvenAfterRetry() async {
-        for observation in [TextDeliveryObservation.unchanged, .changed, .selectionChanged, .targetChanged, .unavailable] {
-            let backing = isolatedClipboard()
-            var config = TextDeliveryConfiguration()
-            config.maximumClipboardSnapshotBytes = 2
-            let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: config)
-            let queue = DispatchQueue(label: "MyType.tests.unsent-paste")
-            let delivery = TextDeliveryCoordinator(clipboard: board, configuration: config, queue: queue, wait: { _ in })
-            let target = SimpleDeliveryTarget()
-            target.observe = { observation }
-            let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
-            queue.sync {}
-            XCTAssertEqual(result, .clipboardBackupUnavailable)
-            XCTAssertEqual(target.shortcutCalls, 0)
-            XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
-        }
+    func testBackupFailureEndsDeliveryOnFirstAttempt() async {
+        let board = isolatedClipboard()
+        let unavailable = FirstSnapshotUnavailableClipboard(base: board)
+        let queue = DispatchQueue(label: "MyType.tests.unavailable-backup")
+        let delivery = TextDeliveryCoordinator(clipboard: unavailable, queue: queue, wait: { _ in })
+        let target = SimpleDeliveryTarget()
+        let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
+        queue.sync {}
+        XCTAssertEqual(result, .clipboardBackupUnavailable)
+        XCTAssertEqual(unavailable.captures, 1)
+        XCTAssertEqual(target.shortcutCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 
     /// A later target snapshots the field after the earlier paste has actually changed it.
