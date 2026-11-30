@@ -10,7 +10,7 @@ enum LookToSpeakReadinessPresentation {
     ///   calibrating: Whether an explicit face-enrollment attempt owns the camera.
     ///   identityAvailable: Last face-model load result, if known.
     ///   speakerAvailable: Last audiovisual-model load result, if known.
-    ///   hasVideoWindow: Whether recent distinct face frames can fill the actual model window.
+    ///   hasVideoWindow: Whether at least half the analyzed frames faced the screen with usable speaker input.
     /// Returns:
     ///   A display state that cannot claim readiness from face direction alone.
     static func resolve(
@@ -29,7 +29,7 @@ enum LookToSpeakReadinessPresentation {
         if speakerAvailable == false { return .speakerUnavailable }
         // An absent or unmatched face cannot supply owner crops. Keep that
         // actionable waiting reason instead of reporting an analysis failure.
-        if state == .waitingForFace || state == .waitingForOwner { return state }
+        if state != .attentive { return state }
         guard hasVideoWindow else { return .analysisUnavailable }
         return state
     }

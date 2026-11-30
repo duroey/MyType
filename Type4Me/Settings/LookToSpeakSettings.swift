@@ -23,7 +23,7 @@ enum LookToSpeakSettings {
         var visualMaximumAge: TimeInterval = 0.45
         var audioMaximumAge: TimeInterval = 0.45
         var statusPollInterval: TimeInterval = 0.10
-        var attentionHold: TimeInterval = 0.25
+        var attentionHold: TimeInterval = 1.0
         var yawTolerance = 0.32
         var pitchTolerance = 0.30
         var eyeTolerance = 0.24
@@ -57,6 +57,10 @@ enum LookToSpeakSettings {
         static let mouthSustainedChangingFrames = 3
         static let minimumRegionPointCount = 4
 
+        /// The existing advanced timing preferences size one window of distinct analyzed frames.
+        var attentionWindowDuration: TimeInterval { max(attentionHold, eyeAwayHold) }
+        var attentionWindowFrames: Int { max(2, Int(ceil(attentionWindowDuration * cameraFramesPerSecond))) }
+
         /// Validates direct configuration values before they can admit recording.
         var isValid: Bool {
             let positive = [
@@ -71,6 +75,7 @@ enum LookToSpeakSettings {
             ]
             return positive.allSatisfy { $0.isFinite && $0 > 0 }
                 && (10...12).contains(cameraFramesPerSecond)
+                && attentionWindowDuration * cameraFramesPerSecond <= Double(Self.maximumBufferedSamples)
                 && calibrationMinimumSamples >= 2
                 && calibrationMinimumSamples <= Self.maximumBufferedSamples
                 && calibrationDuration < calibrationTimeout

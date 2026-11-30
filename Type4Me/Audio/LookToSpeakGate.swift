@@ -78,7 +78,14 @@ struct LookToSpeakGate: Sendable {
     private var sessionStartedAt: TimeInterval?
     private var lastObservationAt: TimeInterval?
     private var attentionSince: TimeInterval?
-    private var eyeAwaySince: TimeInterval?
+    private struct AttentionFrame: Sendable {
+        let time: TimeInterval
+        let facing: Bool
+        let speechInputReady: Bool
+    }
+    private var attentionFrames: [AttentionFrame] = []
+    private var lastAttentionLoss: TimeInterval?
+    private(set) var hasReadyVideoMajority = false
     private var rawMouthReadings: [MouthReading] = []
     private var mouthReadings: [MouthReading] = []
     private var lastMouthMotionAt: TimeInterval?
@@ -177,7 +184,7 @@ struct LookToSpeakGate: Sendable {
     /// Args:
     ///   observation: Transient visual measurements from a unique camera frame.
     ///   now: Current monotonic process uptime, never a wall-clock date.
-    mutating func consume(_ observation: LookToSpeakObservation, now: TimeInterval) {
+    mutating func consume(_ observation: LookToSpeakObservation, now: TimeInterval, hasUsableVideo: Bool = false) {
         guard active, configuration.isValid,
               observation.sourceEpoch >= 0,
               isFresh(observation.timestamp, maximumAge: configuration.visualMaximumAge, now: now) else {
@@ -204,26 +211,41 @@ struct LookToSpeakGate: Sendable {
             state = enrollingOwner ? .waitingForFace : .waitingForOwner
             return
         }
-        guard usablePose(observation) else {
-            revokeAttention()
-            calibrationReadings.removeAll(keepingCapacity: true)
-            state = .analysisUnavailable
-            return
-        }
+        let usable = usablePose(observation)
         if reference == nil {
+            guard usable else {
+                calibrationReadings.removeAll(keepingCapacity: true)
+                state = .analysisUnavailable
+                return
+            }
             updateCalibration(observation, now: now)
-            guard reference != nil else { return }
         }
-        guard let reference, facesReference(observation, reference: reference) else {
-            revokeAttention()
-            state = .waitingForAttention
-            return
+        guard let reference else { return }
+
+        let facing = usable && facesReference(observation, reference: reference)
+        let time = observation.timestamp
+        let capacity = configuration.attentionWindowFrames
+        let oldest = time - configuration.attentionWindowDuration - configuration.visualMaximumAge
+        attentionFrames.removeAll { $0.time < oldest }
+        if attentionFrames.count == capacity { attentionFrames.removeFirst() }
+        attentionFrames.append(.init(time: time, facing: facing, speechInputReady: facing && hasUsableVideo))
+        let full = attentionFrames.count == capacity
+        let attentive = full && attentionFrames.filter(\.facing).count * 2 >= capacity
+        hasReadyVideoMajority = full && attentionFrames.filter(\.speechInputReady).count * 2 >= capacity
+
+        if attentive, !attentionAuthorized {
+            let boundary = lastAttentionLoss ?? -.infinity
+            attentionSince = attentionFrames.first { $0.facing && $0.time > boundary }?.time
+        } else if !attentive, attentionAuthorized {
+            authorizationEpoch &+= 1
+            attentionSince = nil
+            lastAttentionLoss = time
+            clearMouth()
         }
-        if attentionSince == nil { attentionSince = observation.timestamp }
-        attentionAuthorized = observation.timestamp - (attentionSince ?? observation.timestamp)
-            >= configuration.attentionHold
-        state = attentionAuthorized ? .attentive : .waitingForAttention
-        updateMouth(observation)
+        attentionAuthorized = attentive
+        if attentive { state = .attentive }
+        else { state = usable ? .waitingForAttention : .analysisUnavailable }
+        if facing { updateMouth(observation) } else { clearMouth() }
     }
 
     /// Expires live evidence even when the camera stops producing callbacks.
@@ -271,7 +293,7 @@ struct LookToSpeakGate: Sendable {
     /// Args:
     ///   now: Current monotonic time used to reject expired or future visual evidence.
     /// Returns:
-    ///   The first continuously matching pose, including the hold before readiness, or nil without
+    ///   The first supporting frame of this voting interval, or nil without
     ///   current attention. This interval is independent of lip movement and utterance rearming.
     func attentionIntervalStart(now: TimeInterval) -> TimeInterval? {
         isAttentive(now: now) ? attentionSince : nil
@@ -375,23 +397,16 @@ struct LookToSpeakGate: Sendable {
     ///   observation: Fresh pose and optional quality-filtered pupil coordinates.
     ///   reference: Calibrated frontal direction for this camera.
     /// Returns:
-    ///   Whether direction evidence still matches, with a bounded hold only for an established eye signal.
-    private mutating func facesReference(_ observation: LookToSpeakObservation, reference: Reference) -> Bool {
+    ///   Whether this frame's head and reliable eye measurements face the calibrated direction.
+    private func facesReference(_ observation: LookToSpeakObservation, reference: Reference) -> Bool {
         guard let yaw = observation.yaw, let pitch = observation.pitch,
               abs(yaw - reference.yaw) <= configuration.yawTolerance,
               abs(pitch - reference.pitch) <= configuration.pitchTolerance else { return false }
-        var eyesAway = false
         for (measured, baseline) in [(observation.eyeX, reference.eyeX), (observation.eyeY, reference.eyeY)] {
             if let measured = reliableEyeValue(measured), let baseline,
-               abs(measured - baseline) > configuration.eyeTolerance { eyesAway = true }
+               abs(measured - baseline) > configuration.eyeTolerance { return false }
         }
-        guard eyesAway else {
-            eyeAwaySince = nil
-            return true
-        }
-        guard attentionAuthorized else { return false }
-        if eyeAwaySince == nil { eyeAwaySince = observation.timestamp }
-        return observation.timestamp - (eyeAwaySince ?? observation.timestamp) < configuration.eyeAwayHold
+        return true
     }
 
     /// Confirms mouth changes with a short median filter and retains original measurement times.
@@ -464,7 +479,9 @@ struct LookToSpeakGate: Sendable {
         if attentionAuthorized { authorizationEpoch &+= 1 }
         attentionAuthorized = false
         attentionSince = nil
-        eyeAwaySince = nil
+        attentionFrames.removeAll(keepingCapacity: true)
+        hasReadyVideoMajority = false
+        lastAttentionLoss = nil
         clearMouth()
     }
 
@@ -473,7 +490,9 @@ struct LookToSpeakGate: Sendable {
         if incrementEpoch { authorizationEpoch &+= 1 }
         attentionAuthorized = false
         attentionSince = nil
-        eyeAwaySince = nil
+        attentionFrames.removeAll(keepingCapacity: true)
+        hasReadyVideoMajority = false
+        lastAttentionLoss = nil
         lastObservationAt = nil
         sessionStartedAt = nil
         sourceEpoch = nil

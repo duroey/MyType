@@ -630,7 +630,8 @@ final class LookToSpeakMonitor {
                 speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
-            gate.consume(observation, now: now)
+            let hasVideo = !isCalibrating && activeSpeaker.hasUsableVideoInput(now: now)
+            gate.consume(observation, now: now, hasUsableVideo: hasVideo)
             if isCalibrating {
                 if !hadReference, gate.hasReference {
                     camera?.beginIdentityEnrollment(after: observation.timestamp, sourceEpoch: observation.sourceEpoch,
@@ -739,7 +740,7 @@ final class LookToSpeakMonitor {
         let visibleState = LookToSpeakReadinessPresentation.resolve(
             state: controlState, monitoring: requested, calibrating: isCalibrating,
             identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
-            hasVideoWindow: activeSpeaker.hasUsableVideoInput(now: ProcessInfo.processInfo.systemUptime)
+            hasVideoWindow: gate.hasReadyVideoMajority
         )
         let controlChanged = state != controlState
         let presentationChanged = presentationState != visibleState

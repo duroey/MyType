@@ -1,13 +1,6 @@
 import XCTest
 @testable import Type4Me
 
-private extension CameraCompanionPresentationStability {
-    mutating func observe(_ state: LookToSpeakState, at now: TimeInterval) -> LookToSpeakIndicatorPresentation {
-        let requested = LookToSpeakIndicatorPresentation.resolve(state: state, preparing: false)
-        return resolve(requested, visualState: state, now: now)
-    }
-}
-
 /// Replays readiness flicker and real-frame limitations without opening capture devices.
 final class CameraCompanionReadinessTests: XCTestCase {
     /// Unusable model input changes feedback without emitting a false attention-loss control event.
@@ -55,104 +48,49 @@ final class CameraCompanionReadinessTests: XCTestCase {
         XCTAssertEqual(displayEvents, [.permissionDenied])
     }
 
-    /// The observed subsecond ready/wait pattern must not replay a ready gesture every second.
-    func testRepeatedShortReadyBurstsRemainWaiting() {
-        var presentation = CameraCompanionPresentationStability()
-        for second in 0..<20 {
-            let start = 100 + Double(second)
-            XCTAssertEqual(presentation.observe(.waitingForAttention, at: start), .waiting)
-            XCTAssertEqual(presentation.observe(.attentive, at: start + 0.2), .waiting)
-            XCTAssertEqual(presentation.observe(.attentive, at: start + 0.5), .waiting)
-            XCTAssertEqual(presentation.observe(.waitingForAttention, at: start + 0.6), .waiting)
-            XCTAssertNil(presentation.readinessDeadline)
+    /// At the default cadence exactly six nonconsecutive successes in twelve distinct frames qualify.
+    func testReadinessUsesTheLatestRealFramesIncludingTies() {
+        var configuration = LookToSpeakSettings.Configuration()
+        XCTAssertEqual(configuration.attentionWindowFrames, 12)
+        configuration.calibrationDuration = 0.25
+        configuration.calibrationMinimumSamples = 3
+        var gate = LookToSpeakGate(configuration: configuration)
+        func frame(_ index: Int, facing: Bool, video: Bool = true, source: Int = 0) {
+            let time = 100 + Double(index) / 12
+            let observation = LookToSpeakObservation(timestamp: time, faceCount: 1, confidence: 1,
+                faceHeight: 0.4, yaw: facing ? 0 : 0.7, pitch: 0, sourceEpoch: source, ownerMatched: true)
+            gate.consume(observation, now: time, hasUsableVideo: video)
         }
-    }
-
-    /// Repeated layout and heartbeat updates cannot postpone a stable readiness deadline.
-    func testSustainedReadyCompletesAtTheOriginalDeadline() throws {
-        var presentation = CameraCompanionPresentationStability()
-        XCTAssertEqual(presentation.observe(.attentive, at: 100), .waiting)
-        let deadline = try XCTUnwrap(presentation.readinessDeadline)
-        for tick in 1..<6 {
-            XCTAssertEqual(presentation.observe(.attentive, at: 100 + Double(tick) / 10), .waiting)
-            XCTAssertEqual(presentation.readinessDeadline, deadline)
+        gate.start(now: 100)
+        for n in 0...4 { frame(n, facing: true) }
+        XCTAssertTrue(gate.hasReference)
+        gate.stop()
+        gate.start(now: 101)
+        for n in 12...22 {
+            frame(n, facing: n.isMultiple(of: 2))
+            frame(n, facing: true)
+            gate.expire(now: 100 + Double(n) / 12)
+            XCTAssertFalse(gate.hasReadyVideoMajority)
         }
-        XCTAssertEqual(presentation.observe(.attentive, at: deadline), .ready)
-        XCTAssertNil(presentation.readinessDeadline)
-        XCTAssertEqual(presentation.observe(.attentive, at: deadline + 1), .ready)
-    }
-
-    /// Neither readiness deadline delays recording, opt-out, or an actionable problem.
-    func testRecordingAndHardStateChangesNeverWaitForReadiness() throws {
-        let immediate: [LookToSpeakIndicatorPresentation] = [
-            .preparing, .listening, .thinking, .hidden, .minimal, .paused, .standby,
-            .notice(.cameraPermission), .notice(.permissionDenied), .notice(.cameraUnavailable),
-            .notice(.calibration), .notice(.speakerUnavailable), .notice(.identityUnavailable),
-            .notice(.enrollmentRequired),
-        ]
-        for state in immediate {
-            var presentation = CameraCompanionPresentationStability()
-            _ = presentation.observe(.attentive, at: 100)
-            let deadline = try XCTUnwrap(presentation.readinessDeadline)
-            var confirmed = presentation
-            XCTAssertEqual(confirmed.observe(.attentive, at: deadline), .ready)
-            XCTAssertEqual(confirmed.observe(.analysisUnavailable, at: deadline + 0.1), .ready)
-            XCTAssertEqual(confirmed.resolve(state, visualState: .analysisUnavailable, now: deadline + 0.2), state)
-            XCTAssertNil(confirmed.readinessDeadline)
-            XCTAssertEqual(presentation.resolve(state, visualState: .attentive, now: 100.1), state)
-            XCTAssertNil(presentation.readinessDeadline)
-        }
-    }
-
-    func testBriefMixedVisualGapsDoNotBlinkOrPostponeLoss() throws {
-        var presentation = CameraCompanionPresentationStability()
-        _ = presentation.observe(.attentive, at: 100)
-        let readyAt = try XCTUnwrap(presentation.readinessDeadline)
-        XCTAssertEqual(presentation.observe(.attentive, at: readyAt), .ready)
-        for second in 1...5 {
-            let start = readyAt + Double(second)
-            XCTAssertEqual(presentation.observe(.analysisUnavailable, at: start), .ready)
-            let expires = try XCTUnwrap(presentation.readinessDeadline)
-            XCTAssertEqual(presentation.observe(.waitingForAttention, at: start + 0.3), .ready)
-            XCTAssertEqual(presentation.readinessDeadline, expires)
-            XCTAssertEqual(presentation.observe(.attentive, at: start + 0.5), .ready)
-            XCTAssertNil(presentation.readinessDeadline)
-        }
-        XCTAssertEqual(presentation.observe(.waitingForAttention, at: readyAt + 6), .ready)
-        let expires = try XCTUnwrap(presentation.readinessDeadline)
-        var delayedRecovery = presentation
-        XCTAssertEqual(presentation.observe(.analysisUnavailable, at: expires), .notice(.analysisUnavailable))
-        XCTAssertNil(presentation.readinessDeadline)
-        XCTAssertEqual(delayedRecovery.observe(.attentive, at: expires + 0.1), .waiting)
-        XCTAssertGreaterThan(try XCTUnwrap(delayedRecovery.readinessDeadline), expires + 0.1)
-    }
-
-    /// A missing or unmatched owner cancels any visual hold and requires fresh confirmation.
-    func testLostOwnerRequiresANewFullHold() throws {
-        for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
-            var presentation = CameraCompanionPresentationStability()
-            _ = presentation.observe(.attentive, at: 100)
-            let readyAt = try XCTUnwrap(presentation.readinessDeadline)
-            XCTAssertEqual(presentation.observe(.attentive, at: readyAt), .ready)
-            XCTAssertEqual(presentation.observe(.waitingForAttention, at: readyAt + 0.1), .ready)
-            XCTAssertEqual(presentation.observe(state, at: readyAt + 0.2), .waiting)
-            XCTAssertNil(presentation.readinessDeadline)
-            XCTAssertEqual(presentation.observe(.attentive, at: readyAt + 0.3), .waiting)
-            let next = try XCTUnwrap(presentation.readinessDeadline)
-            XCTAssertEqual(next - readyAt - 0.3,
-                           CameraCompanionPresentationStability.Configuration.readinessConfirmationDuration,
-                           accuracy: 0.000001)
-        }
-    }
-
-    /// Clock resets and malformed time must never finish an old readiness hold.
-    func testInvalidOrBackwardsTimeCannotPublishReady() {
-        for time in [Double.nan, .infinity, -1, 99] {
-            var presentation = CameraCompanionPresentationStability()
-            _ = presentation.observe(.attentive, at: 100)
-            XCTAssertEqual(presentation.observe(.attentive, at: time), .waiting)
-            XCTAssertNil(presentation.readinessDeadline)
-        }
+        frame(23, facing: false)
+        XCTAssertEqual(gate.state, .attentive)
+        XCTAssertTrue(gate.hasReadyVideoMajority)
+        frame(24, facing: false)
+        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertEqual(gate.state, .waitingForAttention)
+        frame(25, facing: true, video: false)
+        XCTAssertEqual(gate.state, .attentive)
+        XCTAssertFalse(gate.hasReadyVideoMajority)
+        frame(26, facing: true)
+        frame(27, facing: true)
+        XCTAssertTrue(gate.hasReadyVideoMajority)
+        frame(28, facing: true, source: 1)
+        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertFalse(gate.isAttentive(now: 100 + 28.0 / 12))
+        for n in 29...39 { frame(n, facing: true, source: 1) }
+        XCTAssertTrue(gate.hasReadyVideoMajority)
+        gate.expire(now: 104)
+        XCTAssertFalse(gate.hasReadyVideoMajority)
     }
 
     /// A 5 fps source cannot advertise the fixed 25 fps model input merely because it sees a face.
@@ -160,7 +98,7 @@ final class CameraCompanionReadinessTests: XCTestCase {
         let slow = (0..<10).map { 100 + Double($0) / 5 }
         let usable = hasVideoWindow(slow, now: slow.last! + 0.01)
         XCTAssertFalse(usable)
-        for state in [LookToSpeakState.attentive, .waitingForAttention, .analysisUnavailable] {
+        for state in [LookToSpeakState.attentive, .analysisUnavailable] {
             XCTAssertEqual(resolve(state, hasVideoWindow: usable), .analysisUnavailable)
         }
     }

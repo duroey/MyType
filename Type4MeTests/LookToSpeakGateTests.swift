@@ -77,15 +77,17 @@ final class LookToSpeakGateTests: XCTestCase {
     func testAttentionIntervalRestartsAfterLookingAway() {
         var (gate, now) = readyGate()
         let previousStart = gate.attentionIntervalStart(now: now) ?? -1
-        now += 0.125
-        gate.consume(observation(at: now, yaw: 0.9), now: now)
+        for _ in 0..<2 {
+            now += 0.125
+            gate.consume(observation(at: now, yaw: 0.9), now: now)
+        }
         XCTAssertNil(gate.attentionIntervalStart(now: now))
         now += 0.125
         let returnStartedAt = now
         for index in 0...2 {
             let time = returnStartedAt + Double(index) * 0.125
             gate.consume(observation(at: time), now: time)
-            if index < 2 { XCTAssertNil(gate.attentionIntervalStart(now: time)) }
+            if index == 0 { XCTAssertNil(gate.attentionIntervalStart(now: time)) }
         }
 
         XCTAssertEqual(gate.attentionIntervalStart(now: returnStartedAt + 0.25) ?? -1,
@@ -239,9 +241,9 @@ final class LookToSpeakGateTests: XCTestCase {
         for index in 0..<2 {
             now += 0.125
             gate.consume(observation(at: now, yaw: 0.9), now: now)
-            XCTAssertFalse(gate.isAttentive(now: now))
+            XCTAssertEqual(gate.isAttentive(now: now), index == 0)
             XCTAssertNil(gate.speechEvidenceStart(now: now))
-            XCTAssertEqual(gate.authorizationEpoch, epoch + 1, "Rejection \(index) is the same lost interval.")
+            XCTAssertEqual(gate.authorizationEpoch, index == 0 ? epoch : epoch + 1)
         }
         for _ in 0..<3 {
             now += 0.125
@@ -267,6 +269,11 @@ final class LookToSpeakGateTests: XCTestCase {
         var missingPitch = observation(at: now)
         missingPitch.pitch = nil
         gate.consume(missingPitch, now: now)
+        XCTAssertTrue(gate.isAttentive(now: now))
+        now += 0.125
+        var stillMissing = observation(at: now)
+        stillMissing.pitch = nil
+        gate.consume(stillMissing, now: now)
         XCTAssertFalse(gate.isAttentive(now: now))
         XCTAssertEqual(gate.state, .analysisUnavailable)
     }

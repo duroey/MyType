@@ -85,12 +85,12 @@ final class LookToSpeakVisualStabilityTests: XCTestCase {
         XCTAssertEqual(gate.authorizationEpoch, epoch + 1)
     }
 
-    /// Strong head direction changes, stale frames and changed tracks never use the eye-noise grace.
+    /// Loss of the owner, stale frames and changed tracks immediately discard prior votes.
     func testHardBoundariesStillRevokeImmediately() {
         for kind in 0..<3 {
             var gate = readyGate()
             var sample = observation(at: 11.1)
-            if kind == 0 { sample.yaw = 0.9 }
+            if kind == 0 { sample.ownerMatched = false }
             if kind == 1 { sample.sourceEpoch = 2 }
             if kind == 2 { sample = observation(at: 10.1) }
             gate.consume(sample, now: 11.1)
@@ -139,6 +139,7 @@ final class LookToSpeakVisualStabilityTests: XCTestCase {
     ///   An attentive gate whose latest capture time is 11 seconds.
     private func readyGate() -> LookToSpeakGate {
         var configuration = LookToSpeakSettings.Configuration()
+        configuration.attentionHold = 0.25
         configuration.calibrationDuration = 0.25
         configuration.calibrationMinimumSamples = 3
         var gate = LookToSpeakGate(configuration: configuration)
