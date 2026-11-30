@@ -847,9 +847,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var sessionObservers: [NSObjectProtocol] = []
     private var activeGeneration: Int?
     private var configuration = LookToSpeakSettings.Configuration()
-    private var lastAnalysisAt: TimeInterval?
+    private var nextAnalysisAt: TimeInterval?
     private var trackedFace: CGRect?
-    private var trackedFaceAt: TimeInterval?
     private var speakerSourceEpoch = 0
     private var reportedAnalysisFailure = false
     private var captureClockMapper = CaptureClockTimestampMapper()
@@ -992,7 +991,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.session = session
             self.output = output
             activeGeneration = generation
-            lastAnalysisAt = nil
+            nextAnalysisAt = nil
             captureClockMapper.reset()
             installObservers(session: session, device: device, generation: generation)
             session.startRunning()
@@ -1078,7 +1077,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         if wirelessClockID != clockID {
             invalidateVisualSource(now: now)
             receive(.facePresenceInterrupted, packet.generation)
-            lastAnalysisAt = nil
+            nextAnalysisAt = nil
             wirelessClockID = clockID
         }
         consumeImage(image, timestamp: timestamp, generation: packet.generation,
@@ -1112,16 +1111,17 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                               allowsSpeakerFrames: Bool) {
         autoreleasepool {
             do {
-                if lastAnalysisAt.map({ timestamp >= $0 }) ?? true {
+                if nextAnalysisAt.map({ timestamp >= $0 }) ?? true {
+                    let interval = 1 / configuration.cameraFramesPerSecond
+                    let next = (nextAnalysisAt ?? timestamp) + interval
+                    nextAnalysisAt = next > timestamp ? next : timestamp + interval
                     let observation = try analyze(image, timestamp: timestamp)
-                    lastAnalysisAt = max(lastAnalysisAt ?? timestamp, timestamp - 1 / configuration.cameraFramesPerSecond)
-                        + 1 / configuration.cameraFramesPerSecond
                     guard isCurrent(generation) else { return }
                     reportedAnalysisFailure = false
                     receive(.observation(observation), generation)
                 }
-                if allowsSpeakerFrames, let face = trackedFace, let trackedFaceAt,
-                   timestamp - trackedFaceAt <= ActiveSpeakerTiming.maximumVideoGap,
+                guard !enrollingOwner else { return }
+                if allowsSpeakerFrames, let face = trackedFace, ownerTracker.isCurrent(at: timestamp),
                    let pixels = speakerCrop(image, face: face) {
                     receive(.speakerFrame(ActiveSpeakerVideoFrame(
                         timestamp: timestamp, grayscale: pixels, sourceEpoch: speakerSourceEpoch
@@ -1240,7 +1240,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 }
             }
             trackedFace = face.boundingBox
-            trackedFaceAt = timestamp
         } else {
             clearSpeakerTrack()
             if enrollingOwner {
@@ -1463,7 +1462,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private func clearSpeakerTrack() {
         if trackedFace != nil { speakerSourceEpoch &+= 1 }
         trackedFace = nil
-        trackedFaceAt = nil
     }
 
     /// Reproduces LR-ASD's lower-central face crop without saving a camera image.
@@ -1594,7 +1592,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         output = nil
         activeGeneration = nil
         enrollmentPoseReadyAt = nil
-        lastAnalysisAt = nil
+        nextAnalysisAt = nil
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0
         ownerTracker.invalidate(now: ProcessInfo.processInfo.systemUptime)

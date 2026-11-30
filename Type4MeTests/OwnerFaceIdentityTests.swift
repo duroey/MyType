@@ -103,6 +103,22 @@ final class OwnerFaceIdentityTests: XCTestCase {
         XCTAssertEqual(tracker.epoch, epoch)
     }
 
+    /// Reading the crop box on intervening frames cannot extend tracking or biometric freshness.
+    func testVideoFramesBetweenLandmarkChecksCannotRenewTheOwner() {
+        var tracker = OwnerFaceTracker()
+        XCTAssertFalse(tracker.isCurrent(at: 10))
+        _ = tracker.confirm(ownerBox, candidates: [ownerBox], capturedAt: 10, now: 10)
+        XCTAssertTrue(tracker.isCurrent(at: 10.123))
+        XCTAssertFalse(tracker.isCurrent(at: 10.251))
+        for i in 1...5 {
+            XCTAssertEqual(tracker.observe([ownerBox], timestamp: 10 + Double(i) / 8), 0)
+        }
+        XCTAssertTrue(tracker.isCurrent(at: 10.68))
+        XCTAssertFalse(tracker.isCurrent(at: 10.701))
+        tracker.invalidate(now: 10.71)
+        XCTAssertFalse(tracker.isCurrent(at: 10.72))
+    }
+
     /// An old recognition result cannot revive evidence after the owner disappeared.
     func testTrackRevokesMissingAmbiguousAndExpiredOwners() {
         var tracker = OwnerFaceTracker()

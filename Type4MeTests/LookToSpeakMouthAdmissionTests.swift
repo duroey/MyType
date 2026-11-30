@@ -181,6 +181,7 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
     /// Produces calibrated, attentive scalar evidence without opening a camera.
     private func readyVisual() -> LookToSpeakGate {
         var configuration = LookToSpeakSettings.Configuration()
+        configuration.cameraFramesPerSecond = 12
         configuration.attentionHold = 0.25
         configuration.calibrationDuration = 0.25
         configuration.calibrationMinimumSamples = 3

@@ -388,6 +388,10 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertTrue(LookToSpeakSettings.isEnabled(userDefaults: defaults))
         defaults.set(Double.infinity, forKey: "tf_lookToSpeakMouthWindow")
         XCTAssertTrue(LookToSpeakSettings.Configuration.load(userDefaults: defaults).isValid)
+        for rate in [8.0, 10.0, 12.0] {
+            defaults.set(rate, forKey: "tf_lookToSpeakCameraFPS")
+            XCTAssertEqual(LookToSpeakSettings.Configuration.load(userDefaults: defaults).cameraFramesPerSecond, rate)
+        }
     }
 
     /// Supplies Chinese and English for every persistent visual status surface.
@@ -409,7 +413,7 @@ final class LookToSpeakGateTests: XCTestCase {
         var configuration = LookToSpeakSettings.Configuration()
         configuration.calibrationDuration = 0.25
         configuration.calibrationMinimumSamples = 3
-        configuration.attentionHold = 0.25
+        configuration.attentionHold = 0.375 // Three observations at the fixture's 8 fps.
         return configuration
     }
 

@@ -48,15 +48,16 @@ final class CameraCompanionReadinessTests: XCTestCase {
         XCTAssertEqual(displayEvents, [.permissionDenied])
     }
 
-    /// At the default cadence exactly six nonconsecutive successes in twelve distinct frames qualify.
+    /// At the default cadence four nonconsecutive successes in eight distinct frames qualify.
     func testReadinessUsesTheLatestRealFramesIncludingTies() {
         var configuration = LookToSpeakSettings.Configuration()
-        XCTAssertEqual(configuration.attentionWindowFrames, 12)
+        XCTAssertEqual(configuration.cameraFramesPerSecond, 8)
+        XCTAssertEqual(configuration.attentionWindowFrames, 8)
         configuration.calibrationDuration = 0.25
         configuration.calibrationMinimumSamples = 3
         var gate = LookToSpeakGate(configuration: configuration)
         func frame(_ index: Int, facing: Bool, video: Bool = true, source: Int = 0) {
-            let time = 100 + Double(index) / 12
+            let time = 100 + Double(index) / configuration.cameraFramesPerSecond
             let observation = LookToSpeakObservation(timestamp: time, faceCount: 1, confidence: 1,
                 faceHeight: 0.4, yaw: facing ? 0 : 0.7, pitch: 0, sourceEpoch: source, ownerMatched: true)
             gate.consume(observation, now: time, hasUsableVideo: video)
@@ -66,28 +67,28 @@ final class CameraCompanionReadinessTests: XCTestCase {
         XCTAssertTrue(gate.hasReference)
         gate.stop()
         gate.start(now: 101)
-        for n in 12...22 {
+        for n in 8...14 {
             frame(n, facing: n.isMultiple(of: 2))
             frame(n, facing: true)
-            gate.expire(now: 100 + Double(n) / 12)
+            gate.expire(now: 100 + Double(n) / configuration.cameraFramesPerSecond)
             XCTAssertFalse(gate.hasReadyVideoMajority)
         }
-        frame(23, facing: false)
+        frame(15, facing: false)
         XCTAssertEqual(gate.state, .attentive)
         XCTAssertTrue(gate.hasReadyVideoMajority)
-        frame(24, facing: false)
+        frame(16, facing: false)
         XCTAssertFalse(gate.hasReadyVideoMajority)
         XCTAssertEqual(gate.state, .waitingForAttention)
-        frame(25, facing: true, video: false)
+        frame(17, facing: true, video: false)
         XCTAssertEqual(gate.state, .attentive)
         XCTAssertFalse(gate.hasReadyVideoMajority)
-        frame(26, facing: true)
-        frame(27, facing: true)
+        frame(18, facing: true)
+        frame(19, facing: true)
         XCTAssertTrue(gate.hasReadyVideoMajority)
-        frame(28, facing: true, source: 1)
+        frame(20, facing: true, source: 1)
         XCTAssertFalse(gate.hasReadyVideoMajority)
-        XCTAssertFalse(gate.isAttentive(now: 100 + 28.0 / 12))
-        for n in 29...39 { frame(n, facing: true, source: 1) }
+        XCTAssertFalse(gate.isAttentive(now: 102.5))
+        for n in 21...27 { frame(n, facing: true, source: 1) }
         XCTAssertTrue(gate.hasReadyVideoMajority)
         gate.expire(now: 104)
         XCTAssertFalse(gate.hasReadyVideoMajority)

@@ -139,6 +139,7 @@ final class LookToSpeakVisualStabilityTests: XCTestCase {
     ///   An attentive gate whose latest capture time is 11 seconds.
     private func readyGate() -> LookToSpeakGate {
         var configuration = LookToSpeakSettings.Configuration()
+        configuration.cameraFramesPerSecond = 12
         configuration.attentionHold = 0.25
         configuration.calibrationDuration = 0.25
         configuration.calibrationMinimumSamples = 3

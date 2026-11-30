@@ -274,6 +274,14 @@ struct OwnerFaceTracker: Sendable {
         return index
     }
 
+    /// Lets intervening video frames use a verified face without renewing either timestamp.
+    func isCurrent(at timestamp: TimeInterval) -> Bool {
+        guard timestamp.isFinite, let verifiedAt, let lastObservedAt else { return false }
+        return timestamp >= lastObservedAt && timestamp >= verifiedAt
+            && timestamp - lastObservedAt <= OwnerFaceSettings.maximumTrackingGap
+            && timestamp - verifiedAt <= OwnerFaceSettings.identityLease
+    }
+
     /// Tracks only an unambiguous owner while its original identity lease is fresh.
     ///
     /// Args:
@@ -283,11 +291,7 @@ struct OwnerFaceTracker: Sendable {
     ///   Selected owner index, or nil after loss, overlap, expiry or discontinuity.
     mutating func observe(_ candidates: [CGRect], timestamp: TimeInterval) -> Int? {
         guard let box else { return nil }
-        guard timestamp.isFinite, let verifiedAt, let lastObservedAt,
-              timestamp >= lastObservedAt, timestamp >= verifiedAt,
-              timestamp - verifiedAt <= OwnerFaceSettings.identityLease,
-              timestamp - lastObservedAt <= OwnerFaceSettings.maximumTrackingGap,
-              let index = association(box, candidates: candidates) else {
+        guard isCurrent(at: timestamp), let index = association(box, candidates: candidates) else {
             invalidate(now: timestamp)
             return nil
         }

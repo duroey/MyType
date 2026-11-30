@@ -19,7 +19,9 @@ enum LookToSpeakSettings {
 
     /// Named visual thresholds; these do not replace the existing audio thresholds.
     struct Configuration: Equatable, Sendable {
-        var cameraFramesPerSecond = 12.0
+        // Three measured lip changes must fit in the default 0.40 s window.
+        static let analysisFrameRates = 8.0...12.0
+        var cameraFramesPerSecond = Self.analysisFrameRates.lowerBound
         var visualMaximumAge: TimeInterval = 0.45
         var audioMaximumAge: TimeInterval = 0.45
         var statusPollInterval: TimeInterval = 0.10
@@ -74,7 +76,7 @@ enum LookToSpeakSettings {
                 mouthOnsetMaximumLead, mouthEvidenceMaximumAge,
             ]
             return positive.allSatisfy { $0.isFinite && $0 > 0 }
-                && (10...12).contains(cameraFramesPerSecond)
+                && Self.analysisFrameRates.contains(cameraFramesPerSecond)
                 && attentionWindowDuration * cameraFramesPerSecond <= Double(Self.maximumBufferedSamples)
                 && calibrationMinimumSamples >= 2
                 && calibrationMinimumSamples <= Self.maximumBufferedSamples
@@ -99,7 +101,7 @@ enum LookToSpeakSettings {
         static func load(userDefaults: UserDefaults = .standard) -> Configuration {
             var result = Configuration()
             let overrides: [(String, WritableKeyPath<Configuration, Double>, ClosedRange<Double>)] = [
-                ("CameraFPS", \.cameraFramesPerSecond, 10...12),
+                ("CameraFPS", \.cameraFramesPerSecond, Self.analysisFrameRates),
                 ("VisualMaximumAge", \.visualMaximumAge, 0.15...1),
                 ("AudioMaximumAge", \.audioMaximumAge, 0.15...1),
                 ("StatusPollInterval", \.statusPollInterval, 0.05...0.25),
