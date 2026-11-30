@@ -8,7 +8,7 @@ enum AgentInboxPresentation: Equatable {
     case companionRequested
     case taskCompleted
     case needsResponse
-    case messageChanged(String)
+    case taskFailed
 
     var requestsKeyboardFocus: Bool { self == .userRequested }
     var isUserInitiated: Bool { self == .userRequested || self == .companionRequested }
@@ -28,12 +28,8 @@ enum AgentInboxPresentation: Equatable {
         items: [AgentInboxItem], configurationError: Bool = false,
         isOpening: Bool = false, hasOpenFailure: Bool = false, hasSourceIssue: Bool = false
     ) -> Bool {
-        guard !isUserInitiated, !configurationError, !hasSourceIssue, !isOpening, !hasOpenFailure,
-              !items.contains(where: \.needsAttention) else { return false }
-        if case let .messageChanged(id) = self {
-            return !items.contains { $0.id == id && ($0.status == .running || $0.status == .waiting) }
-        }
-        return true
+        !isUserInitiated && !configurationError && !hasSourceIssue && !isOpening && !hasOpenFailure
+            && !items.contains(where: \.needsAttention)
     }
 }
 
@@ -177,9 +173,10 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         present(.needsResponse)
     }
 
-    /// Reveals a live reply or status change while the current editor keeps keyboard focus.
-    func showMessageChange(_ item: AgentInboxItem) {
-        present(.messageChanged(item.id))
+    /// Shows a newly failed task while the current editor keeps keyboard focus.
+    func showFailure(_ item: AgentInboxItem) {
+        guard item.status == .failed else { return }
+        present(.taskFailed)
     }
 
     /// Hides the queue without modifying stored native state or pending requests.

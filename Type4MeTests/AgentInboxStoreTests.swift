@@ -165,10 +165,10 @@ final class AgentInboxStoreTests: XCTestCase {
         XCTAssertTrue(store.items[0].isUnread)
     }
 
-    func testReplyAndFailureNotificationsIgnoreBaselinesDuplicatesAndNativeReads() {
+    func testOnlyNewFailuresAndActionableRequestsInterruptProgressUpdates() {
         let store = immediateStore()
         var changes: [AgentInboxStatus] = []
-        store.onMessageChange = { changes.append($0.status) }
+        store.onFailure = { changes.append($0.status) }
         let target = session()
         store.apply(.init(session: target, status: .running))
         store.apply(.init(session: target, status: .running, preview: "First"))
@@ -178,17 +178,19 @@ final class AgentInboxStoreTests: XCTestCase {
         store.apply(.init(session: target, status: .waiting))
         store.apply(.init(session: target, status: .failed))
         store.apply(.init(session: target, status: .failed))
-        XCTAssertEqual(changes, [.running, .running, .waiting, .failed])
+        XCTAssertEqual(changes, [.failed])
 
         store.apply(.init(session: target, status: .running))
         store.apply(.init(session: target, status: .failed, nativeHasUnreadTurn: false))
-        XCTAssertEqual(changes.count, 4)
+        XCTAssertEqual(changes, [.failed])
         let request = AgentInboxRequest(id: "request", kind: .input, text: "Continue?")
         var requests = 0
         store.onRequest = { _ in requests += 1 }
-        store.apply(.init(session: target, status: .waiting, pendingRequests: [request], preview: "Question"))
+        store.apply(.init(session: target, status: .running, pendingRequests: [request], preview: "Question"))
+        store.apply(.init(session: target, status: .running, preview: "Still working"))
+        store.apply(.init(session: target, status: .running, pendingRequests: []))
         XCTAssertEqual(requests, 1)
-        XCTAssertEqual(changes.count, 4)
+        XCTAssertEqual(changes, [.failed])
     }
 
     /// Consumes a native-read completion without suppressing the next turn's notification.

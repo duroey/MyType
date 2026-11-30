@@ -138,26 +138,32 @@ final class AgentInboxUITests: XCTestCase {
     }
 
     @MainActor
-    func testLiveReplyOpensQueueWithoutFocusAndChunksDoNotReopenIt() async {
+    func testRunningPreviewsUpdateSilentlyAndOnlyNewFailuresShowTheQueue() async {
         let store = AgentInboxStore()
         let session = fixture(status: .running).session
         var reasons: [AgentInboxPresentation] = []
         let controller = AgentInboxPanelController(storeProvider: { store }, present: { reasons.append($0) })
-        store.onMessageChange = { [weak controller] in controller?.showMessageChange($0) }
+        store.onFailure = { [weak controller] in controller?.showFailure($0) }
         store.apply(.init(session: session, status: .running, preview: "Old reply", previewMessageID: "old"))
         XCTAssertTrue(reasons.isEmpty)
         store.apply(.init(session: session, status: .running, preview: "New", previewMessageID: "reply"))
         await settlePublishedUpdates()
-        XCTAssertEqual(reasons, [.messageChanged(session.id)])
-        XCTAssertEqual(controller.presentation, .messageChanged(session.id))
-        XCTAssertEqual(reasons.first?.requestsKeyboardFocus, false)
-        controller.close()
+        XCTAssertNil(controller.presentation)
         store.apply(.init(session: session, status: .running, preview: "New reply", previewMessageID: "reply"))
         XCTAssertNil(controller.presentation)
         store.apply(.init(session: session, status: .running, previewMessageID: "another"))
         XCTAssertNil(controller.presentation)
         store.apply(.init(session: session, status: .running, preview: "New reply", previewMessageID: "another"))
-        XCTAssertEqual(reasons.count, 2)
+        XCTAssertTrue(reasons.isEmpty)
+        XCTAssertEqual(store.items.first?.previewMessageID, "another")
+        store.apply(.init(session: session, status: .waiting))
+        XCTAssertNil(controller.presentation)
+        store.apply(.init(session: session, status: .failed))
+        XCTAssertEqual(reasons, [.taskFailed])
+        XCTAssertEqual(controller.presentation?.requestsKeyboardFocus, false)
+        store.apply(.init(session: session, status: .running))
+        await settlePublishedUpdates()
+        XCTAssertNil(controller.presentation)
         store.apply(.init(session: session, status: .idle))
         await settlePublishedUpdates()
         XCTAssertNil(controller.presentation)

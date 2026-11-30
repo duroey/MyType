@@ -307,8 +307,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentInboxStore.shared.onRequest = { item in
             AgentInboxPanelController.shared.showRequest(item)
         }
-        AgentInboxStore.shared.onMessageChange = { item in
-            AgentInboxPanelController.shared.showMessageChange(item)
+        AgentInboxStore.shared.onFailure = { item in
+            AgentInboxPanelController.shared.showFailure(item)
         }
         AgentSessionPrivacyController.shared.applyCurrentChoice()
         migrateRememberedMicrophoneProfileIfNeeded()
@@ -3149,7 +3149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentSessionPrivacy.presentConsent = nil
         AgentInboxStore.shared.onCompletion = nil
         AgentInboxStore.shared.onRequest = nil
-        AgentInboxStore.shared.onMessageChange = nil
+        AgentInboxStore.shared.onFailure = nil
         AgentInboxPanelController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)
