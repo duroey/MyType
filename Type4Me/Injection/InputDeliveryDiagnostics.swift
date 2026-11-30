@@ -55,7 +55,7 @@ final class InputDeliveryDiagnostics: @unchecked Sendable {
         case success
         case missingAX, postEventNotReady, noFocus, unsupported, secureInput
         case targetChanged, contextChanged, partiallyDispatched, uncertainDispatch
-        case clipboardChanged, clipboardWriteFailed, configurationInvalid, notDispatched
+        case clipboardChanged, clipboardWriteFailed, clipboardBackupUnavailable, configurationInvalid, notDispatched
 
         fileprivate var isSpecificFailure: Bool { self != .success && self != .notDispatched }
     }

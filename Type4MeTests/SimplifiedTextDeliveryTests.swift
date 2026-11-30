@@ -341,19 +341,17 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: configuration)
         let target = SimpleDeliveryTarget()
         XCTAssertEqual(ClipboardDeliveryTransaction(clipboard: board, wait: { _ in })
-            .deliver("first\nsecond", to: target, restoreOriginal: true), .notDelivered)
+            .deliver("first\nsecond", to: target, restoreOriginal: true), .clipboardBackupUnavailable)
         XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
         XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
     }
 
     /// A failed clipboard snapshot previously left only the next single-line utterance in the field.
     func testMultilineFallbackReachesOriginalEditorBeforeQueuedShortUtterance() async {
-        let backing = isolatedClipboard()
-        var configuration = TextDeliveryConfiguration()
-        configuration.maximumClipboardSnapshotBytes = 2
-        let board = SystemTextDeliveryClipboard(pasteboard: backing.pasteboard, configuration: configuration)
+        let board = isolatedClipboard()
+        let flaky = FirstSnapshotUnavailableClipboard(base: board)
         let queue = DispatchQueue(label: "MyType.tests.previous-utterance")
-        let delivery = TextDeliveryCoordinator(clipboard: board, configuration: configuration, queue: queue, wait: { _ in })
+        let delivery = TextDeliveryCoordinator(clipboard: flaky, queue: queue, wait: { _ in })
         let first = SimpleDeliveryTarget()
         let last = SimpleDeliveryTarget()
         var field = ""
@@ -373,10 +371,12 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(field, "第一段。\n第二段。最后一句。")
         XCTAssertEqual(first.shortcutCalls, 1)
         XCTAssertEqual(last.unicodeCalls, 1)
+        XCTAssertEqual(flaky.captures, 2)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 
-    func testFallbackRequiresOriginalValueAndSelection() async {
-        for observation in [TextDeliveryObservation.changed, .selectionChanged, .targetChanged, .unavailable] {
+    func testUnavailableBackupLeavesClipboardIntactEvenAfterRetry() async {
+        for observation in [TextDeliveryObservation.unchanged, .changed, .selectionChanged, .targetChanged, .unavailable] {
             let backing = isolatedClipboard()
             var config = TextDeliveryConfiguration()
             config.maximumClipboardSnapshotBytes = 2
@@ -387,9 +387,9 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
             target.observe = { observation }
             let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
             queue.sync {}
-            XCTAssertEqual(result, .clipboardOnly)
+            XCTAssertEqual(result, .clipboardBackupUnavailable)
             XCTAssertEqual(target.shortcutCalls, 0)
-            XCTAssertEqual(board.pasteboard.string(forType: .string), "一\n二")
+            XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
         }
     }
 
@@ -487,6 +487,25 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         addTeardownBlock { board.releaseGlobally() }
         return clipboard
     }
+}
+
+private final class FirstSnapshotUnavailableClipboard: TextDeliveryClipboard {
+    let base: SystemTextDeliveryClipboard
+    private(set) var captures = 0
+
+    init(base: SystemTextDeliveryClipboard) { self.base = base }
+    func capture() -> ClipboardSnapshot {
+        captures += 1
+        if captures == 1 {
+            return ClipboardSnapshot(items: [], changeCount: base.pasteboard.changeCount, isComplete: false)
+        }
+        return base.capture()
+    }
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? {
+        base.write(text, transient: transient, restoring: snapshot)
+    }
+    func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { base.owns(text, receipt: receipt) }
+    func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { base.restore(snapshot, changeCount: changeCount) }
 }
 
 private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliveryTarget {

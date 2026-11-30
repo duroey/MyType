@@ -140,6 +140,7 @@ enum InputReadinessReport {
         case .partiallyDispatched: return zh ? "可能只输入了部分文字，请先核对" : "Some text may have been entered. Check first"
         case .uncertainDispatch: return zh ? "无法确认是否已输入，请先核对" : "Input could not be confirmed. Check first"
         case .clipboardChanged: return zh ? "剪贴板已改变，文字仍可从历史恢复" : "Clipboard changed. Recover the text from history"
+        case .clipboardBackupUnavailable: return zh ? "剪贴板已保留，口述可从历史记录找回" : "Clipboard preserved. Recover your dictation from History."
         case .clipboardWriteFailed: return zh ? "未能写入剪贴板，文字仍可从历史恢复" : "Clipboard write failed. Recover the text from history"
         case .configurationInvalid: return zh ? "输入配置不可用" : "Input configuration was unavailable"
         case .notDispatched: return zh ? "未发送输入，已保留文字供手动粘贴" : "Input was not dispatched. Text retained for manual paste"

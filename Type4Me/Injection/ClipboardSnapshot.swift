@@ -1,13 +1,15 @@
 import AppKit
+import ApplicationServices
 import Foundation
 import os
 
 struct ClipboardSnapshot: Sendable {
-    struct Item: Sendable {
-        let types: [NSPasteboard.PasteboardType]
-        let data: [NSPasteboard.PasteboardType: Data]
+    struct Flavor: Sendable {
+        let name: String
+        let bytes: Data
+        let flags: PasteboardFlavorFlags
     }
-    let items: [Item]
+    let items: [[Flavor]]
     let changeCount: Int
     var isComplete = true
 
@@ -26,63 +28,92 @@ struct ClipboardSnapshot: Sendable {
         }
     }
 
-    /// Reads formats on the bounded reader's worker; this operation never modifies the pasteboard.
+    /// AppKit and Pasteboard Manager use different standard names for the shared boards.
+    private static func rawBoard(for pasteboard: NSPasteboard) -> Pasteboard? {
+        let name = switch pasteboard.name {
+        case .general: kPasteboardClipboard
+        case .find: kPasteboardFind
+        default: pasteboard.name.rawValue
+        }
+        var board: Pasteboard?
+        guard PasteboardCreate(name as CFString, &board) == noErr, let board else { return nil }
+        PasteboardSynchronize(board)
+        return board
+    }
+
+    // File promises require a destination and a live sender. Other names are opaque.
+    private static let filePromises: Set<String> = [
+        kPasteboardTypeFileURLPromise, kPasteboardTypeFilePromiseContent, "NSFilesPromisePboardType",
+    ]
+
+    /// Read the owner's declared flavors, excluding implicit conversions offered by the OS.
     private static func materialize(
         from pb: NSPasteboard, configuration: TextDeliveryConfiguration
     ) -> ClipboardSnapshot {
         let changeCount = pb.changeCount
-        if #available(macOS 15.4, *), pb.accessBehavior == .alwaysDeny {
-            return ClipboardSnapshot(items: [], changeCount: changeCount, isComplete: false)
-        }
-        var items: [Item] = []
-        var byteCount = 0
-        let originalItems = pb.pasteboardItems ?? []
-        guard originalItems.count <= configuration.maximumClipboardSnapshotItems else {
-            return ClipboardSnapshot(items: [], changeCount: changeCount, isComplete: false)
-        }
-        for pbItem in originalItems {
-            // File promises represent a future transfer, not materialized clipboard data.
-            guard !pbItem.types.contains(where: { $0.rawValue.localizedCaseInsensitiveContains("promise") }) else {
-                return ClipboardSnapshot(items: [], changeCount: changeCount, isComplete: false)
+        let incomplete = ClipboardSnapshot(items: [], changeCount: changeCount, isComplete: false)
+        if #available(macOS 15.4, *), pb.accessBehavior == .alwaysDeny { return incomplete }
+        guard let board = rawBoard(for: pb) else { return incomplete }
+        var count = 0
+        guard PasteboardGetItemCount(board, &count) == noErr,
+              count <= configuration.maximumClipboardSnapshotItems else { return incomplete }
+        let declaredItems = pb.pasteboardItems ?? []
+        guard count == declaredItems.count else { return incomplete }
+
+        var items: [[Flavor]] = []
+        var remainingBytes = configuration.maximumClipboardSnapshotBytes
+        for (index, item) in declaredItems.enumerated() {
+            var id: PasteboardItemID?
+            let names = item.types.map(\.rawValue)
+            guard !names.isEmpty, filePromises.isDisjoint(with: names),
+                  PasteboardGetItemIdentifier(board, index + 1, &id) == noErr, let id else { return incomplete }
+            var flavors: [Flavor] = []
+            for name in names {
+                var bytes: CFData?
+                var flags: PasteboardFlavorFlags = []
+                guard PasteboardGetItemFlavorFlags(board, id, name as CFString, &flags) == noErr,
+                      PasteboardCopyItemFlavorData(board, id, name as CFString, &bytes) == noErr, let bytes,
+                      CFDataGetLength(bytes) <= remainingBytes else { return incomplete }
+                remainingBytes -= CFDataGetLength(bytes)
+                // The OS owns the translated/promised status. We now hold the actual bytes.
+                let writableFlags = flags.intersection([.senderOnly, .senderTranslated, .notSaved, .requestOnly])
+                flavors.append(Flavor(name: name, bytes: bytes as Data, flags: writableFlags))
             }
-            var dataMap: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in pbItem.types {
-                guard let data = pbItem.data(forType: type),
-                      data.count <= configuration.maximumClipboardSnapshotBytes - byteCount else {
-                    return ClipboardSnapshot(items: [], changeCount: changeCount, isComplete: false)
-                }
-                byteCount += data.count
-                dataMap[type] = data
-            }
-            items.append(Item(types: pbItem.types, data: dataMap))
+            items.append(flavors)
         }
-        return ClipboardSnapshot(items: items, changeCount: changeCount, isComplete: pb.changeCount == changeCount)
+        guard pb.changeCount == changeCount else { return incomplete }
+        return ClipboardSnapshot(items: items, changeCount: changeCount)
     }
 
-    /// Restores a complete snapshot only while this delivery still owns the clipboard.
-    ///
-    /// Args:
-    ///   pb: Clipboard that held the temporary text.
-    ///   expectedChangeCount: Generation owned by the temporary write.
-    func restore(
-        to pb: NSPasteboard = .general,
-        expectedChangeCount: Int
-    ) {
-        guard isComplete, pb.changeCount == expectedChangeCount else { return }
-        let restoredItems = items.map { item in
-            let pbItem = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data[type] {
-                    pbItem.setData(data, forType: type)
-                }
+    /// Restore only the temporary write owned by this operation. Keep both item and flavor order.
+    func restore(to pb: NSPasteboard = .general, expectedChangeCount: Int) {
+        guard isComplete else { return }
+        ClipboardSnapshotReader.shared.restore {
+            guard let board = Self.rawBoard(for: pb), pb.changeCount == expectedChangeCount,
+                  PasteboardClear(board) == noErr else { return }
+            let generation = pb.changeCount
+            // A concurrent copy revokes ownership. Retry a failed write only on our own generation.
+            if !publish(to: board),
+               PasteboardSynchronize(board).contains(.clientIsOwner), pb.changeCount == generation,
+               PasteboardClear(board) == noErr, !publish(to: board) {
+                DebugFileLogger.log("injection: could not restore clipboard bytes")
             }
-            PasteboardHistoryPolicy.markTransient(pbItem)
-            return pbItem
         }
-        guard pb.changeCount == expectedChangeCount else { return }
-        pb.clearContents()
-        guard !restoredItems.isEmpty else { return }
-        pb.writeObjects(restoredItems)
+    }
+
+    private func publish(to board: Pasteboard) -> Bool {
+        let marker = PasteboardHistoryPolicy.transientType.rawValue
+        for (index, item) in items.enumerated() {
+            // These are opaque item identities assigned by the new owner, indexed from one.
+            let id = PasteboardItemID(bitPattern: index + 1)!
+            for flavor in item {
+                guard PasteboardPutItemFlavor(board, id, flavor.name as CFString, flavor.bytes as CFData,
+                                             flavor.flags) == noErr else { return false }
+            }
+            if !item.contains(where: { $0.name == marker }),
+               PasteboardPutItemFlavor(board, id, marker as CFString, Data() as CFData, []) != noErr { return false }
+        }
+        return true
     }
 }
 
@@ -95,6 +126,17 @@ final class ClipboardSnapshotReader {
     /// Uses one serial worker; tests can drain a private worker without reading the system clipboard.
     init(queue: DispatchQueue = DispatchQueue(label: "com.mytype.clipboard-snapshot", qos: .userInitiated)) {
         self.queue = queue
+    }
+
+    /// Serialize raw writes with reads. A stalled provider may delay cleanup, so the operation
+    /// rechecks the expected clipboard generation on this queue before clearing anything.
+    func restore(_ operation: @escaping () -> Void) {
+        let finished = DispatchSemaphore(value: 0)
+        queue.async {
+            operation()
+            finished.signal()
+        }
+        _ = finished.wait(timeout: .now() + TextDeliveryConfiguration().clipboardSnapshotTimeoutSeconds)
     }
 
     /// Waits for at most one read, without queuing more reads behind a stalled provider.

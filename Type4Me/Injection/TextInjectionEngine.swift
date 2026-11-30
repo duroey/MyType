@@ -473,6 +473,8 @@ final class TextInjectionEngine: @unchecked Sendable {
             return hasAccessibilityPermission ? .copiedToClipboard : .copiedToClipboardNeedsAccessibility
         case .clipboardChanged:
             return .actionFailed(L("剪贴板已变化，文本可从历史记录恢复", "Clipboard changed; recover the text from history"))
+        case .clipboardBackupUnavailable:
+            return .actionFailed(InputReadinessReport.deliveryMessage(.clipboardBackupUnavailable, language: AppLanguage.current))
         case .clipboardWriteFailed:
             return .actionFailed(L("无法写入剪贴板，文本可从历史记录恢复", "Could not write to clipboard; recover the text from history"))
         case .inputDispatched: return .inputDispatched

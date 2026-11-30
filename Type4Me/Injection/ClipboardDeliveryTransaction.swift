@@ -15,7 +15,7 @@ enum TextDeliveryAttempt: Equatable {
     }
 }
 enum TextDeliveryResult: Equatable {
-    case inserted, pasteAttempted, clipboardOnly, clipboardChanged, clipboardWriteFailed
+    case inserted, pasteAttempted, clipboardOnly, clipboardChanged, clipboardWriteFailed, clipboardBackupUnavailable
     case inputDispatched, inputAttempted, notDelivered
     case inputUnchanged, inputTargetChanged, inputChanged, inputPartiallyDispatched, inputRejected
 }
@@ -165,7 +165,7 @@ final class ClipboardDeliveryTransaction {
     ///   text: Final dictated text to publish.
     ///   target: Original application and focused input control.
     ///   restoreOriginal: Whether every exit should restore this operation's clipboard write.
-    ///   retryingUnsentPaste: Recheck the original field and selection before using a retained fallback copy.
+    ///   retryingUnsentPaste: Require the original field and selection to be verifiably unchanged.
     ///   onDispatch: Reports dispatch immediately; clipboard cleanup continues on the delivery lane.
     /// Returns:
     ///   An observed result; posting an event alone never counts as inserted.
@@ -176,13 +176,10 @@ final class ClipboardDeliveryTransaction {
     ) -> TextDeliveryResult {
         guard target.isCurrent() else { return .notDelivered }
         if retryingUnsentPaste, target.observation() != .unchanged { return .notDelivered }
-        var snapshot = restoreOriginal ? clipboard.capture() : nil
+        let snapshot = restoreOriginal ? clipboard.capture() : nil
         if snapshot?.isComplete == false {
             DebugFileLogger.log("injection: clipboard snapshot unavailable before paste")
-            guard retryingUnsentPaste else { return .notDelivered }
-            // At this point the coordinator would retain the result for manual paste.
-            // Offer that same copy to the verified original editor before giving up.
-            snapshot = nil
+            return .clipboardBackupUnavailable
         }
         let unavailableResult: TextDeliveryResult = snapshot == nil ? .clipboardOnly : .notDelivered
         guard let receipt = clipboard.write(text, transient: snapshot != nil, restoring: snapshot) else {
@@ -310,7 +307,7 @@ final class TextDeliveryCoordinator {
     ///   The completed delivery or the verified clipboard fallback.
     private func recoverFailure(_ outcome: TextDeliveryResult, text: String) -> TextDeliveryResult {
         switch outcome {
-        case .inserted, .inputDispatched, .clipboardOnly, .pasteAttempted:
+        case .inserted, .inputDispatched, .clipboardOnly, .pasteAttempted, .clipboardBackupUnavailable, .clipboardChanged:
             return outcome
         default:
             return retainForManualPaste(text)
@@ -348,14 +345,22 @@ final class TextDeliveryCoordinator {
                 let reportDispatch: (TextDeliveryResult) -> Void = { dispatch in
                     if dispatch == .inputDispatched { publish(dispatch) }
                 }
-                var outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: reportDispatch)
+                let first = transaction.deliver(text, to: target, restoreOriginal: !retainResult, onDispatch: reportDispatch)
+                var outcome = first
                 // These results are produced only before a shortcut or menu action was sent.
                 // Reuse the original target and selection, never a newly focused input.
-                if outcome == .notDelivered || outcome == .clipboardWriteFailed || outcome == .clipboardOnly {
+                switch first {
+                case .notDelivered, .clipboardWriteFailed, .clipboardOnly, .clipboardBackupUnavailable:
                     wait(configuration.pasteboardSettleSeconds)
                     DebugFileLogger.log("injection: rechecking original editor for unsent multiline result=\(outcome)")
                     outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult,
                                                   retryingUnsentPaste: true, onDispatch: reportDispatch)
+                    if first == .clipboardBackupUnavailable {
+                        // The retry may send normally. Never replace an unsaved clipboard for manual paste.
+                        publish(outcome == .notDelivered ? first : outcome)
+                        return
+                    }
+                default: break
                 }
                 // A completed send already returned to the user. Its later cleanup
                 // must not overwrite a newer clipboard or change that feedback.

@@ -94,7 +94,7 @@ final class InputReadinessReportTests: XCTestCase {
         let reasons: [InputDeliveryDiagnostics.DeliveryReason] = [
             .success, .missingAX, .postEventNotReady, .noFocus, .unsupported, .secureInput,
             .targetChanged, .contextChanged, .partiallyDispatched, .uncertainDispatch,
-            .clipboardChanged, .clipboardWriteFailed, .configurationInvalid, .notDispatched,
+            .clipboardChanged, .clipboardWriteFailed, .clipboardBackupUnavailable, .configurationInvalid, .notDispatched,
         ]
         for reason in reasons {
             XCTAssertNotEqual(

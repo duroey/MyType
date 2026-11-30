@@ -529,6 +529,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         case .inputPartiallyDispatched: return .partiallyDispatched
         case .inputAttempted: return .uncertainDispatch
         case .clipboardChanged: return .clipboardChanged
+        case .clipboardBackupUnavailable: return .clipboardBackupUnavailable
         case .clipboardWriteFailed: return .clipboardWriteFailed
         case .inputTargetChanged: return failureReason ?? .targetChanged
         case .inputChanged: return failureReason ?? .contextChanged
