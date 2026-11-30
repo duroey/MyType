@@ -146,15 +146,15 @@ struct CompanionActivityReducer {
     }
 }
 
-/// Compact extra glyphs share the same puppy; capture and input faults keep their existing priority.
+/// Detailed activity for the companion's tooltip and accessibility label.
 enum CompanionSignal: CaseIterable, Sendable {
     case recovering, success, failure, warning, running, waiting, input, approval, completed, interrupted, agentFailure, idle, unknown
 
-    /// Resolves visible feedback without replacing a real recording waveform or camera fault.
+    /// Selects the activity detail that accompanies the current voice or gaze state.
     /// Args:
     ///   activity: Latest shared state, optionally carrying a recent one-shot reaction.
     ///   presentation: Existing voice/gaze expression.
-    /// Returns: An extra semantic glyph, or nil to preserve the original expression.
+    /// Returns: The activity to describe, if any.
     static func resolve(activity: CompanionActivity?, presentation: LookToSpeakIndicatorPresentation) -> Self? {
         guard let activity, presentation != .hidden else { return nil }
         if activity.lifecycle == .recovering { return .recovering }

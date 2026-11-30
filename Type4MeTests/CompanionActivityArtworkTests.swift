@@ -74,16 +74,14 @@ final class CompanionActivityArtworkTests: XCTestCase {
         return Array(UnsafeBufferPointer(start: bytes, count: width * height * 4))
     }
 
-    /// Real occurrence animations stop completely when reduced motion or hidden is requested.
+    /// The waveform animates during capture and immediately respects reduced motion.
     func testReducedMotionAndHideStopEveryLayerAnimation() throws {
         let view = CameraCompanionPuppyView()
         view.frame = NSRect(origin: .zero, size: CameraCompanionPuppyStyle.preferredSize)
         view.setVisible(true, animated: false)
-        for (index, reduced) in [false, true].enumerated() {
-            let activity = CompanionActivity(lifecycle: .success, agent: .none, event: .success,
-                eventSequence: UInt32(index + 1), hostEpoch: 42)
-            view.configure(presentation: .standby, language: .zh, compact: false, scale: 2,
-                reduceMotion: reduced, acknowledge: true, stopMotion: false, activity: activity)
+        for reduced in [false, true] {
+            view.configure(presentation: .listening, language: .zh, compact: false, scale: 2,
+                reduceMotion: reduced, acknowledge: false, stopMotion: false)
             var pending = [try XCTUnwrap(view.layer)]
             var keys: [String] = []
             while let layer = pending.popLast() {
@@ -91,10 +89,31 @@ final class CompanionActivityArtworkTests: XCTestCase {
                 pending += layer.sublayers ?? []
             }
             if reduced { XCTAssertTrue(keys.isEmpty) }
-            else { XCTAssertTrue(keys.contains("activityReceipt")) }
+            else { XCTAssertTrue(keys.contains("listeningBar")) }
         }
         view.setVisible(false, animated: false)
         XCTAssertEqual(view.layer?.opacity, 0)
+    }
+
+    func testBackgroundWorkClearsTheWaveformAndKeepsLocalizedDetailsOnTheSameView() throws {
+        let view = CameraCompanionPuppyView()
+        view.frame = NSRect(origin: .zero, size: CameraCompanionPuppyStyle.preferredSize)
+        view.configure(presentation: .listening, language: .zh, compact: false, scale: 2,
+                       reduceMotion: true, acknowledge: false, stopMotion: true)
+        view.setVisible(true, animated: false)
+        let region = CGRect(x: view.bounds.maxX - 9, y: view.bounds.midY - 5, width: 9, height: 10)
+        let waveform = try render(view, in: region, scale: 2)
+        XCTAssertTrue(waveform.contains { $0 != 0 })
+
+        let activity = CompanionActivity(lifecycle: .neutral, agent: .running, event: .none,
+                                         eventSequence: 0, hostEpoch: 42)
+        for (language, detail) in [(AppLanguage.zh, "Agent 正在工作"), (.en, "Agent working")] {
+            view.configure(presentation: .standby, language: language, compact: false, scale: 2,
+                           reduceMotion: true, acknowledge: false, stopMotion: false, activity: activity)
+            let pixels = try render(view, in: region, scale: 2)
+            XCTAssertTrue(pixels.allSatisfy { $0 == 0 })
+            XCTAssertTrue(try XCTUnwrap(view.accessibilityLabel()).contains(detail))
+        }
     }
 
     /// Renders the actual native layers offscreen, preserving small layouts and reduced motion.

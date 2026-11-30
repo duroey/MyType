@@ -4,6 +4,7 @@ import SwiftUI
 /// Shape carries state so listening does not depend on a tiny red/yellow distinction.
 enum LookToSpeakIndicatorCue: Equatable {
     case face
+    case ready
     case listening
     case attention
 }
@@ -62,11 +63,23 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case thinking
     case notice(LookToSpeakIndicatorNotice)
 
-    /// Classifies capture and actionable notices while keeping the puppy's identity visible.
-    var visualCue: LookToSpeakIndicatorCue {
+    /// Only readiness, actual capture and a request for attention add a mark beside the face.
+    func visualCue(signal: CompanionSignal? = nil, agent: CompanionActivity.Agent = .none) -> LookToSpeakIndicatorCue {
         switch self {
+        case .hidden: return .face
         case .listening: return .listening
-        case .notice(.cameraPermission), .notice(.permissionDenied), .notice(.cameraUnavailable): return .attention
+        default: break
+        }
+        // A background completion can arrive while another task still needs an answer.
+        if agent == .input || agent == .approval || agent == .failed { return .attention }
+        switch signal {
+        case .input, .approval, .failure, .agentFailure, .warning: return .attention
+        default: break
+        }
+        switch self {
+        case .ready: return .ready
+        case .notice(.calibration), .notice(.analysisUnavailable): return .face
+        case .notice: return .attention
         default: return .face
         }
     }
@@ -118,7 +131,11 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     /// Returns:
     ///   Whether a slow, cancelable idle beat may be scheduled.
     func permitsIdleMotion(compact: Bool, reduceMotion: Bool) -> Bool {
-        self != .hidden && self != .minimal && visualCue == .face && !compact && !reduceMotion
+        guard self != .hidden, self != .minimal, !compact, !reduceMotion else { return false }
+        switch visualCue() {
+        case .face, .ready: return true
+        case .listening, .attention: return false
+        }
     }
 
     /// Describes the state without equating a paused face with readiness.

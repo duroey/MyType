@@ -84,15 +84,31 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         }
     }
 
-    /// Separates capture from camera notices by shape, including reduced menu space.
-    func testOnlyActualCaptureUsesTheWaveformAndTransientNoticesKeepTheFace() {
-        XCTAssertEqual(LookToSpeakIndicatorPresentation.listening.visualCue, .listening)
-        for presentation in [LookToSpeakIndicatorPresentation.ready, .waiting, .preparing, .thinking,
-                             .minimal, .notice(.calibration), .notice(.analysisUnavailable)] {
-            XCTAssertEqual(presentation.visualCue, .face)
+    func testOnlyReadinessRecordingAndActionableNoticesShowMarks() {
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.ready.visualCue(), .ready)
+        XCTAssertEqual(LookToSpeakIndicatorPresentation.listening.visualCue(), .listening)
+        for presentation in [LookToSpeakIndicatorPresentation.hidden, .minimal, .standby, .paused, .waiting,
+                             .preparing, .thinking, .notice(.calibration), .notice(.analysisUnavailable)] {
+            XCTAssertEqual(presentation.visualCue(), .face)
         }
-        for notice in [LookToSpeakIndicatorNotice.cameraPermission, .permissionDenied, .cameraUnavailable] {
-            XCTAssertEqual(LookToSpeakIndicatorPresentation.notice(notice).visualCue, .attention)
+        for notice in [LookToSpeakIndicatorNotice.cameraPermission, .permissionDenied, .cameraUnavailable,
+                       .speakerUnavailable, .enrollmentRequired, .identityUnavailable] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.notice(notice).visualCue(), .attention)
+        }
+    }
+
+    func testRoutineActivityKeepsTheFaceOrReadyCheckAndRequestsShareOneMark() {
+        for signal in [CompanionSignal.recovering, .running, .waiting, .success, .completed, .interrupted, .idle, .unknown] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.standby.visualCue(signal: signal), .face)
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.ready.visualCue(signal: signal), .ready)
+        }
+        for signal in [CompanionSignal.input, .approval, .failure, .agentFailure, .warning] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.standby.visualCue(signal: signal), .attention)
+        }
+        for agent in [CompanionActivity.Agent.input, .approval, .failed] {
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.ready.visualCue(signal: .completed, agent: agent), .attention)
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.listening.visualCue(signal: .warning, agent: agent), .listening)
+            XCTAssertEqual(LookToSpeakIndicatorPresentation.hidden.visualCue(signal: .warning, agent: agent), .face)
         }
     }
 
@@ -116,6 +132,7 @@ final class LookToSpeakIndicatorTests: XCTestCase {
     func testAccessibleCopyChangesWithTheSuppliedLanguage() {
         let notices: [LookToSpeakIndicatorNotice] = [
             .cameraPermission, .permissionDenied, .cameraUnavailable, .calibration, .analysisUnavailable,
+            .speakerUnavailable, .enrollmentRequired, .identityUnavailable,
         ]
         for notice in notices {
             XCTAssertFalse(notice.message(language: .zh).isEmpty)

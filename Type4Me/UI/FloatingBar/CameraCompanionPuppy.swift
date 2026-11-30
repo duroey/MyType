@@ -58,7 +58,6 @@ enum CameraCompanionPuppyStyle {
     static let listeningTransitionDuration: TimeInterval = 0.22
     static let restingTransitionDuration: TimeInterval = 0.36
     static let eyeTransitionDuration: TimeInterval = 0.22
-    static let signalTransitionDuration: TimeInterval = 0.14
     static let signalCanvas = CGSize(width: 8, height: 8)
     static let fullSignalSide: CGFloat = 7.5
     static let compactSignalSide: CGFloat = 5.8
@@ -80,14 +79,6 @@ enum CameraCompanionPuppyStyle {
         CGRect(x: 3, y: 0, width: 3, height: 8),
         CGRect(x: 5, y: 2, width: 3, height: 4),
     ]
-    static let dotRects = [
-        CGRect(x: 0.1, y: 3, width: 1.8, height: 1.8),
-        CGRect(x: 3.1, y: 3, width: 1.8, height: 1.8),
-        CGRect(x: 6.1, y: 3, width: 1.8, height: 1.8),
-    ]
-    static let thinkingDuration: TimeInterval = 0.9
-    static let thinkingDelay: TimeInterval = 0.15
-    static let reactionPulseDuration: TimeInterval = 0.42
 }
 
 /// Decodes each texture once; cached crops bound memory regardless of view refresh rate.
@@ -232,10 +223,8 @@ final class CameraCompanionPuppyView: NSView {
     private let signalBars = [CALayer(), CALayer(), CALayer()]
     private let glyphOutline = CAShapeLayer()
     private let glyph = CAShapeLayer()
-    private let thinkingDots = [CALayer(), CALayer(), CALayer()]
     private var presentation: LookToSpeakIndicatorPresentation = .hidden
-    private var activitySignal: CompanionSignal?
-    private var lastOccurrence: CompanionActivity?
+    private var cue: LookToSpeakIndicatorCue = .face
     private var compact = true
     private var reduceMotion = false
     private var isVisible = false
@@ -247,7 +236,6 @@ final class CameraCompanionPuppyView: NSView {
     private struct VisiblePose {
         let transform: CATransform3D
         let eyelids: Float
-        let signal: Float
     }
 
     /// Places a stationary oat-gray oval behind the dog and its moving eyelids.
@@ -271,7 +259,7 @@ final class CameraCompanionPuppyView: NSView {
             image.magnificationFilter = .linear
         }
         layer?.addSublayer(signalLayer)
-        for bar in signalBars + thinkingDots {
+        for bar in signalBars {
             signalLayer.addSublayer(bar)
             bar.backgroundColor = CameraCompanionPuppyStyle.signalPaper
             bar.borderColor = CameraCompanionPuppyStyle.signalInk
@@ -334,18 +322,14 @@ final class CameraCompanionPuppyView: NSView {
         let newScale = max(CameraCompanionPuppyStyle.minimumBackingScale, scale)
         let previous = visiblePose()
         let signal = CompanionSignal.resolve(activity: activity, presentation: presentation)
-        let newOccurrence = activity.map {
-            $0.event != .none && $0.eventSequence != 0
-                && ($0.hostEpoch != lastOccurrence?.hostEpoch || $0.eventSequence != lastOccurrence?.eventSequence)
-        } ?? false
-        if newOccurrence { lastOccurrence = activity }
+        let cue = presentation.visualCue(signal: signal, agent: activity?.agent ?? .none)
         let changed = self.presentation != presentation || self.compact != compact || self.scale != newScale
-            || activitySignal != signal
+            || self.cue != cue
         let motionChanged = self.reduceMotion != reduceMotion
         let layoutChanged = renderedSize != bounds.size
         if stopMotion || changed || motionChanged || layoutChanged { stopCueMotion() }
         self.presentation = presentation
-        activitySignal = signal
+        self.cue = cue
         self.compact = compact
         self.scale = newScale
         self.reduceMotion = reduceMotion
@@ -356,26 +340,14 @@ final class CameraCompanionPuppyView: NSView {
         if changed || layoutChanged { layoutPuppy() }
         let animate = (changed || stopMotion || layoutChanged) && isVisible && !reduceMotion && presentation != .hidden
         if animate {
-            animatePoseTransition(from: previous, acknowledge: acknowledge && presentation == .ready && !compact)
+            animatePoseTransition(from: previous, acknowledge: acknowledge && cue == .ready && !compact)
         }
-        updateStateMotion(reduceMotion: reduceMotion, settlingDuration: animate ? poseTransitionDuration : 0)
-        if newOccurrence, signal != nil, isVisible, !reduceMotion { playActivityReaction() }
-    }
-
-    /// Gives a new result a finite, interruptible acknowledgment without moving the layout.
-    private func playActivityReaction() {
-        let pulse = CAKeyframeAnimation(keyPath: "opacity")
-        pulse.values = [1, 0.75, 1]
-        pulse.keyTimes = [0, 0.35, 1]
-        pulse.duration = CameraCompanionPuppyStyle.reactionPulseDuration
-        signalLayer.add(pulse, forKey: "activityReceipt")
-        guard !compact, activitySignal == .success || activitySignal == .completed else { return }
-        animatePoseTransition(from: visiblePose(), acknowledge: true)
+        updateStateMotion(reduceMotion: reduceMotion)
     }
 
     /// Stops character and signal motion while retaining their final semantic values.
     func stopCueMotion() {
-        for mark in [puppyLayer, eyelids, signalLayer] + signalBars + thinkingDots { mark.removeAllAnimations() }
+        for mark in [puppyLayer, eyelids] + signalBars { mark.removeAllAnimations() }
         stateMotionActive = false
     }
 
@@ -420,17 +392,12 @@ final class CameraCompanionPuppyView: NSView {
         eyelids.add(blink, forKey: "idleBlink")
     }
 
-    /// Animates waveform bars or processing dots only while their actual state is visible.
-    /// Args:
-    ///   reduceMotion: Current accessibility preference.
-    ///   settlingDuration: Retained caller contract; glyphs describe current state immediately.
-    func updateStateMotion(reduceMotion: Bool, settlingDuration: TimeInterval = 0) {
+    /// The recording waveform stays still when reduced motion is enabled.
+    func updateStateMotion(reduceMotion: Bool) {
         self.reduceMotion = reduceMotion
-        let listening = presentation == .listening && activitySignal == nil
-        let thinking = (presentation == .thinking && activitySignal == nil) || activitySignal == .running
-        guard isVisible, !reduceMotion, listening || thinking else {
+        guard isVisible, !reduceMotion, cue == .listening else {
             if stateMotionActive {
-                for mark in signalBars + thinkingDots { mark.removeAllAnimations() }
+                for bar in signalBars { bar.removeAllAnimations() }
                 stateMotionActive = false
             }
             if reduceMotion { stopCueMotion(); finishVisibilityTransition() }
@@ -438,27 +405,14 @@ final class CameraCompanionPuppyView: NSView {
         }
         guard !stateMotionActive else { return }
         stateMotionActive = true
-        if listening {
-            for index in signalBars.indices {
-                let pulse = CAKeyframeAnimation(keyPath: "transform.scale.y")
-                pulse.values = CameraCompanionPuppyStyle.listeningBarValues[index]
-                pulse.keyTimes = CameraCompanionPuppyStyle.listeningTimes
-                pulse.duration = CameraCompanionPuppyStyle.listeningDuration
-                pulse.repeatCount = .infinity
-                pulse.timingFunctions = timingFunctions(count: CameraCompanionPuppyStyle.listeningTimes.count)
-                signalBars[index].add(pulse, forKey: "listeningBar")
-            }
-        } else {
-            for index in thinkingDots.indices {
-                let pulse = CAKeyframeAnimation(keyPath: "opacity")
-                pulse.values = [0.60, 1, 0.60]
-                pulse.keyTimes = [0, 0.5, 1]
-                pulse.duration = CameraCompanionPuppyStyle.thinkingDuration
-                pulse.beginTime = thinkingDots[index].convertTime(CACurrentMediaTime(), from: nil)
-                    + Double(index) * CameraCompanionPuppyStyle.thinkingDelay
-                pulse.repeatCount = .infinity
-                thinkingDots[index].add(pulse, forKey: "processingDot")
-            }
+        for index in signalBars.indices {
+            let pulse = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            pulse.values = CameraCompanionPuppyStyle.listeningBarValues[index]
+            pulse.keyTimes = CameraCompanionPuppyStyle.listeningTimes
+            pulse.duration = CameraCompanionPuppyStyle.listeningDuration
+            pulse.repeatCount = .infinity
+            pulse.timingFunctions = timingFunctions(count: CameraCompanionPuppyStyle.listeningTimes.count)
+            signalBars[index].add(pulse, forKey: "listeningBar")
         }
     }
 
@@ -547,7 +501,7 @@ final class CameraCompanionPuppyView: NSView {
             eyelids.opacity = CameraCompanionPuppyStyle.relaxedLidOpacity
             pose = pose.translatedBy(x: 0, y: CameraCompanionPuppyStyle.restingOffset)
         }
-        if activitySignal != nil {
+        if cue == .attention {
             eyelids.opacity = 0
             pose = CGAffineTransform(translationX: 0, y: CameraCompanionPuppyStyle.attentiveOffset)
         }
@@ -560,8 +514,10 @@ final class CameraCompanionPuppyView: NSView {
 
     /// Draws a non-color semantic glyph; recording is never inferred from an animated face.
     private func layoutSignal() {
+        signalLayer.isHidden = cue == .face
+        guard !signalLayer.isHidden else { return }
         let design = CameraCompanionPuppyStyle.signalCanvas
-        let singleScaleWave = scale == 1 && presentation == .listening && activitySignal == nil
+        let singleScaleWave = scale == 1 && cue == .listening
         let side = singleScaleWave ? design.width
             : (compact ? CameraCompanionPuppyStyle.compactSignalSide : CameraCompanionPuppyStyle.fullSignalSide)
         let factor = side / design.width
@@ -577,8 +533,7 @@ final class CameraCompanionPuppyView: NSView {
             signalLayer.position = CGPoint(x: bounds.maxX - edge, y: compact ? bounds.minY + edge : bounds.midY)
         }
         signalLayer.setAffineTransform(CGAffineTransform(scaleX: factor, y: factor))
-        signalLayer.isHidden = presentation == .hidden
-        for mark in [signalLayer, glyphOutline, glyph] + signalBars + thinkingDots { mark.contentsScale = scale }
+        for mark in [signalLayer, glyphOutline, glyph] + signalBars { mark.contentsScale = scale }
         glyph.frame = signalLayer.bounds
         glyphOutline.frame = signalLayer.bounds
         glyph.lineWidth = compact ? CameraCompanionPuppyStyle.compactGlyphLineWidth : CameraCompanionPuppyStyle.glyphLineWidth
@@ -590,83 +545,24 @@ final class CameraCompanionPuppyView: NSView {
                 : CameraCompanionPuppyStyle.signalBarRects[index].insetBy(dx: -outline, dy: -outline)
             bar.borderWidth = singleScaleWave ? 1 : outline
             bar.cornerRadius = singleScaleWave ? 1 : bar.bounds.width / 2
-            bar.isHidden = presentation != .listening || activitySignal != nil
-            thinkingDots[index].frame = CameraCompanionPuppyStyle.dotRects[index].insetBy(dx: -outline, dy: -outline)
-            thinkingDots[index].cornerRadius = thinkingDots[index].bounds.width / 2
-            thinkingDots[index].opacity = 1
-            thinkingDots[index].isHidden = !((presentation == .thinking && activitySignal == nil) || activitySignal == .running)
+            bar.isHidden = cue != .listening
         }
         let path = CGMutablePath()
-        defer {
-            glyphOutline.path = path
-            glyph.path = path
-        }
-        if let activitySignal {
-            layoutActivitySignal(activitySignal, path: path)
-            return
-        }
-        switch presentation {
+        switch cue {
         case .ready:
-            path.move(to: CGPoint(x: 0.6, y: 4)); path.addLine(to: CGPoint(x: 3, y: 1.7)); path.addLine(to: CGPoint(x: 7.4, y: 6.5))
-        case .waiting:
-            path.addEllipse(in: CGRect(x: 0.6, y: 0.6, width: 6.8, height: 6.8))
-            path.move(to: CGPoint(x: 4, y: 6.2)); path.addLine(to: CGPoint(x: 4, y: 3.8)); path.addLine(to: CGPoint(x: 5.8, y: 2.8))
-        case .paused:
-            path.move(to: CGPoint(x: 2.2, y: 1)); path.addLine(to: CGPoint(x: 2.2, y: 7))
-            path.move(to: CGPoint(x: 5.8, y: 1)); path.addLine(to: CGPoint(x: 5.8, y: 7))
-        case .preparing:
-            path.move(to: CGPoint(x: 1.3, y: 7)); path.addLine(to: CGPoint(x: 6.7, y: 7))
-            path.addLine(to: CGPoint(x: 4, y: 4)); path.addLine(to: CGPoint(x: 1.3, y: 1))
-            path.addLine(to: CGPoint(x: 6.7, y: 1)); path.addLine(to: CGPoint(x: 4, y: 4)); path.closeSubpath()
-        case .notice:
-            path.move(to: CGPoint(x: 4, y: 7)); path.addLine(to: CGPoint(x: 4, y: 3.1))
-            path.move(to: CGPoint(x: 4, y: 0.9)); path.addLine(to: CGPoint(x: 4, y: 1.0))
-        case .minimal:
-            path.move(to: CGPoint(x: 1.4, y: 4)); path.addLine(to: CGPoint(x: 6.6, y: 4))
-        case .standby:
-            path.addEllipse(in: CGRect(x: 1.5, y: 1.5, width: 5, height: 5))
-        default: break
+            path.move(to: CGPoint(x: 0.6, y: 4))
+            path.addLine(to: CGPoint(x: 3, y: 1.7))
+            path.addLine(to: CGPoint(x: 7.4, y: 6.5))
+        case .attention:
+            path.move(to: CGPoint(x: 4, y: 7))
+            path.addLine(to: CGPoint(x: 4, y: 3.1))
+            path.move(to: CGPoint(x: 4, y: 0.9))
+            path.addLine(to: CGPoint(x: 4, y: 1.0))
+        case .face, .listening:
+            break
         }
-    }
-
-    /// Draws distinct result/request symbols at the same small footprint as the voice signal.
-    /// Args:
-    ///   signal: Current shared semantic reaction.
-    ///   path: Mutable path in the fixed eight-point signal canvas.
-    private func layoutActivitySignal(_ signal: CompanionSignal, path: CGMutablePath) {
-        switch signal {
-        case .success, .completed:
-            path.addEllipse(in: CGRect(x: 0.4, y: 0.4, width: 7.2, height: 7.2))
-            path.move(to: CGPoint(x: 2, y: 4)); path.addLine(to: CGPoint(x: 3.4, y: 2.5)); path.addLine(to: CGPoint(x: 6, y: 5.6))
-        case .failure, .agentFailure:
-            path.move(to: CGPoint(x: 1.2, y: 1.2)); path.addLine(to: CGPoint(x: 6.8, y: 6.8))
-            path.move(to: CGPoint(x: 1.2, y: 6.8)); path.addLine(to: CGPoint(x: 6.8, y: 1.2))
-        case .warning:
-            path.move(to: CGPoint(x: 4, y: 7.4)); path.addLine(to: CGPoint(x: 0.4, y: 0.8)); path.addLine(to: CGPoint(x: 7.6, y: 0.8)); path.closeSubpath()
-            path.move(to: CGPoint(x: 4, y: 5)); path.addLine(to: CGPoint(x: 4, y: 3.5))
-        case .input:
-            path.addRoundedRect(in: CGRect(x: 0.5, y: 2, width: 7, height: 5.3), cornerWidth: 1, cornerHeight: 1)
-            path.move(to: CGPoint(x: 2, y: 2)); path.addLine(to: CGPoint(x: 2, y: 0.4)); path.addLine(to: CGPoint(x: 4, y: 2))
-            path.move(to: CGPoint(x: 2.5, y: 4.6)); path.addLine(to: CGPoint(x: 5.5, y: 4.6))
-        case .approval:
-            path.move(to: CGPoint(x: 4, y: 7.5)); path.addLine(to: CGPoint(x: 7.5, y: 4)); path.addLine(to: CGPoint(x: 4, y: 0.5)); path.addLine(to: CGPoint(x: 0.5, y: 4)); path.closeSubpath()
-            path.move(to: CGPoint(x: 2.5, y: 4)); path.addLine(to: CGPoint(x: 3.5, y: 3)); path.addLine(to: CGPoint(x: 5.5, y: 5))
-        case .recovering:
-            path.addArc(center: CGPoint(x: 4, y: 4), radius: 3.1, startAngle: .pi * 0.1, endAngle: .pi * 1.8, clockwise: false)
-            path.move(to: CGPoint(x: 5.8, y: 1)); path.addLine(to: CGPoint(x: 5.8, y: 3.1)); path.addLine(to: CGPoint(x: 7.6, y: 2))
-        case .waiting:
-            path.addEllipse(in: CGRect(x: 0.5, y: 0.5, width: 7, height: 7))
-            path.move(to: CGPoint(x: 4, y: 6.3)); path.addLine(to: CGPoint(x: 4, y: 4)); path.addLine(to: CGPoint(x: 6, y: 4))
-        case .interrupted:
-            path.addRect(CGRect(x: 1.1, y: 1.1, width: 5.8, height: 5.8))
-        case .idle:
-            path.move(to: CGPoint(x: 1, y: 4)); path.addLine(to: CGPoint(x: 7, y: 4))
-        case .unknown:
-            path.move(to: CGPoint(x: 1.6, y: 5.8))
-            path.addCurve(to: CGPoint(x: 4, y: 3), control1: CGPoint(x: 3, y: 9), control2: CGPoint(x: 9, y: 5.5))
-            path.move(to: CGPoint(x: 4, y: 1)); path.addLine(to: CGPoint(x: 4, y: 1.1))
-        case .running: break
-        }
+        glyphOutline.path = path
+        glyph.path = path
     }
 
     /// Uses a short listening response and a quieter return to rest.
@@ -683,8 +579,7 @@ final class CameraCompanionPuppyView: NSView {
     ///   The visible transform and local cue opacities.
     private func visiblePose() -> VisiblePose {
         VisiblePose(transform: puppyLayer.presentation()?.transform ?? puppyLayer.transform,
-                    eyelids: eyelids.presentation()?.opacity ?? eyelids.opacity,
-                    signal: signalLayer.presentation()?.opacity ?? signalLayer.opacity)
+                    eyelids: eyelids.presentation()?.opacity ?? eyelids.opacity)
     }
 
     /// Supplies one easing function per keyframe interval.
@@ -720,17 +615,13 @@ final class CameraCompanionPuppyView: NSView {
             response.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             puppyLayer.add(response, forKey: "poseResponse")
         }
-        for (mark, start) in [(eyelids, previous.eyelids), (signalLayer, previous.signal)] {
-            // Recording has ended as soon as its owner says so; never retain its waveform.
-            if mark === signalLayer, mark.opacity == 0 { continue }
-            guard start != mark.opacity else { continue }
+        if previous.eyelids != eyelids.opacity {
             let response = CABasicAnimation(keyPath: "opacity")
-            response.fromValue = start
-            response.toValue = mark.opacity
-            response.duration = mark === signalLayer
-                ? CameraCompanionPuppyStyle.signalTransitionDuration : CameraCompanionPuppyStyle.eyeTransitionDuration
+            response.fromValue = previous.eyelids
+            response.toValue = eyelids.opacity
+            response.duration = CameraCompanionPuppyStyle.eyeTransitionDuration
             response.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            mark.add(response, forKey: "poseOpacity")
+            eyelids.add(response, forKey: "poseOpacity")
         }
     }
 }
