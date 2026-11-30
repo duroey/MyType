@@ -133,13 +133,14 @@ The built binary is at `.build/release/Type4Me`.
 
 - “本地部署”“装一下”“给我体验”等请求默认授权按正式 MyType 应用流程打包并替换 `/Applications/MyType.app`。按用户已明确的备份要求执行；未指定时先备份。保留 `com.mytype.app`、当前安装版的签名身份及 designated requirement，完成构建、签名与安装完整性检查后交给用户体验。仅在用户明确要求 Dev 版时使用独立 Dev app。
 - 本地 UI 迭代的测试和实际体验默认交给用户。除非用户明确要求，不自行运行测试套件、操作界面测试、切换设置或启动录音；仅完成必要的编译、签名、备份和安装完整性检查。用户提供的截图和体验反馈是下一轮调整依据。
-- 本地打包直接使用 `scripts/package-app.sh`，设置 `APP_FLAVOR=mytype`、`VARIANT=pure`、`ARCH=universal` 和递增的 `APP_BUILD`。按下方 Build Variants 规则处理编译 marker，并在打包后恢复；`package-app.sh` 的 `VARIANT` 参数不会自动切换这些 marker。需要 DMG 时使用 `scripts/build-dmg.sh`；明确要求 Dev 版时使用 `scripts/dev-run.sh`。
+- MyType 正式版当前面向 Apple Silicon。本机打包和覆盖安装直接使用 `scripts/package-app.sh`，设置 `APP_FLAVOR=mytype VARIANT=pure ARCH=arm64` 和递增的 `APP_BUILD`。架构随产品默认值自动选择。按下方 Build Variants 规则处理编译 marker 并在打包后恢复。需要 DMG 时使用 `scripts/build-dmg.sh`，明确要求 Dev 版时使用 `scripts/dev-run.sh`。
+- 本机更新保留已有的豆包离线识别。安装版内含 `Contents/Resources/DoubaoOffline` 时，通过 `DOUBAO_OFFLINE_RUNTIME_DIR` 将该运行时和模型打入候选包，安装前按打包清单验证。该能力可以随 `pure` 变体交付。
 - 打包脚本不负责安装或启动。替换前检查候选应用的标识、版本、架构、签名及 designated requirement，等当前录音结束后再安装；启动后核对实际运行路径、版本与启动日志。
 - Local deployment does not authorize GitHub publication or the archived `official` subscription variant.
 
 ## Build Variants
 
-Two supported product variants are built from the same codebase via conditional compilation flags. The compact CppJieba experiment is an independent optional capability:
+Two supported product variants are built from the same codebase via conditional compilation flags. The table gives architectures for upstream Type4Me (`APP_FLAVOR=public`). MyType uses `arm64` for both supported variants. The compact CppJieba experiment is an independent optional capability.
 
 | Variant | `HAS_SHERPA_ONNX` | `HAS_CLOUD_SUBSCRIPTION` | Arch | Description |
 |---------|---|---|---|---|
@@ -166,7 +167,7 @@ mv Type4Me/CloudSubscription/marker.archived-no-subscription \
 swift package clean
 ```
 
-Public GitHub Releases ship only `pure` (universal) and `local` (arm64).
+Upstream Type4Me GitHub Releases ship `pure` (universal) and `local` (arm64).
 
 ### How it works
 

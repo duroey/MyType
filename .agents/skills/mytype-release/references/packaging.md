@@ -8,21 +8,29 @@
 
 1. 从系统 Applications 中当前 MyType.app 的 `Contents/Info.plist` 读取版本、bundle ID 和可执行文件名，只读这些非敏感元数据。用 `codesign -d -r-`、`codesign -dv` 记录签名身份和 designated requirement。不要导出钥匙串或完整设置。
 2. 使用完整 Xcode：检查 `xcode-select -p`、`xcrun swift --version`。必要时仅对本次构建设置 `DEVELOPER_DIR`，不全局切换开发工具。不要用删 SwiftUI 宏或换旧 SDK 的办法绕过编译问题。
-3. 默认参数：`APP_FLAVOR=mytype VARIANT=pure ARCH=universal`；从安装版和现有候选读取 build，使用更大的 `APP_BUILD`。`APP_VERSION` 按项目发布版本确定，不沿用 Skill 中的历史版本。
+3. MyType 正式版当前默认使用 `APP_FLAVOR=mytype VARIANT=pure ARCH=arm64`。本机更新直接采用 Apple Silicon 架构。从安装版和现有候选读取 build，使用更大的 `APP_BUILD`。`APP_VERSION` 按项目发布版本确定。
 4. **编译开关必须在构建前处理，并在成功、失败和中断后恢复。** `VARIANT` 不会让 `package-app.sh` 自动隐藏 marker。pure 构建时禁用 Sherpa framework 探测、CloudSubscription marker 和未启用的 CppJieba marker。记录原状态；使用可恢复的临时移动和 `trap`/`finally`，不要删除源文件。使用正确的清理/独立构建输出避免旧 manifest；不要未经必要核对就清空整台机器的缓存。
 5. 在检查过的源代码提交上构建。默认让 `package-app.sh` 自行构建。只有本次同一提交、同一 marker/架构/工具链配置刚完成构建时才用 `SKIP_BUILD=1`；旧 `.build` 中存在可执行文件不是证据。显式 `BINARY` 会绕过脚本的一部分检查，更不能指向别的工作树旧文件。
 6. 为候选使用新的输出目录，例如 `dist/releases/BUILD/MyType.app`，通过 `APP_PATH` 指定。脚本在已有 app 内复制文件，不保证清除所有旧资源。
 7. 显式使用安装版匹配的 `CODESIGN_IDENTITY`，避免脚本自动选择另一个证书改变本机权限连续性。对外分发单独检查证书适用性，不强求与本机自签证书相同。
 8. 默认 `BUNDLED_CREDENTIALS_FILE` 为空；不得将永久供应商密钥、个人账号凭据、历史数据库或索引打进包。核对 `MyTypeCredentials.json` 缺席。
 9. 保留所需 helper 与许可证。AgentsView 使用已核验的 `AGENTSVIEW_BINARY` 和 `AGENTSVIEW_LICENSE` 显式提供；新目录不会自动从旧 app 继承它。复用安装版 helper 时记录来源，另核对其架构及依赖；这不能直接证明全新机器可用。
+10. 本机覆盖安装时，如原包包含 `Contents/Resources/DoubaoOffline`，用 `DOUBAO_OFFLINE_RUNTIME_DIR` 将它作为本次打包来源。对候选包内的同名目录运行 `python3 scripts/bundle-doubao-offline-runtime.py --runtime-directory "$CANDIDATE_APP/Contents/Resources/DoubaoOffline" --deployment-target "$MIN_SYSTEM_VERSION" --verify-only`，验证模型、引擎、依赖和 worker。
 
-参数示意（变量必须先由当前检查取得，不要原样运行未赋值的变量）：
+本机覆盖安装时，先从本次检查取得版本、签名和 helper 路径，再使用以下打包参数。
 
 ```bash
-APP_FLAVOR=mytype VARIANT=pure ARCH=universal \
+installed_offline_runtime="/Applications/MyType.app/Contents/Resources/DoubaoOffline"
+release_offline_runtime=""
+if [ -d "$installed_offline_runtime" ]; then
+    release_offline_runtime="$installed_offline_runtime"
+fi
+
+APP_FLAVOR=mytype VARIANT=pure ARCH=arm64 \
 APP_VERSION="$RELEASE_VERSION" APP_BUILD="$RELEASE_BUILD" \
 CODESIGN_IDENTITY="$RELEASE_SIGNING_IDENTITY" \
 BUNDLED_CREDENTIALS_FILE='' APP_PATH="$CANDIDATE_APP" \
+DOUBAO_OFFLINE_RUNTIME_DIR="$release_offline_runtime" \
 AGENTSVIEW_BINARY="$VERIFIED_AGENTSVIEW_BINARY" \
 AGENTSVIEW_LICENSE="$VERIFIED_AGENTSVIEW_LICENSE" \
 bash "$REPO_ROOT/scripts/package-app.sh"
@@ -30,7 +38,7 @@ bash "$REPO_ROOT/scripts/package-app.sh"
 
 候选必须检查：
 
-- `Info.plist` 中 `com.mytype.app`、版本/build、可执行文件名和最低系统版本；主程序用 `lipo -archs` 验证 arm64 与 x86_64，必要时 `vtool -show-build` 核对真实最低系统要求。
+- 核对 `Info.plist` 的 `com.mytype.app`、版本/build、可执行文件名和最低系统版本。用 `lipo -archs` 自动确认 MyType 主程序为 `arm64`，必要时用 `vtool -show-build` 核对真实最低系统要求。
 - `codesign --verify --deep --strict "$CANDIDATE_APP"`；本机更新时还要与安装版比较 designated requirement。不要将签名身份名称相同当作证书相同。
 - 所需配置、快捷键/草稿/词典等此次修改对应资源、helper、上游及第三方许可齐全；按候选版本核对，不硬编码永远不变的资源清单。
 - 构建后再检查提交及 `git status`。除了预先记录的临时 marker 和构建输出，若源代码在构建中变化，候选不能当作该提交的产物。
