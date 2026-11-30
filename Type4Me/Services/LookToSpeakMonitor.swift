@@ -1306,6 +1306,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         identityRequestGeneration = generation
         if enrollingOwner { calibrationDiagnostics.identityRequests += 1 }
         lastIdentityRequestAt = timestamp
+        let capturedSingleTrackedOwner = !enrollingOwner && faces.count == 1 && selectedFaceIndex != nil
         let configuration = self.configuration
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         let reusablePoints: [CGPoint]?
@@ -1370,8 +1371,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                     clearSpeakerTrack()
                     return
                 }
-                receiveIdentity(result, faceCount: faces.count, timestamp: timestamp,
-                                sourceEpoch: sourceEpoch, generation: generation)
+                receiveIdentity(result, faceCount: faces.count, capturedSingleTrackedOwner: capturedSingleTrackedOwner,
+                                timestamp: timestamp, sourceEpoch: sourceEpoch, generation: generation)
             }
         }
     }
@@ -1381,10 +1382,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     /// Args:
     ///   candidates: Temporary face bounds and embeddings from one analyzed frame.
     ///   faceCount: Full scene population when that frame was captured.
+    ///   capturedSingleTrackedOwner: Whether the only face was already on the verified track.
     ///   timestamp: Model input capture time.
     ///   sourceEpoch: Camera crop generation at dispatch, used for enrollment interruption.
     ///   generation: Current camera lifecycle generation.
-    private func receiveIdentity(_ candidates: [(CGRect, [Float])], faceCount: Int,
+    private func receiveIdentity(_ candidates: [(CGRect, [Float])], faceCount: Int, capturedSingleTrackedOwner: Bool,
                                  timestamp: TimeInterval, sourceEpoch: Int, generation: Int) {
         let now = ProcessInfo.processInfo.systemUptime
         guard now >= timestamp, now - timestamp <= OwnerFaceSettings.maximumResultAge,
@@ -1431,17 +1433,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 enrollmentFinished = true
                 receive(.enrollmentCandidate(profile, sourceEpoch: speakerSourceEpoch), generation)
             }
-        } else if let ownerProfile {
-            if let match = OwnerFaceMatcher.match(candidates.map(\.1), profile: ownerProfile) {
-                let before = ownerTracker.epoch
-                _ = ownerTracker.confirm(candidates[match].0, candidates: latestFaces.map(\.boundingBox),
-                                         capturedAt: timestamp, observedAt: latestFacesAt, now: now)
-                if before != ownerTracker.epoch {
-                    clearSpeakerTrack()
-                    receive(.ownerLost, generation)
-                }
-            } else {
-                ownerTracker.reject(capturedAt: timestamp, now: now)
+        } else if let ownerProfile, sourceEpoch == speakerSourceEpoch {
+            let before = ownerTracker.epoch
+            ownerTracker.applyRecognition(candidates, profile: ownerProfile,
+                capturedSingleTrackedOwner: capturedSingleTrackedOwner, currentFaces: latestFaces.map(\.boundingBox),
+                capturedAt: timestamp, observedAt: latestFacesAt, now: now)
+            if before != ownerTracker.epoch {
                 clearSpeakerTrack()
                 receive(.ownerLost, generation)
             }

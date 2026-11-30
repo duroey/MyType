@@ -230,6 +230,21 @@ struct OwnerFaceTracker: Sendable {
     private var latestIdentityAt: TimeInterval = 0
     private(set) var epoch = 0
 
+    /// Applies a completed recognition to the live track. A single tracked face whose landmarks
+    /// could not be encoded gets no new lease. Geometry and the last positive match still expire.
+    mutating func applyRecognition(
+        _ candidates: [(CGRect, [Float])], profile: OwnerFaceProfile, capturedSingleTrackedOwner: Bool,
+        currentFaces: [CGRect], capturedAt: TimeInterval, observedAt: TimeInterval, now: TimeInterval
+    ) {
+        if candidates.isEmpty, capturedSingleTrackedOwner, currentFaces.count == 1 { return }
+        if let match = OwnerFaceMatcher.match(candidates.map(\.1), profile: profile) {
+            _ = confirm(candidates[match].0, candidates: currentFaces, capturedAt: capturedAt,
+                        observedAt: observedAt, now: now)
+        } else {
+            reject(capturedAt: capturedAt, now: now)
+        }
+    }
+
     /// Associates a fresh identity result with the current scene before accepting it.
     ///
     /// Args:

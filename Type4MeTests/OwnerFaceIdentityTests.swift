@@ -127,6 +127,37 @@ final class OwnerFaceIdentityTests: XCTestCase {
         XCTAssertNil(tracker.confirm(ownerBox, candidates: [ownerBox], capturedAt: 10.1, now: 10.35))
     }
 
+    func testUnmeasuredSingleTrackedFaceDoesNotRenewOrRevokeItsLease() throws {
+        let profile = try OwnerFaceProfile(embeddings: [vector(0)])
+        var tracker = OwnerFaceTracker()
+        tracker.applyRecognition([(ownerBox, vector(0))], profile: profile, capturedSingleTrackedOwner: false,
+                                 currentFaces: [ownerBox], capturedAt: 10, observedAt: 10, now: 10.05)
+        for index in 1...6 {
+            let time = 10 + Double(index) / 10
+            XCTAssertEqual(tracker.observe([ownerBox], timestamp: time), 0)
+            tracker.applyRecognition([], profile: profile, capturedSingleTrackedOwner: true,
+                                     currentFaces: [ownerBox], capturedAt: time, observedAt: time, now: time + 0.01)
+        }
+        let expired = 10 + OwnerFaceSettings.identityLease + 0.01
+        XCTAssertNil(tracker.observe([ownerBox], timestamp: expired))
+        tracker.applyRecognition([], profile: profile, capturedSingleTrackedOwner: false,
+                                 currentFaces: [ownerBox], capturedAt: expired, observedAt: expired, now: expired)
+        XCTAssertNil(tracker.observe([ownerBox], timestamp: expired + 0.01))
+    }
+
+    func testContradictoryIdentityOrAnUnmeasuredMultiFaceSceneRevokesImmediately() throws {
+        let profile = try OwnerFaceProfile(embeddings: [vector(0)])
+        for faces in [[ownerBox], [ownerBox, otherBox]] {
+            var tracker = OwnerFaceTracker()
+            _ = tracker.confirm(ownerBox, candidates: [ownerBox], capturedAt: 10, now: 10)
+            XCTAssertEqual(tracker.observe(faces, timestamp: 10.1), 0)
+            let candidates = faces.count == 1 ? [(ownerBox, vector(1))] : []
+            tracker.applyRecognition(candidates, profile: profile, capturedSingleTrackedOwner: true,
+                                     currentFaces: faces, capturedAt: 10.1, observedAt: 10.1, now: 10.15)
+            XCTAssertNil(tracker.observe(faces, timestamp: 10.2))
+        }
+    }
+
     /// Actor delivery time must not make a later captured camera frame appear out of order.
     func testTrackingUsesCaptureTimeInsteadOfIdentityDeliveryTime() {
         var tracker = OwnerFaceTracker()

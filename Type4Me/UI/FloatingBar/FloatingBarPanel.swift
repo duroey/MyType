@@ -356,7 +356,7 @@ final class FloatingBarController {
             recording: recording, processing: processing
         )
         let presentation = companionPresentation.resolve(
-            requestedPresentation, now: ProcessInfo.processInfo.systemUptime
+            requestedPresentation, visualState: visualState, now: ProcessInfo.processInfo.systemUptime
         )
         synchronizeCompanionReadiness()
         // Publish before desktop placement can hide or compact the menu-bar companion.
@@ -406,7 +406,7 @@ final class FloatingBarController {
         presentLookToSpeakIndicator(activity: activity)
     }
 
-    /// Finishes a stable readiness hold even when no further state notification arrives.
+    /// Applies readiness acquisition or loss even when no further state notification arrives.
     private func synchronizeCompanionReadiness() {
         let deadline = companionPresentation.readinessDeadline
         guard deadline != companionReadinessDeadline else { return }
