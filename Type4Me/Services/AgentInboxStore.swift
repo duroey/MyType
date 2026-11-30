@@ -154,9 +154,17 @@ final class AgentInboxStore: ObservableObject {
         let semanticChange = old.map { !sameContent($0, next) } ?? true
         // Removing or reordering existing requests must not alert for an already seen question.
         let previousRequestIDs = Set((old?.pendingRequests ?? []).map { $0.kind.rawValue + ":" + $0.id })
-        let newRequest = next.pendingRequests.contains {
-            !previousRequestIDs.contains($0.kind.rawValue + ":" + $0.id)
+        let newRequests = next.pendingRequests.filter { request in
+            guard !previousRequestIDs.contains(request.kind.rawValue + ":" + request.id) else { return false }
+            if request.kind == .input, old?.session.application == .codex, old?.previewTurn?.id == next.previewTurn?.id {
+                // The runtime flag and its subsequent detailed card describe the same pending input.
+                let previousInputs = old?.pendingRequests.filter { $0.kind == .input } ?? []
+                if previousInputs.contains(where: { $0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) })
+                    || (request.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) && !previousInputs.isEmpty) { return false }
+            }
+            return true
         }
+        let newRequest = !newRequests.isEmpty
         next.isUnread = update.nativeHasUnreadTurn != false && (next.isUnread || newCompletion || newRequest)
         // Streaming text and reconnects must not promote an already outstanding question.
         if let old, !newCompletion, !newRequest,
@@ -194,9 +202,7 @@ final class AgentInboxStore: ObservableObject {
         // A newly discovered row establishes current state, never a burst of historical actions.
         // Native receipt/request identities above distinguish two real events of the same kind.
         if let old {
-            companionEvents = next.pendingRequests.filter {
-                !previousRequestIDs.contains($0.kind.rawValue + ":" + $0.id)
-            }.map { $0.kind == .approval ? .approval : .input }
+            companionEvents = newRequests.map { $0.kind == .approval ? .approval : .input }
             if newCompletion { companionEvents.append(.agentCompleted) }
             if companionEvents.isEmpty, old.status != next.status {
                 companionEvents.append(.agent(next.status))

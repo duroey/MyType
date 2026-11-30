@@ -6,6 +6,36 @@ final class CodexDesktopNotificationTests: XCTestCase {
     private let sessionID = "11111111-1111-4111-8111-111111111111"
     private let ownerID = "22222222-2222-4222-8222-222222222222"
 
+    @MainActor
+    func testNativeWaitingOnUserInputFlagSurfacesBeforeThePromptAndAlertsOnce() throws {
+        var reducer = CodexInboxStateReducer()
+        let inbox = AgentInboxStore()
+        var alerts = 0
+        inbox.onRequest = { _ in alerts += 1 }
+        inbox.apply(try reducer.accept(packet: snapshot(turns: [turn(status: "inProgress")], active: true),
+                                       ownerID: ownerID, session: session()))
+        let flag = patches(base: 1, next: 2, values: [
+            ["op": "add", "path": ["threadRuntimeStatus", "activeFlags"], "value": ["waitingOnUserInput"]],
+        ])
+        inbox.apply(try reducer.accept(packet: flag, ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.pendingRequests.map(\.kind), [.input])
+        XCTAssertEqual(alerts, 1)
+        let details = patches(base: 2, next: 3, values: [
+            ["op": "add", "path": ["requests", 0], "value": ["id": 3, "method": "item/tool/requestUserInput",
+             "params": ["threadId": sessionID, "questions": [["question": "Choose a file"]]]]],
+        ])
+        inbox.apply(try reducer.accept(packet: details, ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.pendingRequests.map(\.text), ["Choose a file"])
+        XCTAssertEqual(alerts, 1)
+        let done = patches(base: 3, next: 4, values: [
+            ["op": "remove", "path": ["requests", 0]],
+            ["op": "replace", "path": ["threadRuntimeStatus", "activeFlags"], "value": []],
+        ])
+        inbox.apply(try reducer.accept(packet: done, ownerID: ownerID, session: session()))
+        XCTAssertEqual(inbox.items.first?.status, .running)
+        XCTAssertEqual(inbox.items.first?.pendingRequests.count, 0)
+    }
+
     /// Compatible future envelopes preserve running, request, completion, and read semantics.
     @MainActor
     func testCompatibleFutureVersionsFollowTheWholeConversation() throws {

@@ -242,6 +242,58 @@ final class CodexRolloutActivityTests: XCTestCase {
         XCTAssertEqual(inbox.items.first?.isUnread, true)
     }
 
+    /// Replays a delivered asynchronous question, duplicate native state, partial answers and completion.
+    @MainActor
+    func testAsyncToolCardTracksEachAnswerWhileCodexContinuesWorking() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        var activity = CodexRolloutActivity(home: fixture.home)
+        var sources = CodexInboxActivity()
+        let inbox = immediateInbox()
+        func poll() {
+            sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] })).forEach(inbox.apply)
+        }
+        func response(_ payload: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": payload])
+            try append(String(decoding: data, as: UTF8.self) + "\n", to: fixture.transcript)
+        }
+        func ask(_ call: String) throws {
+            try response(["type": "function_call", "name": "request_user_input_async", "id": "protocol-item",
+                          "call_id": call, "arguments": #"{"questions":[{"title":"First?"},{"title":"Second?"}]}"#])
+        }
+        func receipt(_ call: String, _ accepted: Bool) throws {
+            try response(["type": "function_call_output", "call_id": call, "output": #"{"accepted":\#(accepted)}"#])
+        }
+        try append(event("task_started", id: "current"), to: fixture.transcript)
+        poll()
+        try ask("rejected")
+        try receipt("rejected", false)
+        try ask("call_card")
+        poll()
+        XCTAssertEqual(inbox.items.first?.pendingRequests.count, 0)
+        try receipt("call_card", true)
+        try append(message("Progress after asking."), to: fixture.transcript)
+        poll()
+        let first = AgentInboxRequest(id: "async:call_card:0", kind: .input, text: "First?")
+        let second = AgentInboxRequest(id: "async:call_card:1", kind: .input, text: "Second?")
+        let approval = AgentInboxRequest(id: "approval", kind: .approval, text: "Approval")
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [first, second])
+        let turn = try XCTUnwrap(inbox.items.first?.previewTurn)
+        inbox.apply(sources.receiveNative(.init(session: fixture.session, status: .running,
+            pendingRequests: [approval, first], codexTurn: turn)))
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [approval, first, second])
+        let answer = #"<send_user_message_question_reply>[{"questionItemId":"[\"request_user_input_async\",\"call_card\",0]","question":"First?","answer":"Yes"}]</send_user_message_question_reply>"#
+        try response(["type": "message", "role": "user", "content": [["type": "input_text", "text": answer]]])
+        poll()
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [approval, second])
+        inbox.apply(sources.receiveNative(.init(session: fixture.session, status: .running,
+            pendingRequests: [approval, first], codexTurn: turn)))
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [approval, second])
+        try append(event("task_complete", id: "current"), to: fixture.transcript)
+        poll()
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [approval])
+    }
+
     @MainActor
     private func immediateInbox() -> AgentInboxStore {
         var configuration = AgentNotificationConfiguration()

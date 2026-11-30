@@ -361,12 +361,6 @@ struct CodexInboxStateReducer {
     private var answeredQuestionIDs: [String] = []
     private var retiredQuestionIDs: [String] = []
 
-    private struct QuestionReply: Decodable {
-        let questionItemId: String
-        let question: String
-        let answer: String
-    }
-
     private struct Position: Comparable {
         let time: Double
         let turnID: String
@@ -623,11 +617,11 @@ struct CodexInboxStateReducer {
                    !questions.isEmpty, let id = item["id"] as? String,
                    !id.isEmpty, id.count <= AgentSessionMetadataValidation.maximumIdentifierCharacters {
                     for (questionIndex, question) in questions.enumerated() {
-                        guard let identity = Self.questionIdentity(sourceID: id, index: questionIndex) else { continue }
+                        guard let identity = CodexAsyncInput.identity(sourceID: id, index: questionIndex) else { continue }
                         let text = (question["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                             ?? item["text"] as? String ?? ""
                         let sourceEnded = Self.isTerminalTurn(status) || outstanding[identity]?.sourceEnded == true
-                        outstanding[identity] = (.init(id: "async:\(id):\(questionIndex)", kind: .input,
+                        outstanding[identity] = (.init(id: CodexAsyncInput.requestID(sourceID: id, index: questionIndex), kind: .input,
                             text: String(text.prefix(configuration.maximumPreviewCharacters))), position, sourceEnded)
                     }
                 }
@@ -706,6 +700,10 @@ struct CodexInboxStateReducer {
             $0 != "waitingOnApproval" && $0 != "waitingOnUserInput"
         }
         let latestTurnID = turns.last?["turnId"] as? String
+        if runtimeType == "active", flags.contains("waitingOnUserInput"),
+           !requests.contains(where: { $0.kind == .input }) {
+            requests.append(.init(id: CodexAsyncInput.waitingFlagPrefix + (latestTurnID ?? ""), kind: .input, text: ""))
+        }
         let hasKnownTurnLifecycle = latestTurnID != nil && latest != nil && latest != "unknown"
         let hasPendingTurnSubmission = CodexInboxProtocolCompatibility.hasPendingTurnSubmission(in: state)
         let completedWithoutRequests = hasKnownRuntime && latest == "completed" && requests.isEmpty
@@ -788,20 +786,6 @@ struct CodexInboxStateReducer {
         return text
     }
 
-    /// Creates the exact composite ID used by native asynchronous question cards.
-    ///
-    /// Args:
-    ///   sourceID: Agent message owning the questions.
-    ///   index: Zero-based question position within that message.
-    /// Returns:
-    ///   JavaScript-compatible JSON identity, or nil if it cannot be represented.
-    private static func questionIdentity(sourceID: String, index: Int) -> String? {
-        guard let bytes = try? JSONSerialization.data(
-            withJSONObject: ["request_user_input_async", sourceID, index], options: [.withoutEscapingSlashes]
-        ) else { return nil }
-        return String(decoding: bytes, as: UTF8.self)
-    }
-
     /// Preserves live-only cards and accepted receipts when canonical history overlaps a live turn.
     ///
     /// Args:
@@ -855,21 +839,6 @@ struct CodexInboxStateReducer {
         ["completed", "interrupted", "failed"].contains(status)
     }
 
-    /// Bounds retained answer identities even when the source question has not loaded yet.
-    ///
-    /// Args:
-    ///   identity: Exact ID read from an accepted reply.
-    /// Returns:
-    ///   Whether this is a canonical native question ID with a bounded source and valid index.
-    private static func isNativeQuestionIdentity(_ identity: String) -> Bool {
-        guard let components = try? JSONSerialization.jsonObject(with: Data(identity.utf8)) as? [Any],
-              components.count == 3, components[0] as? String == "request_user_input_async",
-              let sourceID = components[1] as? String, !sourceID.isEmpty,
-              sourceID.count <= AgentSessionMetadataValidation.maximumIdentifierCharacters,
-              let index = components[2] as? Int, index >= 0 else { return false }
-        return identity == questionIdentity(sourceID: sourceID, index: index)
-    }
-
     /// Reads only accepted native card-answer envelopes, never ordinary chat or tool output.
     ///
     /// Args:
@@ -886,19 +855,8 @@ struct CodexInboxStateReducer {
         default: return []
         }
         guard let content, content.count == 1, content[0]["type"] as? String == "text",
-              let raw = content[0]["text"] as? String,
-              raw.utf8.count <= configuration.maximumFrameBytes else { return [] }
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let opening = "<send_user_message_question_reply>"
-        let closing = "</send_user_message_question_reply>"
-        guard text.hasPrefix(opening), text.hasSuffix(closing) else { return [] }
-        let payload = Data(text.dropFirst(opening.count).dropLast(closing.count).utf8)
-        let decoder = JSONDecoder()
-        if let replies = try? decoder.decode([QuestionReply].self, from: payload), !replies.isEmpty {
-            return replies.map(\.questionItemId).filter(Self.isNativeQuestionIdentity)
-        }
-        return (try? decoder.decode(QuestionReply.self, from: payload))
-            .map { [$0.questionItemId].filter(Self.isNativeQuestionIdentity) } ?? []
+              let raw = content[0]["text"] as? String else { return [] }
+        return CodexAsyncInput.answeredIdentities(in: raw, maximumBytes: configuration.maximumFrameBytes)
     }
 }
 

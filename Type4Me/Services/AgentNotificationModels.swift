@@ -58,7 +58,7 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
 struct AgentInboxUpdate: Sendable {
     let session: AgentSessionDescriptor
     let status: AgentInboxStatus
-    let pendingRequests: [AgentInboxRequest]?
+    var pendingRequests: [AgentInboxRequest]?
     var preview: String
     var previewMessageID: String? = nil
     let completionID: String?

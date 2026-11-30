@@ -25,6 +25,8 @@ struct CodexRolloutActivity {
         let session: AgentSessionDescriptor
         let turn: CodexInboxTurn
         let preview: VisiblePreview?
+        var questions: [AgentInboxRequest] = []
+        var answered: [String] = []
     }
 
     struct Snapshot: Sendable {
@@ -34,8 +36,18 @@ struct CodexRolloutActivity {
     }
 
     private enum Turn: Equatable {
-        case running(CodexInboxTurn, VisiblePreview?)
+        case running(CodexInboxTurn, VisiblePreview?, QuestionState)
         case ended(Outcome)
+    }
+
+    private struct QuestionState: Equatable {
+        struct Draft: Equatable {
+            let call: String
+            let requests: [AgentInboxRequest]
+        }
+        var drafts: [Draft] = []
+        var pending: [AgentInboxRequest] = []
+        var answered: [String] = []
     }
 
     private struct Outcome: Equatable {
@@ -91,11 +103,15 @@ struct CodexRolloutActivity {
                 let text: String?
             }
             let type: String
-            let role: String
+            let role: String?
+            let name: String?
+            let call_id: String?
+            let arguments: String?
+            let output: String?
             let id: String?
             let phase: String?
             let turn_id: String?
-            let content: [Content]
+            let content: [Content]?
         }
 
         let type: String
@@ -103,6 +119,15 @@ struct CodexRolloutActivity {
         let payload: Payload
     }
 
+    private struct QuestionArguments: Decodable {
+        struct Question: Decodable { let title: String }
+        let questions: [Question]
+    }
+    private struct DeliveryReceipt: Decodable { let accepted: Bool }
+
+    private static let questionMarker = Data("request_user_input_async".utf8)
+    private static let answerMarker = Data("<send_user_message_question_reply>".utf8)
+    private static let outputMarker = Data("function_call_output".utf8)
     private static let desktopOriginators: Set<String> = ["Codex Desktop", "codex_work_desktop"]
     private static let lifecycleMarkers = ["task_started", "task_complete", "turn_aborted"].map { Data($0.utf8) }
     private static let visibleMessageMarkers = ["response_item", "assistant", "output_text"].map { Data($0.utf8) }
@@ -170,9 +195,10 @@ struct CodexRolloutActivity {
             let previous = cursors[session.id]?.turn
             let turn = readTurn(for: session)
             switch turn {
-            case .running(let identity, let preview):
+            case .running(let identity, let preview, let questions):
                 if let writerStartedAt, let startedAt = identity.startedAt, startedAt >= writerStartedAt {
-                    result.running[session.id] = .init(session: session, turn: identity, preview: preview)
+                    result.running[session.id] = .init(session: session, turn: identity, preview: preview,
+                                                       questions: questions.pending, answered: questions.answered)
                 }
             case .ended(let outcome):
                 result.settled.insert(session.id)
@@ -273,9 +299,13 @@ struct CodexRolloutActivity {
                     if Self.lifecycleMarkers.contains(where: { line.range(of: $0) != nil }),
                        let record = try? decoder.decode(Record.self, from: line), record.type == "event_msg" {
                         apply(record, to: &cursor.turn)
-                    } else if Self.visibleMessageMarkers.allSatisfy({ line.range(of: $0) != nil }),
+                    } else if case .running(_, _, let questions) = cursor.turn,
+                              Self.visibleMessageMarkers.allSatisfy({ line.range(of: $0) != nil })
+                                || line.range(of: Self.questionMarker) != nil
+                                || line.range(of: Self.answerMarker) != nil
+                                || (!questions.drafts.isEmpty && line.range(of: Self.outputMarker) != nil),
                               let record = try? decoder.decode(ResponseRecord.self, from: line) {
-                        applyVisibleMessage(record, to: &cursor.turn)
+                        applyResponse(record, to: &cursor.turn)
                     }
                 }
             }
@@ -285,19 +315,60 @@ struct CodexRolloutActivity {
         return cursor.turn
     }
 
-    /// Captures only user-visible assistant messages attributed to the active turn.
-    private func applyVisibleMessage(_ record: ResponseRecord, to turn: inout Turn?) {
+    /// Reads only the visible message or the typed question event for the current verified turn.
+    private func applyResponse(_ record: ResponseRecord, to turn: inout Turn?) {
         let payload = record.payload
-        guard record.type == "response_item", payload.type == "message", payload.role == "assistant",
-              payload.phase == "commentary" || payload.phase == "final_answer",
-              case .running(let identity, let previous) = turn,
+        guard record.type == "response_item", case .running(let identity, let previous, var questions) = turn,
               payload.turn_id == nil || payload.turn_id == identity.id else { return }
-        let observedAt = Self.eventDate(record.timestamp, fallback: nil) ?? Date()
-        guard observedAt >= (previous?.observedAt ?? identity.startedAt ?? .distantPast) else { return }
-        let text = payload.content.compactMap { $0.type == "output_text" ? $0.text : nil }.joined(separator: "\n")
-        guard !text.isEmpty else { return }
-        let preview = String(text.prefix(configuration.maximumPreviewCharacters))
-        turn = .running(identity, .init(text: preview, observedAt: observedAt, messageID: payload.id))
+        let limit = configuration.maximumPendingRequests
+        switch payload.type {
+        case "function_call":
+            guard payload.name == "request_user_input_async", let call = payload.call_id,
+                  AgentSessionMetadataValidation.isValidIdentifier(call), let raw = payload.arguments,
+                  raw.utf8.count <= configuration.maximumTranscriptTailBytes,
+                  let args = try? JSONDecoder().decode(QuestionArguments.self, from: Data(raw.utf8)) else { return }
+            let requests = args.questions.prefix(limit).enumerated().compactMap { index, question -> AgentInboxRequest? in
+                guard !question.title.isEmpty else { return nil }
+                return .init(id: CodexAsyncInput.requestID(sourceID: call, index: index), kind: .input,
+                             text: String(question.title.prefix(configuration.maximumPreviewCharacters)))
+            }
+            guard !requests.isEmpty else { return }
+            questions.drafts.removeAll { $0.call == call }
+            questions.drafts.append(.init(call: call, requests: requests))
+            if questions.drafts.count > limit { questions.drafts.removeFirst() }
+        case "function_call_output":
+            guard let call = payload.call_id, let index = questions.drafts.firstIndex(where: { $0.call == call }) else { return }
+            let draft = questions.drafts.remove(at: index)
+            if let raw = payload.output, raw.utf8.count <= configuration.maximumTranscriptTailBytes,
+               (try? JSONDecoder().decode(DeliveryReceipt.self, from: Data(raw.utf8)))?.accepted == true {
+                let known = Set(questions.pending.map(\.id) + questions.answered)
+                questions.pending += draft.requests.filter { !known.contains($0.id) }
+                questions.pending = Array(questions.pending.suffix(limit))
+            }
+        case "message":
+            guard let content = payload.content else { return }
+            if payload.role == "user", content.count == 1, content[0].type == "input_text", let raw = content[0].text {
+                let answered = CodexAsyncInput.answeredIdentities(in: raw, maximumBytes: configuration.maximumTranscriptTailBytes)
+                    .compactMap(CodexAsyncInput.requestID(for:))
+                guard !answered.isEmpty else { return }
+                let ids = Set(answered)
+                questions.answered.removeAll { ids.contains($0) }
+                questions.answered += answered
+                questions.answered = Array(questions.answered.suffix(configuration.maximumCompletionReceipts))
+                questions.pending.removeAll { ids.contains($0.id) }
+            } else {
+                guard payload.role == "assistant", payload.phase == "commentary" || payload.phase == "final_answer" else { return }
+                let observedAt = Self.eventDate(record.timestamp, fallback: nil) ?? Date()
+                guard observedAt >= (previous?.observedAt ?? identity.startedAt ?? .distantPast) else { return }
+                let text = content.compactMap { $0.type == "output_text" ? $0.text : nil }.joined(separator: "\n")
+                guard !text.isEmpty else { return }
+                let preview = String(text.prefix(configuration.maximumPreviewCharacters))
+                turn = .running(identity, .init(text: preview, observedAt: observedAt, messageID: payload.id), questions)
+                return
+            }
+        default: return
+        }
+        turn = .running(identity, previous, questions)
     }
 
     /// Advances the verified lifecycle without replaying an earlier turn's terminal event.
@@ -307,13 +378,13 @@ struct CodexRolloutActivity {
         case "task_started":
             guard let id = payload.turn_id, AgentSessionMetadataValidation.isValidIdentifier(id),
                   let start = Self.eventDate(record.timestamp, fallback: payload.started_at) else { return }
-            if case .running(let identity, _) = turn, identity.id == id { return }
-            turn = .running(.init(id: id, startedAt: start), nil)
+            if case .running(let identity, _, _) = turn, identity.id == id { return }
+            turn = .running(.init(id: id, startedAt: start), nil, .init())
         case "task_complete", "turn_aborted":
             let id = payload.turn_id.flatMap { AgentSessionMetadataValidation.isValidIdentifier($0) ? $0 : nil }
             var identity = id.map { CodexInboxTurn(id: $0, startedAt: nil) }
             var lastPreview: String?
-            if case .running(let running, let preview) = turn {
+            if case .running(let running, let preview, _) = turn {
                 if let endedID = payload.turn_id, running.id != endedID { return }
                 if id != nil { identity = running }
                 lastPreview = preview?.text
@@ -346,9 +417,24 @@ struct CodexInboxActivity {
 
     private var native: [String: NativeObservation] = [:]
     private var running: [String: CodexRolloutActivity.Running] = [:]
+    private var ownerRequests: [String: [AgentInboxRequest]] = [:]
 
     /// Keeps the running preview on disconnect and protects a confirmed newer turn from an older native snapshot.
     mutating func receiveNative(_ update: AgentInboxUpdate) -> AgentInboxUpdate {
+        let id = update.session.id
+        var result = projectNative(update)
+        if let requests = result.pendingRequests { ownerRequests[id] = requests.isEmpty ? nil : requests }
+        if let active = running[id], result.status == .running || result.status == .waiting,
+           result.codexTurn == nil || result.codexTurn?.id == active.turn.id,
+           !active.questions.isEmpty || !active.answered.isEmpty {
+            result.pendingRequests = requests(for: active)
+        } else if running[id] == nil, update.status == .unknown {
+            ownerRequests.removeValue(forKey: id)
+        }
+        return result
+    }
+
+    private mutating func projectNative(_ update: AgentInboxUpdate) -> AgentInboxUpdate {
         let id = update.session.id
         let former = native[id]
         let active = running[id]
@@ -392,34 +478,70 @@ struct CodexInboxActivity {
 
     /// Publishes a changed local preview even while a native observer tracks the same live turn.
     mutating func receiveRollouts(_ snapshot: CodexRolloutActivity.Snapshot) -> [AgentInboxUpdate] {
+        for (id, active) in snapshot.running {
+            if let previous = running[id], previous.turn.id != active.turn.id {
+                let ended = Set(previous.questions.map(\.id) + previous.answered)
+                ownerRequests[id]?.removeAll { ended.contains($0.id) }
+            }
+        }
         let changed = snapshot.running.values.compactMap { active -> AgentInboxUpdate? in
             let id = active.session.id
             let previous = running[id]
-            guard previous?.turn != active.turn || previous?.preview != active.preview else { return nil }
+            guard previous?.turn != active.turn || previous?.preview != active.preview
+                    || previous?.questions != active.questions || previous?.answered != active.answered else { return nil }
+            let hasQuestions = !active.questions.isEmpty || !active.answered.isEmpty || previous?.questions.isEmpty == false
             let observation = native[id]
             var status: AgentInboxStatus = .running
             if let update = observation?.update, update.status != .unknown {
-                guard let identity = update.codexTurn else { return nil }
-                if identity.id == active.turn.id {
-                    guard update.status == .running || update.status == .waiting else { return nil }
-                } else if !active.turn.follows(identity) {
+                if let identity = update.codexTurn {
+                    if identity.id == active.turn.id {
+                        guard update.status == .running || update.status == .waiting else { return nil }
+                    } else if !active.turn.follows(identity) {
+                        return nil
+                    }
+                } else if !hasQuestions || (update.status != .running && update.status != .waiting) {
                     return nil
                 }
                 status = activeStatus(update.status)
             }
-            return runningUpdate(active, native: observation, status: status)
+            return runningUpdate(active, native: observation, status: status,
+                                 pendingRequests: hasQuestions ? requests(for: active) : nil)
         }
-        let terminal = snapshot.terminalUpdates.filter { !nativeOwns($0.session.id, turn: $0.codexTurn) }
+        var terminal = snapshot.terminalUpdates.filter { !nativeOwns($0.session.id, turn: $0.codexTurn) }
         let terminalIDs = Set(terminal.map(\.session.id))
-        let stopped = running.values.filter {
-            let id = $0.session.id
-            return snapshot.running[id] == nil && !nativeOwns(id, turn: $0.turn) && !terminalIDs.contains(id)
+        var stopped: [AgentInboxUpdate] = []
+        for previous in running.values where snapshot.running[previous.session.id] == nil {
+            let id = previous.session.id
+            let retiring = Set(previous.questions.map(\.id) + previous.answered)
+            let remaining = (ownerRequests[id] ?? []).filter { !retiring.contains($0.id) }
+            if !retiring.isEmpty { ownerRequests[id] = remaining.isEmpty ? nil : remaining }
+            if terminalIDs.contains(id) {
+                if !retiring.isEmpty, let i = terminal.firstIndex(where: { $0.session.id == id }) {
+                    terminal[i].pendingRequests = remaining
+                }
+            } else if !nativeOwns(id, turn: previous.turn) {
+                stopped.append(.init(session: previous.session, status: snapshot.settled.contains(id) ? .idle : .unknown,
+                                     pendingRequests: retiring.isEmpty ? nil : remaining))
+            } else if !retiring.isEmpty, let owner = native[id]?.update {
+                stopped.append(.init(session: owner.session, status: owner.status, pendingRequests: remaining,
+                                     codexTurn: owner.codexTurn))
+            }
         }
         running = snapshot.running
         native = native.filter { $0.value.update.status != .unknown || running[$0.key] != nil }
-        return changed + terminal + stopped.map {
-            AgentInboxUpdate(session: $0.session, status: snapshot.settled.contains($0.session.id) ? .idle : .unknown)
+        ownerRequests = ownerRequests.filter { native[$0.key] != nil || running[$0.key] != nil }
+        return changed + terminal + stopped
+    }
+
+    /// A native snapshot can omit an asynchronous tool card, or include the very same card.
+    /// Merge by stable question ID and honor an explicit answer from the verified conversation.
+    private func requests(for active: CodexRolloutActivity.Running) -> [AgentInboxRequest] {
+        var seen = Set(active.answered)
+        let requests = ((ownerRequests[active.session.id] ?? []) + active.questions).filter { seen.insert($0.id).inserted }
+        if requests.contains(where: { $0.kind == .input && !$0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) }) {
+            return requests.filter { !$0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) }
         }
+        return requests
     }
 
     /// Defers lifecycle to the owner unless the rollout has positively identified a newer turn.
