@@ -16,8 +16,8 @@ final class LookToSpeakLocalizationTests: XCTestCase {
         state.barPhase = .focusWaiting
         let barState: any FloatingBarState = state
         let examples: [(state: LookToSpeakState, chinese: String, english: String)] = [
-            (.attentive, "已关注，请开口", "Ready, start speaking"),
-            (.waitingForAttention, "面向屏幕后开口", "Face the screen to speak"),
+            (.attentive, "已就绪", "Ready"),
+            (.waitingForAttention, "面向屏幕就可以说", "Face the screen and speak"),
             (.permissionDenied, "需要摄像头权限", "Camera permission required"),
             (.cameraUnavailable, "摄像头不可用", "Camera unavailable"),
         ]

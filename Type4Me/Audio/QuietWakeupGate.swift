@@ -42,6 +42,18 @@ struct QuietWakeupGate: Sendable {
         threshold == nil ? max(0, QuietWakeupConfiguration.calibrationFrames - calibration.count) : 0
     }
 
+    /// An independently confirmed speaker can use the ambient samples collected so far.
+    /// Audio-only wakeup still requires a complete calibration.
+    func confirmedSpeakerThreshold(before onset: TimeInterval) -> Float {
+        if let threshold { return threshold }
+        let ambient = calibration.compactMap { sample -> Float? in
+            guard let start = sample.startedAt,
+                  start + NoiseFloorCalibrationConfiguration.frameDuration <= onset else { return nil }
+            return sample.rms
+        }
+        return Self.calibratedThreshold(samples: ambient) ?? QuietWakeupConfiguration.minimumThreshold
+    }
+
     /// Creates a gate with an optional threshold supplied by the shared calibration button.
     ///
     /// Args:

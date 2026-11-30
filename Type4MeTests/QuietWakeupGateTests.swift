@@ -2,6 +2,20 @@ import XCTest
 @testable import Type4Me
 
 final class QuietWakeupGateTests: XCTestCase {
+    func testConfirmedSpeakerUsesOnlyAvailableAmbientSamplesDuringWarmup() {
+        var gate = QuietWakeupGate()
+        XCTAssertEqual(gate.confirmedSpeakerThreshold(before: 0), 50)
+        for index in 0..<8 {
+            _ = gate.consume(index < 4 ? 20 : 800, startedAt: Double(index) * 0.02)
+        }
+        XCTAssertEqual(gate.confirmedSpeakerThreshold(before: 0.2), 2_000)
+        XCTAssertEqual(gate.confirmedSpeakerThreshold(before: 0.08), 50)
+        XCTAssertTrue(gate.excludeSpeech(startedAt: 0.08, endedAt: 0.16))
+        XCTAssertEqual(gate.confirmedSpeakerThreshold(before: 0.2), 50)
+        XCTAssertNil(gate.threshold)
+        XCTAssertEqual(gate.calibrationRemaining, QuietWakeupConfiguration.calibrationFrames - 4)
+    }
+
     /// Automatic calibration accepts exactly one and a half seconds of valid ambient audio without triggering speech.
     func testAutomaticCalibrationRequiresOneAndHalfSecondsOfValidAudio() {
         var gate = QuietWakeupGate()

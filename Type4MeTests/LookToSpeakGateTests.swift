@@ -62,15 +62,37 @@ final class LookToSpeakGateTests: XCTestCase {
             gate.consume(observation(at: time), now: time)
         }
         XCTAssertTrue(gate.hasReference)
-        XCTAssertNil(gate.attentionIntervalStart(now: 10.25))
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.25), 10)
         gate.consume(observation(at: 10.375), now: 10.375)
-        XCTAssertNil(gate.attentionIntervalStart(now: 10.375))
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.375), 10)
         gate.consume(observation(at: 10.5), now: 10.5)
 
-        XCTAssertEqual(gate.attentionIntervalStart(now: 10.5) ?? -1, 10.25, accuracy: 0.000001)
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.5), 10)
         XCTAssertFalse(gate.allowsAutomaticStart(now: 10.5))
         gate.consume(observation(at: 10.625), now: 10.625)
-        XCTAssertEqual(gate.attentionIntervalStart(now: 10.625) ?? -1, 10.25, accuracy: 0.000001)
+        XCTAssertEqual(gate.attentionIntervalStart(now: 10.625), 10)
+    }
+
+    func testColdCalibrationKeepsOriginalSpeechUnlessTheSourceIsInterrupted() throws {
+        for interrupted in [false, true] {
+            var gate = LookToSpeakGate()
+            gate.start(now: 10)
+            for (i, mouth) in [0.04, 0.04, 0.12, 0.12, 0.04, 0.04, 0.04, 0.04].enumerated() {
+                let time = 10 + Double(i) / 8
+                gate.consume(observation(at: time, mouth: mouth), now: time, hasUsableVideo: i >= 4)
+                if i < 7 { XCTAssertFalse(gate.isAttentive(now: time)) }
+                if i == 5 && interrupted { gate.clearSpeechEvidence() }
+            }
+            XCTAssertEqual(gate.attentionIntervalStart(now: 10.875), 10)
+            XCTAssertEqual(gate.hasReadyVideoMajority, !interrupted)
+            if interrupted {
+                XCTAssertNil(gate.mouthEvidence(now: 10.875))
+            } else {
+                let mouth = try XCTUnwrap(gate.mouthEvidence(now: 10.875))
+                XCTAssertLessThan(mouth.endedAt, 10.875)
+                XCTAssertGreaterThanOrEqual(mouth.startedAt, 10)
+            }
+        }
     }
 
     /// Returning from a look away creates a different measured interval after a fresh hold.

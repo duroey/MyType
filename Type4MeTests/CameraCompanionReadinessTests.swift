@@ -71,7 +71,7 @@ final class CameraCompanionReadinessTests: XCTestCase {
             frame(n, facing: n.isMultiple(of: 2))
             frame(n, facing: true)
             gate.expire(now: 100 + Double(n) / configuration.cameraFramesPerSecond)
-            XCTAssertFalse(gate.hasReadyVideoMajority)
+            XCTAssertEqual(gate.hasReadyVideoMajority, n >= 14)
         }
         frame(15, facing: false)
         XCTAssertEqual(gate.state, .attentive)
@@ -88,7 +88,10 @@ final class CameraCompanionReadinessTests: XCTestCase {
         frame(20, facing: true, source: 1)
         XCTAssertFalse(gate.hasReadyVideoMajority)
         XCTAssertFalse(gate.isAttentive(now: 102.5))
-        for n in 21...27 { frame(n, facing: true, source: 1) }
+        for n in 21...23 {
+            frame(n, facing: true, source: 1)
+            XCTAssertEqual(gate.hasReadyVideoMajority, n == 23)
+        }
         XCTAssertTrue(gate.hasReadyVideoMajority)
         gate.expire(now: 104)
         XCTAssertFalse(gate.hasReadyVideoMajority)

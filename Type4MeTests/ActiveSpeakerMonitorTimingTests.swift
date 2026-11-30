@@ -3,6 +3,16 @@ import XCTest
 
 /// Exercises production scheduling with scalar worker fixtures, never Core ML or capture devices.
 final class ActiveSpeakerMonitorTimingTests: XCTestCase {
+    @MainActor
+    func testQuietSpeechCanScheduleInferenceAtItsCalibratedThreshold() async {
+        for threshold: Float? in [nil, 50, 250] {
+            let (monitor, worker, clock) = await makeMonitor(.standard25)
+            feed(monitor, clock: clock, videoFPS: 25, epoch: 1, amplitude: 55, quietThreshold: threshold)
+            XCTAssertEqual(!worker.jobs.isEmpty, threshold == 50)
+            monitor.stop()
+        }
+    }
+
     /// Silence and a delayed camera callback still supply a fresh input for the gaze checkmark.
     @MainActor
     func testQuietOverlappingCaptureIsReadyAcrossCallbackDelays() async {
@@ -191,7 +201,8 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     ///   epoch: Actual camera track generation.
     ///   ticks: Number of original 20 ms PCM packets to deliver.
     @MainActor
-    private func feed(_ monitor: ActiveSpeakerMonitor, clock: Clock, videoFPS: Double, epoch: Int, ticks: Int = 32) {
+    private func feed(_ monitor: ActiveSpeakerMonitor, clock: Clock, videoFPS: Double, epoch: Int, ticks: Int = 32,
+                      amplitude: Int16 = 100, quietThreshold: Float? = nil) {
         let start = clock.now + 0.02
         var nextVideo = start
         var frame = 0
@@ -202,7 +213,8 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
                 frame += 1
                 nextVideo = start + Double(frame) / videoFPS
             }
-            monitor.consumeAudio(pcm(), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
+            monitor.consumeAudio(pcm(amplitude), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime),
+                                 quietThreshold: quietThreshold)
         }
     }
 

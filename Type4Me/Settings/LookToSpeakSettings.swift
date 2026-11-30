@@ -179,8 +179,8 @@ enum LookToSpeakState: Equatable, Sendable {
         case .cameraUnavailable: return english ? "Camera unavailable" : "摄像头不可用"
         case .calibrating: return english ? "Face the screen briefly" : "请短暂正对屏幕"
         case .waitingForFace: return english ? "Waiting for one visible face" : "等待一张清晰人脸"
-        case .waitingForAttention: return english ? "Face the screen to speak" : "面向屏幕后开口"
-        case .attentive: return english ? "Ready, start speaking" : "已关注，请开口"
+        case .waitingForAttention: return english ? "Face the screen and speak" : "面向屏幕就可以说"
+        case .attentive: return english ? "Ready" : "已就绪"
         case .analysisUnavailable: return english ? "Visual input is not stable" : "视觉输入暂不稳定"
         case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
         case .enrollmentRequired: return english ? "Enroll your face in Settings" : "请先在设置中录入你的面部"
@@ -221,8 +221,8 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "请面向屏幕开口，通过头部朝向及可用眼部信号近似判断关注状态。"
         case .attentive:
             return english
-                ? "Start speaking. Audio and face motion are checked locally before recording begins; you may then look at your documents."
-                : "开口后会先在本机核对音画再接话；录音开始后可以转头查看文档。"
+                ? "You can speak as you look at the screen. MyType includes the buffered start of your phrase when it confirms your voice and lip movement."
+                : "看向屏幕时就可以开口。MyType 确认声音和口型吻合后，会把刚才缓冲的句首一起收进来。"
         case .analysisUnavailable:
             return english
                 ? "Keep your face visible and check that camera video is continuous. Automatic recording waits for usable input; your recording shortcut remains available."

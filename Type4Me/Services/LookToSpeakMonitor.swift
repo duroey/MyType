@@ -371,10 +371,10 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
-    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
+    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?) {
         guard requested, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
-        activeSpeaker.consumeAudio(data, timing: timing)
+        activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold)
     }
 
     /// Frozen clock correlation used by the latest audiovisual evidence and its PCM pre-roll.

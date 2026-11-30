@@ -71,9 +71,14 @@ struct LookToSpeakGate: Sendable {
         let openness: Double
     }
 
+    private struct CalibrationFrame: Sendable {
+        var observation: LookToSpeakObservation
+        var hasUsableVideo: Bool
+    }
+
     private let configuration: LookToSpeakSettings.Configuration
     private var reference: Reference?
-    private var calibrationReadings: [LookToSpeakObservation] = []
+    private var calibrationReadings: [CalibrationFrame] = []
     private var calibrationStartedAt: TimeInterval?
     private var sessionStartedAt: TimeInterval?
     private var lastObservationAt: TimeInterval?
@@ -107,7 +112,7 @@ struct LookToSpeakGate: Sendable {
         guard let first = calibrationReadings.first, let last = calibrationReadings.last,
               configuration.isValid else { return 0 }
         let samples = Double(calibrationReadings.count) / Double(configuration.calibrationMinimumSamples)
-        let duration = max(0, last.timestamp - first.timestamp) / configuration.calibrationDuration
+        let duration = max(0, last.observation.timestamp - first.observation.timestamp) / configuration.calibrationDuration
         return min(1, samples, duration)
     }
 
@@ -142,7 +147,7 @@ struct LookToSpeakGate: Sendable {
     mutating func prepareForNextUtterance(now: TimeInterval) {
         guard active else { return }
         expire(now: now)
-        clearMouth()
+        clearSpeechEvidence()
         authorizationEpoch &+= 1
     }
 
@@ -212,16 +217,18 @@ struct LookToSpeakGate: Sendable {
             return
         }
         let usable = usablePose(observation)
-        if reference == nil {
-            guard usable else {
-                calibrationReadings.removeAll(keepingCapacity: true)
-                state = .analysisUnavailable
-                return
-            }
-            updateCalibration(observation, now: now)
+        if let reference {
+            updateAttention(observation, reference: reference, usable: usable, hasUsableVideo: hasUsableVideo)
+        } else if usable {
+            updateCalibration(observation, now: now, hasUsableVideo: hasUsableVideo)
+        } else {
+            calibrationReadings.removeAll(keepingCapacity: true)
+            state = .analysisUnavailable
         }
-        guard let reference else { return }
+    }
 
+    private mutating func updateAttention(_ observation: LookToSpeakObservation, reference: Reference,
+                                          usable: Bool, hasUsableVideo: Bool) {
         let facing = usable && facesReference(observation, reference: reference)
         let time = observation.timestamp
         let capacity = configuration.attentionWindowFrames
@@ -229,9 +236,10 @@ struct LookToSpeakGate: Sendable {
         attentionFrames.removeAll { $0.time < oldest }
         if attentionFrames.count == capacity { attentionFrames.removeFirst() }
         attentionFrames.append(.init(time: time, facing: facing, speechInputReady: facing && hasUsableVideo))
-        let full = attentionFrames.count == capacity
-        let attentive = full && attentionFrames.filter(\.facing).count * 2 >= capacity
-        hasReadyVideoMajority = full && attentionFrames.filter(\.speechInputReady).count * 2 >= capacity
+        // Unseen slots are misses. Four verified frames already settle an eight-frame vote.
+        let distinctFrames = attentionFrames.count >= 2
+        let attentive = distinctFrames && attentionFrames.filter(\.facing).count * 2 >= capacity
+        hasReadyVideoMajority = distinctFrames && attentionFrames.filter(\.speechInputReady).count * 2 >= capacity
 
         if attentive, !attentionAuthorized {
             let boundary = lastAttentionLoss ?? -.infinity
@@ -345,7 +353,14 @@ struct LookToSpeakGate: Sendable {
     }
 
     /// Revokes lip evidence when the camera cannot provide a current speaker crop.
-    mutating func clearSpeechEvidence() { clearMouth() }
+    mutating func clearSpeechEvidence() {
+        clearMouth()
+        // A missing crop or a new utterance also invalidates speech still awaiting the pose reference.
+        for index in calibrationReadings.indices {
+            calibrationReadings[index].observation.mouth = nil
+            calibrationReadings[index].hasUsableVideo = false
+        }
+    }
 
     /// Checks a unique sufficiently large face with a measured finite head pose.
     private func usablePose(_ observation: LookToSpeakObservation) -> Bool {
@@ -358,7 +373,8 @@ struct LookToSpeakGate: Sendable {
     }
 
     /// Builds a neutral direction only from stable, approximately frontal frames.
-    private mutating func updateCalibration(_ observation: LookToSpeakObservation, now: TimeInterval) {
+    private mutating func updateCalibration(_ observation: LookToSpeakObservation, now: TimeInterval,
+                                            hasUsableVideo: Bool) {
         guard let yaw = observation.yaw, let pitch = observation.pitch,
               abs(yaw) <= configuration.calibrationFrontalYaw,
               abs(pitch) <= configuration.calibrationFrontalPitch else {
@@ -366,28 +382,33 @@ struct LookToSpeakGate: Sendable {
             state = .calibrating
             return
         }
-        if let first = calibrationReadings.first,
+        if let first = calibrationReadings.first?.observation,
            abs(yaw - (first.yaw ?? yaw)) > configuration.calibrationPoseSpread
             || abs(pitch - (first.pitch ?? pitch)) > configuration.calibrationPoseSpread {
             calibrationReadings.removeAll(keepingCapacity: true)
         }
-        calibrationReadings.append(observation)
+        calibrationReadings.append(.init(observation: observation, hasUsableVideo: hasUsableVideo))
         if calibrationReadings.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
             calibrationReadings.removeFirst()
         }
-        guard let first = calibrationReadings.first,
+        guard let first = calibrationReadings.first?.observation,
               calibrationReadings.count >= configuration.calibrationMinimumSamples,
               observation.timestamp - first.timestamp >= configuration.calibrationDuration else {
             state = now - (calibrationStartedAt ?? now) > configuration.calibrationTimeout
                 ? .analysisUnavailable : .calibrating
             return
         }
-        reference = Reference(
-            yaw: mean(calibrationReadings.compactMap(\.yaw)) ?? yaw,
-            pitch: mean(calibrationReadings.compactMap(\.pitch)) ?? pitch,
-            eyeX: median(calibrationReadings.compactMap { reliableEyeValue($0.eyeX) }),
-            eyeY: median(calibrationReadings.compactMap { reliableEyeValue($0.eyeY) })
+        let reference = Reference(
+            yaw: mean(calibrationReadings.compactMap(\.observation.yaw)) ?? yaw,
+            pitch: mean(calibrationReadings.compactMap(\.observation.pitch)) ?? pitch,
+            eyeX: median(calibrationReadings.compactMap { reliableEyeValue($0.observation.eyeX) }),
+            eyeY: median(calibrationReadings.compactMap { reliableEyeValue($0.observation.eyeY) })
         )
+        self.reference = reference
+        // Vote and measure lip motion at the original capture times once the reference is known.
+        for frame in calibrationReadings {
+            updateAttention(frame.observation, reference: reference, usable: true, hasUsableVideo: frame.hasUsableVideo)
+        }
         calibrationReadings.removeAll(keepingCapacity: true)
     }
 

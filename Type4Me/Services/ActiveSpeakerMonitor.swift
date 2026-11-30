@@ -42,10 +42,11 @@ enum ActiveSpeakerTiming {
     ///   inputTiming: Cadence frozen for the actual camera source.
     /// Returns:
     ///   The existing 20 ms energy policy with only its maximum sample count adjusted.
-    static func energySelection(for inputTiming: ActiveSpeakerInputTiming) -> ActiveSpeakerInputSelection.EnergyConfiguration {
+    static func energySelection(for inputTiming: ActiveSpeakerInputTiming,
+                                minimumRMS: Double = minimumInferenceRMS) -> ActiveSpeakerInputSelection.EnergyConfiguration {
         .init(frameSampleCount: AudioCaptureEngine.samplesPerFrame,
               minimumConsecutiveFrames: minimumInferenceEnergyFrames,
-              minimumFrameRMS: minimumInferenceRMS,
+              minimumFrameRMS: minimumRMS,
               maximumSamples: inputTiming.sampleCount(for: modelWindow))
     }
 }
@@ -97,6 +98,7 @@ final class ActiveSpeakerMonitor {
     private var predictingGeneration: Int?
     private var lastPredictionRequest: TimeInterval = 0
     private var audio: [Int16] = []
+    private var inferenceRMS = ActiveSpeakerTiming.minimumInferenceRMS
     private var audioWindowEnergy: (sourceEnd: TimeInterval, hasEnergy: Bool)?
     private var lastSubmittedAudioEnd: TimeInterval?
     private var readinessChecks = 0
@@ -238,7 +240,7 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   data: Existing 16 kHz PCM16 bytes from the shared monitor, never another microphone.
     ///   timing: Source PTS and capture-time correlation, preserved through actor delivery.
-    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
+    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float? = nil) {
         guard running else { return }
         receivedAudioFrames += 1
         let now = uptime()
@@ -253,6 +255,13 @@ final class ActiveSpeakerMonitor {
             else { staleAudioFrames += 1 }
             invalidateSource(reason: .audioTime)
             return
+        }
+        // The inexpensive prescreen must also admit soft speech allowed by quiet mode.
+        let defaultFloor = ActiveSpeakerTiming.minimumInferenceRMS
+        let floor = min(defaultFloor, quietThreshold.map(Double.init) ?? defaultFloor)
+        if inferenceRMS != floor {
+            inferenceRMS = floor
+            audioWindowEnergy = nil
         }
         switch audioClockEpoch.observe(timing.clock.id) {
         case .obsolete:
@@ -409,7 +418,7 @@ final class ActiveSpeakerMonitor {
 
         if audioWindowEnergy?.sourceEnd != window.sourceEnd {
             let hasEnergy = ActiveSpeakerInputSelection.hasSustainedEnergy(
-                audio[window.samples], configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
+                audio[window.samples], configuration: ActiveSpeakerTiming.energySelection(for: inputTiming, minimumRMS: inferenceRMS)
             )
             audioWindowEnergy = (window.sourceEnd, hasEnergy)
             if !hasEnergy {

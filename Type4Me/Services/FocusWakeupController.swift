@@ -454,7 +454,7 @@ final class FocusWakeupController {
         if monitorAudio.state == .failed { return .audioFailed }
         guard currentFocus != nil else { return .noEditableFocus }
         guard isMonitoringAudio else { return .startingAudio }
-        if acousticMode == .quiet, quietGate.threshold == nil { return .calibratingAmbient }
+        if quietCalibrationBlocksWakeup { return .calibratingAmbient }
         guard LookToSpeakSettings.isEnabled() else { return .ready }
         switch attentionMonitor.state {
         case .permissionDenied, .cameraUnavailable, .speakerUnavailable: return .cameraUnavailable
@@ -835,13 +835,8 @@ final class FocusWakeupController {
     /// Args:
     ///   state: Display readiness including whether current frames can feed visual speech analysis.
     private func attentionPresentationDidChange(_ state: LookToSpeakState) {
-        if attentionMonitor.isCalibrating {
-            appState?.lookToSpeakState = state
-        } else if isAttentionMonitoringRequested {
-            publishAttentionReadiness(state)
-        } else {
-            appState?.lookToSpeakState = .disabled
-        }
+        appState?.lookToSpeakState = attentionMonitor.isCalibrating || isAttentionMonitoringRequested ? state : .disabled
+        if isAttentionMonitoringRequested { publishQuietCalibrationProgress() }
     }
 
     /// Checks continuity while a short utterance waits for the shared pipeline.
@@ -890,10 +885,11 @@ final class FocusWakeupController {
             )
         }
         guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
-        let evidenceStart = attentionMonitor.speechEvidenceStart(now: now, notBefore: focusBeganAt)
+        let evidenceStart: TimeInterval?
         if requiringSpeech {
-            guard evidenceStart != nil else { return nil }
-        }
+            guard let start = attentionMonitor.speechEvidenceStart(now: now, notBefore: focusBeganAt) else { return nil }
+            evidenceStart = start
+        } else { evidenceStart = nil }
         return AutomaticAdmission(
             focus: focus, attentionEpoch: attentionMonitor.authorizationEpoch, speechEvidenceStart: evidenceStart,
             speakerSourceGeneration: evidenceStart == nil ? nil : attentionMonitor.speakerSourceGeneration
@@ -930,14 +926,9 @@ final class FocusWakeupController {
         quietGate.rearm()
     }
 
-    /// Keeps ambient adaptation visible without inviting speech before calibration is ready.
-    ///
-    /// Args:
-    ///   state: Actual attention state, retained unchanged by the authorization monitor.
-    private func publishAttentionReadiness(_ state: LookToSpeakState) {
-        let collectingAmbient = acousticMode == .quiet && quietGate.threshold == nil
-        let presentation = state == .attentive && collectingAmbient ? LookToSpeakState.calibrating : state
-        if appState?.lookToSpeakState != presentation { appState?.lookToSpeakState = presentation }
+    private var quietCalibrationBlocksWakeup: Bool {
+        acousticMode == .quiet && quietGate.threshold == nil
+            && !(isAttentionMonitoringRequested && attentionMonitor.presentationState == .attentive)
     }
 
     /// Clears samples and interruption state when their microphone generation is no longer valid.
@@ -971,7 +962,7 @@ final class FocusWakeupController {
     /// Args:
     ///   now: Current monotonic uptime for identifying a stopped microphone stream.
     private func publishQuietCalibrationProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        let remaining = FocusWakeupSettings.isEnabled() && acousticMode == .quiet && quietGate.threshold == nil
+        let remaining = FocusWakeupSettings.isEnabled() && quietCalibrationBlocksWakeup
             ? NoiseFloorCalibrationConfiguration.remainingSeconds(frameCount: quietGate.calibrationRemaining) : 0
         if appState?.quietCalibrationSecondsRemaining != remaining {
             appState?.quietCalibrationSecondsRemaining = remaining
@@ -981,7 +972,6 @@ final class FocusWakeupController {
             lastFrameAt: quietCalibrationLastFrameAt, now: now, speechDetected: quietCalibrationSpeechPaused
         )
         if appState?.quietCalibrationPauseReason != reason { appState?.quietCalibrationPauseReason = reason }
-        if isAttentionMonitoringRequested { publishAttentionReadiness(attentionMonitor.presentationState) }
     }
 
     /// Returns whether a mode can be used by focus-triggered dictation.
@@ -1398,7 +1388,8 @@ final class FocusWakeupController {
         let startedAt = timing?.capturedAt ?? .nan
         lastFrameAt = Date()
         monitorFrameCount += 1
-        attentionMonitor.consumeSpeakerAudio(data, timing: timing)
+        let quietThreshold = acousticMode == .quiet ? (quietGate.threshold ?? QuietWakeupConfiguration.minimumThreshold) : nil
+        attentionMonitor.consumeSpeakerAudio(data, timing: timing, quietThreshold: quietThreshold)
         if isFocusRecording {
             if externalAudioHandoff.phase == .buffering,
                !pendingAttentionAuthorizationIsCurrent(now: now) {
@@ -1486,14 +1477,10 @@ final class FocusWakeupController {
                 quietGate.excludeSpeech(startedAt: speakingStartedAt, endedAt: now)
                 quietCalibrationSpeechPaused = quietGate.threshold == nil
             }
-            if quietGate.threshold == nil {
-                // Ambient measurement does not authorize dictation. Collect it before
-                // checking gaze, while continuing to remove confirmed speech samples.
-                if !quietCalibrationSpeechPaused {
-                    _ = quietGate.consume(rms, startedAt: startedAt)
-                    if let threshold = quietGate.threshold {
-                        DebugFileLogger.log("quiet wakeup: calibrated threshold=\(threshold)")
-                    }
+            if quietGate.threshold == nil, !quietCalibrationSpeechPaused {
+                _ = quietGate.consume(rms, startedAt: startedAt)
+                if let threshold = quietGate.threshold {
+                    DebugFileLogger.log("quiet wakeup: calibrated threshold=\(threshold)")
                 }
                 resetWaitingAudioState(keepingPreRoll: true)
                 publishQuietCalibrationProgress(now: now)
@@ -1646,14 +1633,8 @@ final class FocusWakeupController {
         }
         let speechLevels = levels.sorted().suffix(config.speechFrames)
         let measured = speechLevels.reduce(0, +) / Float(speechLevels.count)
-        let threshold: Float
-        if acousticMode == .quiet {
-            guard let calibrated = quietGate.threshold else {
-                logSpeakerEnergyWait("quietCalibration", now: now)
-                return false
-            }
-            threshold = calibrated
-        } else { threshold = effectiveStartThreshold() }
+        let threshold = acousticMode == .quiet
+            ? quietGate.confirmedSpeakerThreshold(before: evidenceStart) : effectiveStartThreshold()
         guard measured >= threshold else {
             logSpeakerEnergyWait("speakingEnergyBelowThreshold", now: now)
             return false
