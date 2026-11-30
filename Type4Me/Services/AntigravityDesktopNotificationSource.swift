@@ -325,7 +325,7 @@ struct AntigravityInboxProjection {
             let viewedRetainedCompletion = id == viewedConversationID && status == .idle
             updates.append(AgentInboxUpdate(session: session, status: status,
                 pendingRequests: status == .unknown && native.status != "CASCADE_RUN_STATUS_IDLE" ? nil : requests,
-                preview: tail?.text ?? "", completionID: completion,
+                preview: tail?.text ?? "", previewMessageID: tail.map { String($0.stepIndex) }, completionID: completion,
                 nativeHasUnreadTurn: Self.nativeReadState(native, awaitingTimerResult: hasActiveTimer
                     || timerStatusUncertain || entry.timerReplyFloor != nil,
                     viewedInForeground: viewedRetainedCompletion),

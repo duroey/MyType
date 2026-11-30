@@ -286,6 +286,7 @@ struct WorkBuddyInboxProjection {
             entries[native.id] = entry
             updates.append(.init(session: session, status: status, pendingRequests: requests,
                 preview: String((evidence?.text ?? "").prefix(configuration.maximumPreviewCharacters)),
+                previewMessageID: evidence?.assistantMessageID,
                 completionID: completion, nativeHasUnreadTurn: unread, observedAt: observedAt))
         }
         return updates

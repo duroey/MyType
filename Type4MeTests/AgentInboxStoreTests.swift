@@ -165,6 +165,32 @@ final class AgentInboxStoreTests: XCTestCase {
         XCTAssertTrue(store.items[0].isUnread)
     }
 
+    func testReplyAndFailureNotificationsIgnoreBaselinesDuplicatesAndNativeReads() {
+        let store = immediateStore()
+        var changes: [AgentInboxStatus] = []
+        store.onMessageChange = { changes.append($0.status) }
+        let target = session()
+        store.apply(.init(session: target, status: .running))
+        store.apply(.init(session: target, status: .running, preview: "First"))
+        store.apply(.init(session: target, status: .running, preview: "First message"))
+        store.apply(.init(session: target, status: .running, preview: "Next message"))
+        store.apply(.init(session: target, status: .waiting))
+        store.apply(.init(session: target, status: .waiting))
+        store.apply(.init(session: target, status: .failed))
+        store.apply(.init(session: target, status: .failed))
+        XCTAssertEqual(changes, [.running, .running, .waiting, .failed])
+
+        store.apply(.init(session: target, status: .running))
+        store.apply(.init(session: target, status: .failed, nativeHasUnreadTurn: false))
+        XCTAssertEqual(changes.count, 4)
+        let request = AgentInboxRequest(id: "request", kind: .input, text: "Continue?")
+        var requests = 0
+        store.onRequest = { _ in requests += 1 }
+        store.apply(.init(session: target, status: .waiting, pendingRequests: [request], preview: "Question"))
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(changes.count, 4)
+    }
+
     /// Consumes a native-read completion without suppressing the next turn's notification.
     func testNativeReadConsumesOnlyTheObservedCompletion() {
         let store = immediateStore()

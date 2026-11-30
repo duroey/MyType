@@ -768,11 +768,14 @@ struct CodexInboxStateReducer {
         let canonicalPreview = canonicalItems.last { Self.visibleAgentText($0) != nil }
         let canonicalPreviewID = canonicalPreview?["id"] as? String
         // A card merged solely for request tracking doesn't replace an existing canonical preview.
-        let visibleText = latestItems.reversed().lazy.filter { item in
-            canonicalPreview == nil || item["delivery"] as? String != "async" || item["id"] as? String == canonicalPreviewID
-        }.compactMap(Self.visibleAgentText).first ?? canonicalPreview.flatMap(Self.visibleAgentText) ?? ""
+        let visibleItem = latestItems.last { item in
+            (canonicalPreview == nil || item["delivery"] as? String != "async" || item["id"] as? String == canonicalPreviewID)
+                && Self.visibleAgentText(item) != nil
+        } ?? canonicalPreview
+        let text = visibleItem.flatMap(Self.visibleAgentText) ?? ""
         return .init(session: session, status: status, pendingRequests: Array(requests.prefix(configuration.maximumPendingRequests)),
-                     preview: String(visibleText.prefix(configuration.maximumPreviewCharacters)), completionID: completion,
+                     preview: String(text.prefix(configuration.maximumPreviewCharacters)),
+                     previewMessageID: visibleItem?["id"] as? String, completionID: completion,
                      nativeHasUnreadTurn: resolvedReadState, codexTurn: latestTurn)
     }
 

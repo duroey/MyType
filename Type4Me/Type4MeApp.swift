@@ -307,6 +307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentInboxStore.shared.onRequest = { item in
             AgentInboxPanelController.shared.showRequest(item)
         }
+        AgentInboxStore.shared.onMessageChange = { item in
+            AgentInboxPanelController.shared.showMessageChange(item)
+        }
         AgentSessionPrivacyController.shared.applyCurrentChoice()
         migrateRememberedMicrophoneProfileIfNeeded()
         floatingBarController = FloatingBarController(state: appState)
@@ -3146,6 +3149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AgentSessionPrivacy.presentConsent = nil
         AgentInboxStore.shared.onCompletion = nil
         AgentInboxStore.shared.onRequest = nil
+        AgentInboxStore.shared.onMessageChange = nil
         AgentInboxPanelController.shared.stop()
         hotkeyManager.stop()
         inputDeviceChangeObservers.forEach(NotificationCenter.default.removeObserver)

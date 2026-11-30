@@ -311,15 +311,20 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
         if tail.nativeTurnEnd, let since = cycle.busySince,
            tail.finalDate.map({ $0 < since }) != false { currentTail = VisibleTail() }
         let completion = cycle.completion(tail: currentTail, status: registry.status)
-        let state = stateUpdate(registry: registry, session: session, tail: currentTail, completionID: cycle.completedID)
+        var state = stateUpdate(registry: registry, session: session, tail: currentTail, completionID: cycle.completedID)
         // A finished model turn can leave a real next-step question in the desktop card.
         if state.status == .waiting { return state }
         if let completion {
             return AgentInboxUpdate(session: session, status: .completed, pendingRequests: [],
-                                    preview: currentTail.finalText, completionID: completion)
+                                    preview: currentTail.finalText, previewMessageID: currentTail.finalID, completionID: completion)
         }
         if registry.status == "idle", cycle.busySince != nil {
             return AgentInboxUpdate(session: session, status: .unknown, pendingRequests: [])
+        }
+        if state.status == .running, let since = cycle.busySince, let date = currentTail.finalDate,
+           date >= since, !currentTail.finalText.isEmpty {
+            state.preview = currentTail.finalText
+            state.previewMessageID = currentTail.finalID
         }
         return state
     }
@@ -355,7 +360,7 @@ final class ClaudeDesktopNotificationSource: @unchecked Sendable {
                date.timeIntervalSince1970 <= updatedAt / 1_000 {
                 return AgentInboxUpdate(session: session, status: .waiting,
                                         pendingRequests: [AgentInboxRequest(id: id, kind: .input, text: tail.questionText)],
-                                        preview: tail.finalText)
+                                        preview: tail.finalText, previewMessageID: tail.finalID)
             }
             return AgentInboxUpdate(session: session,
                                     status: completionID != nil && completionID == tail.finalID ? .completed : .idle,

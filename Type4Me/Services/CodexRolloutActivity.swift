@@ -18,6 +18,7 @@ struct CodexRolloutActivity {
     struct VisiblePreview: Equatable, Sendable {
         let text: String
         let observedAt: Date
+        var messageID: String? = nil
     }
 
     struct Running: Equatable, Sendable {
@@ -91,6 +92,7 @@ struct CodexRolloutActivity {
             }
             let type: String
             let role: String
+            let id: String?
             let phase: String?
             let turn_id: String?
             let content: [Content]
@@ -295,7 +297,7 @@ struct CodexRolloutActivity {
         let text = payload.content.compactMap { $0.type == "output_text" ? $0.text : nil }.joined(separator: "\n")
         guard !text.isEmpty else { return }
         let preview = String(text.prefix(configuration.maximumPreviewCharacters))
-        turn = .running(identity, .init(text: preview, observedAt: observedAt))
+        turn = .running(identity, .init(text: preview, observedAt: observedAt, messageID: payload.id))
     }
 
     /// Advances the verified lifecycle without replaying an earlier turn's terminal event.
@@ -367,8 +369,10 @@ struct CodexInboxActivity {
         }
 
         let previous = former?.update.codexTurn?.id == update.codexTurn?.id ? former?.preview : nil
-        let current = update.preview.isEmpty || update.preview == previous?.text
-            ? previous : CodexRolloutActivity.VisiblePreview(text: update.preview, observedAt: update.observedAt)
+        let sameMessage = update.previewMessageID == nil || update.previewMessageID == previous?.messageID
+        let current = update.preview.isEmpty || (sameMessage && update.preview == previous?.text)
+            ? previous : CodexRolloutActivity.VisiblePreview(text: update.preview, observedAt: update.observedAt,
+                                                             messageID: update.previewMessageID)
         let observation = NativeObservation(update: update, preview: current)
         native[id] = observation
         guard let active, let identity = update.codexTurn else { return update }
@@ -378,7 +382,9 @@ struct CodexInboxActivity {
         }
         if identity.id == active.turn.id, update.status == .running || update.status == .waiting {
             var result = update
-            result.preview = preferredPreview(active, native: observation)
+            let preview = preferredPreview(active, native: observation)
+            result.preview = preview?.text ?? ""
+            result.previewMessageID = preview?.messageID
             return result
         }
         return update
@@ -431,16 +437,17 @@ struct CodexInboxActivity {
     /// Emits the active turn and bounded preview without replaying previous-turn completion or read evidence.
     private func runningUpdate(_ active: CodexRolloutActivity.Running, native: NativeObservation?, status: AgentInboxStatus,
                                pendingRequests: [AgentInboxRequest]? = nil, observedAt: Date = Date()) -> AgentInboxUpdate {
-        return .init(session: active.session, status: status, pendingRequests: pendingRequests,
-                     preview: preferredPreview(active, native: native), observedAt: observedAt, codexTurn: active.turn)
+        let preview = preferredPreview(active, native: native)
+        return .init(session: active.session, status: status, pendingRequests: pendingRequests, preview: preview?.text ?? "",
+                     previewMessageID: preview?.messageID, observedAt: observedAt, codexTurn: active.turn)
     }
 
     /// Uses the latest observed visible change for this exact turn.
-    private func preferredPreview(_ active: CodexRolloutActivity.Running, native: NativeObservation?) -> String {
+    private func preferredPreview(_ active: CodexRolloutActivity.Running, native: NativeObservation?) -> CodexRolloutActivity.VisiblePreview? {
         if let native, native.update.codexTurn?.id == active.turn.id, let preview = native.preview,
            active.preview.map({ preview.observedAt > $0.observedAt }) ?? true {
-            return preview.text
+            return preview
         }
-        return active.preview?.text ?? ""
+        return active.preview
     }
 }

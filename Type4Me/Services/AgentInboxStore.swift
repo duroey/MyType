@@ -27,9 +27,11 @@ final class AgentInboxStore: ObservableObject {
     @Published private(set) var sourceIssues: [AgentDesktopApplication: AgentInboxSourceIssue] = [:]
     var onCompletion: ((AgentInboxItem) -> Void)?
     var onRequest: ((AgentInboxItem) -> Void)?
+    var onMessageChange: ((AgentInboxItem) -> Void)?
     /// Synchronous, content-free occurrences; streamed text and polling do not produce events.
     let companionChanges = PassthroughSubject<CompanionAgentChange, Never>()
 
+    private let startedAt = Date()
     private let configuration: AgentNotificationConfiguration
     private var receipts: [String] = []
     private var dismissed: [String: AgentInboxItem] = [:]
@@ -132,8 +134,11 @@ final class AgentInboxStore: ObservableObject {
         if turn?.id == priorTurn?.id, turn?.startedAt == nil { turn = priorTurn ?? turn }
         let preservePreview = turn?.id == priorTurn?.id && update.preview.isEmpty
         let preview = preservePreview ? old?.preview ?? "" : update.preview
+        let continuesPreview = old.map { !$0.preview.isEmpty && preview.hasPrefix($0.preview) } ?? false
+        let priorMessageID = turn?.id == priorTurn?.id ? old?.previewMessageID : nil
+        let messageID = preservePreview ? priorMessageID : (update.previewMessageID ?? (continuesPreview ? priorMessageID : nil))
         var next = bounded(AgentInboxItem(session: update.session, status: status,
-                                         pendingRequests: pending, preview: preview,
+                                         pendingRequests: pending, preview: preview, previewMessageID: messageID,
                                          updatedAt: update.observedAt, isUnread: old?.isUnread ?? false,
                                          previewTurn: turn))
         let receipt = update.completionID.map { update.session.id + "|" + $0 }
@@ -145,6 +150,7 @@ final class AgentInboxStore: ObservableObject {
             receipts.append(receipt)
             receipts = Array(receipts.suffix(configuration.maximumCompletionReceipts))
         }
+        let freshMessage = hasNewMessage(next, after: old)
         let semanticChange = old.map { !sameContent($0, next) } ?? true
         // Removing or reordering existing requests must not alert for an already seen question.
         let previousRequestIDs = Set((old?.pendingRequests ?? []).map { $0.kind.rawValue + ":" + $0.id })
@@ -206,7 +212,8 @@ final class AgentInboxStore: ObservableObject {
             return
         }
         if newRequest { onRequest?(next) }
-        if newCompletion { scheduleCompletionAlert(next) }
+        else if newCompletion { scheduleCompletionAlert(next) }
+        else if freshMessage && items.contains(where: { $0.id == next.id }) { onMessageChange?(next) }
     }
 
     /// Consumes only a completed Claude result corroborated after its latest state update.
@@ -363,6 +370,9 @@ final class AgentInboxStore: ObservableObject {
             updatedAt: session.updatedAt, matchTexts: [], openCapability: session.openCapability,
             engineSessionID: session.engineSessionID)
         value.preview = String(value.preview.prefix(configuration.maximumPreviewCharacters))
+        if let id = value.previewMessageID, id.isEmpty || id.count > AgentSessionMetadataValidation.maximumIdentifierCharacters {
+            value.previewMessageID = nil
+        }
         var seen = Set<String>()
         value.pendingRequests = value.pendingRequests.filter { seen.insert($0.id).inserted }
             .prefix(configuration.maximumPendingRequests).map {
@@ -370,6 +380,22 @@ final class AgentInboxStore: ObservableObject {
                                   text: String($0.text.prefix(configuration.maximumPreviewCharacters)))
             }
         return value
+    }
+
+    /// Recognizes a live reply, a newly waiting task, or a failure. Initial rosters stay quiet.
+    private func hasNewMessage(_ item: AgentInboxItem, after old: AgentInboxItem?) -> Bool {
+        if item.status == .failed { return old.map { $0.status != .failed } ?? false }
+        guard item.status == .running || item.status == .waiting else { return false }
+        if item.status == .waiting, old?.status == .running { return true }
+        guard !item.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard let old else {
+            return lastObserved[item.id] != nil || item.previewTurn?.startedAt.map { $0 >= startedAt } == true
+        }
+        if let turn = item.previewTurn, let previous = old.previewTurn, turn.id != previous.id { return true }
+        if let message = item.previewMessageID, let previous = old.previewMessageID { return message != previous }
+        if old.preview.isEmpty { return true }
+        // Sources without message IDs may deliver successively longer prefixes of the same reply.
+        return !item.preview.hasPrefix(old.preview) && !old.preview.hasPrefix(item.preview)
     }
 
     /// Compares user-visible content without turning heartbeat timestamps into new messages.
@@ -383,6 +409,7 @@ final class AgentInboxStore: ObservableObject {
     private func sameContent(_ lhs: AgentInboxItem, _ rhs: AgentInboxItem) -> Bool {
         lhs.session.title == rhs.session.title && lhs.status == rhs.status
             && lhs.pendingRequests == rhs.pendingRequests && lhs.preview == rhs.preview
+            && lhs.previewMessageID == rhs.previewMessageID && lhs.previewTurn?.id == rhs.previewTurn?.id
     }
 
     /// Recognizes state changes without treating streamed content as a fresh request.

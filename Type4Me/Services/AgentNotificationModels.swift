@@ -22,6 +22,7 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
     var status: AgentInboxStatus
     var pendingRequests: [AgentInboxRequest]
     var preview: String
+    var previewMessageID: String? = nil
     /// Last meaningful state/request/completion change, excluding polling and streamed text.
     var updatedAt: Date
     var isUnread: Bool
@@ -59,6 +60,7 @@ struct AgentInboxUpdate: Sendable {
     let status: AgentInboxStatus
     let pendingRequests: [AgentInboxRequest]?
     var preview: String
+    var previewMessageID: String? = nil
     let completionID: String?
     let nativeHasUnreadTurn: Bool?
     let observedAt: Date
@@ -76,13 +78,14 @@ struct AgentInboxUpdate: Sendable {
     ///   observedAt: Local observation time used to reject late updates.
     ///   codexTurn: Known Codex turn that owns this update's visible preview.
     init(session: AgentSessionDescriptor, status: AgentInboxStatus,
-         pendingRequests: [AgentInboxRequest]? = nil, preview: String = "",
+         pendingRequests: [AgentInboxRequest]? = nil, preview: String = "", previewMessageID: String? = nil,
          completionID: String? = nil, nativeHasUnreadTurn: Bool? = nil, observedAt: Date = Date(),
          codexTurn: CodexInboxTurn? = nil) {
         self.session = session
         self.status = status
         self.pendingRequests = pendingRequests
         self.preview = preview
+        self.previewMessageID = previewMessageID
         self.completionID = completionID
         self.nativeHasUnreadTurn = nativeHasUnreadTurn
         self.observedAt = observedAt

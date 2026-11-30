@@ -129,12 +129,38 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertTrue(reasons.isEmpty)
         controller.showCompletion(fixture(status: .completed))
         XCTAssertEqual(reasons, [.taskCompleted])
-        XCTAssertFalse(reasons[0].requestsKeyboardFocus)
+        XCTAssertEqual(reasons.first?.requestsKeyboardFocus, false)
         controller.show()
         XCTAssertEqual(reasons, [.taskCompleted, .userRequested])
         XCTAssertTrue(reasons[1].requestsKeyboardFocus)
         controller.close()
         XCTAssertEqual(dismissed, 1)
+    }
+
+    @MainActor
+    func testLiveReplyOpensQueueWithoutFocusAndChunksDoNotReopenIt() async {
+        let store = AgentInboxStore()
+        let session = fixture(status: .running).session
+        var reasons: [AgentInboxPresentation] = []
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { reasons.append($0) })
+        store.onMessageChange = { [weak controller] in controller?.showMessageChange($0) }
+        store.apply(.init(session: session, status: .running, preview: "Old reply", previewMessageID: "old"))
+        XCTAssertTrue(reasons.isEmpty)
+        store.apply(.init(session: session, status: .running, preview: "New", previewMessageID: "reply"))
+        await settlePublishedUpdates()
+        XCTAssertEqual(reasons, [.messageChanged(session.id)])
+        XCTAssertEqual(controller.presentation, .messageChanged(session.id))
+        XCTAssertEqual(reasons.first?.requestsKeyboardFocus, false)
+        controller.close()
+        store.apply(.init(session: session, status: .running, preview: "New reply", previewMessageID: "reply"))
+        XCTAssertNil(controller.presentation)
+        store.apply(.init(session: session, status: .running, previewMessageID: "another"))
+        XCTAssertNil(controller.presentation)
+        store.apply(.init(session: session, status: .running, preview: "New reply", previewMessageID: "another"))
+        XCTAssertEqual(reasons.count, 2)
+        store.apply(.init(session: session, status: .idle))
+        await settlePublishedUpdates()
+        XCTAssertNil(controller.presentation)
     }
 
     /// Native navigation keeps the persistent queue visible and preserves unanswered requests.
