@@ -3,6 +3,58 @@ import XCTest
 
 /// Exercises production scheduling with scalar worker fixtures, never Core ML or capture devices.
 final class ActiveSpeakerMonitorTimingTests: XCTestCase {
+    /// Silence and a delayed camera callback still supply a fresh input for the gaze checkmark.
+    @MainActor
+    func testQuietOverlappingCaptureIsReadyAcrossCallbackDelays() async {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, worker, clock) = await makeMonitor(timing)
+            let start = clock.now
+            var index = 0
+            for tick in 1...65 {
+                clock.now = start + Double(tick) * 0.02
+                monitor.consumeAudio(pcm(0), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
+                while start + Double(index) / 30 <= clock.now - 0.14 {
+                    monitor.consumeVideo(.init(timestamp: start + Double(index) / 30,
+                                               grayscale: crop(UInt8(index)), sourceEpoch: 1))
+                    index += 1
+                }
+                if tick > 40 { XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now)) }
+            }
+            XCTAssertTrue(worker.jobs.isEmpty)
+            clock.now += ActiveSpeakerTiming.maximumCaptureAge + 0.01
+            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            monitor.stop()
+        }
+    }
+
+    /// The model receives the PCM that coincides with the delayed pictures, including its real onset.
+    @MainActor
+    func testDelayedPicturesSelectTheirOriginalPCM() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
+        defer { monitor.stop() }
+        let start = clock.now
+        var original: [Int16] = []
+        var index = 0
+        for tick in 0..<50 {
+            let value = Int16(100 + tick)
+            original.append(contentsOf: repeatElement(value, count: AudioCaptureEngine.samplesPerFrame))
+            clock.now = start + Double(tick + 1) * 0.02
+            monitor.consumeAudio(pcm(value), timing: .init(sourceStartedAt: start + Double(tick) * 0.02, clock: .uptime))
+            if index < 10 {
+                let capturedAt = start + 0.465 + Double(index) / 25
+                if capturedAt <= clock.now - 0.14 {
+                    monitor.consumeVideo(.init(timestamp: capturedAt, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+                    index += 1
+                }
+            }
+        }
+        let job = try XCTUnwrap(worker.jobs.first)
+        let offset = Int(((job.startedAt - start) * Double(ActiveSpeakerMFCC.sampleRate)).rounded())
+        XCTAssertLessThan(offset + job.samples.count, original.count)
+        XCTAssertEqual(job.samples, Array(original[offset..<offset + job.samples.count]))
+        XCTAssertEqual(job.faces.compactMap(\.first), (0..<10).map(UInt8.init))
+    }
+
     /// A source switch clears all history and rejects the old queued result before another job runs.
     @MainActor
     func testSourceSwitchRejectsOldCompletionAndFreezesEachJobCadence() async throws {

@@ -97,7 +97,10 @@ final class ActiveSpeakerMonitor {
     private var predictingGeneration: Int?
     private var lastPredictionRequest: TimeInterval = 0
     private var audio: [Int16] = []
-    private var audioWindowHasEnergy: Bool?
+    private var audioWindowEnergy: (sourceEnd: TimeInterval, hasEnergy: Bool)?
+    private var lastSubmittedAudioEnd: TimeInterval?
+    private var readinessChecks = 0
+    private var readyChecks = 0
     private var audioSourceEnd: TimeInterval?
     private var audioClockSnapshot: AudioCaptureClockSnapshot?
     private var audioClockEpoch = AudioCaptureClockEpochTracker()
@@ -154,29 +157,19 @@ final class ActiveSpeakerMonitor {
     /// Returns:
     ///   Whether this source currently supplies a complete real-frame model input.
     func hasUsableVideoInput(now: TimeInterval) -> Bool {
-        guard running, availability == true,
-              audio.count >= inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow),
-              let audioSourceEnd, let clock = audioClockSnapshot,
-              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval),
-              let start = clock.uptime(for: audioSourceEnd
-                  - Double(inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)) / Double(ActiveSpeakerMFCC.sampleRate))
-        else { return false }
-        let selection = ActiveSpeakerInputSelection.VideoConfiguration(
-            frameCount: ActiveSpeakerTiming.videoSelection.frameCount, frameInterval: frameInterval,
-            maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
-            maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
-        )
-        if ActiveSpeakerInputSelection.hasRecentVideoWindow(
-            timestamps: video.map(\.timestamp), windowStartedAt: start, now: now,
-            maximumAge: ActiveSpeakerTiming.maximumCaptureAge,
-            configuration: selection
-        ) {
-            videoInputReadiness.observeWindow(
-                endedAt: start + Double(selection.frameCount - 1) * frameInterval,
-                now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge
-            )
+        guard running, availability == true else { return false }
+        readinessChecks += 1
+        if let window = synchronizedWindow(now: now),
+           ActiveSpeakerInputSelection.hasRecentVideoWindow(
+               timestamps: video.map(\.timestamp), windowStartedAt: window.startedAt, now: now,
+               maximumAge: ActiveSpeakerTiming.maximumCaptureAge, configuration: window.selection
+           ) {
+            videoInputReadiness.observeWindow(endedAt: window.endedAt, now: now,
+                                             maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
         }
-        return videoInputReadiness.isReady(now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+        let ready = videoInputReadiness.isReady(now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+        if ready { readyChecks += 1 }
+        return ready
     }
 
     /// Starts a fresh capture generation and loads only the bundled local model.
@@ -227,7 +220,8 @@ final class ActiveSpeakerMonitor {
         // An old result loses authorization immediately. Keep its worker slot
         // occupied until completion so repeated source resets cannot queue work.
         audio.removeAll(keepingCapacity: true)
-        audioWindowHasEnergy = nil
+        audioWindowEnergy = nil
+        lastSubmittedAudioEnd = nil
         audioSourceEnd = nil
         audioClockSnapshot = nil
         evidenceClockSnapshot = nil
@@ -279,7 +273,6 @@ final class ActiveSpeakerMonitor {
             invalidateSource(reason: .audioContinuity)
         }
         audio.append(contentsOf: samples)
-        audioWindowHasEnergy = nil
         self.audioSourceEnd = timing.sourceStartedAt + Double(samples.count) / Double(ActiveSpeakerMFCC.sampleRate)
         audioClockSnapshot = timing.clock
         if audio.count > ActiveSpeakerTiming.maximumAudioSamples {
@@ -364,55 +357,83 @@ final class ActiveSpeakerMonitor {
 
     var latestSpeechAt: TimeInterval? { gate.latestSpeechAt }
 
+    private struct SynchronizedWindow {
+        let samples: Range<Int>
+        let sourceEnd: TimeInterval
+        let clock: AudioCaptureClockSnapshot
+        let startedAt: TimeInterval
+        let endedAt: TimeInterval
+        let selection: ActiveSpeakerInputSelection.VideoConfiguration
+    }
+
+    /// Takes the latest overlapping capture interval. A camera callback can arrive several
+    /// PCM packets behind the microphone while both streams still contain the same utterance.
+    private func synchronizedWindow(now: TimeInterval) -> SynchronizedWindow? {
+        let sampleCount = inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
+        let sampleRate = Double(ActiveSpeakerMFCC.sampleRate)
+        let packet = AudioCaptureEngine.samplesPerFrame
+        guard audio.count >= sampleCount, let audioSourceEnd, let clock = audioClockSnapshot,
+              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval),
+              let tailStart = clock.uptime(for: audioSourceEnd - Double(sampleCount) / sampleRate),
+              let latestVideo = video.last?.timestamp, fresh(latestVideo, now: now) else { return nil }
+        let selection = ActiveSpeakerInputSelection.VideoConfiguration(
+            frameCount: ActiveSpeakerTiming.modelWindow.rawValue, frameInterval: frameInterval,
+            maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
+            maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
+        )
+        let videoSpan = Double(selection.frameCount - 1) * frameInterval
+        let lag = tailStart + videoSpan - latestVideo
+        var skip = 0
+        if lag > selection.maximumDeviation {
+            // Preserve the PCM packet grid and index the actual retained samples at that time.
+            let packets = ceil(lag * clock.relativeRate * sampleRate / Double(packet))
+            guard let count = Int(exactly: packets), count <= (audio.count - sampleCount) / packet else { return nil }
+            skip = count * packet
+        }
+        let end = audio.endIndex - skip
+        let sourceEnd = audioSourceEnd - Double(skip) / sampleRate
+        guard let start = clock.uptime(for: sourceEnd - Double(sampleCount) / sampleRate),
+              fresh(start + videoSpan, now: now) else { return nil }
+        return .init(samples: end - sampleCount..<end, sourceEnd: sourceEnd, clock: clock,
+                     startedAt: start, endedAt: start + videoSpan, selection: selection)
+    }
+
     /// Builds one fixed model window from real timestamps and at most one queued inference.
-    ///
-    /// Args:
-    ///   now: Current monotonic uptime used to bound dispatch cadence.
     private func schedulePrediction(now: TimeInterval) {
         let inputTiming = self.inputTiming
-        let sampleCount = inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
         guard running, scoringEnabled, availability == true, predictingGeneration == nil,
               now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
-              audio.count >= sampleCount,
-              let audioSourceEnd, let clock = audioClockSnapshot else { return }
-        // New video can complete a match for the same audio without rechecking its energy.
-        if audioWindowHasEnergy == nil {
+              let window = synchronizedWindow(now: now),
+              lastSubmittedAudioEnd.map({ window.sourceEnd - $0 > 0.5 / Double(ActiveSpeakerMFCC.sampleRate) }) ?? true
+        else { return }
+
+        if audioWindowEnergy?.sourceEnd != window.sourceEnd {
             let hasEnergy = ActiveSpeakerInputSelection.hasSustainedEnergy(
-                audio.suffix(sampleCount), configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
+                audio[window.samples], configuration: ActiveSpeakerTiming.energySelection(for: inputTiming)
             )
-            audioWindowHasEnergy = hasEnergy
+            audioWindowEnergy = (window.sourceEnd, hasEnergy)
             if !hasEnergy {
                 quietAudioWindows += 1
                 logDiagnosticsIfNeeded(now: now)
             }
         }
-        guard audioWindowHasEnergy == true else { return }
-        // PCM continuity lives on the source clock. Project every point of this
-        // window with one correlation, rather than mixing earlier calibrations.
-        let sourceStart = audioSourceEnd - Double(sampleCount) / Double(ActiveSpeakerMFCC.sampleRate)
-        guard let start = clock.uptime(for: sourceStart),
-              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval) else { return }
-        let selection = ActiveSpeakerInputSelection.VideoConfiguration(
-            frameCount: ActiveSpeakerTiming.videoSelection.frameCount,
-            frameInterval: frameInterval,
-            maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
-            maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
-        )
+        guard audioWindowEnergy?.hasEnergy == true else { return }
         guard let indices = ActiveSpeakerInputSelection.videoFrameIndices(
-            timestamps: video.map(\.timestamp), windowStartedAt: start,
-            configuration: selection
+            timestamps: video.map(\.timestamp), windowStartedAt: window.startedAt,
+            configuration: window.selection
         ) else {
             missingVideoWindows += 1
             logDiagnosticsIfNeeded(now: now)
             return
         }
-        let samples = Array(audio.suffix(sampleCount))
+        let samples = Array(audio[window.samples])
         let crops = indices.map { video[$0].grayscale }
         let generation = sourceGeneration
         predictingGeneration = generation
         lastPredictionRequest = now
-        worker.predict(samples: samples, faces: crops, startedAt: start,
-                       captureFrameInterval: frameInterval, sourceEpoch: generation, inputTiming: inputTiming) {
+        lastSubmittedAudioEnd = window.sourceEnd
+        worker.predict(samples: samples, faces: crops, startedAt: window.startedAt,
+                       captureFrameInterval: window.selection.frameInterval, sourceEpoch: generation, inputTiming: inputTiming) {
             [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.predictingGeneration == generation else { return }
@@ -424,7 +445,7 @@ final class ActiveSpeakerMonitor {
                 self.logDiagnosticsIfNeeded(now: completedAt)
                 switch result {
                 case .success(let prediction):
-                    self.evidenceClockSnapshot = clock
+                    self.evidenceClockSnapshot = window.clock
                     self.evidenceInputTiming = inputTiming
                     self.gate.consume(prediction, now: completedAt)
                 case .failure:
@@ -449,8 +470,10 @@ final class ActiveSpeakerMonitor {
             return "\(reason.rawValue):\(count)"
         }.joined(separator: ",")
         DebugFileLogger.log(
-            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] lastInferenceMs=\(lastInferenceMilliseconds)"
+            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] readyChecks=\(readyChecks)/\(readinessChecks) lastInferenceMs=\(lastInferenceMilliseconds)"
         )
+        readinessChecks = 0
+        readyChecks = 0
         receivedAudioFrames = 0
         unknownAudioTimes = 0
         staleAudioFrames = 0

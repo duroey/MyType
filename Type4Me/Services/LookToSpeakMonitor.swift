@@ -614,7 +614,7 @@ final class LookToSpeakMonitor {
                 guard requested else { return }
             }
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
-        case .observation(let observation):
+        case .observation(let observation, let frame):
             if let startedAt = calibration.startedAt, observation.timestamp < startedAt { return }
             let hadReference = gate.hasReference
             let now = ProcessInfo.processInfo.systemUptime
@@ -630,8 +630,10 @@ final class LookToSpeakMonitor {
                 speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
-            let hasVideo = !isCalibrating && activeSpeaker.hasUsableVideoInput(now: now)
+            if !isCalibrating, let frame { activeSpeaker.consumeVideo(frame) }
+            let hasVideo = !isCalibrating && frame != nil && activeSpeaker.hasUsableVideoInput(now: now)
             gate.consume(observation, now: now, hasUsableVideo: hasVideo)
+            if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
             if isCalibrating {
                 if !hadReference, gate.hasReference {
                     camera?.beginIdentityEnrollment(after: observation.timestamp, sourceEpoch: observation.sourceEpoch,
@@ -665,11 +667,7 @@ final class LookToSpeakMonitor {
             enrollmentHandoff.accept(profile, epoch: sourceEpoch)
             advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
         case .speakerUnavailable:
-            if !isCalibrating {
-                activeSpeaker.invalidateSource(reason: .faceFrameUnavailable)
-                gate.clearSpeechEvidence()
-                speechAdmission = nil
-            }
+            if !isCalibrating { invalidateSpeakerFrame() }
         case .ownerLost:
             guard !isCalibrating else { return }
             activeSpeaker.invalidateSource(reason: .videoTrack)
@@ -723,6 +721,12 @@ final class LookToSpeakMonitor {
         }
         gate.expire(now: now)
         publish(gate.state)
+    }
+
+    private func invalidateSpeakerFrame() {
+        activeSpeaker.invalidateSource(reason: .faceFrameUnavailable)
+        gate.clearSpeechEvidence()
+        speechAdmission = nil
     }
 
     private func invalidateFacePresence() {
@@ -811,7 +815,7 @@ final class LookToSpeakMonitor {
 /// Queue messages carry bounded in-memory crops and scalar evidence, never file references.
 private enum LookToSpeakCameraEvent: Sendable {
     case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming)
-    case observation(LookToSpeakObservation)
+    case observation(LookToSpeakObservation, ActiveSpeakerVideoFrame?)
     case facePresenceInterrupted
     case speakerFrame(ActiveSpeakerVideoFrame)
     case speakerUnavailable
@@ -1111,22 +1115,25 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                               allowsSpeakerFrames: Bool) {
         autoreleasepool {
             do {
+                var observation: LookToSpeakObservation?
                 if nextAnalysisAt.map({ timestamp >= $0 }) ?? true {
                     let interval = 1 / configuration.cameraFramesPerSecond
                     let next = (nextAnalysisAt ?? timestamp) + interval
                     nextAnalysisAt = next > timestamp ? next : timestamp + interval
-                    let observation = try analyze(image, timestamp: timestamp)
+                    observation = try analyze(image, timestamp: timestamp)
                     guard isCurrent(generation) else { return }
                     reportedAnalysisFailure = false
-                    receive(.observation(observation), generation)
                 }
-                guard !enrollingOwner else { return }
-                if allowsSpeakerFrames, let face = trackedFace, ownerTracker.isCurrent(at: timestamp),
+                var frame: ActiveSpeakerVideoFrame?
+                if !enrollingOwner, allowsSpeakerFrames, let face = trackedFace, ownerTracker.isCurrent(at: timestamp),
                    let pixels = speakerCrop(image, face: face) {
-                    receive(.speakerFrame(ActiveSpeakerVideoFrame(
-                        timestamp: timestamp, grayscale: pixels, sourceEpoch: speakerSourceEpoch
-                    )), generation)
-                } else {
+                    frame = .init(timestamp: timestamp, grayscale: pixels, sourceEpoch: speakerSourceEpoch)
+                }
+                if let observation {
+                    receive(.observation(observation, frame), generation)
+                } else if let frame {
+                    receive(.speakerFrame(frame), generation)
+                } else if !enrollingOwner {
                     receive(.speakerUnavailable, generation)
                 }
             } catch {
