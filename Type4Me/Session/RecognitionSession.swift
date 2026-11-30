@@ -3189,18 +3189,13 @@ actor RecognitionSession {
         // Early label override for short text exemption (语音润色 only).
         // Use streaming transcript to update UI immediately, before ASR teardown,
         // so the floating bar doesn't flash "润色中" → "校准中".
-        if needsLLM && currentMode.shortTextExemption > 0 {
-            let exemptionThreshold = currentMode.shortTextExemption
-            if exemptionThreshold > 0 {
-                let streamingText = currentTranscript.composedText
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if streamingText.count < exemptionThreshold {
-                    emitRecognitionEvent(
-                        .processingLabelOverride(L("校准中", "Calibrating")),
-                        ownerGeneration: myGeneration
-                    )
-                }
-            }
+        if needsLLM, currentMode.shortOutput(
+            for: currentTranscript.composedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        ) != nil {
+            emitRecognitionEvent(
+                .processingLabelOverride(L("校准中", "Calibrating")),
+                ownerGeneration: myGeneration
+            )
         }
 
         // ASR teardown: send endAudio, then wait for the final transcript.
@@ -3376,22 +3371,9 @@ actor RecognitionSession {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             finalASRText = SnippetStorage.applyEffective(to: finalASRText, bundleId: targetBundleId)
 
-            // Short text exemption: skip LLM for short texts (per-mode threshold)
-            let exemptionThreshold = currentMode.shortTextExemption
-            if exemptionThreshold > 0 && finalASRText.count < exemptionThreshold {
-                DebugFileLogger.log("stop: short text exemption (\(finalASRText.count) < \(exemptionThreshold) chars), skipping LLM")
-                needsLLM = false
-                clearHistoryLLMMetadata()
-                emitRecognitionEvent(
-                    .processingLabelOverride(L("校准中", "Calibrating")),
-                    ownerGeneration: myGeneration
-                )
-            }
-
-            DebugFileLogger.log(
-                "stop: needsLLM=\(needsLLM) mode=\(currentMode.name) text=\(finalASRText.count)chars"
-            )
-            let runtime = needsLLM && !finalASRText.isEmpty ? await resolveLLMRuntime() : nil
+            // The shared output path delivers any locally cleaned short result.
+            let runEarly = !finalASRText.isEmpty && currentMode.shortOutput(for: finalASRText) == nil
+            let runtime = runEarly ? await resolveLLMRuntime() : nil
             guard ownsSession(myGeneration) else { return }
             if let runtime, !cancellationSkipsLLM {
                 rememberHistoryLLM(runtime)
@@ -3566,19 +3548,18 @@ actor RecognitionSession {
             }
 
             // Short text exemption (for non-streaming providers, per-mode threshold)
-            if !isManualInput && needsLLM && finalLLMTask == nil && currentMode.shortTextExemption > 0 {
-                let exemptionThreshold = currentMode.shortTextExemption
-                if exemptionThreshold > 0 && finalText.count < exemptionThreshold {
-                    DebugFileLogger.log("stop: short text exemption (\(finalText.count) < \(exemptionThreshold) chars), skipping LLM (sync path)")
-                    needsLLM = false
-                    historyLLMProvider = nil
-                    historyLLMModel = nil
-                    historyLLMDurationSeconds = nil
-                    emitRecognitionEvent(
-                        .processingLabelOverride(L("校准中", "Calibrating")),
-                        ownerGeneration: myGeneration
-                    )
+            if !isManualInput, needsLLM, finalLLMTask == nil, let short = currentMode.shortOutput(for: finalText) {
+                DebugFileLogger.log("stop: short text exemption (\(finalText.count) < \(currentMode.shortTextExemption) chars), skipping LLM (sync path)")
+                if short != finalText {
+                    processedText = short
+                    finalText = short
                 }
+                needsLLM = false
+                clearHistoryLLMMetadata()
+                emitRecognitionEvent(
+                    .processingLabelOverride(L("校准中", "Calibrating")),
+                    ownerGeneration: myGeneration
+                )
             }
 
             // LLM post-processing: prefer the task fired at stop time, fall back to a
@@ -3649,7 +3630,7 @@ actor RecognitionSession {
                             }
                         }
                     } else {
-                        let guarded = applyIntelliSenseGuard(
+                        let guarded = finalizePolishedOutput(
                             output: cleaned,
                             input: intelliSenseGuardInput
                         )
@@ -3804,7 +3785,7 @@ actor RecognitionSession {
                                 }
                             }
                         } else {
-                            let guarded = applyIntelliSenseGuard(
+                            let guarded = finalizePolishedOutput(
                                 output: cleaned,
                                 input: intelliSenseGuardInput
                             )
@@ -4825,10 +4806,13 @@ actor RecognitionSession {
         pendingLLMError = error
     }
 
-    private func applyIntelliSenseGuard(
+    private func finalizePolishedOutput(
         output: String,
         input: String
     ) -> (text: String, rejected: Bool) {
+        if currentMode.id == ProcessingMode.formalWritingId {
+            return (currentMode.cleanSpokenRepetitions(output, supportedBy: input), false)
+        }
         guard currentMode.id == ProcessingMode.intelliSenseId else {
             return (output, false)
         }

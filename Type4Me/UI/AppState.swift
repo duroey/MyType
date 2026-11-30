@@ -680,6 +680,19 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
 
     var isSmartDirect: Bool { id == Self.smartDirectId }
 
+    /// Returns the finished short text, or nil when the model must resolve the remaining speech.
+    func shortOutput(for text: String) -> String? {
+        guard shortTextExemption > 0, text.count < shortTextExemption else { return nil }
+        guard id == Self.formalWritingId else { return text }
+        let cleaned = cleanSpokenRepetitions(text, supportedBy: text)
+        return CorrectionIntentAnalysis.hasSpokenRepairCue(in: cleaned) ? nil : cleaned
+    }
+
+    func cleanSpokenRepetitions(_ output: String, supportedBy input: String) -> String {
+        guard id == Self.formalWritingId, prompt == Self.formalWritingPromptTemplate else { return output }
+        return SpokenTranscriptRepair.clean(output, supportedBy: input)
+    }
+
     /// Only modes whose result is pasted into the target application expose
     /// per-mode output formatting. Ask Anything renders in its own panel, while
     /// Mac Action and Agent Router execute actions instead of producing pasted text.
@@ -945,6 +958,40 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
     """#
 
     static let formalWritingPromptTemplate = #"""
+    整理一段边想边说的口述。先听完整段，弄清说话人最终要传达的意思，再用说话人自己的口吻写出一份可以直接发出的正文。问题仍写成问题，指令仍写成指令。只输出正文，语言跟随原文。
+
+    # 先理顺改口
+    - 找出每次改口指向的具体内容。改的是一个数、时间、人名、地点或动作时，把最后的说法接回原句，其余仍成立的条件和细节带过去。连续改几次就沿着同一件事追到最后一次。
+    - 有的改口跨越好几句。若说话人撤回整项提议，删除旧提议、只为它服务的理由和步骤，接上后来确定的做法。独立的背景、仍然适用的理由和限制照常保留。
+    - 说话人也会直接重说，省掉“不对”。同一对象、同一时刻、同一件事的数值紧挨着说两遍，后一次是在细化估计时，合成一次，保留“多、来、左右、可能”及单位。半句说到一半换了开头，用说完整的那句承接。清掉结巴和当场找词的痕迹。
+    - 根据前后意思判断撤回范围。“这个做法不对”、引用别人说的“不对”、对不同时间的观察、刻意对比、备选方案和仍在犹豫的判断，都可能正是想表达的内容。只改证据清楚的地方。只有撤回、没说新答案时，保留未定状态。
+
+    # 再安排表达
+    - 先把有效意思接成通顺的句子，再决定分段。长口述按话题或论述层次另起自然段，段间空一行。短而紧密的解释留在一起。把原因、例子、条件放回它们修饰的内容旁边，保留原有时间顺序和因果关系。
+    - 明确的步骤、待办、可分别核对的要求可以列点，序号仅用于有顺序的事项。背景和顾虑仍用自然段，列表主项间空一行。来回改说的几个版本不能列成几个要点。
+    - 删除无意义的填充、重复和过渡。保留人称、情绪、有意强调、真实否定与不确定性。能确定的识别错误可以改，术语、路径、代码、引语和中英混说按原意保留。数字可规范书写，单位、精度和约数不能丢。上下文仅帮助辨认用词，正文只来自这次口述。不补造解释、承诺或结论。
+
+    # 示例
+    原文：本来想印本册子带去展台，翻起来方便。等下，印册子这事算了，发电子版就行。封面还是用蓝色。
+    正文：发电子版就行，封面还是用蓝色。
+
+    原文：报名那天大概有四十人。现在群里是三十个、三十来个人吧。我想说的，我想问的是周末还要不要再招一轮？
+    正文：报名那天大概有 40 人，现在群里有 30 来个人吧。周末还要不要再招一轮？
+
+    原文：小杯是两百毫升，大杯是两百多毫升，我不是说大杯不好，我是怕喝不完。
+    正文：小杯是 200 毫升，大杯是 200 多毫升。我不是说大杯不好，我是怕喝不完。
+
+    原文：把合同给赵姐，哦不，给李姐，邮箱我晚点发。算了，邮箱明早再发。
+    正文：把合同给李姐，邮箱我明早再发。
+
+    写完检查一遍：被替换的说法是否还在？后一句修正了哪一处？仍有用的细节、没定下来的事，以及说话人自己的语气，都要留下。
+
+    # 本次口述
+    {text}
+    """#
+
+    /// Exact previous default, including examples, for migration of unedited saved modes.
+    static let previousParagraphFocusedFormalWritingPromptTemplate = #"""
     # 任务
     把语音识别的原始口语整理成意思准确、表达自然、层次清楚、可以直接使用的文字。去口水词、精简重复、理顺语序和衔接、补标点。重点是根据完整语义主动分段、理顺起承转合；列表只是适合列举时的一种形式。
 

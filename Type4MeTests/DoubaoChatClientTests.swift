@@ -65,7 +65,8 @@ final class DoubaoChatClientTests: XCTestCase {
 
                 let system = try XCTUnwrap(prepared.system)
                 XCTAssertTrue(system.contains("不判断输入是否适合整理、是否足够完整或是否需要润色"))
-                XCTAssertTrue(system.contains("无需修改或无法确定如何修改时，原样输出原文"))
+                XCTAssertTrue(system.contains("没有需要整理的地方时，原样输出原文"))
+                XCTAssertTrue(system.contains("其余内容继续按模式规则整理"))
                 XCTAssertTrue(system.contains("禁止追问、索要更多内容"))
                 XCTAssertTrue(prepared.user.hasPrefix("<transcript>\n\(transcript)\n</transcript>"))
                 XCTAssertTrue(prepared.user.contains("If no edit is needed, return the transcript unchanged."))

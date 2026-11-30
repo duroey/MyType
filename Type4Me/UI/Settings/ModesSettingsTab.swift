@@ -1843,7 +1843,7 @@ private struct FormalWritingDetailInner: View, SettingsCardHelpers {
 
                 settingsOptionRow(
                     L("短文本跳过", "Short text skip"),
-                    subtitle: L("少于字数跳过润色", "Skip polishing under N chars"),
+                    subtitle: L("短句先整理明显重复，需要判断改口时才调用模型。", "Clean up clear repetitions locally. Use the model for short phrases that may contain a correction."),
                     controlWidth: SettingsControlWidth.input
                 ) {
                     settingsDropdown(

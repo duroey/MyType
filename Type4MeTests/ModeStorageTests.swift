@@ -410,6 +410,7 @@ final class ModeStorageTests: XCTestCase {
         let previousPrompts = [
             ProcessingMode.previousStructuredFormalWritingPromptTemplate,
             ProcessingMode.previousListFocusedFormalWritingPromptTemplate,
+            ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate,
         ]
         for prompt in previousPrompts {
             previousMode.prompt = prompt
@@ -423,6 +424,8 @@ final class ModeStorageTests: XCTestCase {
 
             XCTAssertNotEqual(previousMode.prompt, expectedModes[1].prompt)
             XCTAssertEqual(loaded, expectedModes)
+            try storage.save(loaded)
+            XCTAssertEqual(storage.load(), expectedModes)
         }
     }
 
@@ -445,6 +448,8 @@ final class ModeStorageTests: XCTestCase {
                 + "\n\n# 我的自定义规则\n请保留我指定的分号排版。",
             ProcessingMode.previousListFocusedFormalWritingPromptTemplate
                 + "\n\n# 我的自定义规则\n请保留我指定的分号排版。",
+            ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate
+                + "\n\n请保留我指定的称呼。",
         ]
         for prompt in customPrompts {
             customFormalWriting.prompt = prompt

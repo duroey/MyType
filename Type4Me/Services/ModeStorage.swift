@@ -61,8 +61,10 @@ struct ModeStorage {
                 return migrateDefaultMode(mode, fallback: .smartDirect)
             }
             if mode.id == ProcessingMode.formalWritingId {
+                if mode.prompt == ProcessingMode.formalWritingPromptTemplate { return mode }
                 if mode.prompt == ProcessingMode.previousStructuredFormalWritingPromptTemplate
-                    || mode.prompt == ProcessingMode.previousListFocusedFormalWritingPromptTemplate {
+                    || mode.prompt == ProcessingMode.previousListFocusedFormalWritingPromptTemplate
+                    || mode.prompt == ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate {
                     var updated = mode
                     updated.prompt = ProcessingMode.formalWritingPromptTemplate
                     return updated

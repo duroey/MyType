@@ -92,6 +92,22 @@ final class AutomaticInputContextTests: XCTestCase {
         }
     }
 
+    func testVoicePolishCleansLocalShortResultsAndResidualModelOutput() async {
+        for threshold in [50, 0] {
+            let client = AutomaticContextClient() // Deliberately returns any transcript unchanged.
+            let session = RecognitionSession()
+            await session.setInjectedLLMClientForTesting(client)
+            let result = await session.processIntelliSenseForTesting(
+                text: "今天今天清点后还剩60块、60多块呢。", mode: .formalWriting,
+                startingSnapshot: .unavailable, settings: IntelliSenseSettings(), shortTextExemption: threshold,
+                currentTarget: { Self.editorTarget }, capture: { _, _ in Self.editorSnapshot }
+            )
+            let calls = await client.prompts.count
+            XCTAssertEqual(calls, threshold == 0 ? 1 : 0)
+            XCTAssertEqual(result?.text, "今天清点后还剩60多块呢。")
+        }
+    }
+
     /// Changing processing modes keeps context automatic without enabling expression learning.
     func testSwitchingIntoIntelliSenseStillUsesContextButDoesNotStartExpressionLearning() async throws {
         let client = AutomaticContextClient()

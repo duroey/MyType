@@ -6,6 +6,30 @@ public struct CorrectionIntentAnalysis: Equatable, Codable, Sendable {
     public let supersededProtectedTokens: Set<String>
     public let semanticNegationCounts: [String: Int]
 
+    /// A routing hint for short dictation. Only the model judges which words to keep.
+    public static func hasSpokenRepairCue(in text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return spokenRepairCues.contains { $0.firstMatch(in: text, range: range) != nil }
+    }
+
+    private static let spokenRepairCues: [NSRegularExpression] = {
+        let number = #"(?>[0-9０-９]+(?:[.．][0-9０-９]+)?|[零〇一二两三四五六七八九十百千万亿]+)"#
+        let pause = #"[\s,，、。.…—-]*"#
+        let about = #"(?:大概|大约|约|差不多|将近|不到)?\s*"#
+        let patterns = [
+            // Bare disagreement and terms such as 不对称 do not by themselves indicate a restart.
+            #"哦不|噢不|啊不|说错了|说反了|说岔了|我改口|重说|说准确点|准确地说|我的意思是|我是说|前面.{0,4}(?:撤回|收回|不算)|(?:算了|等等|等一下)[\s，,。]*(?:还是|先|改|刚才|这个)|(?<!对)不对(?!称|劲|应|付|等|齐|吧|吗|么|的)[\s，,。…—]*(?=[\p{L}\p{N}])"#,
+            #"[，,。…—]\s*(?:改成|改到|换成|应该是|不是\s*[,，、])|\b(?:i mean|scratch that|let me rephrase|on second thought|or rather|make that|no,?\s+wait)\b|\bsorry,\s*(?=[\p{L}\p{N}])"#,
+            // Two adjacent amounts with a shared unit, including 六十块、六十多块.
+            number + #"\s*(?:多|来|余)?\s*([\p{L}℃℉%％]{1,8}?)"# + pause + about + number + #"\s*(?:多|来|余)?\s*\1"#,
+            // The speaker may supply the unit only on the second estimate.
+            number + #"[\s,，、。…—-]+"# + about + number + #"\s*(?:多|来|余|左右|出头|上下)"#,
+            // Repeated multi-character fragments or a clause abandoned and immediately restarted.
+            #"([\p{Han}]{2,5})(?:[\s、，,…—]*|[\p{Han}]{1,3}[，,、…—]+\s*)\1"#,
+        ]
+        return patterns.map { try! NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+    }()
+
     public init(
         containsExplicitCorrection: Bool,
         requiredProtectedTokens: Set<String>,
