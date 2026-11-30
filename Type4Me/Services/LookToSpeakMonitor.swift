@@ -109,6 +109,7 @@ final class LookToSpeakMonitor {
     }
     private var speechAdmission: SpeechAdmission?
     private var speechNotBefore: TimeInterval = 0
+    private var readinessTiming: (requestedAt: TimeInterval, firstOwnerFrameAt: TimeInterval?)?
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
     /// Positive model-frame timestamps used independently from the longer first-audio lead.
     var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
@@ -182,6 +183,7 @@ final class LookToSpeakMonitor {
         identityAvailable = nil
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
+        readinessTiming = (speechNotBefore, nil)
         speechAdmission = nil
         activeSpeaker.start()
         generation &+= 1
@@ -267,6 +269,7 @@ final class LookToSpeakMonitor {
                 + " cameraStopRequested=true"
         }
         requested = false
+        readinessTiming = nil
         generation &+= 1
         calibrationDeadlineTask?.cancel()
         calibrationDeadlineTask = nil
@@ -630,9 +633,14 @@ final class LookToSpeakMonitor {
                 speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
-            if !isCalibrating, let frame { activeSpeaker.consumeVideo(frame) }
-            let hasVideo = !isCalibrating && frame != nil && activeSpeaker.hasUsableVideoInput(now: now)
-            gate.consume(observation, now: now, hasUsableVideo: hasVideo)
+            if !isCalibrating, let frame {
+                activeSpeaker.consumeVideo(frame)
+                activeSpeaker.hasUsableVideoInput(now: now)
+                if observation.ownerMatched, readinessTiming?.firstOwnerFrameAt == nil {
+                    readinessTiming?.firstOwnerFrameAt = observation.timestamp
+                }
+            }
+            gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
             if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
             if isCalibrating {
                 if !hadReference, gate.hasReference {
@@ -744,8 +752,14 @@ final class LookToSpeakMonitor {
         let visibleState = LookToSpeakReadinessPresentation.resolve(
             state: controlState, monitoring: requested, calibrating: isCalibrating,
             identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
-            hasVideoWindow: gate.hasReadyVideoMajority
+            hasVideoWindow: gate.hasFacingCropMajority && activeSpeaker.hasRecentUsableInput(now: ProcessInfo.processInfo.systemUptime)
         )
+        if visibleState == .attentive, let timing = readinessTiming, let first = timing.firstOwnerFrameAt {
+            let now = ProcessInfo.processInfo.systemUptime
+            DebugFileLogger.log("look-to-speak: first ready requestToOwnerMs=\(Int((first - timing.requestedAt) * 1000))"
+                + " ownerToReadyMs=\(Int((now - first) * 1000)) totalMs=\(Int((now - timing.requestedAt) * 1000))")
+            readinessTiming = nil
+        }
         let controlChanged = state != controlState
         let presentationChanged = presentationState != visibleState
         state = controlState
@@ -913,6 +927,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.lastIdentityRequestAt = 0
             self.reportedIdentityAvailability = nil
             self.calibrationDiagnostics = LookToSpeakCalibrationDiagnostics(generation: enrolling ? generation : nil)
+            // Load once on the identity queue while the camera starts. The first recognition
+            // request uses the cached model and reports any load failure through its normal path.
+            identityQueue.async { [self] in
+                guard isCurrent(generation) else { return }
+                try? identityEncoder.prepare()
+            }
             configure(generation: generation)
         }
     }

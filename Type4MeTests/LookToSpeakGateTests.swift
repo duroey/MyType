@@ -6,7 +6,7 @@ final class LookToSpeakGateTests: XCTestCase {
     /// Visible progress requires both distinct samples and their real stable duration.
     func testCalibrationProgressUsesMeasuredSamplesAndElapsedCaptureTime() {
         var gate = LookToSpeakGate(configuration: testConfiguration())
-        gate.start(now: 10)
+        gate.start(now: 10, enrollingOwner: true)
         XCTAssertEqual(gate.calibrationProgress, 0)
         gate.consume(observation(at: 10), now: 10)
         XCTAssertEqual(gate.calibrationProgress, 0)
@@ -79,12 +79,12 @@ final class LookToSpeakGateTests: XCTestCase {
             gate.start(now: 10)
             for (i, mouth) in [0.04, 0.04, 0.12, 0.12, 0.04, 0.04, 0.04, 0.04].enumerated() {
                 let time = 10 + Double(i) / 8
-                gate.consume(observation(at: time, mouth: mouth), now: time, hasUsableVideo: i >= 4)
-                if i < 7 { XCTAssertFalse(gate.isAttentive(now: time)) }
+                gate.consume(observation(at: time, mouth: mouth), now: time, hasOwnerCrop: true)
+                XCTAssertEqual(gate.isAttentive(now: time), i >= 3)
                 if i == 5 && interrupted { gate.clearSpeechEvidence() }
             }
             XCTAssertEqual(gate.attentionIntervalStart(now: 10.875), 10)
-            XCTAssertEqual(gate.hasReadyVideoMajority, !interrupted)
+            XCTAssertTrue(gate.hasFacingCropMajority)
             if interrupted {
                 XCTAssertNil(gate.mouthEvidence(now: 10.875))
             } else {
@@ -92,6 +92,20 @@ final class LookToSpeakGateTests: XCTestCase {
                 XCTAssertLessThan(mouth.endedAt, 10.875)
                 XCTAssertGreaterThanOrEqual(mouth.startedAt, 10)
             }
+        }
+    }
+
+    func testColdWindowCountsFourDistinctFacingFramesWithInterleavedMisses() {
+        var gate = LookToSpeakGate()
+        gate.start(now: 10)
+        let yaw = [0.0, 0.9, 0.0, 0.9, 0.0, 0.9, 0.0, 0.9, 0.9]
+        for (index, angle) in yaw.enumerated() {
+            let time = 10 + Double(index) / 8
+            let sample = observation(at: time, yaw: angle)
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+            XCTAssertEqual(gate.hasFacingCropMajority, (6...7).contains(index))
+            XCTAssertEqual(gate.isAttentive(now: time), (6...7).contains(index))
         }
     }
 

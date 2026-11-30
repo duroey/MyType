@@ -179,8 +179,8 @@ enum LookToSpeakState: Equatable, Sendable {
         case .cameraUnavailable: return english ? "Camera unavailable" : "摄像头不可用"
         case .calibrating: return english ? "Face the screen briefly" : "请短暂正对屏幕"
         case .waitingForFace: return english ? "Waiting for one visible face" : "等待一张清晰人脸"
-        case .waitingForAttention: return english ? "Face the screen and speak" : "面向屏幕就可以说"
-        case .attentive: return english ? "Ready" : "已就绪"
+        case .waitingForAttention: return english ? "Look at the screen and wait for ✓" : "看向屏幕，等 ✓ 亮起"
+        case .attentive: return english ? "Ready to speak" : "可以开口"
         case .analysisUnavailable: return english ? "Visual input is not stable" : "视觉输入暂不稳定"
         case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
         case .enrollmentRequired: return english ? "Enroll your face in Settings" : "请先在设置中录入你的面部"
@@ -217,12 +217,12 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "请让画面中只有一张清晰人脸。多人画面不会允许自动录音。"
         case .waitingForAttention:
             return english
-                ? "Face the screen and start speaking. Head direction and available eye signals give an approximate attention check."
-                : "请面向屏幕开口，通过头部朝向及可用眼部信号近似判断关注状态。"
+                ? "Look at the screen. When ✓ appears next to the dog, you can speak."
+                : "看向屏幕，小狗旁边的 ✓ 亮起就可以开口。"
         case .attentive:
             return english
-                ? "You can speak as you look at the screen. MyType includes the buffered start of your phrase when it confirms your voice and lip movement."
-                : "看向屏幕时就可以开口。MyType 确认声音和口型吻合后，会把刚才缓冲的句首一起收进来。"
+                ? "You can speak now. MyType starts dictation when your voice matches your lip movement."
+                : "现在可以开口。MyType 检测到声音和口型吻合后会开始听写。"
         case .analysisUnavailable:
             return english
                 ? "Keep your face visible and check that camera video is continuous. Automatic recording waits for usable input; your recording shortcut remains available."

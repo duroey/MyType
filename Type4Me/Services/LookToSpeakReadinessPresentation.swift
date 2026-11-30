@@ -10,7 +10,7 @@ enum LookToSpeakReadinessPresentation {
     ///   calibrating: Whether an explicit face-enrollment attempt owns the camera.
     ///   identityAvailable: Last face-model load result, if known.
     ///   speakerAvailable: Last audiovisual-model load result, if known.
-    ///   hasVideoWindow: Whether at least half the analyzed frames faced the screen with usable speaker input.
+    ///   hasVideoWindow: Whether enough owner crops faced the screen and synchronized capture is live.
     /// Returns:
     ///   A display state that cannot claim readiness from face direction alone.
     static func resolve(

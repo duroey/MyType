@@ -19,6 +19,10 @@ enum ActiveSpeakerInputTiming: Int, CaseIterable, Sendable {
     /// Returns:
     ///   Exact sample count without padding, repeating or resampling input audio.
     func sampleCount(for window: ActiveSpeakerWindow) -> Int {
-        (window.audioFrameCount - 1) * audioFrameStep + audioFrameLength
+        sampleCount(forVideoFrames: window.rawValue)
+    }
+
+    func sampleCount(forVideoFrames count: Int) -> Int {
+        (count * ActiveSpeakerWindow.audioFramesPerVideoFrame - 1) * audioFrameStep + audioFrameLength
     }
 }

@@ -3,6 +3,76 @@ import XCTest
 
 /// Exercises production scheduling with scalar worker fixtures, never Core ML or capture devices.
 final class ActiveSpeakerMonitorTimingTests: XCTestCase {
+    /// A cold positive vote can display on the fourth gaze frame while the speech model still fills.
+    @MainActor
+    func testFourthGazeFrameCanShowReadyOnBothLiveCaptureCadences() async {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, worker, clock) = await makeMonitor(timing)
+            let start = clock.now
+            var gate = LookToSpeakGate()
+            gate.start(now: start)
+            var videoIndex = 0
+            var gazeIndex = 0
+            for tick in 0...19 {
+                clock.now = start + Double(tick) * 0.02
+                if tick > 0 {
+                    monitor.consumeAudio(pcm(100), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
+                }
+                while start + Double(videoIndex) / 30 <= clock.now {
+                    let time = start + Double(videoIndex) / 30
+                    monitor.consumeVideo(.init(timestamp: time, grayscale: crop(UInt8(videoIndex)), sourceEpoch: 1))
+                    videoIndex += 1
+                }
+                if clock.now >= start + Double(gazeIndex) / 8 {
+                    let observation = LookToSpeakObservation(timestamp: start + Double(gazeIndex) / 8,
+                        faceCount: 1, confidence: 1, faceHeight: 0.5, yaw: 0, pitch: 0, sourceEpoch: 1, ownerMatched: true)
+                    gate.consume(observation, now: clock.now, hasOwnerCrop: true)
+                    let live = monitor.hasUsableVideoInput(now: clock.now)
+                    let visible = LookToSpeakReadinessPresentation.resolve(state: gate.state, monitoring: true,
+                        calibrating: false, identityAvailable: true, speakerAvailable: true,
+                        hasVideoWindow: gate.hasFacingCropMajority && live)
+                    XCTAssertEqual(visible == .attentive, gazeIndex == 3)
+                    gazeIndex += 1
+                }
+            }
+            XCTAssertEqual(gazeIndex, 4)
+            XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.stop()
+        }
+    }
+
+    @MainActor
+    func testStartupReadinessRequiresLiveAudioAndRealVideoCadence() async {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, worker, clock) = await makeMonitor(timing)
+            let start = clock.now
+            for index in 0..<10 {
+                clock.now = start + Double(index) / 30
+                monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+                XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            }
+            monitor.invalidateSource()
+            feed(monitor, clock: clock, videoFPS: 5, epoch: 2)
+            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.stop()
+        }
+    }
+
+    @MainActor
+    func testMissingCropOnlyRevokesAnEstablishedTrackOnce() async {
+        let (monitor, _, clock) = await makeMonitor(.standard25)
+        let initial = monitor.sourceGeneration
+        monitor.invalidateSource(reason: .faceFrameUnavailable)
+        XCTAssertEqual(monitor.sourceGeneration, initial)
+        monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(1), sourceEpoch: 1))
+        monitor.invalidateSource(reason: .faceFrameUnavailable)
+        monitor.invalidateSource(reason: .faceFrameUnavailable)
+        XCTAssertEqual(monitor.sourceGeneration, initial + 1)
+        XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+        monitor.stop()
+    }
+
     @MainActor
     func testQuietSpeechCanScheduleInferenceAtItsCalibratedThreshold() async {
         for threshold: Float? in [nil, 50, 250] {

@@ -17,6 +17,7 @@ enum ActiveSpeakerTiming {
     static let audioContinuityTolerance = 0.003
     static let videoMatchTolerance = 0.026
     static let maximumCaptureAge = 0.45
+    static let startupReadinessFrames = 4
     static let maximumVideoGap = 0.12
     static let inferenceInterval = 0.10
     static let diagnosticInterval = 5.0
@@ -157,11 +158,19 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   now: Current monotonic uptime shared with capture timestamps.
     /// Returns:
-    ///   Whether this source currently supplies a complete real-frame model input.
+    ///   Whether the current microphone and owner crops supply fresh synchronized input.
+    @discardableResult
     func hasUsableVideoInput(now: TimeInterval) -> Bool {
         guard running, availability == true else { return false }
         readinessChecks += 1
-        if let window = synchronizedWindow(now: now),
+        // Check live capture in parallel with gaze voting while the first full model input fills.
+        // Once both streams span a model window, only a full match can renew readiness.
+        let fullSamples = inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
+        let captureSpan = (video.last?.timestamp ?? 0) - (video.first?.timestamp ?? 0)
+        let fullSpan = audioClockSnapshot?.uptimeDuration(Double(fullSamples) / Double(ActiveSpeakerMFCC.sampleRate))
+        let hasFullSpan = audio.count >= fullSamples && fullSpan.map { captureSpan >= $0 } == true
+        let count = hasFullSpan ? ActiveSpeakerTiming.modelWindow.rawValue : ActiveSpeakerTiming.startupReadinessFrames
+        if let window = synchronizedWindow(now: now, frameCount: count),
            ActiveSpeakerInputSelection.hasRecentVideoWindow(
                timestamps: video.map(\.timestamp), windowStartedAt: window.startedAt, now: now,
                maximumAge: ActiveSpeakerTiming.maximumCaptureAge, configuration: window.selection
@@ -169,9 +178,14 @@ final class ActiveSpeakerMonitor {
             videoInputReadiness.observeWindow(endedAt: window.endedAt, now: now,
                                              maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
         }
-        let ready = videoInputReadiness.isReady(now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+        let ready = hasRecentUsableInput(now: now)
         if ready { readyChecks += 1 }
         return ready
+    }
+
+    func hasRecentUsableInput(now: TimeInterval) -> Bool {
+        running && availability == true
+            && videoInputReadiness.isReady(now: now, maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
     }
 
     /// Starts a fresh capture generation and loads only the bundled local model.
@@ -214,6 +228,9 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   reason: Fixed diagnostic category without source media or identifying details.
     func invalidateSource(reason: SourceResetReason = .external) {
+        // No owner track exists before its first crop or after a loss already revoked it.
+        // Repeated missing images must not discard the microphone's new capture on every callback.
+        if reason == .faceFrameUnavailable, cameraEpoch == nil { return }
         sourceGeneration &+= 1
         sourceResets += 1
         sourceResetReasons[reason, default: 0] += 1
@@ -377,8 +394,9 @@ final class ActiveSpeakerMonitor {
 
     /// Takes the latest overlapping capture interval. A camera callback can arrive several
     /// PCM packets behind the microphone while both streams still contain the same utterance.
-    private func synchronizedWindow(now: TimeInterval) -> SynchronizedWindow? {
-        let sampleCount = inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
+    private func synchronizedWindow(now: TimeInterval,
+                                    frameCount: Int = ActiveSpeakerTiming.modelWindow.rawValue) -> SynchronizedWindow? {
+        let sampleCount = inputTiming.sampleCount(forVideoFrames: frameCount)
         let sampleRate = Double(ActiveSpeakerMFCC.sampleRate)
         let packet = AudioCaptureEngine.samplesPerFrame
         guard audio.count >= sampleCount, let audioSourceEnd, let clock = audioClockSnapshot,
@@ -386,7 +404,7 @@ final class ActiveSpeakerMonitor {
               let tailStart = clock.uptime(for: audioSourceEnd - Double(sampleCount) / sampleRate),
               let latestVideo = video.last?.timestamp, fresh(latestVideo, now: now) else { return nil }
         let selection = ActiveSpeakerInputSelection.VideoConfiguration(
-            frameCount: ActiveSpeakerTiming.modelWindow.rawValue, frameInterval: frameInterval,
+            frameCount: frameCount, frameInterval: frameInterval,
             maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
             maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
         )

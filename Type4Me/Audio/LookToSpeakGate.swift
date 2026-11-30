@@ -73,7 +73,7 @@ struct LookToSpeakGate: Sendable {
 
     private struct CalibrationFrame: Sendable {
         var observation: LookToSpeakObservation
-        var hasUsableVideo: Bool
+        let hasOwnerCrop: Bool
     }
 
     private let configuration: LookToSpeakSettings.Configuration
@@ -86,11 +86,11 @@ struct LookToSpeakGate: Sendable {
     private struct AttentionFrame: Sendable {
         let time: TimeInterval
         let facing: Bool
-        let speechInputReady: Bool
+        let facingWithCrop: Bool
     }
     private var attentionFrames: [AttentionFrame] = []
     private var lastAttentionLoss: TimeInterval?
-    private(set) var hasReadyVideoMajority = false
+    private(set) var hasFacingCropMajority = false
     private var rawMouthReadings: [MouthReading] = []
     private var mouthReadings: [MouthReading] = []
     private var lastMouthMotionAt: TimeInterval?
@@ -106,10 +106,10 @@ struct LookToSpeakGate: Sendable {
 
     var hasReference: Bool { reference != nil }
 
-    /// Reports progress from actual stable samples and their capture-time span.
+    /// Reports enrollment progress from stable samples and their capture-time span.
     var calibrationProgress: Double {
         if hasReference { return 1 }
-        guard let first = calibrationReadings.first, let last = calibrationReadings.last,
+        guard enrollingOwner, let first = calibrationReadings.first, let last = calibrationReadings.last,
               configuration.isValid else { return 0 }
         let samples = Double(calibrationReadings.count) / Double(configuration.calibrationMinimumSamples)
         let duration = max(0, last.observation.timestamp - first.observation.timestamp) / configuration.calibrationDuration
@@ -189,7 +189,7 @@ struct LookToSpeakGate: Sendable {
     /// Args:
     ///   observation: Transient visual measurements from a unique camera frame.
     ///   now: Current monotonic process uptime, never a wall-clock date.
-    mutating func consume(_ observation: LookToSpeakObservation, now: TimeInterval, hasUsableVideo: Bool = false) {
+    mutating func consume(_ observation: LookToSpeakObservation, now: TimeInterval, hasOwnerCrop: Bool = false) {
         guard active, configuration.isValid,
               observation.sourceEpoch >= 0,
               isFresh(observation.timestamp, maximumAge: configuration.visualMaximumAge, now: now) else {
@@ -218,9 +218,11 @@ struct LookToSpeakGate: Sendable {
         }
         let usable = usablePose(observation)
         if let reference {
-            updateAttention(observation, reference: reference, usable: usable, hasUsableVideo: hasUsableVideo)
+            updateAttention(observation, reference: reference, usable: usable, hasOwnerCrop: hasOwnerCrop)
+        } else if !enrollingOwner {
+            establishPassiveReference(observation, usable: usable, hasOwnerCrop: hasOwnerCrop)
         } else if usable {
-            updateCalibration(observation, now: now, hasUsableVideo: hasUsableVideo)
+            updateCalibration(observation, now: now, hasOwnerCrop: hasOwnerCrop)
         } else {
             calibrationReadings.removeAll(keepingCapacity: true)
             state = .analysisUnavailable
@@ -228,18 +230,18 @@ struct LookToSpeakGate: Sendable {
     }
 
     private mutating func updateAttention(_ observation: LookToSpeakObservation, reference: Reference,
-                                          usable: Bool, hasUsableVideo: Bool) {
+                                          usable: Bool, hasOwnerCrop: Bool) {
         let facing = usable && facesReference(observation, reference: reference)
         let time = observation.timestamp
         let capacity = configuration.attentionWindowFrames
         let oldest = time - configuration.attentionWindowDuration - configuration.visualMaximumAge
         attentionFrames.removeAll { $0.time < oldest }
         if attentionFrames.count == capacity { attentionFrames.removeFirst() }
-        attentionFrames.append(.init(time: time, facing: facing, speechInputReady: facing && hasUsableVideo))
+        attentionFrames.append(.init(time: time, facing: facing, facingWithCrop: facing && hasOwnerCrop))
         // Unseen slots are misses. Four verified frames already settle an eight-frame vote.
         let distinctFrames = attentionFrames.count >= 2
         let attentive = distinctFrames && attentionFrames.filter(\.facing).count * 2 >= capacity
-        hasReadyVideoMajority = distinctFrames && attentionFrames.filter(\.speechInputReady).count * 2 >= capacity
+        hasFacingCropMajority = distinctFrames && attentionFrames.filter(\.facingWithCrop).count * 2 >= capacity
 
         if attentive, !attentionAuthorized {
             let boundary = lastAttentionLoss ?? -.infinity
@@ -355,10 +357,9 @@ struct LookToSpeakGate: Sendable {
     /// Revokes lip evidence when the camera cannot provide a current speaker crop.
     mutating func clearSpeechEvidence() {
         clearMouth()
-        // A missing crop or a new utterance also invalidates speech still awaiting the pose reference.
+        // A speech interruption also revokes pending lip motion. Captured pose votes remain valid.
         for index in calibrationReadings.indices {
             calibrationReadings[index].observation.mouth = nil
-            calibrationReadings[index].hasUsableVideo = false
         }
     }
 
@@ -372,12 +373,41 @@ struct LookToSpeakGate: Sendable {
         return true
     }
 
-    /// Builds a neutral direction only from stable, approximately frontal frames.
+    private func frontalPose(_ observation: LookToSpeakObservation) -> (yaw: Double, pitch: Double)? {
+        guard usablePose(observation), let yaw = observation.yaw, let pitch = observation.pitch,
+              abs(yaw) <= configuration.calibrationFrontalYaw, abs(pitch) <= configuration.calibrationFrontalPitch
+        else { return nil }
+        return (yaw, pitch)
+    }
+
+    /// Uses the same rolling observations for a returning owner's reference and first attention vote.
+    private mutating func establishPassiveReference(_ observation: LookToSpeakObservation, usable: Bool, hasOwnerCrop: Bool) {
+        let capacity = configuration.attentionWindowFrames
+        let oldest = observation.timestamp - configuration.attentionWindowDuration - configuration.visualMaximumAge
+        calibrationReadings.removeAll { $0.observation.timestamp < oldest }
+        if calibrationReadings.count == capacity { calibrationReadings.removeFirst() }
+        calibrationReadings.append(.init(observation: observation, hasOwnerCrop: hasOwnerCrop))
+        guard let pose = frontalPose(observation) else {
+            state = usable ? .calibrating : .analysisUnavailable
+            return
+        }
+        let matching = calibrationReadings.compactMap { frame -> LookToSpeakObservation? in
+            guard let candidate = frontalPose(frame.observation),
+                  abs(candidate.yaw - pose.yaw) <= configuration.calibrationPoseSpread,
+                  abs(candidate.pitch - pose.pitch) <= configuration.calibrationPoseSpread else { return nil }
+            return frame.observation
+        }
+        guard matching.count >= max(2, min(configuration.calibrationMinimumSamples, (capacity + 1) / 2)) else {
+            state = .calibrating
+            return
+        }
+        finishPoseReference(using: matching, yaw: pose.yaw, pitch: pose.pitch)
+    }
+
+    /// Explicit owner enrollment also requires one uninterrupted stable pose of the configured duration.
     private mutating func updateCalibration(_ observation: LookToSpeakObservation, now: TimeInterval,
-                                            hasUsableVideo: Bool) {
-        guard let yaw = observation.yaw, let pitch = observation.pitch,
-              abs(yaw) <= configuration.calibrationFrontalYaw,
-              abs(pitch) <= configuration.calibrationFrontalPitch else {
+                                            hasOwnerCrop: Bool) {
+        guard let (yaw, pitch) = frontalPose(observation) else {
             calibrationReadings.removeAll(keepingCapacity: true)
             state = .calibrating
             return
@@ -387,7 +417,7 @@ struct LookToSpeakGate: Sendable {
             || abs(pitch - (first.pitch ?? pitch)) > configuration.calibrationPoseSpread {
             calibrationReadings.removeAll(keepingCapacity: true)
         }
-        calibrationReadings.append(.init(observation: observation, hasUsableVideo: hasUsableVideo))
+        calibrationReadings.append(.init(observation: observation, hasOwnerCrop: hasOwnerCrop))
         if calibrationReadings.count > LookToSpeakSettings.Configuration.maximumBufferedSamples {
             calibrationReadings.removeFirst()
         }
@@ -398,16 +428,21 @@ struct LookToSpeakGate: Sendable {
                 ? .analysisUnavailable : .calibrating
             return
         }
+        finishPoseReference(using: calibrationReadings.map(\.observation), yaw: yaw, pitch: pitch)
+    }
+
+    private mutating func finishPoseReference(using samples: [LookToSpeakObservation], yaw: Double, pitch: Double) {
         let reference = Reference(
-            yaw: mean(calibrationReadings.compactMap(\.observation.yaw)) ?? yaw,
-            pitch: mean(calibrationReadings.compactMap(\.observation.pitch)) ?? pitch,
-            eyeX: median(calibrationReadings.compactMap { reliableEyeValue($0.observation.eyeX) }),
-            eyeY: median(calibrationReadings.compactMap { reliableEyeValue($0.observation.eyeY) })
+            yaw: mean(samples.compactMap(\.yaw)) ?? yaw,
+            pitch: mean(samples.compactMap(\.pitch)) ?? pitch,
+            eyeX: median(samples.compactMap { reliableEyeValue($0.eyeX) }),
+            eyeY: median(samples.compactMap { reliableEyeValue($0.eyeY) })
         )
         self.reference = reference
         // Vote and measure lip motion at the original capture times once the reference is known.
         for frame in calibrationReadings {
-            updateAttention(frame.observation, reference: reference, usable: true, hasUsableVideo: frame.hasUsableVideo)
+            updateAttention(frame.observation, reference: reference, usable: usablePose(frame.observation),
+                            hasOwnerCrop: frame.hasOwnerCrop)
         }
         calibrationReadings.removeAll(keepingCapacity: true)
     }
@@ -501,7 +536,7 @@ struct LookToSpeakGate: Sendable {
         attentionAuthorized = false
         attentionSince = nil
         attentionFrames.removeAll(keepingCapacity: true)
-        hasReadyVideoMajority = false
+        hasFacingCropMajority = false
         lastAttentionLoss = nil
         clearMouth()
     }
@@ -512,7 +547,7 @@ struct LookToSpeakGate: Sendable {
         attentionAuthorized = false
         attentionSince = nil
         attentionFrames.removeAll(keepingCapacity: true)
-        hasReadyVideoMajority = false
+        hasFacingCropMajority = false
         lastAttentionLoss = nil
         lastObservationAt = nil
         sessionStartedAt = nil

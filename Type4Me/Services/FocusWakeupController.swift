@@ -356,6 +356,7 @@ final class FocusWakeupController {
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
     private var timer: Timer?
+    private var focusClickMonitor: Any?
     private var currentFocus: FocusSignature?
     private var focusBeganAt: TimeInterval = 0
     private var lastFocusProbeReason: FocusProbeReason = .resolverUnavailable
@@ -671,6 +672,7 @@ final class FocusWakeupController {
 
     /// Applies the optional attention preference without interrupting claimed audio.
     func lookToSpeakSettingDidChange() {
+        updateFocusClickMonitor()
         cancelAttentionCalibration()
         cancelPendingAutomaticStart(reason: "attention setting changed")
         let needsDormantOptOut = !isAttentionMonitoringRequested && !LookToSpeakSettings.isEnabled()
@@ -1016,22 +1018,25 @@ final class FocusWakeupController {
     /// Starts watching focused editable elements.
     func start() {
         config = Config.load()
+        timer?.invalidate()
+        timer = nil
         if monitorAudio.state == .failed || monitorAudio.state == .stopping {
             monitoringRecovery.request()
         }
         focusRetentionPolicy.updateConfig(config.focusRetentionConfig)
         guard config.enabled else {
+            updateFocusClickMonitor()
             monitoringRecovery.cancel()
             stopAttentionMonitoring()
             DebugFileLogger.log("focus wakeup disabled")
             return
         }
-        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: config.pollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkFocusedElement()
             }
         }
+        updateFocusClickMonitor()
         checkFocusedElement()
         DebugFileLogger.log("focus wakeup started")
     }
@@ -1049,6 +1054,7 @@ final class FocusWakeupController {
         let shouldCancelRecording = isFocusRecording && cancelActiveRecording
         timer?.invalidate()
         timer = nil
+        updateFocusClickMonitor()
         stopAudioMonitoring(hideWaiting: true)
         currentFocus = nil
         focusRetentionPolicy.reset()
@@ -1121,11 +1127,25 @@ final class FocusWakeupController {
         )
     }
 
+    /// Probe focus as soon as a click has landed in another app. Polling also covers keyboard navigation.
+    private func updateFocusClickMonitor() {
+        guard timer != nil, LookToSpeakSettings.isEnabled() else {
+            if let focusClickMonitor { NSEvent.removeMonitor(focusClickMonitor) }
+            focusClickMonitor = nil
+            return
+        }
+        guard focusClickMonitor == nil else { return }
+        focusClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
+            Task { @MainActor in self?.checkFocusedElement(afterClick: true) }
+        }
+    }
+
     /// Checks whether the frontmost app has an editable focused element.
     ///
     /// Starts or stops the local RMS monitor according to the current focus state.
-    private func checkFocusedElement() {
+    private func checkFocusedElement(afterClick: Bool = false) {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
+        if afterClick, focusClickMonitor == nil || isFocusRecording { return }
         retryWirelessMonitoringIfNeeded()
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
@@ -1143,6 +1163,10 @@ final class FocusWakeupController {
         guard Date() >= rearmBlockedUntil else { return }
 
         let probe = currentFocusProbe()
+        if afterClick {
+            // Only accelerate a newly verified destination. Ordinary polling owns focus-loss grace.
+            guard case .editable(let focus, _) = probe, focus != currentFocus else { return }
+        }
         if case .unknown = probe {
             if !retainingUnavailableFocus, currentFocus != nil {
                 DebugFileLogger.log("focus wakeup: lookup temporarily unavailable reason=\(lastFocusProbeReason.rawValue)")

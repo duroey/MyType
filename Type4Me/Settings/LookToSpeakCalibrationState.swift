@@ -131,7 +131,7 @@ enum LookToSpeakCalibrationState: Equatable, Sendable {
                 : "请正对屏幕，校准时仅你一人入镜。"
         case .calibrating(_, let guidance): return guidance.help(english: english)
         case .calibrated:
-            return english ? "Face the screen and speak to start dictating." : "看向屏幕并开口，即可开始听写。"
+            return LookToSpeakState.waitingForAttention.help(english: english)
         case .failed(let failure): return failure.help(english: english)
         case .cancelled:
             return english ? "You can calibrate again at any time." : "需要时可重新校准。"

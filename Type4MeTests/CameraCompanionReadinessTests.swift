@@ -60,7 +60,7 @@ final class CameraCompanionReadinessTests: XCTestCase {
             let time = 100 + Double(index) / configuration.cameraFramesPerSecond
             let observation = LookToSpeakObservation(timestamp: time, faceCount: 1, confidence: 1,
                 faceHeight: 0.4, yaw: facing ? 0 : 0.7, pitch: 0, sourceEpoch: source, ownerMatched: true)
-            gate.consume(observation, now: time, hasUsableVideo: video)
+            gate.consume(observation, now: time, hasOwnerCrop: video)
         }
         gate.start(now: 100)
         for n in 0...4 { frame(n, facing: true) }
@@ -71,30 +71,30 @@ final class CameraCompanionReadinessTests: XCTestCase {
             frame(n, facing: n.isMultiple(of: 2))
             frame(n, facing: true)
             gate.expire(now: 100 + Double(n) / configuration.cameraFramesPerSecond)
-            XCTAssertEqual(gate.hasReadyVideoMajority, n >= 14)
+            XCTAssertEqual(gate.hasFacingCropMajority, n >= 14)
         }
         frame(15, facing: false)
         XCTAssertEqual(gate.state, .attentive)
-        XCTAssertTrue(gate.hasReadyVideoMajority)
+        XCTAssertTrue(gate.hasFacingCropMajority)
         frame(16, facing: false)
-        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertFalse(gate.hasFacingCropMajority)
         XCTAssertEqual(gate.state, .waitingForAttention)
         frame(17, facing: true, video: false)
         XCTAssertEqual(gate.state, .attentive)
-        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertFalse(gate.hasFacingCropMajority)
         frame(18, facing: true)
         frame(19, facing: true)
-        XCTAssertTrue(gate.hasReadyVideoMajority)
+        XCTAssertTrue(gate.hasFacingCropMajority)
         frame(20, facing: true, source: 1)
-        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertFalse(gate.hasFacingCropMajority)
         XCTAssertFalse(gate.isAttentive(now: 102.5))
         for n in 21...23 {
             frame(n, facing: true, source: 1)
-            XCTAssertEqual(gate.hasReadyVideoMajority, n == 23)
+            XCTAssertEqual(gate.hasFacingCropMajority, n == 23)
         }
-        XCTAssertTrue(gate.hasReadyVideoMajority)
+        XCTAssertTrue(gate.hasFacingCropMajority)
         gate.expire(now: 104)
-        XCTAssertFalse(gate.hasReadyVideoMajority)
+        XCTAssertFalse(gate.hasFacingCropMajority)
     }
 
     /// A 5 fps source cannot advertise the fixed 25 fps model input merely because it sees a face.

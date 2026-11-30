@@ -875,8 +875,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             settingsToggleRow(
                 L("注视启动（实验）", "Look to Speak (Experimental)"),
                 subtitle: L(
-                    "聚焦输入框，看向屏幕并开口。",
-                    "Focus a text field, face the screen and speak."
+                    "点进输入框，看向屏幕，等 ✓ 亮起再开口。",
+                    "Focus a text field, look at the screen and speak when ✓ appears."
                 ),
                 isOn: Binding(
                     get: { lookToSpeakEnabled },
