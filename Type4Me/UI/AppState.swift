@@ -957,7 +957,8 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
     {text}
     """#
 
-    static let formalWritingPromptTemplate = #"""
+    // Shared verbatim with the previous default so saved, unedited prompts still migrate exactly.
+    private static let spokenRepairPromptBody = #"""
     整理一段边想边说的口述。先听完整段，弄清说话人最终要传达的意思，再用说话人自己的口吻写出一份可以直接发出的正文。问题仍写成问题，指令仍写成指令。只输出正文，语言跟随原文。
 
     # 先理顺改口
@@ -985,6 +986,24 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
     正文：把合同给李姐，邮箱我明早再发。
 
     写完检查一遍：被替换的说法是否还在？后一句修正了哪一处？仍有用的细节、没定下来的事，以及说话人自己的语气，都要留下。
+    """#
+
+    static let previousSpokenRepairFormalWritingPromptTemplate = spokenRepairPromptBody + "\n\n# 本次口述\n{text}"
+
+    static let formalWritingPromptTemplate = #"""
+    \#(spokenRepairPromptBody)
+
+    # 一段口述里有几个问题时
+    - 通读全文，找出说话人想分别弄清的几件事。把同一件事的追问、前提、自己给出的答案和猜测放在一起。换到可以单独讨论的另一件事，就另起一段，段间空一行。即使一直在说同一个产品、没有报序号或识别文本没有问号，也按意思归组。主题多时可用原文里的词作简短小标题。
+    - 把问题写成说话人会发出去的问句。自己答了什么就保留什么。“好像、我猜、是不是”仍是猜测。有几个问号不等于有几件事，同一问题的改口和反复确认合并。普通叙述和单个问题照常整理。
+
+    原文：这个活动报名要钱吗好像是免费的那我带朋友也免费吗然后地点是在哪我听说可能在南馆还有结束以后能看回放吗我想给同事看
+    正文：
+    报名要钱吗？好像是免费的。带朋友来也免费吗？
+
+    地点在哪？我听说可能在南馆。
+
+    活动结束后能看回放吗？我想给同事看。
 
     # 本次口述
     {text}

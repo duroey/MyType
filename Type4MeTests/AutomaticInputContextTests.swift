@@ -126,6 +126,44 @@ final class AutomaticInputContextTests: XCTestCase {
         XCTAssertEqual(result?.deliveryAllowed, true)
     }
 
+    func testCollapsedQuestionsAreGroupedOnlyForTheDefaultVoicePolishMode() async throws {
+        let topics = [
+            "周六参观需要提前预约吗？已经登记的同行人还要重新填表吗？我记得上次我们好像只交了一份表格。",
+            "午餐是在南馆领取吗？我已经订了两份素餐，想告诉朋友在什么地方碰面。",
+            "结束以后还可以下载讲义吗？我想把老师提到的例题留到下次课再讨论。",
+        ]
+        let flat = topics.joined()
+        let grouped = topics.joined(separator: "\n\n")
+        var polish = ProcessingMode.formalWriting
+        polish.punctuationMode = .preserve
+        var custom = polish
+        custom.prompt += "\n一律保留一个自然段。"
+        for (mode, firstPass, breaks, expected, requests) in [
+            (polish, flat, "[4,6]", grouped, 2),
+            (polish, grouped, "[]", grouped, 1),
+            (polish, flat, "[4,99]", flat, 2),
+            (custom, flat, "[4,6]", flat, 1),
+        ] {
+            let client = AutomaticContextClient(paragraphBreaks: breaks)
+            let session = RecognitionSession()
+            await session.setInjectedLLMClientForTesting(client)
+            let result = await session.processIntelliSenseForTesting(
+                text: firstPass, mode: mode, startingSnapshot: .unavailable,
+                settings: IntelliSenseSettings(), currentTarget: { Self.editorTarget },
+                capture: { _, _ in Self.editorSnapshot }
+            )
+            let prompts = await client.preparedPrompts
+            XCTAssertEqual(result?.text, expected)
+            XCTAssertEqual(prompts.count, requests)
+            if requests == 2 {
+                let selection = try XCTUnwrap(prompts.last)
+                XCTAssertEqual(selection.system, VoicePolishQuestionLayout.instructions)
+                XCTAssertTrue(selection.user.contains("4. 午餐是在南馆领取吗？"))
+                XCTAssertFalse(selection.user.contains("NEARBY_PROJECT_TERM"))
+            }
+        }
+    }
+
     /// The manual editor and automation retain their original captured context.
     func testManualAndAutomationPolishingDoNotReadANewForegroundField() async throws {
         for (automation, manual) in [(true, false), (false, true)] {
@@ -199,12 +237,17 @@ private actor AutomaticContextCaptures {
 private actor AutomaticContextClient: LLMClient {
     private(set) var prompts: [String] = []
     private(set) var preparedPrompts: [LLMPreparedPrompt] = []
+    private let paragraphBreaks: String
+
+    init(paragraphBreaks: String = "[]") {
+        self.paragraphBreaks = paragraphBreaks
+    }
 
     /// Records the generated prompt and returns the provided transcript without network I/O.
     func process(text: String, prompt: String, config: LLMConfig, inputBoundary: LLMInputBoundary) async throws -> String {
         prompts.append(prompt)
         preparedPrompts.append(.make(text: text, prompt: prompt, inputBoundary: inputBoundary))
-        return text
+        return inputBoundary == .paragraphBreakSelection ? paragraphBreaks : text
     }
 
     /// Implements the unused prewarming hook for this in-memory client.

@@ -1399,6 +1399,8 @@ actor RecognitionSession {
     private struct TimedLLMResult: Sendable {
         let text: String?
         let durationSeconds: Double
+        // An early result can reach the output stage after provider settings have changed.
+        var runtime: ResolvedLLMRuntime? = nil
     }
 
     /// Stores the last LLM error from the final LLM task, consumed once by stopRecording().
@@ -3406,7 +3408,8 @@ actor RecognitionSession {
                         DebugFileLogger.log("stop: final LLM done \(result.count) chars +\(ContinuousClock.now - stopT0)")
                         return TimedLLMResult(
                             text: result,
-                            durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
+                            durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt)),
+                            runtime: runtime
                         )
                     } catch {
                         DebugFileLogger.log("stop: final LLM FAILED +\(ContinuousClock.now - stopT0) error=\(error)")
@@ -3630,10 +3633,11 @@ actor RecognitionSession {
                             }
                         }
                     } else {
-                        let guarded = finalizePolishedOutput(
-                            output: cleaned,
-                            input: intelliSenseGuardInput
+                        let guarded = await finalizePolishedOutput(
+                            output: cleaned, input: intelliSenseGuardInput,
+                            runtime: finalOutcome.runtime, ownerGeneration: myGeneration
                         )
+                        guard ownsSession(myGeneration) else { return }
                         processedText = guarded.rejected ? nil : guarded.text
                         finalText = guarded.text
                         emitRecognitionEvent(
@@ -3785,10 +3789,11 @@ actor RecognitionSession {
                                 }
                             }
                         } else {
-                            let guarded = finalizePolishedOutput(
-                                output: cleaned,
-                                input: intelliSenseGuardInput
+                            let guarded = await finalizePolishedOutput(
+                                output: cleaned, input: intelliSenseGuardInput,
+                                runtime: runtime, ownerGeneration: myGeneration
                             )
+                            guard ownsSession(myGeneration) else { return }
                             processedText = guarded.rejected ? nil : guarded.text
                             finalText = guarded.text
                             emitRecognitionEvent(
@@ -4808,10 +4813,22 @@ actor RecognitionSession {
 
     private func finalizePolishedOutput(
         output: String,
-        input: String
-    ) -> (text: String, rejected: Bool) {
+        input: String,
+        runtime: ResolvedLLMRuntime?,
+        ownerGeneration: Int
+    ) async -> (text: String, rejected: Bool) {
         if currentMode.id == ProcessingMode.formalWritingId {
-            return (currentMode.cleanSpokenRepetitions(output, supportedBy: input), false)
+            let polished = currentMode.cleanSpokenRepetitions(output, supportedBy: input)
+            guard currentMode.prompt == ProcessingMode.formalWritingPromptTemplate,
+                  !cancellationSkipsLLM, ownsSession(ownerGeneration), let runtime,
+                  let layout = VoicePolishQuestionLayout(collapsed: polished) else { return (polished, false) }
+            let result = await performFormattingRetry(
+                text: layout.numberedSentences, prompt: VoicePolishQuestionLayout.instructions,
+                runtime: runtime, inputBoundary: .paragraphBreakSelection, timeoutSeconds: 4
+            )
+            guard ownsSession(ownerGeneration), !cancellationSkipsLLM else { return (polished, false) }
+            historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0) + result.durationSeconds
+            return (result.text.flatMap(layout.applying) ?? polished, false)
         }
         guard currentMode.id == ProcessingMode.intelliSenseId else {
             return (output, false)
@@ -5205,10 +5222,9 @@ actor RecognitionSession {
         DebugFileLogger.log(
             "translation retry started reason=unexpectedLanguage target=\(context.target.rawValue) model=\(runtime.config.model) input=\(sourceText.count)chars"
         )
-        let retryOutcome = await performTranslationRetry(
-            text: sourceText,
-            prompt: retryPrompt,
-            runtime: runtime
+        let retryOutcome = await performFormattingRetry(
+            text: sourceText, prompt: retryPrompt, runtime: runtime,
+            inputBoundary: .inline, timeoutSeconds: 15
         )
         guard ownerGeneration == sessionGeneration else { throw CancellationError() }
         historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0)
@@ -5283,32 +5299,40 @@ actor RecognitionSession {
         }
     }
 
-    private func performTranslationRetry(
+    private func performFormattingRetry(
         text: String,
         prompt: String,
-        runtime: ResolvedLLMRuntime
+        runtime: ResolvedLLMRuntime,
+        inputBoundary: LLMInputBoundary,
+        timeoutSeconds: Int
     ) async -> TimedLLMResult {
+        let ownerGeneration = sessionGeneration
+        let modeName = currentMode.name
+        let operation = inputBoundary == .paragraphBreakSelection ? "question layout" : "translation retry"
         let requestStartedAt = Date()
         return await withCheckedContinuation { continuation in
             let finished = OSAllocatedUnfairLock(initialState: false)
             let retryTask = Task {
+                guard self.ownsSession(ownerGeneration), !self.cancellationSkipsLLM, !Task.isCancelled else {
+                    return TimedLLMResult(text: nil, durationSeconds: 0)
+                }
                 do {
                     let result = try await runtime.client.process(
                         text: text,
                         prompt: prompt,
                         config: runtime.config,
-                        inputBoundary: .inline,
-                        invocationContext: .dictation(modeName: self.currentMode.name)
+                        inputBoundary: inputBoundary,
+                        invocationContext: .dictation(modeName: modeName)
                     )
                     DebugFileLogger.log(
-                        "translation retry response chars=\(result.count) model=\(runtime.config.model)"
+                        "\(operation) response chars=\(result.count) model=\(runtime.config.model)"
                     )
                     return TimedLLMResult(
                         text: result,
                         durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
                     )
                 } catch {
-                    DebugFileLogger.log("translation retry failed error=\(error)")
+                    DebugFileLogger.log("\(operation) failed error=\(error)")
                     return TimedLLMResult(
                         text: nil,
                         durationSeconds: max(0, Date().timeIntervalSince(requestStartedAt))
@@ -5322,13 +5346,13 @@ actor RecognitionSession {
                 }
             }
             Task {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
                 if finished.withLock({ let old = $0; $0 = true; return !old }) {
                     retryTask.cancel()
-                    DebugFileLogger.log("translation retry timeout after 15s")
+                    DebugFileLogger.log("\(operation) timeout after \(timeoutSeconds)s")
                     continuation.resume(returning: TimedLLMResult(
                         text: nil,
-                        durationSeconds: 15
+                        durationSeconds: Double(timeoutSeconds)
                     ))
                 }
             }

@@ -64,7 +64,8 @@ struct ModeStorage {
                 if mode.prompt == ProcessingMode.formalWritingPromptTemplate { return mode }
                 if mode.prompt == ProcessingMode.previousStructuredFormalWritingPromptTemplate
                     || mode.prompt == ProcessingMode.previousListFocusedFormalWritingPromptTemplate
-                    || mode.prompt == ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate {
+                    || mode.prompt == ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate
+                    || mode.prompt == ProcessingMode.previousSpokenRepairFormalWritingPromptTemplate {
                     var updated = mode
                     updated.prompt = ProcessingMode.formalWritingPromptTemplate
                     return updated

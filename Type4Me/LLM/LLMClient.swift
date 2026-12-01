@@ -56,6 +56,7 @@ enum LLMInputBoundary: Sendable, Equatable {
     case inline
     case inlineWithReferences(String)
     case isolatedTranscript(LLMInputContext)
+    case paragraphBreakSelection
 }
 
 /// Provider-neutral prompt representation used by OpenAI-compatible and
@@ -88,6 +89,8 @@ struct LLMPreparedPrompt: Sendable, Equatable {
         inputBoundary: LLMInputBoundary
     ) -> LLMPreparedPrompt {
         switch inputBoundary {
+        case .paragraphBreakSelection:
+            return LLMPreparedPrompt(system: prompt, user: text)
         case .inline:
             return LLMPreparedPrompt(
                 system: nil,

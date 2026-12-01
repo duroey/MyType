@@ -411,6 +411,7 @@ final class ModeStorageTests: XCTestCase {
             ProcessingMode.previousStructuredFormalWritingPromptTemplate,
             ProcessingMode.previousListFocusedFormalWritingPromptTemplate,
             ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate,
+            ProcessingMode.previousSpokenRepairFormalWritingPromptTemplate,
         ]
         for prompt in previousPrompts {
             previousMode.prompt = prompt
@@ -450,6 +451,7 @@ final class ModeStorageTests: XCTestCase {
                 + "\n\n# 我的自定义规则\n请保留我指定的分号排版。",
             ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate
                 + "\n\n请保留我指定的称呼。",
+            ProcessingMode.previousSpokenRepairFormalWritingPromptTemplate + "\n\n多问句也写成一段。",
         ]
         for prompt in customPrompts {
             customFormalWriting.prompt = prompt
