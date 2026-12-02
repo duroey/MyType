@@ -464,6 +464,10 @@ struct MenuBarControlCenterView: View {
         Button(L("打开 \(AppIdentity.displayName)", "Open \(AppIdentity.displayName)")) {
             actions.openType4Me()
         }
+        Button(L("MiniCPM 语音对话…", "MiniCPM voice chat…")) {
+            openWindow(id: "minicpm-duplex")
+            NSApp.activate(ignoringOtherApps: true)
+        }
         Button(L("设置…", "Settings…")) { actions.openSettings() }
             .keyboardShortcut(",", modifiers: .command)
         Button(L("退出 \(AppIdentity.displayName)", "Quit \(AppIdentity.displayName)")) {

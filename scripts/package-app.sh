@@ -343,6 +343,7 @@ cp "$BINARY" "$APP_PATH/Contents/MacOS/$APP_EXECUTABLE"
 cp "$PROJECT_DIR/Type4Me/Resources/${APP_ICON_NAME}.icns" "$APP_PATH/Contents/Resources/${APP_ICON_NAME}.icns" 2>/dev/null || true
 mkdir -p "$APP_PATH/Contents/Resources/Assets"
 cp "$PROJECT_DIR/Type4Me/Resources/Assets/"*.svg "$APP_PATH/Contents/Resources/Assets/"
+cp "$PROJECT_DIR/Type4Me/Resources/MiniCPMDuplex.ipynb" "$APP_PATH/Contents/Resources/"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentsViewSearchConfig.json" "$APP_PATH/Contents/Resources/AgentsViewSearchConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentSearchQueryConfig.json" "$APP_PATH/Contents/Resources/AgentSearchQueryConfig.json"
 cp "$PROJECT_DIR/Type4Me/Resources/AgentHandoffConfig.json" "$APP_PATH/Contents/Resources/AgentHandoffConfig.json"

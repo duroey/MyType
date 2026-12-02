@@ -49,6 +49,12 @@ struct Type4MeApp: App {
         .defaultPosition(.center)
         .windowStyle(.hiddenTitleBar)
         .handlesExternalEvents(matching: [])
+
+        Window(language == AppLanguage.zh.rawValue ? "MiniCPM 语音对话" : "MiniCPM voice chat", id: "minicpm-duplex") {
+            MiniCPMWindow().environment(appDelegate.appState)
+        }
+        .defaultSize(width: 490, height: 240)
+        .handlesExternalEvents(matching: [])
     }
 }
 
