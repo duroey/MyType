@@ -116,7 +116,11 @@ final class MiniCPMConversation: ObservableObject {
                 DispatchQueue.main.async { if self?.call == generation { self?.end(.sound) } }
             }
             phase = .talking
-        } catch { end(.sound) }
+        } catch {
+            let audioError = error as NSError
+            DebugFileLogger.log("MiniCPM audio start failed: \(audioError.domain) (\(audioError.code))")
+            end(.sound)
+        }
     }
 
     private func sendFrame(_ frame: Data) {

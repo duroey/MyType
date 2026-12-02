@@ -38,16 +38,20 @@ final class MiniCPMAudio: MiniCPMSoundIO {
         let mic = engine.inputNode
         try mic.setVoiceProcessingEnabled(true)
         engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: output)
-        let source = mic.outputFormat(forBus: 0)
-        guard source.sampleRate > 0, source.channelCount > 0,
+        let mixer = engine.mainMixerNode
+        let deviceFormat = mic.outputFormat(forBus: 0)
+        guard deviceFormat.sampleRate > 0, deviceFormat.channelCount > 0,
+              let voiceFormat = AVAudioFormat(standardFormatWithSampleRate: deviceFormat.sampleRate, channels: 1),
               let target = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
-              let converter = AVAudioConverter(from: source, to: target) else {
+              let converter = AVAudioConverter(from: voiceFormat, to: target) else {
             throw CocoaError(.coderInvalidValue)
         }
+        // VoiceProcessingIO requires the microphone tap and the speaker input to use the same format.
+        engine.connect(player, to: mixer, format: output)
+        engine.connect(mixer, to: engine.outputNode, format: voiceFormat)
         var frames = MiniCPMAudioFrames()
-        mic.installTap(onBus: 0, bufferSize: 2048, format: source) { input, _ in
-            let size = ceil(Double(input.frameLength) * target.sampleRate / source.sampleRate) + 32
+        mic.installTap(onBus: 0, bufferSize: 2048, format: voiceFormat) { input, _ in
+            let size = ceil(Double(input.frameLength) * target.sampleRate / voiceFormat.sampleRate) + 32
             guard let result = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: AVAudioFrameCount(size)) else { return }
             var supplied = false
             var error: NSError?
