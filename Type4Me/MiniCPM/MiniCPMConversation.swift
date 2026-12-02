@@ -50,6 +50,7 @@ final class MiniCPMConversation: ObservableObject {
     private var paired = false
     private var sent = 0
     private var processed = 0
+    private var playback = MiniCPMPlaybackGate()
     private var remoteID: String?
     private var pendingJPEG: Data?
     private var timeout: Task<Void, Never>?
@@ -88,6 +89,7 @@ final class MiniCPMConversation: ObservableObject {
         reply = ""
         sent = 0
         processed = 0
+        playback = MiniCPMPlaybackGate()
         Task { [weak self] in
             guard let self else { return }
             let granted = await self.requestMicrophone()
@@ -132,6 +134,7 @@ final class MiniCPMConversation: ObservableObject {
             imageName = nil
         }
         sent += 1
+        playback.sent(frame, number: sent, duringPlayback: audio?.hasQueuedSpeech == true)
         send(["type": "input.append", "input": input])
     }
 
@@ -157,20 +160,22 @@ final class MiniCPMConversation: ObservableObject {
             return
         }
         guard phase == .talking, let remoteID, event["session_id"] as? String == remoteID else { return }
-        if let id = event["response_id"] as? String, id.hasPrefix(remoteID + "_resp_"),
-           let number = Int(id.dropFirst((remoteID + "_resp_").count)) {
-            processed = max(processed, min(sent, number))
+        let prefix = remoteID + "_resp_"
+        guard let id = event["response_id"] as? String, id.hasPrefix(prefix),
+              let number = Int(id.dropFirst(prefix.count)), number > 0, number <= sent else { return }
+        processed = max(processed, number)
+        let kind = event["kind"] as? String
+        if playback.received(response: number, listening: type == "response.output.delta" && kind == "listen") {
+            audio?.silence()
         }
         guard type == "response.output.delta" else { return }
-        switch event["kind"] as? String {
+        switch kind {
         case "text":
             if let text = event["text"] as? String { reply = String((reply + text).suffix(4_000)) }
         case "audio":
+            guard playback.acceptsAudio(response: number) else { return }
             if let value = event["audio"] as? String, let pcm = Data(base64Encoded: value), !pcm.isEmpty,
                audio?.play(pcm) != true { end(.slow) }
-        case "listen":
-            // The upstream model decides when to yield the floor.
-            audio?.silence()
         default: break
         }
     }

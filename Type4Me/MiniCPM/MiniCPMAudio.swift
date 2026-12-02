@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import Accelerate
 import Foundation
 
 /// The native duplex endpoint consumes one second of mono Float32 at 16 kHz.
@@ -18,10 +19,48 @@ struct MiniCPMAudioFrames {
 }
 
 protocol MiniCPMSoundIO: AnyObject {
+    var hasQueuedSpeech: Bool { get }
     func start(onFrame: @escaping (Data) -> Void, onFailure: @escaping () -> Void) throws
     func play(_ data: Data) -> Bool
     func silence()
     func stop()
+}
+
+/// A LISTEN is emitted for ordinary silence too. Match it to recent microphone
+/// activity overlapping playback before discarding any sound already on the Mac.
+struct MiniCPMPlaybackGate {
+    private var activeInput = Set<Int>()
+    private var discardThrough = 0
+
+    mutating func sent(_ frame: Data, number: Int, duringPlayback: Bool) {
+        guard duringPlayback else { return }
+        let active = frame.withUnsafeBytes { raw -> Bool in
+            let samples = raw.bindMemory(to: Float.self)
+            guard let start = samples.baseAddress else { return false }
+            let window = 320 // 20 ms of echo-cancelled 16 kHz mono
+            var consecutive = 0
+            for index in 0..<(samples.count / window) {
+                var rms: Float = 0
+                vDSP_rmsqv(start + index * window, 1, &rms, vDSP_Length(window))
+                consecutive = rms >= 0.008 ? consecutive + 1 : 0
+                if consecutive == 4 { return true }
+            }
+            return false
+        }
+        if active { activeInput.insert(number) }
+    }
+
+    mutating func received(response: Int, listening: Bool) -> Bool {
+        // The model may yield on the input after the one where the user began talking.
+        activeInput = activeInput.filter { $0 >= response - 1 }
+        guard listening, response > discardThrough,
+              activeInput.contains(response) || activeInput.contains(response - 1) else { return false }
+        activeInput = activeInput.filter { $0 > response }
+        discardThrough = response
+        return true
+    }
+
+    func acceptsAudio(response: Int) -> Bool { response > discardThrough }
 }
 
 /// A single voice-processing graph lets macOS cancel the assistant's speaker echo.
@@ -33,6 +72,8 @@ final class MiniCPMAudio: MiniCPMSoundIO {
     private var hasTap = false
     private var scheduledSamples = 0
     private var playbackGeneration = UUID()
+    private var lastOutputAt: TimeInterval = -.infinity
+    var hasQueuedSpeech: Bool { scheduledSamples > 0 }
 
     func start(onFrame: @escaping (Data) -> Void, onFailure: @escaping () -> Void) throws {
         let mic = engine.inputNode
@@ -78,18 +119,24 @@ final class MiniCPMAudio: MiniCPMSoundIO {
     /// Bounds queued speech if the audio route stalls or the runtime falls far behind.
     func play(_ data: Data) -> Bool {
         let count = data.count / MemoryLayout<Float>.size
+        let now = ProcessInfo.processInfo.systemUptime
+        // Reserve 400 ms at the start of a reply so uneven Colab arrivals can play continuously.
+        let lead = scheduledSamples == 0 && now - lastOutputAt > 2 ? 9_600 : 0
+        let total = lead + count
         guard count > 0, data.count.isMultiple(of: MemoryLayout<Float>.size),
-              scheduledSamples + count <= 24_000 * 12,
-              let buffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(count)),
+              scheduledSamples + total <= 24_000 * 12,
+              let buffer = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(total)),
               let samples = buffer.floatChannelData?[0] else { return false }
-        buffer.frameLength = AVAudioFrameCount(count)
-        data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples, count: data.count))
-        scheduledSamples += count
+        buffer.frameLength = AVAudioFrameCount(total)
+        if lead > 0 { samples.update(repeating: 0, count: lead) }
+        data.copyBytes(to: UnsafeMutableRawBufferPointer(start: samples + lead, count: data.count))
+        lastOutputAt = now
+        scheduledSamples += total
         let generation = playbackGeneration
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.playbackGeneration == generation else { return }
-                self.scheduledSamples -= count
+                self.scheduledSamples -= total
             }
         }
         if !player.isPlaying { player.play() }
@@ -97,6 +144,7 @@ final class MiniCPMAudio: MiniCPMSoundIO {
     }
 
     func silence() {
+        lastOutputAt = -.infinity
         guard scheduledSamples > 0 else { return }
         playbackGeneration = UUID()
         player.stop()
