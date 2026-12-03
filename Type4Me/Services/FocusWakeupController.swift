@@ -779,7 +779,7 @@ final class FocusWakeupController {
     }
 
     /// Opens the camera once for an eligible waiting or queued automatic start.
-    private func startAttentionMonitoringIfNeeded() {
+    private func startAttentionMonitoringIfNeeded(clickAt: TimeInterval? = nil) {
         guard !attentionMonitor.isCalibrating,
               LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
               PermissionManager.hasMicrophonePermission,
@@ -794,7 +794,7 @@ final class FocusWakeupController {
         isAttentionMonitoringRequested = true
         waitingAttentionEpoch = nil
         resetWaitingAudioState()
-        attentionMonitor.start()
+        attentionMonitor.start(focusAt: focusBeganAt, clickAt: clickAt)
     }
 
     /// Releases camera ownership without affecting a claimed recognition stream.
@@ -1135,17 +1135,18 @@ final class FocusWakeupController {
             return
         }
         guard focusClickMonitor == nil else { return }
-        focusClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
-            Task { @MainActor in self?.checkFocusedElement(afterClick: true) }
+        focusClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            let clickAt = event.timestamp
+            Task { @MainActor in self?.checkFocusedElement(clickAt: clickAt) }
         }
     }
 
     /// Checks whether the frontmost app has an editable focused element.
     ///
     /// Starts or stops the local RMS monitor according to the current focus state.
-    private func checkFocusedElement(afterClick: Bool = false) {
+    private func checkFocusedElement(clickAt: TimeInterval? = nil) {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
-        if afterClick, focusClickMonitor == nil || isFocusRecording { return }
+        if clickAt != nil, focusClickMonitor == nil || isFocusRecording { return }
         retryWirelessMonitoringIfNeeded()
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
@@ -1163,7 +1164,7 @@ final class FocusWakeupController {
         guard Date() >= rearmBlockedUntil else { return }
 
         let probe = currentFocusProbe()
-        if afterClick {
+        if clickAt != nil {
             // Only accelerate a newly verified destination. Ordinary polling owns focus-loss grace.
             guard case .editable(let focus, _) = probe, focus != currentFocus else { return }
         }
@@ -1186,7 +1187,7 @@ final class FocusWakeupController {
             DebugFileLogger.log(
                 "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
             )
-            startAudioMonitoring()
+            startAudioMonitoring(clickAt: clickAt)
 
         case .keep(let focus):
             currentFocus = focus
@@ -1223,7 +1224,7 @@ final class FocusWakeupController {
     }
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
-    private func startAudioMonitoring() {
+    private func startAudioMonitoring(clickAt: TimeInterval? = nil) {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         guard !attentionMonitor.isCalibrating else { return }
         guard currentFocus != nil,
@@ -1236,7 +1237,7 @@ final class FocusWakeupController {
             stopAudioMonitoring(hideWaiting: true)
             return
         }
-        startAttentionMonitoringIfNeeded()
+        startAttentionMonitoringIfNeeded(clickAt: clickAt)
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(

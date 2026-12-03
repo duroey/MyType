@@ -109,6 +109,47 @@ final class LookToSpeakGateTests: XCTestCase {
         }
     }
 
+    func testFirstOwnerMatchUsesFourRealCameraFramesThenResumesNormalCadence() {
+        for cameraFPS in [20.0, 25.0] {
+            let start = 10.0
+            let steadyFPS = LookToSpeakSettings.Configuration().cameraFramesPerSecond
+            var cadence = LookToSpeakAnalysisCadence()
+            var gate = LookToSpeakGate()
+            gate.start(now: start)
+            XCTAssertTrue(cadence.shouldAnalyze(at: start, framesPerSecond: steadyFPS))
+            gate.consume(.init(timestamp: start, faceCount: 1), now: start)
+            XCTAssertFalse(cadence.shouldAnalyze(at: start + 0.02, framesPerSecond: steadyFPS))
+            XCTAssertTrue(cadence.recognizedOwner())
+
+            for index in 1...4 {
+                let time = start + Double(index) / cameraFPS
+                XCTAssertTrue(cadence.shouldAnalyze(at: time, framesPerSecond: steadyFPS))
+                XCTAssertFalse(cadence.shouldAnalyze(at: time, framesPerSecond: steadyFPS))
+                gate.consume(observation(at: time), now: time, hasOwnerCrop: true)
+                XCTAssertEqual(gate.hasFacingCropMajority, index == 4)
+                XCTAssertFalse(cadence.recognizedOwner())
+            }
+            let last = start + 4 / cameraFPS
+            XCTAssertEqual(gate.attentionIntervalStart(now: last), start + 1 / cameraFPS)
+            XCTAssertFalse(gate.allowsAutomaticStart(now: last))
+            XCTAssertFalse(cadence.shouldAnalyze(at: last + 1 / cameraFPS, framesPerSecond: steadyFPS))
+            XCTAssertTrue(cadence.shouldAnalyze(at: last + 1 / steadyFPS, framesPerSecond: steadyFPS))
+        }
+    }
+
+    func testStartupTracePreservesFirstMilestonesAndMissingClickOrReadiness() {
+        var timing = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: nil)
+        timing.record(.firstImage, at: 10.32)
+        timing.record(.firstImage, at: 10.50)
+        timing.record(.ownerFrame, at: 10.64)
+        let fields = timing.logFields(endedAt: 11.10)
+        XCTAssertTrue(fields.contains("firstImageMs=320"))
+        XCTAssertTrue(fields.contains("ownerToReadyMs=460"))
+        XCTAssertTrue(fields.contains("clickToFocusMs=na focusToRequestMs=10"))
+        XCTAssertTrue(fields.contains("microphoneMs=na"))
+        XCTAssertTrue(timing.logFields(endedAt: 11.10, ready: false).contains("ownerToReadyMs=na"))
+    }
+
     /// Returning from a look away creates a different measured interval after a fresh hold.
     func testAttentionIntervalRestartsAfterLookingAway() {
         var (gate, now) = readyGate()

@@ -109,7 +109,7 @@ final class LookToSpeakMonitor {
     }
     private var speechAdmission: SpeechAdmission?
     private var speechNotBefore: TimeInterval = 0
-    private var readinessTiming: (requestedAt: TimeInterval, firstOwnerFrameAt: TimeInterval?)?
+    private var readinessTiming: LookToSpeakStartupTiming?
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
     /// Positive model-frame timestamps used independently from the longer first-audio lead.
     var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
@@ -170,7 +170,7 @@ final class LookToSpeakMonitor {
     }
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
-    func start() {
+    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil) {
         guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
@@ -183,7 +183,7 @@ final class LookToSpeakMonitor {
         identityAvailable = nil
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
-        readinessTiming = (speechNotBefore, nil)
+        readinessTiming = .init(requestedAt: speechNotBefore, focusAt: focusAt, clickAt: clickAt)
         speechAdmission = nil
         activeSpeaker.start()
         generation &+= 1
@@ -267,6 +267,10 @@ final class LookToSpeakMonitor {
                 + " poseProgress=\(gate.calibrationProgress) peakPoseProgress=\(attempt.peakPoseProgress)"
                 + " identityProgress=\(enrollmentHandoff.progress) peakIdentityProgress=\(attempt.peakIdentityProgress)"
                 + " cameraStopRequested=true"
+        }
+        if let timing = readinessTiming {
+            DebugFileLogger.log("look-to-speak: stopped before ready state=\(presentationState) "
+                + timing.logFields(endedAt: ProcessInfo.processInfo.systemUptime, ready: false))
         }
         requested = false
         readinessTiming = nil
@@ -378,6 +382,11 @@ final class LookToSpeakMonitor {
         guard requested, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
         activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold)
+        if timing != nil, !data.isEmpty {
+            let now = ProcessInfo.processInfo.systemUptime
+            readinessTiming?.record(.microphone, at: now)
+            publishIfInputBecameReady(now: now)
+        }
     }
 
     /// Frozen clock correlation used by the latest audiovisual evidence and its PCM pre-roll.
@@ -600,7 +609,10 @@ final class LookToSpeakMonitor {
             return
         }
         switch event {
-        case .started(let deviceID, let inputTiming):
+        case .startup(let stage, let time):
+            readinessTiming?.record(stage, at: time)
+        case .started(let deviceID, let inputTiming, let startedAt):
+            readinessTiming?.record(.streamStarted, at: startedAt)
             invalidateFacePresence()
             activeSpeaker.configureInput(deviceID: deviceID, inputTiming: inputTiming)
             if let cameraDeviceID, cameraDeviceID != deviceID {
@@ -635,12 +647,11 @@ final class LookToSpeakMonitor {
             cameraSourceEpoch = observation.sourceEpoch
             if !isCalibrating, let frame {
                 activeSpeaker.consumeVideo(frame)
-                activeSpeaker.hasUsableVideoInput(now: now)
-                if observation.ownerMatched, readinessTiming?.firstOwnerFrameAt == nil {
-                    readinessTiming?.firstOwnerFrameAt = observation.timestamp
-                }
+                if activeSpeaker.hasUsableVideoInput(now: now) { readinessTiming?.record(.synchronizedInput, at: now) }
+                if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
             gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
+            if gate.hasFacingCropMajority { readinessTiming?.record(.gazeVote, at: now) }
             if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
             if isCalibrating {
                 if !hadReference, gate.hasReference {
@@ -655,7 +666,10 @@ final class LookToSpeakMonitor {
             }
             publish(gate.state)
         case .speakerFrame(let frame):
-            if !isCalibrating { activeSpeaker.consumeVideo(frame) }
+            if !isCalibrating {
+                activeSpeaker.consumeVideo(frame)
+                publishIfInputBecameReady(now: ProcessInfo.processInfo.systemUptime)
+            }
         case .identityAvailability(let available):
             identityAvailable = available
             if !available, isCalibrating {
@@ -731,6 +745,14 @@ final class LookToSpeakMonitor {
         publish(gate.state)
     }
 
+    /// The last missing input may arrive between two landmark observations.
+    private func publishIfInputBecameReady(now: TimeInterval) {
+        guard presentationState == .analysisUnavailable, gate.hasFacingCropMajority, gate.isAttentive(now: now),
+              activeSpeaker.hasUsableVideoInput(now: now) else { return }
+        readinessTiming?.record(.synchronizedInput, at: now)
+        publish(gate.state)
+    }
+
     private func invalidateSpeakerFrame() {
         activeSpeaker.invalidateSource(reason: .faceFrameUnavailable)
         gate.clearSpeechEvidence()
@@ -754,10 +776,8 @@ final class LookToSpeakMonitor {
             identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
             hasVideoWindow: gate.hasFacingCropMajority && activeSpeaker.hasRecentUsableInput(now: ProcessInfo.processInfo.systemUptime)
         )
-        if visibleState == .attentive, let timing = readinessTiming, let first = timing.firstOwnerFrameAt {
-            let now = ProcessInfo.processInfo.systemUptime
-            DebugFileLogger.log("look-to-speak: first ready requestToOwnerMs=\(Int((first - timing.requestedAt) * 1000))"
-                + " ownerToReadyMs=\(Int((now - first) * 1000)) totalMs=\(Int((now - timing.requestedAt) * 1000))")
+        if visibleState == .attentive, let timing = readinessTiming {
+            DebugFileLogger.log("look-to-speak: first ready " + timing.logFields(endedAt: ProcessInfo.processInfo.systemUptime))
             readinessTiming = nil
         }
         let controlChanged = state != controlState
@@ -828,7 +848,8 @@ final class LookToSpeakMonitor {
 
 /// Queue messages carry bounded in-memory crops and scalar evidence, never file references.
 private enum LookToSpeakCameraEvent: Sendable {
-    case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming)
+    case startup(LookToSpeakStartupTiming.Stage, TimeInterval)
+    case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming, at: TimeInterval)
     case observation(LookToSpeakObservation, ActiveSpeakerVideoFrame?)
     case facePresenceInterrupted
     case speakerFrame(ActiveSpeakerVideoFrame)
@@ -865,7 +886,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var sessionObservers: [NSObjectProtocol] = []
     private var activeGeneration: Int?
     private var configuration = LookToSpeakSettings.Configuration()
-    private var nextAnalysisAt: TimeInterval?
+    private var analysisCadence = LookToSpeakAnalysisCadence()
+    private var reportedFirstImage = false
     private var trackedFace: CGRect?
     private var speakerSourceEpoch = 0
     private var reportedAnalysisFailure = false
@@ -1015,9 +1037,9 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             self.session = session
             self.output = output
             activeGeneration = generation
-            nextAnalysisAt = nil
             captureClockMapper.reset()
             installObservers(session: session, device: device, generation: generation)
+            receive(.startup(.streamRequest, ProcessInfo.processInfo.systemUptime), generation)
             session.startRunning()
             guard isCurrent(generation), session.isRunning else {
                 if isCurrent(generation) { receive(.unavailable(.cameraUnavailable), generation) }
@@ -1026,7 +1048,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             let inputTiming: ActiveSpeakerInputTiming =
                 HardwareCompanionInputConfiguration.matchesProductName(device.localizedName) ? .companion20 : .standard25
-            receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming), generation)
+            receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming, at: ProcessInfo.processInfo.systemUptime), generation)
         } catch {
             tearDown()
             DebugFileLogger.log("look-to-speak camera configuration failed: \(error.localizedDescription)")
@@ -1042,6 +1064,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             return
         }
         activeGeneration = generation
+        receive(.startup(.streamRequest, ProcessInfo.processInfo.systemUptime), generation)
         wirelessSubscription = PetWirelessLink.shared.subscribeCamera({ [weak self] data, timing in
             self?.enqueueWirelessImage(data, timing: timing, generation: generation)
         }, disconnected: { [weak self] in
@@ -1063,7 +1086,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             receive(.unavailable(.cameraUnavailable), generation)
             return
         }
-        receive(.started(deviceID: identity, inputTiming: .companion20), generation)
+        receive(.started(deviceID: identity, inputTiming: .companion20, at: ProcessInfo.processInfo.systemUptime), generation)
     }
 
     /// Coalesces network pictures before expensive decoding; only one waiting JPEG is retained.
@@ -1089,6 +1112,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
         guard let packet, isCurrent(packet.generation), activeGeneration == packet.generation,
               wirelessSubscription != nil else { return }
+        reportFirstImage(at: packet.receivedAt, generation: packet.generation)
         let now = ProcessInfo.processInfo.systemUptime
         guard let timestamp = PetWirelessVideoTimestamp.resolve(timing: packet.timing,
             receivedAt: packet.receivedAt, now: now, maximumAge: configuration.visualMaximumAge),
@@ -1101,7 +1125,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         if wirelessClockID != clockID {
             invalidateVisualSource(now: now)
             receive(.facePresenceInterrupted, packet.generation)
-            nextAnalysisAt = nil
+            analysisCadence = LookToSpeakAnalysisCadence()
             wirelessClockID = clockID
         }
         consumeImage(image, timestamp: timestamp, generation: packet.generation,
@@ -1119,6 +1143,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         guard let generation = activeGeneration, isCurrent(generation),
               self.output === output else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        reportFirstImage(at: now, generation: generation)
         guard let timestamp = captureTimestamp(sampleBuffer, now: now),
               let image = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             invalidateVisualSource(now: now)
@@ -1126,6 +1151,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             return
         }
         consumeImage(image, timestamp: timestamp, generation: generation, allowsSpeakerFrames: true)
+    }
+
+    private func reportFirstImage(at time: TimeInterval, generation: Int) {
+        guard !reportedFirstImage, !enrollingOwner else { return }
+        reportedFirstImage = true
+        receive(.startup(.firstImage, time), generation)
     }
 
     /// Shares the actual decoded image between gaze, owner identity and valid speaker crops.
@@ -1136,10 +1167,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         autoreleasepool {
             do {
                 var observation: LookToSpeakObservation?
-                if nextAnalysisAt.map({ timestamp >= $0 }) ?? true {
-                    let interval = 1 / configuration.cameraFramesPerSecond
-                    let next = (nextAnalysisAt ?? timestamp) + interval
-                    nextAnalysisAt = next > timestamp ? next : timestamp + interval
+                if analysisCadence.shouldAnalyze(at: timestamp, framesPerSecond: configuration.cameraFramesPerSecond) {
                     observation = try analyze(image, timestamp: timestamp)
                     guard isCurrent(generation) else { return }
                     reportedAnalysisFailure = false
@@ -1469,6 +1497,9 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 clearSpeakerTrack()
                 receive(.ownerLost, generation)
             }
+            if ownerTracker.isCurrent(at: now), analysisCadence.recognizedOwner() {
+                receive(.startup(.ownerMatched, now), generation)
+            }
         }
     }
 
@@ -1619,7 +1650,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         output = nil
         activeGeneration = nil
         enrollmentPoseReadyAt = nil
-        nextAnalysisAt = nil
+        analysisCadence = LookToSpeakAnalysisCadence()
+        reportedFirstImage = false
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0
         ownerTracker.invalidate(now: ProcessInfo.processInfo.systemUptime)

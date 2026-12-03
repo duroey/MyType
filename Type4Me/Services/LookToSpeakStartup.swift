@@ -1,0 +1,70 @@
+import Foundation
+
+/// Capture-time scheduling for the first gaze vote and steady-state landmark analysis.
+struct LookToSpeakAnalysisCadence {
+    private var nextAnalysisAt: TimeInterval?
+    private var lastAnalysisAt: TimeInterval?
+    private var startupFramesRemaining: Int?
+
+    /// The first positive identity match can use the next real camera frames immediately.
+    /// Later identity renewals leave the normal analysis rate alone.
+    @discardableResult
+    mutating func recognizedOwner() -> Bool {
+        guard startupFramesRemaining == nil else { return false }
+        // Four distinct observations can settle the default eight-frame vote.
+        startupFramesRemaining = 4
+        return true
+    }
+
+    mutating func shouldAnalyze(at timestamp: TimeInterval, framesPerSecond: Double) -> Bool {
+        guard timestamp.isFinite, lastAnalysisAt.map({ timestamp > $0 }) ?? true else { return false }
+        let interval = 1 / framesPerSecond
+        if let remaining = startupFramesRemaining, remaining > 0 {
+            startupFramesRemaining = remaining - 1
+            nextAnalysisAt = timestamp + interval
+        } else {
+            guard nextAnalysisAt.map({ timestamp >= $0 }) ?? true else { return false }
+            let next = (nextAnalysisAt ?? timestamp) + interval
+            nextAnalysisAt = next > timestamp ? next : timestamp + interval
+        }
+        lastAnalysisAt = timestamp
+        return true
+    }
+}
+
+/// First milestones in one focus-triggered camera request, all on the uptime clock.
+struct LookToSpeakStartupTiming {
+    enum Stage: String, CaseIterable, Sendable {
+        case streamRequest, streamStarted, firstImage, ownerMatched, ownerFrame, microphone, gazeVote, synchronizedInput
+    }
+
+    let requestedAt: TimeInterval
+    let focusAt: TimeInterval?
+    let clickAt: TimeInterval?
+    private var times: [Stage: TimeInterval] = [:]
+
+    init(requestedAt: TimeInterval, focusAt: TimeInterval?, clickAt: TimeInterval?) {
+        self.requestedAt = requestedAt
+        self.focusAt = focusAt
+        self.clickAt = clickAt
+    }
+
+    mutating func record(_ stage: Stage, at time: TimeInterval) {
+        if times[stage] == nil { times[stage] = time }
+    }
+
+    func logFields(endedAt: TimeInterval, ready: Bool = true) -> String {
+        func milliseconds(from start: TimeInterval?, to end: TimeInterval?) -> String {
+            guard let start, let end, let value = Int(exactly: ((end - start) * 1000).rounded()) else { return "na" }
+            return String(value)
+        }
+        // Keep the original timing fields comparable with previous builds.
+        let owner = times[.ownerFrame]
+        let summary = "requestToOwnerMs=\(milliseconds(from: requestedAt, to: owner))"
+            + " ownerToReadyMs=\(milliseconds(from: owner, to: ready ? endedAt : nil)) totalMs=\(milliseconds(from: requestedAt, to: endedAt))"
+        let origin = "clickToFocusMs=\(milliseconds(from: clickAt, to: focusAt))"
+            + " focusToRequestMs=\(milliseconds(from: focusAt, to: requestedAt))"
+        let stages = Stage.allCases.map { "\($0.rawValue)Ms=\(milliseconds(from: requestedAt, to: times[$0]))" }
+        return ([summary, origin] + stages).joined(separator: " ")
+    }
+}
