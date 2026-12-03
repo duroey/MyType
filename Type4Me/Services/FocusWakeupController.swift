@@ -1221,9 +1221,12 @@ final class FocusWakeupController {
         switch decision {
         case .arm(let focus):
             currentFocus = focus
-            beginFocusWindow(at: ProcessInfo.processInfo.systemUptime)
+            let confirmedAt = ProcessInfo.processInfo.systemUptime
+            beginFocusWindow(at: confirmedAt)
+            let focusOrigin = clickAt.map { "focusSource=click clickUptime=\($0)" } ?? "focusSource=probe"
             DebugFileLogger.log(
                 "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
+                    + " focusUptime=\(confirmedAt) \(focusOrigin)"
             )
             startAudioMonitoring(clickAt: clickAt)
 
