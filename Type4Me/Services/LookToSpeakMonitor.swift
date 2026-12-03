@@ -128,6 +128,8 @@ final class LookToSpeakMonitor {
     }
     private var admissionChecks: [AdmissionCheck: Int] = [:]
     private var lastAdmissionDiagnosticAt: TimeInterval = 0
+    private var visualVotes: [LookToSpeakGate.FrameVote: Int] = [:]
+    private var lastVisualDiagnosticAt: TimeInterval = 0
 
     /// Creates a dormant monitor without requesting camera access or starting capture.
     ///
@@ -193,6 +195,10 @@ final class LookToSpeakMonitor {
         }
         let wasInStandby = isInStandby
         isInStandby = inStandby
+        if !requested || wasInStandby != inStandby {
+            visualVotes.removeAll(keepingCapacity: true)
+            lastVisualDiagnosticAt = ProcessInfo.processInfo.systemUptime
+        }
         if requested {
             guard wasInStandby != inStandby else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -621,6 +627,19 @@ final class LookToSpeakMonitor {
         admissionChecks.removeAll(keepingCapacity: true)
     }
 
+    /// Counts frame decisions during focused use without logging face measurements.
+    private func recordVisualVote(now: TimeInterval) {
+        guard !isInStandby, !isCalibrating else { return }
+        visualVotes[gate.lastFrameVote, default: 0] += 1
+        guard now - lastVisualDiagnosticAt >= ActiveSpeakerTiming.diagnosticInterval else { return }
+        let summary = LookToSpeakGate.FrameVote.allCases.compactMap { vote in
+            visualVotes[vote].map { "\(vote.rawValue):\($0)" }
+        }.joined(separator: ",")
+        DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state)")
+        lastVisualDiagnosticAt = now
+        visualVotes.removeAll(keepingCapacity: true)
+    }
+
     /// Enqueues camera configuration and Vision on their shared serial worker.
     private func startCamera(generation currentGeneration: Int) {
         guard requested, generation == currentGeneration else { return }
@@ -694,6 +713,7 @@ final class LookToSpeakMonitor {
                 if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
             gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
+            recordVisualVote(now: now)
             if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
             if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
             if isCalibrating {

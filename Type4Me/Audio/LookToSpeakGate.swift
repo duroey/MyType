@@ -59,11 +59,20 @@ struct LookToSpeakMouthEvidence: Equatable, Sendable {
 
 /// Pure visual admission policy independent of the microphone and ASR lifecycle.
 struct LookToSpeakGate: Sendable {
+    enum FrameVote: String, CaseIterable {
+        case facing, cameraForward, yaw, pitch, eyeX, eyeY, poseUnavailable, noOwner, acquiringReference, invalidFrame
+
+        var isFacing: Bool { self == .facing || self == .cameraForward }
+    }
+
     private struct Reference: Sendable {
         let yaw: Double
         let pitch: Double
         let eyeX: Double?
         let eyeY: Double?
+        var passive = false
+
+        static let cameraForward = Reference(yaw: 0, pitch: 0, eyeX: 0.5, eyeY: 0.5)
     }
 
     private struct MouthReading: Sendable {
@@ -91,6 +100,7 @@ struct LookToSpeakGate: Sendable {
     private var attentionFrames: [AttentionFrame] = []
     private var lastAttentionLoss: TimeInterval?
     private(set) var hasFacingCropMajority = false
+    private(set) var lastFrameVote: FrameVote = .acquiringReference
     private var rawMouthReadings: [MouthReading] = []
     private var mouthReadings: [MouthReading] = []
     private var lastMouthMotionAt: TimeInterval?
@@ -193,6 +203,7 @@ struct LookToSpeakGate: Sendable {
         guard active, configuration.isValid,
               observation.sourceEpoch >= 0,
               isFresh(observation.timestamp, maximumAge: configuration.visualMaximumAge, now: now) else {
+            lastFrameVote = .invalidFrame
             invalidate()
             return
         }
@@ -211,12 +222,14 @@ struct LookToSpeakGate: Sendable {
         lastObservationAt = observation.timestamp
         guard (enrollingOwner && observation.faceCount == 1)
             || (observation.ownerMatched && observation.faceCount >= 1) else {
+            lastFrameVote = .noOwner
             revokeAttention()
             calibrationReadings.removeAll(keepingCapacity: true)
             state = enrollingOwner ? .waitingForFace : .waitingForOwner
             return
         }
         let usable = usablePose(observation)
+        lastFrameVote = usable ? .acquiringReference : .poseUnavailable
         if let reference {
             updateAttention(observation, reference: reference, usable: usable, hasOwnerCrop: hasOwnerCrop)
         } else if !enrollingOwner {
@@ -231,7 +244,14 @@ struct LookToSpeakGate: Sendable {
 
     private mutating func updateAttention(_ observation: LookToSpeakObservation, reference: Reference,
                                           usable: Bool, hasOwnerCrop: Bool) {
-        let facing = usable && facesReference(observation, reference: reference)
+        lastFrameVote = usable ? direction(of: observation, relativeTo: reference) : .poseUnavailable
+        // Standby can establish its reference while the owner is reading the edge of
+        // the screen. Returning to a centered head and eyes must still count as facing.
+        if usable, reference.passive, !lastFrameVote.isFacing,
+           direction(of: observation, relativeTo: .cameraForward) == .facing {
+            lastFrameVote = .cameraForward
+        }
+        let facing = lastFrameVote.isFacing
         let time = observation.timestamp
         let capacity = configuration.attentionWindowFrames
         let oldest = time - configuration.attentionWindowDuration - configuration.visualMaximumAge
@@ -443,7 +463,8 @@ struct LookToSpeakGate: Sendable {
             yaw: mean(samples.compactMap(\.yaw)) ?? yaw,
             pitch: mean(samples.compactMap(\.pitch)) ?? pitch,
             eyeX: median(samples.compactMap { reliableEyeValue($0.eyeX) }),
-            eyeY: median(samples.compactMap { reliableEyeValue($0.eyeY) })
+            eyeY: median(samples.compactMap { reliableEyeValue($0.eyeY) }),
+            passive: !enrollingOwner
         )
         self.reference = reference
         // Vote and measure lip motion at the original capture times once the reference is known.
@@ -454,22 +475,15 @@ struct LookToSpeakGate: Sendable {
         calibrationReadings.removeAll(keepingCapacity: true)
     }
 
-    /// Preserves established attention across brief eye noise while rejecting a changed head pose.
-    ///
-    /// Args:
-    ///   observation: Fresh pose and optional quality-filtered pupil coordinates.
-    ///   reference: Calibrated frontal direction for this camera.
-    /// Returns:
-    ///   Whether this frame's head and reliable eye measurements face the calibrated direction.
-    private func facesReference(_ observation: LookToSpeakObservation, reference: Reference) -> Bool {
-        guard let yaw = observation.yaw, let pitch = observation.pitch,
-              abs(yaw - reference.yaw) <= configuration.yawTolerance,
-              abs(pitch - reference.pitch) <= configuration.pitchTolerance else { return false }
-        for (measured, baseline) in [(observation.eyeX, reference.eyeX), (observation.eyeY, reference.eyeY)] {
-            if let measured = reliableEyeValue(measured), let baseline,
-               abs(measured - baseline) > configuration.eyeTolerance { return false }
-        }
-        return true
+    private func direction(of observation: LookToSpeakObservation, relativeTo reference: Reference) -> FrameVote {
+        guard let yaw = observation.yaw, let pitch = observation.pitch else { return .poseUnavailable }
+        if abs(yaw - reference.yaw) > configuration.yawTolerance { return .yaw }
+        if abs(pitch - reference.pitch) > configuration.pitchTolerance { return .pitch }
+        if let x = reliableEyeValue(observation.eyeX), let baseline = reference.eyeX,
+           abs(x - baseline) > configuration.eyeTolerance { return .eyeX }
+        if let y = reliableEyeValue(observation.eyeY), let baseline = reference.eyeY,
+           abs(y - baseline) > configuration.eyeTolerance { return .eyeY }
+        return .facing
     }
 
     /// Confirms mouth changes with a short median filter and retains original measurement times.

@@ -123,6 +123,52 @@ final class LookToSpeakGateTests: XCTestCase {
         }
     }
 
+    func testCenteredSpeakingOwnerAfterOffCenterStandbyCalibration() {
+        var gate = LookToSpeakGate()
+        gate.start(now: 10)
+        for i in 0..<4 {
+            let time = 10 + Double(i) / 30
+            var sample = observation(at: time)
+            sample.pitch = 0.42
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+        }
+        gate.prepareForNextUtterance(now: 10.11)
+        for i in 1...12 {
+            let time = 10.1 + Double(i) / 8
+            let sample = observation(at: time, mouth: i < 5 ? 0.04 : 0.16)
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+            XCTAssertTrue(gate.hasVerifiedGaze(now: time))
+            if i == 7 { XCTAssertNotNil(gate.mouthEvidence(now: time)) }
+        }
+        for i in 1...8 {
+            let time = 11.6 + Double(i) / 8
+            var sample = observation(at: time)
+            sample.eyeX = 0.95
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+        }
+        XCTAssertFalse(gate.hasVerifiedGaze(now: 12.6))
+        XCTAssertNil(gate.mouthEvidence(now: 12.6))
+    }
+
+    func testExplicitCalibrationKeepsItsOwnDirection() {
+        var gate = LookToSpeakGate()
+        gate.start(now: 10, enrollingOwner: true)
+        for i in 0...8 {
+            let time = 10 + Double(i) / 8
+            var sample = observation(at: time)
+            sample.pitch = 0.42
+            gate.consume(sample, now: time, hasOwnerCrop: true)
+        }
+        XCTAssertTrue(gate.hasReference)
+        gate.stop()
+        gate.start(now: 12)
+        for i in 0..<8 {
+            let time = 12 + Double(i) / 8
+            gate.consume(observation(at: time), now: time, hasOwnerCrop: true)
+        }
+        XCTAssertFalse(gate.hasVerifiedGaze(now: 12.875))
+    }
+
     func testFirstOwnerMatchUsesFourRealCameraFramesThenResumesNormalCadence() {
         for cameraFPS in [20.0, 25.0] {
             let start = 10.0
