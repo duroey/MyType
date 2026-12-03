@@ -9,10 +9,9 @@ struct ActiveSpeakerVideoFrame: Sendable {
     let sourceEpoch: Int
 }
 
-/// Fixed capture request and evidence limits, independent of model input cadence.
+/// Model evidence and bounded capture context.
 enum ActiveSpeakerTiming {
     static let modelWindow = ActiveSpeakerWindow.responsive
-    static let captureFramesPerSecond = 25.0
     static let contextDuration = 1.8
     static let audioContinuityTolerance = 0.003
     static let videoMatchTolerance = 0.026
@@ -92,6 +91,7 @@ final class ActiveSpeakerMonitor {
     private let worker: any ActiveSpeakerPredicting
     private let uptime: () -> TimeInterval
     private(set) var inputTiming = ActiveSpeakerInputTiming.standard25
+    private var startupFrameInterval: TimeInterval?
     private var cameraDeviceID: String?
     private var gate = ActiveSpeakerEvidenceGate(expectedWindow: ActiveSpeakerTiming.modelWindow)
     private var running = false
@@ -146,10 +146,14 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   deviceID: Stable identity of the device that successfully started capture.
     ///   inputTiming: Explicit model profile; never inferred from recent callback arrival rates.
-    func configureInput(deviceID: String, inputTiming: ActiveSpeakerInputTiming) {
-        guard cameraDeviceID != deviceID || self.inputTiming != inputTiming else { return }
+    func configureInput(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil) {
+        let fasterInterval = captureFrameInterval.flatMap {
+            $0.isFinite && $0 > 0 && $0 < inputTiming.videoFrameInterval ? $0 : nil
+        }
+        guard cameraDeviceID != deviceID || self.inputTiming != inputTiming || startupFrameInterval != fasterInterval else { return }
         cameraDeviceID = deviceID
         self.inputTiming = inputTiming
+        startupFrameInterval = fasterInterval
         invalidateSource(reason: .cameraSource)
     }
 
@@ -170,17 +174,27 @@ final class ActiveSpeakerMonitor {
         let fullSpan = audioClockSnapshot?.uptimeDuration(Double(fullSamples) / Double(ActiveSpeakerMFCC.sampleRate))
         let hasFullSpan = audio.count >= fullSamples && fullSpan.map { captureSpan >= $0 } == true
         let count = hasFullSpan ? ActiveSpeakerTiming.modelWindow.rawValue : ActiveSpeakerTiming.startupReadinessFrames
-        if let window = synchronizedWindow(now: now, frameCount: count),
-           ActiveSpeakerInputSelection.hasRecentVideoWindow(
-               timestamps: video.map(\.timestamp), windowStartedAt: window.startedAt, now: now,
-               maximumAge: ActiveSpeakerTiming.maximumCaptureAge, configuration: window.selection
-           ) {
-            videoInputReadiness.observeWindow(endedAt: window.endedAt, now: now,
-                                             maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+        // Use the faster negotiated cadence only when four actual crops and matching
+        // PCM are present. Dropped frames can still satisfy the ordinary model grid.
+        if hasFullSpan || startupFrameInterval == nil
+            || !observeVideoWindow(now: now, frameCount: count, frameInterval: startupFrameInterval) {
+            observeVideoWindow(now: now, frameCount: count)
         }
         let ready = hasRecentUsableInput(now: now)
         if ready { readyChecks += 1 }
         return ready
+    }
+
+    @discardableResult
+    private func observeVideoWindow(now: TimeInterval, frameCount: Int, frameInterval: TimeInterval? = nil) -> Bool {
+        guard let window = synchronizedWindow(now: now, frameCount: frameCount, frameInterval: frameInterval),
+              ActiveSpeakerInputSelection.hasRecentVideoWindow(
+                timestamps: video.map(\.timestamp), windowStartedAt: window.startedAt, now: now,
+                maximumAge: ActiveSpeakerTiming.maximumCaptureAge, configuration: window.selection
+              ) else { return false }
+        videoInputReadiness.observeWindow(endedAt: window.endedAt, now: now,
+                                         maximumAge: ActiveSpeakerTiming.maximumCaptureAge)
+        return true
     }
 
     func hasRecentUsableInput(now: TimeInterval) -> Bool {
@@ -347,7 +361,19 @@ final class ActiveSpeakerMonitor {
         video.append(frame)
         video.removeAll { frame.timestamp - $0.timestamp > ActiveSpeakerTiming.contextDuration }
         if video.count > ActiveSpeakerTiming.maximumVideoFrames {
-            video.removeFirst(video.count - ActiveSpeakerTiming.maximumVideoFrames)
+            // Very fast cameras can fill the bounded buffer within a single model
+            // window. Thin its older frames while keeping the newest startup crops.
+            let span = frame.timestamp - video[0].timestamp
+            let modelSpan = Double(ActiveSpeakerTiming.modelWindow.rawValue) * inputTiming.videoFrameInterval
+            let history = 1..<(video.count - ActiveSpeakerTiming.startupReadinessFrames)
+            if span < modelSpan + ActiveSpeakerTiming.maximumCaptureAge,
+               let redundant = history.first(where: {
+                   video[$0 + 1].timestamp - video[$0 - 1].timestamp < inputTiming.videoFrameInterval
+               }) {
+                video.remove(at: redundant)
+            } else {
+                video.removeFirst()
+            }
         }
         schedulePrediction(now: now)
     }
@@ -411,18 +437,21 @@ final class ActiveSpeakerMonitor {
 
     /// Takes the latest overlapping capture interval. A camera callback can arrive several
     /// PCM packets behind the microphone while both streams still contain the same utterance.
-    private func synchronizedWindow(now: TimeInterval,
-                                    frameCount: Int = ActiveSpeakerTiming.modelWindow.rawValue) -> SynchronizedWindow? {
-        let sampleCount = inputTiming.sampleCount(forVideoFrames: frameCount)
+    private func synchronizedWindow(now: TimeInterval, frameCount: Int = ActiveSpeakerTiming.modelWindow.rawValue,
+                                    frameInterval captureInterval: TimeInterval? = nil) -> SynchronizedWindow? {
+        let modelSamples = inputTiming.sampleCount(forVideoFrames: frameCount)
+        let scale = captureInterval.map { $0 / inputTiming.videoFrameInterval } ?? 1
+        let sampleCount = max(1, Int(ceil(Double(modelSamples) * scale)))
         let sampleRate = Double(ActiveSpeakerMFCC.sampleRate)
         let packet = AudioCaptureEngine.samplesPerFrame
         guard audio.count >= sampleCount, let audioSourceEnd, let clock = audioClockSnapshot,
-              let frameInterval = clock.uptimeDuration(inputTiming.videoFrameInterval),
+              let frameInterval = clock.uptimeDuration(captureInterval ?? inputTiming.videoFrameInterval),
               let tailStart = clock.uptime(for: audioSourceEnd - Double(sampleCount) / sampleRate),
               let latestVideo = video.last?.timestamp, fresh(latestVideo, now: now) else { return nil }
         let selection = ActiveSpeakerInputSelection.VideoConfiguration(
             frameCount: frameCount, frameInterval: frameInterval,
-            maximumDeviation: ActiveSpeakerTiming.videoMatchTolerance,
+            maximumDeviation: captureInterval == nil ? ActiveSpeakerTiming.videoMatchTolerance
+                : min(ActiveSpeakerTiming.videoMatchTolerance, frameInterval / 2),
             maximumBufferedFrames: ActiveSpeakerTiming.maximumVideoFrames
         )
         let videoSpan = Double(selection.frameCount - 1) * frameInterval

@@ -1,8 +1,22 @@
+import CoreMedia
 import XCTest
 @testable import Type4Me
 
 /// Deterministic visual-policy coverage; these tests never open camera or audio input.
 final class LookToSpeakGateTests: XCTestCase {
+    func testCameraFormatChoosesHighestSupportedRateAndSmallestUsableFrame() {
+        func mode(_ width: Int32, _ height: Int32, fps: Int32) -> LookToSpeakCameraFormat {
+            .init(width: width, height: height, minFrameDuration: CMTime(value: 1, timescale: fps))
+        }
+        let vga = mode(640, 480, fps: 30)
+        XCTAssertTrue(vga.isPreferred(to: mode(320, 240, fps: 60)))
+        XCTAssertTrue(vga.isPreferred(to: mode(1920, 1080, fps: 30)))
+        XCTAssertTrue(mode(1280, 720, fps: 60).isPreferred(to: vga))
+        XCTAssertTrue(mode(320, 240, fps: 30).isPreferred(to: mode(160, 120, fps: 30)))
+        let fractional = LookToSpeakCameraFormat(width: 640, height: 480, minFrameDuration: CMTime(value: 1001, timescale: 30_000))
+        XCTAssertTrue(vga.isPreferred(to: fractional))
+    }
+
     /// Visible progress requires both distinct samples and their real stable duration.
     func testCalibrationProgressUsesMeasuredSamplesAndElapsedCaptureTime() {
         var gate = LookToSpeakGate(configuration: testConfiguration())

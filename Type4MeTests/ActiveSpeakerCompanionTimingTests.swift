@@ -3,9 +3,8 @@ import XCTest
 
 /// Numerical and real-frame timing checks without capture devices or model inference.
 final class ActiveSpeakerCompanionTimingTests: XCTestCase {
-    /// Model cadence changes feature duration without changing tensor shape or USB request.
-    func testProfilesKeepTensorShapeAndCaptureRequest() {
-        XCTAssertEqual(ActiveSpeakerTiming.captureFramesPerSecond, 25)
+    /// Model cadence changes feature duration independently of the camera's negotiated capture rate.
+    func testProfilesKeepTensorShape() {
         XCTAssertEqual(ActiveSpeakerWindow.responsive.audioFrameCount, 40)
         XCTAssertEqual(ActiveSpeakerInputTiming.standard25.sampleCount(for: .responsive), 6_640)
         XCTAssertEqual(ActiveSpeakerInputTiming.companion20.sampleCount(for: .responsive), 8_300)

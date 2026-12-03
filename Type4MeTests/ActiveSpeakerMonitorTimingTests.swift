@@ -3,6 +3,32 @@ import XCTest
 
 /// Exercises production scheduling with scalar worker fixtures, never Core ML or capture devices.
 final class ActiveSpeakerMonitorTimingTests: XCTestCase {
+    @MainActor
+    func testNegotiatedCaptureRateCanShowReadyBeforeTheModelCadenceWindow() async {
+        for (reportedFPS, deliveredFPS, packets, expected) in [(30, 30, 8, true), (60, 60, 4, true),
+                                                               (60, 10, 4, false), (60, 25, 10, true)] {
+            let (monitor, worker, clock) = await makeMonitor(.standard25)
+            monitor.configureInput(deviceID: "camera", inputTiming: .standard25, captureFrameInterval: 1 / Double(reportedFPS))
+            let start = clock.now
+            var index = 0
+            for tick in 0...packets {
+                clock.now = start + Double(tick) * 0.02
+                while start + Double(index) / Double(deliveredFPS) <= clock.now {
+                    monitor.consumeVideo(.init(timestamp: start + Double(index) / Double(deliveredFPS),
+                                               grayscale: crop(UInt8(index)), sourceEpoch: 1))
+                    index += 1
+                }
+                if tick > 0 {
+                    monitor.consumeAudio(pcm(0), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
+                }
+            }
+            XCTAssertEqual(monitor.hasUsableVideoInput(now: clock.now), expected)
+            XCTAssertEqual(monitor.inputTiming, .standard25)
+            XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.stop()
+        }
+    }
+
     /// A cold positive vote can display on the fourth gaze frame while the speech model still fills.
     @MainActor
     func testFourthGazeFrameCanShowReadyOnBothLiveCaptureCadences() async {

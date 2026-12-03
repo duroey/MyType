@@ -648,10 +648,10 @@ final class LookToSpeakMonitor {
         switch event {
         case .startup(let stage, let time):
             readinessTiming?.record(stage, at: time)
-        case .started(let deviceID, let inputTiming, let startedAt):
+        case .started(let deviceID, let inputTiming, let captureFrameInterval, let startedAt):
             readinessTiming?.record(.streamStarted, at: startedAt)
             invalidateFacePresence()
-            activeSpeaker.configureInput(deviceID: deviceID, inputTiming: inputTiming)
+            activeSpeaker.configureInput(deviceID: deviceID, inputTiming: inputTiming, captureFrameInterval: captureFrameInterval)
             if let cameraDeviceID, cameraDeviceID != deviceID {
                 gate.recalibrate(now: ProcessInfo.processInfo.systemUptime)
                 if !isCalibrating {
@@ -886,7 +886,7 @@ final class LookToSpeakMonitor {
 /// Queue messages carry bounded in-memory crops and scalar evidence, never file references.
 private enum LookToSpeakCameraEvent: Sendable {
     case startup(LookToSpeakStartupTiming.Stage, TimeInterval)
-    case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming, at: TimeInterval)
+    case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil, at: TimeInterval)
     case observation(LookToSpeakObservation, ActiveSpeakerVideoFrame?)
     case facePresenceInterrupted
     case speakerFrame(ActiveSpeakerVideoFrame)
@@ -925,6 +925,8 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var configuration = LookToSpeakSettings.Configuration()
     private var analysisCadence = LookToSpeakAnalysisCadence()
     private var reportedFirstImage = false
+    private var initialFrameCount = 0
+    private var firstFrameTime: TimeInterval = 0
     private var trackedFace: CGRect?
     private var speakerSourceEpoch = 0
     private var reportedAnalysisFailure = false
@@ -1037,12 +1039,14 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
         do {
             let input = try AVCaptureDeviceInput(device: device)
+            let selection = LookToSpeakCameraFormat.preferred(for: device)
             let session = AVCaptureSession()
             let output = AVCaptureVideoDataOutput()
             output.alwaysDiscardsLateVideoFrames = true
             output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
             session.beginConfiguration()
-            if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
+            if (selection == nil || (selection?.mode.width == 640 && selection?.mode.height == 480)),
+               session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
             guard session.canAddInput(input), session.canAddOutput(output) else {
                 session.commitConfiguration()
                 receive(.unavailable(.cameraUnavailable), generation)
@@ -1055,18 +1059,22 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = false
             }
-            session.commitConfiguration()
-            if device.activeFormat.videoSupportedFrameRateRanges.contains(where: {
-                $0.minFrameRate <= ActiveSpeakerTiming.captureFramesPerSecond
-                    && ActiveSpeakerTiming.captureFramesPerSecond <= $0.maxFrameRate
-            }) {
-                try device.lockForConfiguration()
-                let interval = CMTime(seconds: 1 / ActiveSpeakerTiming.captureFramesPerSecond,
-                                      preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-                device.activeVideoMinFrameDuration = interval
-                device.activeVideoMaxFrameDuration = interval
-                device.unlockForConfiguration()
+            // Complete negotiation before releasing the configuration lock. Another
+            // app may later share this camera, so do not hold it throughout standby.
+            var locked = false
+            defer { if locked { device.unlockForConfiguration() } }
+            if let selection {
+                do {
+                    try device.lockForConfiguration()
+                    locked = true
+                    device.activeFormat = selection.format
+                    device.activeVideoMinFrameDuration = selection.mode.minFrameDuration
+                    device.activeVideoMaxFrameDuration = selection.mode.minFrameDuration
+                } catch {
+                    DebugFileLogger.log("look-to-speak: camera format lock unavailable; using negotiated format")
+                }
             }
+            session.commitConfiguration()
             guard isCurrent(generation) else {
                 output.setSampleBufferDelegate(nil, queue: nil)
                 return
@@ -1085,7 +1093,15 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             }
             let inputTiming: ActiveSpeakerInputTiming =
                 HardwareCompanionInputConfiguration.matchesProductName(device.localizedName) ? .companion20 : .standard25
-            receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming, at: ProcessInfo.processInfo.systemUptime), generation)
+            let size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+            let interval = device.activeVideoMinFrameDuration
+            let fixedInterval = interval.isNumeric && interval > .zero && interval == device.activeVideoMaxFrameDuration
+                ? interval.seconds : nil
+            let fps = fixedInterval.map { String(format: "%.2f", 1 / $0) } ?? "variable"
+            DebugFileLogger.log("look-to-speak: camera configured width=\(size.width) height=\(size.height) fps=\(fps)")
+            receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming,
+                             captureFrameInterval: inputTiming == .standard25 ? fixedInterval : nil,
+                             at: ProcessInfo.processInfo.systemUptime), generation)
         } catch {
             tearDown()
             DebugFileLogger.log("look-to-speak camera configuration failed: \(error.localizedDescription)")
@@ -1186,6 +1202,15 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             invalidateVisualSource(now: now)
             receive(.unavailable(.analysisUnavailable), generation)
             return
+        }
+        if initialFrameCount < 16 {
+            if initialFrameCount == 0 { firstFrameTime = timestamp }
+            initialFrameCount += 1
+            if initialFrameCount == 16, timestamp > firstFrameTime {
+                let fps = String(format: "%.2f", Double(initialFrameCount - 1) / (timestamp - firstFrameTime))
+                DebugFileLogger.log("look-to-speak: first 16 camera frames width=\(CVPixelBufferGetWidth(image))"
+                    + " height=\(CVPixelBufferGetHeight(image)) deliveredFPS=\(fps)")
+            }
         }
         consumeImage(image, timestamp: timestamp, generation: generation, allowsSpeakerFrames: true)
     }
@@ -1689,6 +1714,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         enrollmentPoseReadyAt = nil
         analysisCadence = LookToSpeakAnalysisCadence()
         reportedFirstImage = false
+        initialFrameCount = 0
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0
         ownerTracker.invalidate(now: ProcessInfo.processInfo.systemUptime)
