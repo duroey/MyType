@@ -213,6 +213,16 @@ final class ActiveSpeakerMonitor {
     /// Keeps bounded context while a claimed recording owns its original destination.
     func didClaimUtterance() { scoringEnabled = false }
 
+    /// A new microphone lease must supply its own PCM and synchronized input.
+    /// Fresh camera crops can continue to accumulate on the same owner track.
+    func enterCameraStandby() {
+        prepareForNextUtterance()
+        scoringEnabled = false
+        clearAudioInput()
+        audioClockEpoch = AudioCaptureClockEpochTracker()
+        videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
+    }
+
     /// Re-arms with fresh evidence while retaining the warm model context.
     func prepareForNextUtterance() {
         sourceGeneration &+= 1
@@ -238,11 +248,7 @@ final class ActiveSpeakerMonitor {
         gate.reset(notBefore: evidenceNotBefore)
         // An old result loses authorization immediately. Keep its worker slot
         // occupied until completion so repeated source resets cannot queue work.
-        audio.removeAll(keepingCapacity: true)
-        audioWindowEnergy = nil
-        lastSubmittedAudioEnd = nil
-        audioSourceEnd = nil
-        audioClockSnapshot = nil
+        clearAudioInput()
         evidenceClockSnapshot = nil
         evidenceInputTiming = nil
         video.removeAll(keepingCapacity: true)
@@ -250,6 +256,14 @@ final class ActiveSpeakerMonitor {
         cameraEpoch = nil
         lastPredictionRequest = 0
         logDiagnosticsIfNeeded(now: uptime())
+    }
+
+    private func clearAudioInput() {
+        audio.removeAll(keepingCapacity: true)
+        audioWindowEnergy = nil
+        lastSubmittedAudioEnd = nil
+        audioSourceEnd = nil
+        audioClockSnapshot = nil
     }
 
     /// Appends actual mono PCM16 capture using its first-sample uptime.
@@ -338,6 +352,10 @@ final class ActiveSpeakerMonitor {
         schedulePrediction(now: now)
     }
 
+    func hasFreshOwnerCrop(now: TimeInterval) -> Bool {
+        running && video.last.map { fresh($0.timestamp, now: now) } == true
+    }
+
     /// Checks source continuity for an already proven utterance awaiting session claim.
     ///
     /// Args:
@@ -346,8 +364,7 @@ final class ActiveSpeakerMonitor {
     /// Returns:
     ///   True while the same camera/audio source remains current, even after speech ends.
     func isSourceCurrent(generation: Int, now: TimeInterval) -> Bool {
-        running && availability == true && sourceGeneration == generation
-            && video.last.map({ fresh($0.timestamp, now: now) }) == true
+        hasFreshOwnerCrop(now: now) && availability == true && sourceGeneration == generation
             && audioSourceEnd.flatMap({ audioClockSnapshot?.uptime(for: $0) })
                 .map({ $0 >= now || fresh($0, now: now) }) == true
     }

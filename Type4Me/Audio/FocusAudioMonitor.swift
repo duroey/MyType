@@ -40,6 +40,7 @@ final class FocusAudioMonitor {
     typealias SetCaptureFailureHandler = @Sendable (@escaping CaptureFailureHandler) -> Void
 
     private(set) var state: State = .idle
+    var onStopped: (() -> Void)?
     private let configuration: Configuration
     private let queue = DispatchQueue(label: "com.mytype.focus-audio-lifecycle", qos: .userInitiated)
     private let startCapture: TimestampedStartCapture
@@ -249,6 +250,7 @@ final class FocusAudioMonitor {
                 self.failureHandler = nil
                 if self.state == .stopping { self.state = .idle }
                 DebugFileLogger.log("focus audio: hardware released generation=\(owner) state=\(self.state)")
+                if self.state == .idle { self.onStopped?() }
             }
         }
         if !preserveFailure { startWatchdog(owner: owner) }

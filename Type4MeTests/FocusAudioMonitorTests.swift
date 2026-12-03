@@ -31,6 +31,11 @@ final class FocusAudioMonitorTests: XCTestCase {
         let driver = BlockingMonitorDriver()
         driver.blockStart = true
         let monitor = makeMonitor(driver)
+        var releaseCount = 0
+        monitor.onStopped = {
+            releaseCount += 1
+            XCTAssertEqual(driver.stops, 1)
+        }
         XCTAssertTrue(monitor.start(deviceUID: nil, onFrame: { _ in
             XCTFail("cancelled capture delivered audio")
         }, onReady: {
@@ -47,6 +52,7 @@ final class FocusAudioMonitorTests: XCTestCase {
         XCTAssertEqual(driver.stops, 1)
         XCTAssertFalse(driver.stopWasOnMainThread)
         XCTAssertEqual(monitor.state, .idle)
+        XCTAssertEqual(releaseCount, 1)
     }
 
     /// Verifies that a timed-out start stays suspended until cleanup and explicit retry.
@@ -54,6 +60,7 @@ final class FocusAudioMonitorTests: XCTestCase {
         let driver = BlockingMonitorDriver()
         driver.blockStart = true
         let monitor = makeMonitor(driver, timeout: 0.05)
+        monitor.onStopped = { XCTFail("a failed capture must wait for an explicit retry") }
         let failed = expectation(description: "timeout")
         monitor.start(deviceUID: nil, onFrame: { _ in XCTFail("late frame") }, onReady: {
             XCTFail("late ready")

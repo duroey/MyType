@@ -736,6 +736,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         NotificationCenter.default.addObserver(
+            forName: .lookToSpeakStandbyDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.focusWakeupController?.standbySettingDidChange() }
+        }
+
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true), (NSWorkspace.didWakeNotification, false)] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.focusWakeupController?.systemSleepDidChange(sleeping) }
+            }
+        }
+
+        NotificationCenter.default.addObserver(
             forName: .privateVaultDidUnlock, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {

@@ -12,6 +12,22 @@ final class FocusWakeupSettingsTests: XCTestCase {
         XCTAssertFalse(LookToSpeakSettings.isEnabled(userDefaults: defaults))
     }
 
+    func testCameraStandbyRequiresItsOwnOptInAndBothFocusSwitches() throws {
+        let defaults = try makeDefaults()
+        defer { clearDefaults(defaults) }
+        defaults.set(true, forKey: LookToSpeakSettings.enabledKey)
+        XCTAssertFalse(LookToSpeakSettings.isStandbyEnabled(userDefaults: defaults))
+        defaults.set(true, forKey: LookToSpeakSettings.standbyKey)
+        for parent in [false, true] {
+            for gaze in [false, true] {
+                defaults.set(parent, forKey: FocusWakeupSettings.enabledKey)
+                defaults.set(gaze, forKey: LookToSpeakSettings.enabledKey)
+                XCTAssertEqual(LookToSpeakSettings.isStandbyEnabled(userDefaults: defaults), parent && gaze)
+                XCTAssertTrue(defaults.bool(forKey: LookToSpeakSettings.standbyKey))
+            }
+        }
+    }
+
     /// Requires both switches without changing either saved preference.
     func testVisualAdmissionRequiresParentAndChild() throws {
         let defaults = try makeDefaults()

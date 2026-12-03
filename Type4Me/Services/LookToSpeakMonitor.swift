@@ -78,6 +78,7 @@ final class LookToSpeakMonitor {
     private var timer: Timer?
     private var generation = 0
     private var requested = false
+    private(set) var isInStandby = false
     private var calibration = LookToSpeakCalibrationSession()
     private var publishedCalibration: LookToSpeakCalibrationState = .notCalibrated
     private var calibrationDeadlineTask: Task<Void, Never>?
@@ -170,7 +171,7 @@ final class LookToSpeakMonitor {
     }
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
-    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil) {
+    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil, inStandby: Bool = false) {
         guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
@@ -178,14 +179,46 @@ final class LookToSpeakMonitor {
             return
         }
         guard !isCalibrating else { return }
-        guard !requested else { return }
+        let videoPermission = AVCaptureDevice.authorizationStatus(for: .video)
+        if inStandby {
+            guard LookToSpeakSettings.isStandbyEnabled(), videoPermission == .authorized else {
+                if requested || isInStandby { stop() }
+                return
+            }
+            guard !isInStandby else { return }
+        } else if isInStandby, requested,
+                  [.cameraUnavailable, .permissionDenied, .identityUnavailable, .speakerUnavailable].contains(state) {
+            // A failed standby session gets a fresh device/model request at the next real focus.
+            stopCapture(clearReference: false)
+        }
+        let wasInStandby = isInStandby
+        isInStandby = inStandby
+        if requested {
+            guard wasInStandby != inStandby else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if inStandby {
+                finishUnreadyTiming(now: now)
+                activeSpeaker.enterCameraStandby()
+                gate.prepareForNextUtterance(now: now)
+                speechNotBefore = now
+                speechAdmission = nil
+            } else {
+                readinessTiming = .init(
+                    requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
+                    ownerReadyAtFocus: activeSpeaker.hasFreshOwnerCrop(now: now))
+                if gate.isAttentive(now: now), gate.hasFacingCropMajority { readinessTiming?.record(.gazeVote, at: now) }
+                prepareForNextUtterance()
+            }
+            return
+        }
         guard loadOwnerProfile() else { return }
         identityAvailable = nil
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
-        readinessTiming = .init(requestedAt: speechNotBefore, focusAt: focusAt, clickAt: clickAt)
+        if !inStandby { readinessTiming = .init(requestedAt: speechNotBefore, focusAt: focusAt, clickAt: clickAt) }
         speechAdmission = nil
         activeSpeaker.start()
+        if inStandby { activeSpeaker.enterCameraStandby() }
         generation &+= 1
         let currentGeneration = generation
         let newConfiguration = LookToSpeakSettings.Configuration.load()
@@ -195,7 +228,7 @@ final class LookToSpeakMonitor {
             cameraDeviceID = nil
         }
         gate.start(now: ProcessInfo.processInfo.systemUptime)
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        switch videoPermission {
         case .authorized:
             startCamera(generation: currentGeneration)
         case .notDetermined:
@@ -224,7 +257,7 @@ final class LookToSpeakMonitor {
     /// Requires fresh speech for the next segment while preserving live visual attention.
     func prepareForNextUtterance() {
         guard isEnabled() else { stop(); return }
-        guard requested, !isCalibrating else { return }
+        guard requested, !isInStandby, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = ProcessInfo.processInfo.systemUptime
         speechAdmission = nil
@@ -268,12 +301,9 @@ final class LookToSpeakMonitor {
                 + " identityProgress=\(enrollmentHandoff.progress) peakIdentityProgress=\(attempt.peakIdentityProgress)"
                 + " cameraStopRequested=true"
         }
-        if let timing = readinessTiming {
-            DebugFileLogger.log("look-to-speak: stopped before ready state=\(presentationState) "
-                + timing.logFields(endedAt: ProcessInfo.processInfo.systemUptime, ready: false))
-        }
+        finishUnreadyTiming(now: ProcessInfo.processInfo.systemUptime)
+        isInStandby = false
         requested = false
-        readinessTiming = nil
         generation &+= 1
         calibrationDeadlineTask?.cancel()
         calibrationDeadlineTask = nil
@@ -299,6 +329,13 @@ final class LookToSpeakMonitor {
         gate.stop(clearReference: clearReference)
         if clearReference { cameraDeviceID = nil }
         publish(.disabled)
+    }
+
+    private func finishUnreadyTiming(now: TimeInterval) {
+        guard let timing = readinessTiming else { return }
+        DebugFileLogger.log("look-to-speak: stopped before ready state=\(presentationState) "
+            + timing.logFields(endedAt: now, ready: false))
+        readinessTiming = nil
     }
 
     /// Classifies a terminal result without serializing errors or user data.
@@ -379,7 +416,7 @@ final class LookToSpeakMonitor {
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
     func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?) {
-        guard requested, !isCalibrating else { return }
+        guard requested, !isInStandby, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
         activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold)
         if timing != nil, !data.isEmpty {
@@ -465,7 +502,7 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   Whether the current attention interval still authorizes a pending start.
     func isAttentive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard requested, !isCalibrating else { return false }
+        guard requested, !isInStandby, !isCalibrating else { return false }
         refresh(now: now)
         return isEnabled()
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized

@@ -74,6 +74,36 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
+    func testStandbyKeepsTheCameraTrackButRequiresTheNewMicrophonesSamples() async {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, worker, clock) = await makeMonitor(timing)
+            let fps = 1 / timing.videoFrameInterval
+            feed(monitor, clock: clock, videoFPS: fps, epoch: 1, amplitude: 0)
+            XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+            let previous = monitor.sourceGeneration
+            monitor.enterCameraStandby()
+            XCTAssertFalse(monitor.isSourceCurrent(generation: previous, now: clock.now))
+            for frame in 0..<10 {
+                clock.now += timing.videoFrameInterval
+                monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(UInt8(frame)), sourceEpoch: 1))
+                XCTAssertTrue(monitor.hasFreshOwnerCrop(now: clock.now))
+                XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            }
+
+            monitor.prepareForNextUtterance()
+            let focused = monitor.sourceGeneration
+            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            feed(monitor, clock: clock, videoFPS: fps, epoch: 1, ticks: 14, amplitude: 0)
+            XCTAssertEqual(monitor.sourceGeneration, focused)
+            XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+            XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.invalidateSource(reason: .videoTrack)
+            XCTAssertFalse(monitor.hasFreshOwnerCrop(now: clock.now))
+            monitor.stop()
+        }
+    }
+
+    @MainActor
     func testQuietSpeechCanScheduleInferenceAtItsCalibratedThreshold() async {
         for threshold: Float? in [nil, 50, 250] {
             let (monitor, worker, clock) = await makeMonitor(.standard25)

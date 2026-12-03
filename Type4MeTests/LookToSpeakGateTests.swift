@@ -150,6 +150,22 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertTrue(timing.logFields(endedAt: 11.10, ready: false).contains("ownerToReadyMs=na"))
     }
 
+    func testWarmStartupReportsExistingAttentionAndActualClickLatency() {
+        let warm = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: 9.98,
+                                            resumedStandby: true, ownerReadyAtFocus: true)
+        let fields = warm.logFields(endedAt: 10.12)
+        XCTAssertTrue(fields.contains("requestToOwnerMs=0 ownerToReadyMs=120"))
+        XCTAssertTrue(fields.contains("clickToReadyMs=140 resumedStandby=true ownerReadyAtFocus=true"))
+        XCTAssertTrue(fields.contains("streamRequestMs=na"))
+        var pending = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: 9.98, resumedStandby: true)
+        let stopped = pending.logFields(endedAt: 10.12, ready: false)
+        XCTAssertTrue(stopped.contains("requestToOwnerMs=na"))
+        XCTAssertTrue(stopped.contains("clickToReadyMs=na"))
+        pending.record(.ownerFrame, at: 9.98)
+        XCTAssertTrue(pending.logFields(endedAt: 10.12).contains("requestToOwnerMs=0"))
+        XCTAssertTrue(pending.logFields(endedAt: 10.12).contains("ownerFrameMs=-20"))
+    }
+
     /// Returning from a look away creates a different measured interval after a fresh hold.
     func testAttentionIntervalRestartsAfterLookingAway() {
         var (gate, now) = readyGate()

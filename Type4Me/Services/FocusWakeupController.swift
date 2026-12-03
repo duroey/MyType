@@ -356,6 +356,7 @@ final class FocusWakeupController {
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
     private var timer: Timer?
+    private var systemSleeping = false
     private var focusClickMonitor: Any?
     private var currentFocus: FocusSignature?
     private var focusBeganAt: TimeInterval = 0
@@ -650,6 +651,12 @@ final class FocusWakeupController {
         self.focusRetentionPolicy = FocusWakeupRetentionPolicy(config: config.focusRetentionConfig)
         self.appState = appState
         self.session = session
+        monitorAudio.onStopped = { [weak self] in
+            guard let self, self.timer != nil, self.currentFocus != nil,
+                  self.isAttentionMonitoringRequested, LookToSpeakSettings.isStandbyEnabled() else { return }
+            // A click can land while the previous input field's microphone is draining.
+            self.checkFocusedElement()
+        }
         attentionMonitor.onFacePresence = { [weak self] present, capturedAt, maximumAge in
             guard let self, self.isFocusRecording,
                   self.externalAudioHandoff.routeFacePresence(present, at: capturedAt, maximumAge: maximumAge)
@@ -680,6 +687,18 @@ final class FocusWakeupController {
         if needsDormantOptOut { attentionMonitor.stop() }
         resetWaitingAudioState()
         startAttentionMonitoringIfNeeded()
+    }
+
+    func standbySettingDidChange() {
+        if attentionMonitor.isInStandby, !LookToSpeakSettings.isStandbyEnabled() {
+            stopAttentionMonitoring()
+        }
+        checkFocusedElement()
+    }
+
+    func systemSleepDidChange(_ sleeping: Bool) {
+        systemSleeping = sleeping
+        if timer != nil, LookToSpeakSettings.isStandbyEnabled() { checkFocusedElement() }
     }
 
     /// Starts camera-only calibration even when Settings owns the keyboard focus.
@@ -786,7 +805,8 @@ final class FocusWakeupController {
               automaticStartClaim?.isClaimed != true,
               currentFocus != nil,
               !isManualRecordingPaused,
-              monitorAudio.state != .failed && monitorAudio.state != .stopping,
+              monitorAudio.state != .failed,
+              monitorAudio.state != .stopping || attentionMonitor.isInStandby,
               Date() >= rearmBlockedUntil,
               !isFocusRecording || externalAudioHandoff.phase == .buffering else { return }
         guard !isAttentionMonitoringRequested else { return }
@@ -795,18 +815,24 @@ final class FocusWakeupController {
         waitingAttentionEpoch = nil
         resetWaitingAudioState()
         attentionMonitor.start(focusAt: focusBeganAt, clickAt: clickAt)
+        // A warm camera can keep the same presentation across the focus change.
+        attentionPresentationDidChange(attentionMonitor.presentationState)
     }
 
     /// Releases camera ownership without affecting a claimed recognition stream.
     ///
     /// Args:
     ///   force: Invalidates even a dormant request after an explicit recovery action.
-    private func stopAttentionMonitoring(force: Bool = false) {
+    private func stopAttentionMonitoring(force: Bool = false, keepCameraReady: Bool = false) {
         let wasRequested = isAttentionMonitoringRequested
         isAttentionMonitoringRequested = false
         waitingAttentionEpoch = nil
         waitingSpeechEvidenceStart = nil
-        if wasRequested || force, !attentionMonitor.isCalibrating { attentionMonitor.stop() }
+        if keepCameraReady {
+            attentionMonitor.start(inStandby: true)
+        } else if wasRequested || force || attentionMonitor.isInStandby, !attentionMonitor.isCalibrating {
+            attentionMonitor.stop()
+        }
         if !attentionMonitor.isCalibrating { appState?.lookToSpeakState = .disabled }
     }
 
@@ -1161,8 +1187,15 @@ final class FocusWakeupController {
             }
             return
         }
+        let standby = LookToSpeakSettings.isStandbyEnabled()
+        if standby, systemSleeping || !Self.isInteractiveDesktop {
+            currentFocus = nil
+            focusRetentionPolicy.reset()
+            retainingUnavailableFocus = false
+            stopAudioMonitoring(hideWaiting: true)
+            return
+        }
         guard Date() >= rearmBlockedUntil else { return }
-
         let probe = currentFocusProbe()
         if clickAt != nil {
             // Only accelerate a newly verified destination. Ordinary polling owns focus-loss grace.
@@ -1200,20 +1233,22 @@ final class FocusWakeupController {
                 recoverStaleAudioMonitoringIfNeeded()
             }
 
-        case .clear:
+        case .clear, .none:
             if currentFocus != nil {
                 let reason = retainingUnavailableFocus ? "unknownGraceExpired" : lastFocusProbeReason.rawValue
                 DebugFileLogger.log("focus wakeup: editable focus lost reason=\(reason)")
             }
             retainingUnavailableFocus = false
             currentFocus = nil
-            stopAudioMonitoring(hideWaiting: true)
-
-        case .none:
-            retainingUnavailableFocus = false
-            currentFocus = nil
-            stopAudioMonitoring(hideWaiting: true)
+            let keepCameraReady = standby && AXIsProcessTrusted() && PermissionManager.hasMicrophonePermission
+            stopAudioMonitoring(hideWaiting: true, keepCameraReady: keepCameraReady)
         }
+    }
+
+    private static var isInteractiveDesktop: Bool {
+        guard CGDisplayIsActive(CGMainDisplayID()) != 0,
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return session["kCGSSessionOnConsoleKey"] as? Bool == true && session["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
     /// Opens one receiver's uptime window without carrying earlier wireless speech into it.
@@ -1376,9 +1411,10 @@ final class FocusWakeupController {
     ///   resetAttention: Whether an explicit recovery must invalidate all camera request generations.
     ///   awaitingAudioRecovery: Keeps explicit ambient guidance while a stopped stream is reopening.
     private func stopAudioMonitoring(
-        hideWaiting: Bool = false, resetAttention: Bool = false, awaitingAudioRecovery: Bool = false
+        hideWaiting: Bool = false, resetAttention: Bool = false, awaitingAudioRecovery: Bool = false,
+        keepCameraReady: Bool = false
     ) {
-        stopAttentionMonitoring(force: resetAttention)
+        stopAttentionMonitoring(force: resetAttention, keepCameraReady: keepCameraReady)
         if quietGate.threshold == nil { resetQuietCalibration() }
         if awaitingAudioRecovery {
             publishQuietCalibrationProgress()

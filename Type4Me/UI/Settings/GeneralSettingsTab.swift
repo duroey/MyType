@@ -42,6 +42,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage(FocusWakeupSettings.enabledKey) private var focusWakeupEnabled = FocusWakeupSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
+    @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = false
     @State private var isConfirmingForgetOwner = false
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
@@ -895,6 +896,14 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     private var lookToSpeakDetails: some View {
         VStack(alignment: .leading, spacing: 10) {
+            settingsToggleRow(
+                LookToSpeakSettings.standbyTitle(english: language == "en"),
+                subtitle: LookToSpeakSettings.standbyHelp(english: language == "en"),
+                isOn: $lookToSpeakStandby
+            )
+            .onChange(of: lookToSpeakStandby) { _, _ in
+                NotificationCenter.default.post(name: .lookToSpeakStandbyDidChange, object: nil)
+            }
             if isRequestingCameraPermission {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

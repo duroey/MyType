@@ -4,6 +4,21 @@ import Foundation
 enum LookToSpeakSettings {
     static let enabledKey = "tf_lookToSpeakEnabled"
     static let enabledDefault = false
+    static let standbyKey = "tf_lookToSpeakCameraStandby"
+
+    static func isStandbyEnabled(userDefaults: UserDefaults = .standard) -> Bool {
+        isEnabled(userDefaults: userDefaults) && userDefaults.bool(forKey: standbyKey)
+    }
+
+    static func standbyTitle(english: Bool) -> String {
+        english ? "Keep the camera ready" : "提前开启摄像头"
+    }
+
+    static func standbyHelp(english: Bool) -> String {
+        english
+            ? "Keep the camera on while your Mac is unlocked so it can recognize you before you click. The microphone opens when you focus a text field."
+            : "Mac 解锁时保持摄像头开启，在点击前识别你。点进输入框后才打开麦克风。"
+    }
 
     /// Resolves visual admission under its parent without changing either preference.
     ///
@@ -249,6 +264,7 @@ enum LookToSpeakState: Equatable, Sendable {
 
 extension Notification.Name {
     static let lookToSpeakSettingDidChange = Notification.Name("MyTypeLookToSpeakSettingDidChange")
+    static let lookToSpeakStandbyDidChange = Notification.Name("MyTypeLookToSpeakStandbyDidChange")
     static let lookToSpeakRecalibrationRequested = Notification.Name("MyTypeLookToSpeakRecalibrationRequested")
     static let lookToSpeakCalibrationCancellationRequested = Notification.Name("MyTypeLookToSpeakCalibrationCancellationRequested")
 }
