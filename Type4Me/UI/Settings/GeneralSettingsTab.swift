@@ -42,7 +42,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage(FocusWakeupSettings.enabledKey) private var focusWakeupEnabled = FocusWakeupSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
-    @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = false
+    @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = LookToSpeakSettings.standbyDefault
     @State private var isConfirmingForgetOwner = false
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds

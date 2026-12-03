@@ -5,9 +5,12 @@ enum LookToSpeakSettings {
     static let enabledKey = "tf_lookToSpeakEnabled"
     static let enabledDefault = false
     static let standbyKey = "tf_lookToSpeakCameraStandby"
+    static let standbyDefault = true
 
     static func isStandbyEnabled(userDefaults: UserDefaults = .standard) -> Bool {
-        isEnabled(userDefaults: userDefaults) && userDefaults.bool(forKey: standbyKey)
+        guard isEnabled(userDefaults: userDefaults) else { return false }
+        guard userDefaults.object(forKey: standbyKey) != nil else { return standbyDefault }
+        return userDefaults.bool(forKey: standbyKey)
     }
 
     static func standbyTitle(english: Bool) -> String {
