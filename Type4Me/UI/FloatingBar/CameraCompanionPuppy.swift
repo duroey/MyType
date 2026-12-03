@@ -314,15 +314,16 @@ final class CameraCompanionPuppyView: NSView {
     ///   acknowledge: Whether a newly ready state should nod once.
     ///   stopMotion: Whether old finite and repeating animations must stop.
     ///   activity: Current lifecycle and Agent state plus an optional recent occurrence.
+    ///   gazeVerified: Current visual result while the recording session takes ownership.
     func configure(
         presentation: LookToSpeakIndicatorPresentation, language: AppLanguage,
         compact: Bool, scale: CGFloat, reduceMotion: Bool, acknowledge: Bool, stopMotion: Bool,
-        activity: CompanionActivity? = nil
+        activity: CompanionActivity? = nil, gazeVerified: Bool = false
     ) {
         let newScale = max(CameraCompanionPuppyStyle.minimumBackingScale, scale)
         let previous = visiblePose()
         let signal = CompanionSignal.resolve(activity: activity, presentation: presentation)
-        let cue = presentation.visualCue(signal: signal, agent: activity?.agent ?? .none)
+        let cue = presentation.visualCue(signal: signal, agent: activity?.agent ?? .none, gazeVerified: gazeVerified)
         let changed = self.presentation != presentation || self.compact != compact || self.scale != newScale
             || self.cue != cue
         let motionChanged = self.reduceMotion != reduceMotion

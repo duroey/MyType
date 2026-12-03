@@ -64,7 +64,8 @@ enum LookToSpeakIndicatorPresentation: Equatable {
     case notice(LookToSpeakIndicatorNotice)
 
     /// Only readiness, actual capture and a request for attention add a mark beside the face.
-    func visualCue(signal: CompanionSignal? = nil, agent: CompanionActivity.Agent = .none) -> LookToSpeakIndicatorCue {
+    func visualCue(signal: CompanionSignal? = nil, agent: CompanionActivity.Agent = .none,
+                   gazeVerified: Bool = false) -> LookToSpeakIndicatorCue {
         switch self {
         case .hidden: return .face
         case .listening: return .listening
@@ -78,6 +79,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         }
         switch self {
         case .ready: return .ready
+        case .preparing: return gazeVerified ? .ready : .face
         case .notice(.calibration), .notice(.analysisUnavailable): return .face
         case .notice: return .attention
         default: return .face
@@ -380,7 +382,7 @@ final class LookToSpeakIndicatorController {
             reduceMotion: reduceMotion,
             acknowledge: changed && presentation == .ready && !compact && !reduceMotion,
             stopMotion: changed || layoutChanged || motionChanged,
-            activity: activity
+            activity: activity, gazeVerified: state == .attentive
         )
         visibilityTask?.cancel()
         visibilityTask = nil

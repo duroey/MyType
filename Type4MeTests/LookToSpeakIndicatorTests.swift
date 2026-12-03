@@ -97,6 +97,16 @@ final class LookToSpeakIndicatorTests: XCTestCase {
         }
     }
 
+    func testConfirmedGazeRemainsVisibleThroughRecordingHandoff() {
+        for (phase, verified, expected) in [
+            (LookToSpeakIndicatorPresentation.ready, true, LookToSpeakIndicatorCue.ready),
+            (.preparing, true, .ready), (.listening, true, .listening),
+            (.preparing, false, .face), (.waiting, false, .face), (.hidden, true, .face),
+        ] {
+            XCTAssertEqual(phase.visualCue(gazeVerified: verified), expected)
+        }
+    }
+
     func testRoutineActivityKeepsTheFaceOrReadyCheckAndRequestsShareOneMark() {
         for signal in [CompanionSignal.recovering, .running, .waiting, .success, .completed, .interrupted, .idle, .unknown] {
             XCTAssertEqual(LookToSpeakIndicatorPresentation.standby.visualCue(signal: signal), .face)
