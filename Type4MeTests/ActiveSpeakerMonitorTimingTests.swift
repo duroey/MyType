@@ -29,40 +29,39 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         }
     }
 
-    /// A cold positive vote can display on the fourth gaze frame while the speech model still fills.
+    /// The camera can settle the vote in standby and publish it on focus with zero new input.
     @MainActor
-    func testFourthGazeFrameCanShowReadyOnBothLiveCaptureCadences() async {
+    func testConfirmedStandbyGazeIsVisibleAtFocusBeforeAnyNewCameraOrMicrophoneFrame() async {
         for timing in ActiveSpeakerInputTiming.allCases {
             let (monitor, worker, clock) = await makeMonitor(timing)
-            let start = clock.now
+            monitor.enterCameraStandby()
             var gate = LookToSpeakGate()
-            gate.start(now: start)
-            var videoIndex = 0
-            var gazeIndex = 0
-            for tick in 0...19 {
-                clock.now = start + Double(tick) * 0.02
-                if tick > 0 {
-                    monitor.consumeAudio(pcm(100), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
-                }
-                while start + Double(videoIndex) / 30 <= clock.now {
-                    let time = start + Double(videoIndex) / 30
-                    monitor.consumeVideo(.init(timestamp: time, grayscale: crop(UInt8(videoIndex)), sourceEpoch: 1))
-                    videoIndex += 1
-                }
-                if clock.now >= start + Double(gazeIndex) / 8 {
-                    let observation = LookToSpeakObservation(timestamp: start + Double(gazeIndex) / 8,
-                        faceCount: 1, confidence: 1, faceHeight: 0.5, yaw: 0, pitch: 0, sourceEpoch: 1, ownerMatched: true)
-                    gate.consume(observation, now: clock.now, hasOwnerCrop: true)
-                    let live = monitor.hasUsableVideoInput(now: clock.now)
-                    let visible = LookToSpeakReadinessPresentation.resolve(state: gate.state, monitoring: true,
-                        calibrating: false, identityAvailable: true, speakerAvailable: true,
-                        hasVideoWindow: gate.hasFacingCropMajority && live)
-                    XCTAssertEqual(visible == .attentive, gazeIndex == 3)
-                    gazeIndex += 1
-                }
+            gate.start(now: clock.now)
+            for index in 0..<4 {
+                clock.now += 1.0 / 30
+                let observation = LookToSpeakObservation(timestamp: clock.now, faceCount: 1, confidence: 1,
+                    faceHeight: 0.5, yaw: 0, pitch: 0, sourceEpoch: 1, ownerMatched: true)
+                monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+                gate.consume(observation, now: clock.now, hasOwnerCrop: true)
+                XCTAssertEqual(gate.hasFacingCropMajority, index == 3)
             }
-            XCTAssertEqual(gazeIndex, 4)
+            func visible() -> LookToSpeakState {
+                LookToSpeakReadinessPresentation.resolve(state: gate.state, monitoring: true, calibrating: false,
+                    identityAvailable: true, speakerAvailable: true,
+                    hasVerifiedGaze: gate.hasVerifiedGaze(now: clock.now))
+            }
+            clock.now += 0.01
+            gate.prepareForNextUtterance(now: clock.now)
+            monitor.prepareForNextUtterance()
+            XCTAssertEqual(visible(), .attentive)
+            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
             XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.invalidateSource(reason: .audioContinuity)
+            XCTAssertEqual(visible(), .attentive)
+            clock.now += ActiveSpeakerTiming.maximumCaptureAge + 1
+            gate.prepareForNextUtterance(now: clock.now)
+            XCTAssertNotEqual(visible(), .attentive)
             monitor.stop()
         }
     }

@@ -98,19 +98,18 @@ final class CameraCompanionReadinessTests: XCTestCase {
     }
 
     /// A 5 fps source cannot advertise the fixed 25 fps model input merely because it sees a face.
-    func testSlowCameraCannotClaimVisualSpeechReadiness() {
+    func testSlowCameraCannotSupplyTheSpeakerModelWindow() {
         let slow = (0..<10).map { 100 + Double($0) / 5 }
         let usable = hasVideoWindow(slow, now: slow.last! + 0.01)
         XCTAssertFalse(usable)
-        for state in [LookToSpeakState.attentive, .analysisUnavailable] {
-            XCTAssertEqual(resolve(state, hasVideoWindow: usable), .analysisUnavailable)
-        }
+        XCTAssertEqual(resolve(.attentive, hasVerifiedGaze: true), .attentive)
+        XCTAssertEqual(resolve(.attentive, hasVerifiedGaze: false), .analysisUnavailable)
     }
 
     /// Missing owner crops are expected while waiting for a face, not an analysis failure.
     func testMissingFaceWindowKeepsWaitingGuidance() {
         for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
-            let visible = resolve(state, hasVideoWindow: false)
+            let visible = resolve(state, hasVerifiedGaze: false)
             XCTAssertEqual(visible, state)
             XCTAssertEqual(LookToSpeakIndicatorPresentation.resolve(state: visible, preparing: false), .waiting)
             XCTAssertTrue(visible.title(english: false).contains("等待"))
@@ -123,20 +122,17 @@ final class CameraCompanionReadinessTests: XCTestCase {
         for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
             XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
                 state: state, monitoring: true, calibrating: false,
-                identityAvailable: false, speakerAvailable: true, hasVideoWindow: false), .identityUnavailable)
+                identityAvailable: false, speakerAvailable: true, hasVerifiedGaze: false), .identityUnavailable)
             XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
                 state: state, monitoring: true, calibrating: false,
-                identityAvailable: true, speakerAvailable: false, hasVideoWindow: false), .speakerUnavailable)
+                identityAvailable: true, speakerAvailable: false, hasVerifiedGaze: false), .speakerUnavailable)
         }
     }
 
-    /// Real 25 fps frames and an attentive face can recover without requiring speech energy first.
-    func testUsableVideoPreservesDirectionAndOwnerStates() {
-        let frames = (0..<10).map { 100 + Double($0) / 25 }
-        let usable = hasVideoWindow(frames, now: frames.last! + 0.01)
-        XCTAssertTrue(usable)
+    /// Confirmed gaze preserves specific model and tracking states.
+    func testVerifiedGazePreservesDirectionAndOwnerStates() {
         for state in [LookToSpeakState.attentive, .waitingForAttention, .waitingForOwner] {
-            XCTAssertEqual(resolve(state, hasVideoWindow: usable), state)
+            XCTAssertEqual(resolve(state, hasVerifiedGaze: true), state)
         }
     }
 
@@ -193,17 +189,17 @@ final class CameraCompanionReadinessTests: XCTestCase {
         for state in [LookToSpeakState.disabled, .requestingPermission, .permissionDenied,
                       .cameraUnavailable, .calibrating, .enrollmentRequired,
                       .identityUnavailable, .speakerUnavailable] {
-            XCTAssertEqual(resolve(state, hasVideoWindow: false), state)
+            XCTAssertEqual(resolve(state, hasVerifiedGaze: false), state)
         }
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: true,
-            identityAvailable: nil, speakerAvailable: nil, hasVideoWindow: false), .attentive)
+            identityAvailable: nil, speakerAvailable: nil, hasVerifiedGaze: false), .attentive)
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: false,
-            identityAvailable: false, speakerAvailable: true, hasVideoWindow: true), .identityUnavailable)
+            identityAvailable: false, speakerAvailable: true, hasVerifiedGaze: true), .identityUnavailable)
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: false,
-            identityAvailable: true, speakerAvailable: false, hasVideoWindow: true), .speakerUnavailable)
+            identityAvailable: true, speakerAvailable: false, hasVerifiedGaze: true), .speakerUnavailable)
     }
 
     /// Both display languages explain unusable visual input and preserve the manual recording route.
@@ -226,10 +222,10 @@ final class CameraCompanionReadinessTests: XCTestCase {
     }
 
     /// Resolves normal monitoring with both models available and explicit input readiness.
-    private func resolve(_ state: LookToSpeakState, hasVideoWindow: Bool) -> LookToSpeakState {
+    private func resolve(_ state: LookToSpeakState, hasVerifiedGaze: Bool) -> LookToSpeakState {
         LookToSpeakReadinessPresentation.resolve(
             state: state, monitoring: true, calibrating: false,
-            identityAvailable: true, speakerAvailable: true, hasVideoWindow: hasVideoWindow
+            identityAvailable: true, speakerAvailable: true, hasVerifiedGaze: hasVerifiedGaze
         )
     }
 }

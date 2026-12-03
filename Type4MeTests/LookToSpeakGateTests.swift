@@ -180,6 +180,20 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertTrue(pending.logFields(endedAt: 10.12).contains("ownerFrameMs=-20"))
     }
 
+    func testImmediateGazeAndLaterMicrophoneCaptureHaveSeparateMilestones() {
+        var timing = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 10, clickAt: 9.99,
+                                              resumedStandby: true, ownerReadyAtFocus: true)
+        timing.record(.visualReady, at: 10)
+        timing.record(.microphoneCapture, at: 10.06)
+        timing.record(.microphone, at: 10.09)
+        timing.record(.synchronizedInput, at: 10.24)
+        let fields = timing.logFields(endedAt: timing.recordedAt(.visualReady)!)
+        XCTAssertTrue(fields.contains("clickToReadyMs=10 "))
+        XCTAssertTrue(fields.contains("microphoneCaptureMs=60"))
+        XCTAssertTrue(fields.contains("microphoneMs=90 "))
+        XCTAssertTrue(fields.contains("synchronizedInputMs=240 "))
+    }
+
     /// Returning from a look away creates a different measured interval after a fresh hold.
     func testAttentionIntervalRestartsAfterLookingAway() {
         var (gate, now) = readyGate()

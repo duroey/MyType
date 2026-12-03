@@ -2,7 +2,7 @@ import Foundation
 
 /// Reports usable visual input separately from recording authorization.
 enum LookToSpeakReadinessPresentation {
-    /// Prevents a face-direction result from advertising a currently unusable speech input.
+    /// Publishes the verified owner's current gaze as soon as a field has focus.
     ///
     /// Args:
     ///   state: Raw direction or sensor state; the admission gate retains this unchanged.
@@ -10,12 +10,12 @@ enum LookToSpeakReadinessPresentation {
     ///   calibrating: Whether an explicit face-enrollment attempt owns the camera.
     ///   identityAvailable: Last face-model load result, if known.
     ///   speakerAvailable: Last audiovisual-model load result, if known.
-    ///   hasVideoWindow: Whether enough owner crops faced the screen and synchronized capture is live.
+    ///   hasVerifiedGaze: Whether fresh owner crops and the attention vote confirm screen-facing gaze.
     /// Returns:
-    ///   A display state that cannot claim readiness from face direction alone.
+    ///   The visual status for the focused field.
     static func resolve(
         state: LookToSpeakState, monitoring: Bool, calibrating: Bool,
-        identityAvailable: Bool?, speakerAvailable: Bool?, hasVideoWindow: Bool
+        identityAvailable: Bool?, speakerAvailable: Bool?, hasVerifiedGaze: Bool
     ) -> LookToSpeakState {
         guard monitoring, !calibrating else { return state }
         switch state {
@@ -30,7 +30,7 @@ enum LookToSpeakReadinessPresentation {
         // An absent or unmatched face cannot supply owner crops. Keep that
         // actionable waiting reason instead of reporting an analysis failure.
         if state != .attentive { return state }
-        guard hasVideoWindow else { return .analysisUnavailable }
+        guard hasVerifiedGaze else { return .analysisUnavailable }
         return state
     }
 }

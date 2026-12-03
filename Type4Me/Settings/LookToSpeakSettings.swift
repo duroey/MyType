@@ -198,7 +198,7 @@ enum LookToSpeakState: Equatable, Sendable {
         case .calibrating: return english ? "Face the screen briefly" : "请短暂正对屏幕"
         case .waitingForFace: return english ? "Waiting for one visible face" : "等待一张清晰人脸"
         case .waitingForAttention: return english ? "Look at the screen and wait for ✓" : "看向屏幕，等 ✓ 亮起"
-        case .attentive: return english ? "Ready to speak" : "可以开口"
+        case .attentive: return english ? "Gaze confirmed" : "已确认注视"
         case .analysisUnavailable: return english ? "Visual input is not stable" : "视觉输入暂不稳定"
         case .speakerUnavailable: return english ? "Local speaker detection unavailable" : "本地说话者检测不可用"
         case .enrollmentRequired: return english ? "Enroll your face in Settings" : "请先在设置中录入你的面部"
@@ -235,12 +235,12 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "请让画面中只有一张清晰人脸。多人画面不会允许自动录音。"
         case .waitingForAttention:
             return english
-                ? "Look at the screen. When ✓ appears next to the dog, you can speak."
-                : "看向屏幕，小狗旁边的 ✓ 亮起就可以开口。"
+                ? "Look at the screen. A ✓ next to the dog confirms your gaze."
+                : "看向屏幕。小狗旁边的 ✓ 表示已确认你在注视屏幕。"
         case .attentive:
             return english
-                ? "You can speak now. MyType starts dictation when your voice matches your lip movement."
-                : "现在可以开口。MyType 检测到声音和口型吻合后会开始听写。"
+                ? "MyType can see you looking at the screen. Dictation starts when your voice matches your lip movement."
+                : "已确认你在看屏幕。检测到声音和口型吻合后，MyType 会开始听写。"
         case .analysisUnavailable:
             return english
                 ? "Keep your face visible and check that camera video is continuous. Automatic recording waits for usable input; your recording shortcut remains available."

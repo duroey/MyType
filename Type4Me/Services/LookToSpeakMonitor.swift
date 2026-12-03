@@ -197,7 +197,7 @@ final class LookToSpeakMonitor {
             guard wasInStandby != inStandby else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if inStandby {
-                finishUnreadyTiming(now: now)
+                finishStartupTiming(now: now)
                 activeSpeaker.enterCameraStandby()
                 gate.prepareForNextUtterance(now: now)
                 speechNotBefore = now
@@ -206,7 +206,7 @@ final class LookToSpeakMonitor {
                 readinessTiming = .init(
                     requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
                     ownerReadyAtFocus: activeSpeaker.hasFreshOwnerCrop(now: now))
-                if gate.isAttentive(now: now), gate.hasFacingCropMajority { readinessTiming?.record(.gazeVote, at: now) }
+                if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
                 prepareForNextUtterance()
             }
             return
@@ -301,7 +301,7 @@ final class LookToSpeakMonitor {
                 + " identityProgress=\(enrollmentHandoff.progress) peakIdentityProgress=\(attempt.peakIdentityProgress)"
                 + " cameraStopRequested=true"
         }
-        finishUnreadyTiming(now: ProcessInfo.processInfo.systemUptime)
+        finishStartupTiming(now: ProcessInfo.processInfo.systemUptime)
         isInStandby = false
         requested = false
         generation &+= 1
@@ -331,10 +331,14 @@ final class LookToSpeakMonitor {
         publish(.disabled)
     }
 
-    private func finishUnreadyTiming(now: TimeInterval) {
+    private func finishStartupTiming(now: TimeInterval) {
         guard let timing = readinessTiming else { return }
-        DebugFileLogger.log("look-to-speak: stopped before ready state=\(presentationState) "
-            + timing.logFields(endedAt: now, ready: false))
+        if let readyAt = timing.recordedAt(.visualReady) {
+            DebugFileLogger.log("look-to-speak: focus ended before synchronized input " + timing.logFields(endedAt: readyAt))
+        } else {
+            DebugFileLogger.log("look-to-speak: stopped before ready state=\(presentationState) "
+                + timing.logFields(endedAt: now, ready: false))
+        }
         readinessTiming = nil
     }
 
@@ -419,10 +423,12 @@ final class LookToSpeakMonitor {
         guard requested, !isInStandby, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
         activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold)
-        if timing != nil, !data.isEmpty {
+        if let capturedAt = timing?.capturedAt, !data.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
+            guard capturedAt <= now, now - capturedAt <= ActiveSpeakerTiming.maximumCaptureAge else { return }
+            readinessTiming?.record(.microphoneCapture, at: capturedAt)
             readinessTiming?.record(.microphone, at: now)
-            publishIfInputBecameReady(now: now)
+            recordSynchronizedInputIfNeeded(now: now)
         }
     }
 
@@ -684,11 +690,11 @@ final class LookToSpeakMonitor {
             cameraSourceEpoch = observation.sourceEpoch
             if !isCalibrating, let frame {
                 activeSpeaker.consumeVideo(frame)
-                if activeSpeaker.hasUsableVideoInput(now: now) { readinessTiming?.record(.synchronizedInput, at: now) }
+                recordSynchronizedInputIfNeeded(now: now)
                 if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
             gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
-            if gate.hasFacingCropMajority { readinessTiming?.record(.gazeVote, at: now) }
+            if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
             if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
             if isCalibrating {
                 if !hadReference, gate.hasReference {
@@ -705,7 +711,7 @@ final class LookToSpeakMonitor {
         case .speakerFrame(let frame):
             if !isCalibrating {
                 activeSpeaker.consumeVideo(frame)
-                publishIfInputBecameReady(now: ProcessInfo.processInfo.systemUptime)
+                recordSynchronizedInputIfNeeded(now: ProcessInfo.processInfo.systemUptime)
             }
         case .identityAvailability(let available):
             identityAvailable = available
@@ -782,12 +788,15 @@ final class LookToSpeakMonitor {
         publish(gate.state)
     }
 
-    /// The last missing input may arrive between two landmark observations.
-    private func publishIfInputBecameReady(now: TimeInterval) {
-        guard presentationState == .analysisUnavailable, gate.hasFacingCropMajority, gate.isAttentive(now: now),
+    /// Captures the audio setup cost even when visual attention was confirmed before focus.
+    private func recordSynchronizedInputIfNeeded(now: TimeInterval) {
+        guard var timing = readinessTiming, timing.recordedAt(.synchronizedInput) == nil,
               activeSpeaker.hasUsableVideoInput(now: now) else { return }
-        readinessTiming?.record(.synchronizedInput, at: now)
-        publish(gate.state)
+        timing.record(.synchronizedInput, at: now)
+        if let readyAt = timing.recordedAt(.visualReady) {
+            DebugFileLogger.log("look-to-speak: speech inputs ready " + timing.logFields(endedAt: readyAt))
+            readinessTiming = nil
+        } else { readinessTiming = timing }
     }
 
     private func invalidateSpeakerFrame() {
@@ -808,14 +817,16 @@ final class LookToSpeakMonitor {
         } else if !isCalibrating, newState == .attentive, activeSpeaker.availability == false {
             controlState = .speakerUnavailable
         } else { controlState = newState }
+        let now = ProcessInfo.processInfo.systemUptime
         let visibleState = LookToSpeakReadinessPresentation.resolve(
             state: controlState, monitoring: requested, calibrating: isCalibrating,
             identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
-            hasVideoWindow: gate.hasFacingCropMajority && activeSpeaker.hasRecentUsableInput(now: ProcessInfo.processInfo.systemUptime)
+            hasVerifiedGaze: gate.hasVerifiedGaze(now: now)
         )
-        if visibleState == .attentive, let timing = readinessTiming {
-            DebugFileLogger.log("look-to-speak: first ready " + timing.logFields(endedAt: ProcessInfo.processInfo.systemUptime))
-            readinessTiming = nil
+        if visibleState == .attentive, var timing = readinessTiming, timing.recordedAt(.visualReady) == nil {
+            timing.record(.visualReady, at: now)
+            DebugFileLogger.log("look-to-speak: first ready " + timing.logFields(endedAt: now))
+            readinessTiming = timing.recordedAt(.synchronizedInput) == nil ? timing : nil
         }
         let controlChanged = state != controlState
         let presentationChanged = presentationState != visibleState

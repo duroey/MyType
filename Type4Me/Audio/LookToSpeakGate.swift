@@ -298,6 +298,13 @@ struct LookToSpeakGate: Sendable {
             } == true
     }
 
+    /// The indicator can reuse a settled vote while an actual supporting owner crop is still fresh.
+    func hasVerifiedGaze(now: TimeInterval) -> Bool {
+        guard hasFacingCropMajority, isAttentive(now: now),
+              let crop = attentionFrames.last(where: \.facingWithCrop) else { return false }
+        return isFresh(crop.time, maximumAge: configuration.visualMaximumAge, now: now)
+    }
+
     /// Returns the measured beginning of the currently stable screen-attention interval.
     ///
     /// Args:

@@ -35,7 +35,8 @@ struct LookToSpeakAnalysisCadence {
 /// First milestones in one focus-triggered camera request, all on the uptime clock.
 struct LookToSpeakStartupTiming {
     enum Stage: String, CaseIterable, Sendable {
-        case streamRequest, streamStarted, firstImage, ownerMatched, ownerFrame, microphone, gazeVote, synchronizedInput
+        case streamRequest, streamStarted, firstImage, ownerMatched, ownerFrame
+        case microphone, gazeVote, synchronizedInput, visualReady, microphoneCapture
     }
 
     let requestedAt: TimeInterval
@@ -57,6 +58,8 @@ struct LookToSpeakStartupTiming {
     mutating func record(_ stage: Stage, at time: TimeInterval) {
         if times[stage] == nil { times[stage] = time }
     }
+
+    func recordedAt(_ stage: Stage) -> TimeInterval? { times[stage] }
 
     func logFields(endedAt: TimeInterval, ready: Bool = true) -> String {
         func milliseconds(from start: TimeInterval?, to end: TimeInterval?) -> String {

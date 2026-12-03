@@ -861,9 +861,14 @@ final class FocusWakeupController {
     /// Updates feedback without clearing the independent audio or recording-admission state.
     ///
     /// Args:
-    ///   state: Display readiness including whether current frames can feed visual speech analysis.
+    ///   state: Current visual attention or a camera or model status.
     private func attentionPresentationDidChange(_ state: LookToSpeakState) {
-        appState?.lookToSpeakState = attentionMonitor.isCalibrating || isAttentionMonitoringRequested ? state : .disabled
+        guard let appState else { return }
+        appState.lookToSpeakState = attentionMonitor.isCalibrating || isAttentionMonitoringRequested ? state : .disabled
+        if state == .attentive, isAttentionMonitoringRequested, currentFocus != nil, !retainingUnavailableFocus,
+           !isFocusRecording, !isManualRecordingPaused, appState.barPhase == .hidden {
+            appState.showFocusWaiting()
+        }
         if isAttentionMonitoringRequested { publishQuietCalibrationProgress() }
     }
 
@@ -1272,7 +1277,9 @@ final class FocusWakeupController {
             stopAudioMonitoring(hideWaiting: true)
             return
         }
-        startAttentionMonitoringIfNeeded(clickAt: clickAt)
+        // Queue microphone startup before publishing the gaze indicator. Both proceed
+        // in the same focus event; audio callbacks are delivered later on the main actor.
+        defer { startAttentionMonitoringIfNeeded(clickAt: clickAt) }
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(
@@ -1335,7 +1342,7 @@ final class FocusWakeupController {
         )
     }
 
-    /// Publishes readiness only after the background driver has actually started.
+    /// Publishes microphone readiness and opens the waiting surface if gaze has not already opened it.
     private func audioMonitorDidStart() {
         guard config.enabled, FocusWakeupSettings.isEnabled(), currentFocus != nil,
               !isManualRecordingPaused else {
@@ -1345,7 +1352,7 @@ final class FocusWakeupController {
         }
         monitorStartedAt = Date()
         publishQuietCalibrationProgress()
-        if currentFocus != nil, appState?.barPhase != .processing { appState?.showFocusWaiting() }
+        if let appState, appState.barPhase != .processing, appState.barPhase != .focusWaiting { appState.showFocusWaiting() }
         let threshold = resolveStartThreshold()
         let speechLow = threshold.speechLowRMS.map { String(Int($0)) } ?? "nil"
         let falseStartHigh = threshold.falseStartHighRMS.map { String(Int($0)) } ?? "nil"

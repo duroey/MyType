@@ -158,7 +158,7 @@ enum LookToSpeakIndicatorPresentation: Equatable {
         case .preparing:
             return language == .zh ? "正在准备，请继续面向屏幕" : "Preparing, keep facing the screen"
         case .ready:
-            return language == .zh ? "看向屏幕开口已就绪，开口后开始录音" : "Look to Speak is ready. Start speaking to begin recording."
+            return language == .zh ? "已确认你在看屏幕" : "Gaze confirmed. You are looking at the screen."
         case .listening:
             return language == .zh ? "正在听，录音进行中" : "Listening. Recording is in progress."
         case .thinking:
