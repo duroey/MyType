@@ -15,6 +15,24 @@ struct LookToSpeakCameraFormat {
         return meetsFaceResolution ? pixels < other.pixels : pixels > other.pixels
     }
 
+    /// At standby use the slowest supported rate that still supplies the model's real frame grid.
+    /// Devices with only slower modes retain their fastest available rate.
+    static func frameDuration(in ranges: [ClosedRange<CMTime>], standby: Bool) -> CMTime? {
+        let fastest = ranges.map(\.lowerBound).min()
+        guard standby else { return fastest }
+        let target = CMTime(value: 1, timescale: Int32(ActiveSpeakerInputTiming.standard25.rawValue))
+        return ranges.filter { $0.lowerBound <= target }.map { min(target, $0.upperBound) }.max() ?? fastest
+    }
+
+    static func frameDuration(for format: AVCaptureDevice.Format, standby: Bool) -> CMTime? {
+        let ranges: [ClosedRange<CMTime>] = format.videoSupportedFrameRateRanges.compactMap { range in
+            let fast = range.minFrameDuration, slow = range.maxFrameDuration
+            guard fast.isNumeric, slow.isNumeric, fast > .zero, slow >= fast else { return nil }
+            return fast...slow
+        }
+        return frameDuration(in: ranges, standby: standby)
+    }
+
     static func preferred(for device: AVCaptureDevice) -> (format: AVCaptureDevice.Format, mode: Self)? {
         var best: (format: AVCaptureDevice.Format, mode: Self)?
         for format in device.formats {

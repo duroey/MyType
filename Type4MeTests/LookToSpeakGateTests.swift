@@ -17,6 +17,48 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertTrue(vga.isPreferred(to: fractional))
     }
 
+    func testStandbyRateKeepsARealModelFrameGridAcrossSupportedRanges() {
+        func interval(_ fps: Int32) -> CMTime { CMTime(value: 1, timescale: fps) }
+        let continuous = [interval(30)...interval(15)]
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, standby: true), interval(25))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, standby: false), interval(30))
+        let discrete = [interval(60)...interval(60), interval(30)...interval(30), interval(15)...interval(15)]
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: discrete, standby: true), interval(30))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: [interval(20)...interval(10)], standby: true), interval(20))
+        XCTAssertNil(LookToSpeakCameraFormat.frameDuration(in: [], standby: true))
+    }
+
+    func testSettledStandbyGazeStaysReadyBetweenChecksAndFocusUsesTheNextFrame() {
+        let config = LookToSpeakSettings.Configuration()
+        let slow = LookToSpeakCameraPhase.verifiedStandby.analysisRate(for: config)
+        XCTAssertEqual(slow, 6.25)
+        XCTAssertEqual(LookToSpeakCameraPhase.standby.analysisRate(for: config), config.cameraFramesPerSecond)
+        var cadence = LookToSpeakAnalysisCadence()
+        var gate = LookToSpeakGate(configuration: config)
+        gate.start(now: 100)
+        for index in 0..<4 {
+            let time = 100 + Double(index) / 25
+            gate.consume(observation(at: time), now: time, hasOwnerCrop: true)
+        }
+        for index in 0...75 {
+            let time = 100.16 + Double(index) / 25
+            if cadence.shouldAnalyze(at: time, framesPerSecond: slow) {
+                gate.consume(observation(at: time), now: time, hasOwnerCrop: true)
+            }
+            XCTAssertTrue(gate.hasVerifiedGaze(now: time))
+        }
+        let focus = 103.18
+        gate.prepareForNextUtterance(now: focus)
+        XCTAssertTrue(gate.hasVerifiedGaze(now: focus))
+        cadence.analyzeNextFrame()
+        XCTAssertTrue(cadence.shouldAnalyze(at: focus + 0.02, framesPerSecond: config.cameraFramesPerSecond))
+        XCTAssertFalse(cadence.shouldAnalyze(at: focus + 0.02, framesPerSecond: config.cameraFramesPerSecond))
+        XCTAssertFalse(gate.hasVerifiedGaze(now: focus + config.visualMaximumAge))
+        var strict = config
+        strict.visualMaximumAge = 0.15
+        XCTAssertEqual(LookToSpeakCameraPhase.verifiedStandby.analysisRate(for: strict), strict.cameraFramesPerSecond)
+    }
+
     /// Visible progress requires both distinct samples and their real stable duration.
     func testCalibrationProgressUsesMeasuredSamplesAndElapsedCaptureTime() {
         var gate = LookToSpeakGate(configuration: testConfiguration())

@@ -147,14 +147,19 @@ final class ActiveSpeakerMonitor {
     ///   deviceID: Stable identity of the device that successfully started capture.
     ///   inputTiming: Explicit model profile; never inferred from recent callback arrival rates.
     func configureInput(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil) {
-        let fasterInterval = captureFrameInterval.flatMap {
-            $0.isFinite && $0 > 0 && $0 < inputTiming.videoFrameInterval ? $0 : nil
-        }
-        guard cameraDeviceID != deviceID || self.inputTiming != inputTiming || startupFrameInterval != fasterInterval else { return }
+        let sourceChanged = cameraDeviceID != deviceID || self.inputTiming != inputTiming
         cameraDeviceID = deviceID
         self.inputTiming = inputTiming
-        startupFrameInterval = fasterInterval
-        invalidateSource(reason: .cameraSource)
+        updateCaptureFrameInterval(captureFrameInterval)
+        if sourceChanged { invalidateSource(reason: .cameraSource) }
+    }
+
+    /// A live rate change on the same camera only changes the optional four-frame readiness grid.
+    /// Stored crops, PCM, and model inference keep their original capture timestamps.
+    func updateCaptureFrameInterval(_ interval: TimeInterval?) {
+        startupFrameInterval = interval.flatMap {
+            $0.isFinite && $0 > 0 && $0 < inputTiming.videoFrameInterval ? $0 : nil
+        }
     }
 
     /// Checks video readiness without requiring speech energy or running the model.

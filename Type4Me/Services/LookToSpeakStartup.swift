@@ -1,5 +1,20 @@
 import Foundation
 
+enum LookToSpeakCameraPhase: Sendable {
+    case focused, standby, verifiedStandby
+
+    var inStandby: Bool { self != .focused }
+
+    func analysisRate(for configuration: LookToSpeakSettings.Configuration) -> Double {
+        // Four 25 fps frames between checks, with time for one late frame before freshness expires.
+        let interval = 4 * ActiveSpeakerInputTiming.standard25.videoFrameInterval
+        guard self == .verifiedStandby,
+              configuration.visualMaximumAge >= interval + ActiveSpeakerInputTiming.standard25.videoFrameInterval
+        else { return configuration.cameraFramesPerSecond }
+        return min(configuration.cameraFramesPerSecond, 1 / interval)
+    }
+}
+
 /// Capture-time scheduling for the first gaze vote and steady-state landmark analysis.
 struct LookToSpeakAnalysisCadence {
     private var nextAnalysisAt: TimeInterval?
@@ -15,6 +30,9 @@ struct LookToSpeakAnalysisCadence {
         startupFramesRemaining = 4
         return true
     }
+
+    /// Focus or loss of a settled gaze can use the very next distinct capture.
+    mutating func analyzeNextFrame() { nextAnalysisAt = nil }
 
     mutating func shouldAnalyze(at timestamp: TimeInterval, framesPerSecond: Double) -> Bool {
         guard timestamp.isFinite, lastAnalysisAt.map({ timestamp > $0 }) ?? true else { return false }

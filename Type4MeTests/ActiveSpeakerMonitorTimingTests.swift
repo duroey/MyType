@@ -67,6 +67,21 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
+    func testSameCameraRateSwitchPreservesBufferedOwnerCropsAndSynchronizedInput() async {
+        let (monitor, _, clock) = await makeMonitor(.standard25)
+        monitor.configureInput(deviceID: "camera", inputTiming: .standard25, captureFrameInterval: 1.0 / 25)
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1)
+        let generation = monitor.sourceGeneration
+        for fps in [30.0, 25.0, 30.0] {
+            monitor.updateCaptureFrameInterval(1 / fps)
+            XCTAssertEqual(monitor.sourceGeneration, generation)
+            XCTAssertTrue(monitor.hasFreshOwnerCrop(now: clock.now))
+            XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+        }
+        monitor.stop()
+    }
+
+    @MainActor
     func testStartupReadinessRequiresLiveAudioAndRealVideoCadence() async {
         for timing in ActiveSpeakerInputTiming.allCases {
             let (monitor, worker, clock) = await makeMonitor(timing)
