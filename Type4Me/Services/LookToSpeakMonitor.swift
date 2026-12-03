@@ -112,6 +112,7 @@ final class LookToSpeakMonitor {
     private var speechNotBefore: TimeInterval = 0
     private var readinessTiming: LookToSpeakStartupTiming?
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
+    var acceptsStandbyAudio: Bool { isInStandby && requested && !isCalibrating }
     /// Positive model-frame timestamps used independently from the longer first-audio lead.
     var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
     /// Raw speech onset for ambient exclusion, never the earlier first-phoneme audio lead.
@@ -173,7 +174,8 @@ final class LookToSpeakMonitor {
     }
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
-    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil, inStandby: Bool = false) {
+    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil, inStandby: Bool = false,
+               bufferedSpeechFrom: TimeInterval? = nil) {
         guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
@@ -213,7 +215,17 @@ final class LookToSpeakMonitor {
                     requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
                     ownerReadyAtFocus: activeSpeaker.hasFreshOwnerCrop(now: now))
                 if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
-                prepareForNextUtterance()
+                if let bufferedSpeechFrom {
+                    // The current owner track already contains mouth observations from the click.
+                    // Keep their actual times. Admission clips both modalities to this boundary.
+                    gate.expire(now: now)
+                    speechNotBefore = max(speechNotBefore, min(bufferedSpeechFrom, now))
+                    speechAdmission = nil
+                    activeSpeaker.prepareForNextUtterance(notBefore: speechNotBefore)
+                    publish(gate.state)
+                } else {
+                    prepareForNextUtterance()
+                }
             }
             return
         }
@@ -440,6 +452,7 @@ final class LookToSpeakMonitor {
 
     /// Frozen clock correlation used by the latest audiovisual evidence and its PCM pre-roll.
     var speakerClockSnapshot: AudioCaptureClockSnapshot? { activeSpeaker.evidenceClockSnapshot }
+    var speakerContextStart: TimeInterval { activeSpeaker.evidenceNotBefore }
     var speakerInputTiming: ActiveSpeakerInputTiming? { activeSpeaker.evidenceInputTiming }
 
     /// Freezes admission after claim while leaving warm capture owned by the caller.

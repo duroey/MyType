@@ -7,10 +7,10 @@ final class LookToSpeakLocalizationTests: XCTestCase {
     func testCameraStandbySettingFollowsLanguageChanges() {
         let languages: [AppLanguage] = [.zh, .en, .zh]
         XCTAssertEqual(languages.map { LookToSpeakSettings.standbyTitle(english: $0 == .en) },
-                       ["提前开启摄像头", "Keep the camera ready", "提前开启摄像头"])
+                       ["提前开启摄像头和麦克风", "Keep the camera and microphone ready", "提前开启摄像头和麦克风"])
         let help = languages.map { LookToSpeakSettings.standbyHelp(english: $0 == .en) }
-        XCTAssertTrue(help[0].contains("点进输入框后才打开麦克风"))
-        XCTAssertTrue(help[1].contains("microphone opens when you focus a text field"))
+        XCTAssertTrue(help[0].contains("在内存中保留最近 80 毫秒"))
+        XCTAssertTrue(help[1].contains("keeps the last 80 ms of sound in memory"))
         XCTAssertEqual(help[2], help[0])
     }
 

@@ -722,9 +722,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
         }
         if retainsRecordedAudio { accumulatedAudio.append(data) }
         frameBuffer.append(data)
-        buffer.append(data)
         let timestampedFrames = emitFullFrames(clock: clock)
-        emitFullChunks()
+        emitFullChunks(appending: data)
         let timestampedHandler = timestampedAudioFrameHandler
         bufferLock.unlock()
         for frame in timestampedFrames { timestampedHandler?(frame.data, frame.timing) }
@@ -818,9 +817,8 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
                 }
                 if retainsRecordedAudio { accumulatedAudio.append(chunk) }
                 frameBuffer.append(chunk)
-                buffer.append(chunk)
                 let timestampedFrames = emitFullFrames(clock: sourceClock)
-                emitFullChunks()
+                emitFullChunks(appending: chunk)
                 let timestampedHandler = timestampedAudioFrameHandler
                 bufferLock.unlock()
                 for frame in timestampedFrames {
@@ -920,7 +918,9 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
     }
 
     /// Emit all complete chunks from the buffer. Must be called with bufferLock held.
-    private func emitFullChunks() {
+    private func emitFullChunks(appending data: Data) {
+        guard retainsRecordedAudio || onAudioChunk != nil else { return }
+        buffer.append(data)
         while buffer.count >= Self.chunkByteSize {
             let chunk = buffer.prefix(Self.chunkByteSize)
             buffer.removeFirst(Self.chunkByteSize)
@@ -958,6 +958,7 @@ final class AudioCaptureEngine: NSObject, @unchecked Sendable, AVCaptureAudioDat
 
     /// Meters the PCM delivered to recognition, including speech on secondary microphone channels.
     private func publishAudioLevel(from pcm: Data) {
+        guard retainsRecordedAudio || onAudioLevel != nil else { return }
         levelCounter += 1
         guard levelCounter.isMultiple(of: 3) else { return }
         let heartbeat = levelCounter.isMultiple(of: 300)

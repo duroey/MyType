@@ -238,9 +238,10 @@ final class ActiveSpeakerMonitor {
     }
 
     /// Re-arms with fresh evidence while retaining the warm model context.
-    func prepareForNextUtterance() {
+    func prepareForNextUtterance(notBefore: TimeInterval? = nil) {
         sourceGeneration &+= 1
-        evidenceNotBefore = uptime()
+        let now = uptime()
+        evidenceNotBefore = max(evidenceNotBefore, min(notBefore ?? now, now))
         gate.reset(notBefore: evidenceNotBefore)
         evidenceClockSnapshot = nil
         evidenceInputTiming = nil

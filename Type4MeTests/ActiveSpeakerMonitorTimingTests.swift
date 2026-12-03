@@ -129,6 +129,39 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
+    func testStandbyAudioScoresTheClickedSpeechWithoutANewCaptureAfterFocus() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
+        defer { monitor.stop() }
+        monitor.enterCameraStandby()
+        let buffer = FocusStandbyAudio()
+        buffer.configure(owner: 1, standby: true)
+        let start = clock.now
+        let click = start + 0.08
+        for index in 0..<22 {
+            let t = start + Double(index) * 0.02
+            clock.now = t + 0.02
+            if index.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: t, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+            }
+            XCTAssertNil(buffer.receive(pcm(Int16(200 + index)), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1))
+            if index == 3 { buffer.pinClick(at: click) }
+        }
+        XCTAssertTrue(worker.jobs.isEmpty)
+        monitor.prepareForNextUtterance(notBefore: click)
+        for frame in buffer.resume(clickAt: click, now: clock.now) {
+            monitor.consumeAudio(frame.data, timing: frame.timing)
+        }
+        let job = try XCTUnwrap(worker.jobs.first)
+        XCTAssertLessThan(job.startedAt, click)
+        XCTAssertEqual(job.samples.first, 200)
+        job.complete(at: clock.now)
+        await waitForEvidence(monitor, timing: .standard25)
+        let matched = try XCTUnwrap(monitor.speechEvidenceFrameTimes(now: clock.now, notBefore: click,
+            matchingMouth: click...clock.now))
+        XCTAssertTrue(matched.allSatisfy { $0 >= click && $0 < clock.now })
+    }
+
+    @MainActor
     func testQuietSpeechCanScheduleInferenceAtItsCalibratedThreshold() async {
         for threshold: Float? in [nil, 50, 250] {
             let (monitor, worker, clock) = await makeMonitor(.standard25)
