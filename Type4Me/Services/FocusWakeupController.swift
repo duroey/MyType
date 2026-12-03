@@ -1644,6 +1644,9 @@ final class FocusWakeupController {
 
         let stats = AudioCaptureEngine.pcm16FrameStats(from: data)
         let rms = stats.rms
+        if requiresAttention {
+            attentionMonitor.observeWaitingAudioLevel(rms, capturedAt: startedAt, now: now)
+        }
         let attentionAdmission = requiresAttention ? admission(false) : nil
         let speechAdmission = attentionAdmission == nil ? nil : admission(true)
         if acousticMode == .quiet {

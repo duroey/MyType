@@ -4,35 +4,54 @@ import XCTest
 
 /// Deterministic visual-policy coverage; these tests never open camera or audio input.
 final class LookToSpeakGateTests: XCTestCase {
-    func testCameraFormatChoosesHighestSupportedRateAndSmallestUsableFrame() {
+    func testCameraFormatMatchesModelCadenceBeforeChoosingTheSmallestUsableFrame() {
         func mode(_ width: Int32, _ height: Int32, fps: Int32) -> LookToSpeakCameraFormat {
-            .init(width: width, height: height, minFrameDuration: CMTime(value: 1, timescale: fps))
+            .init(width: width, height: height, frameDuration: CMTime(value: 1, timescale: fps))
         }
+        let target = CMTime(value: 1, timescale: 25)
         let vga = mode(640, 480, fps: 30)
-        XCTAssertTrue(vga.isPreferred(to: mode(320, 240, fps: 60)))
-        XCTAssertTrue(vga.isPreferred(to: mode(1920, 1080, fps: 30)))
-        XCTAssertTrue(mode(1280, 720, fps: 60).isPreferred(to: vga))
-        XCTAssertTrue(mode(320, 240, fps: 30).isPreferred(to: mode(160, 120, fps: 30)))
-        let fractional = LookToSpeakCameraFormat(width: 640, height: 480, minFrameDuration: CMTime(value: 1001, timescale: 30_000))
-        XCTAssertTrue(vga.isPreferred(to: fractional))
+        XCTAssertTrue(vga.isPreferred(to: mode(320, 240, fps: 25), target: target))
+        XCTAssertTrue(vga.isPreferred(to: mode(1920, 1080, fps: 30), target: target))
+        XCTAssertTrue(vga.isPreferred(to: mode(1280, 720, fps: 60), target: target))
+        XCTAssertTrue(mode(1280, 720, fps: 25).isPreferred(to: vga, target: target))
+        XCTAssertTrue(vga.isPreferred(to: mode(640, 480, fps: 15), target: target))
+        XCTAssertTrue(mode(320, 240, fps: 30).isPreferred(to: mode(160, 120, fps: 30), target: target))
+        XCTAssertTrue(mode(1280, 720, fps: 60).isPreferred(to: vga, target: nil))
+        let fractional = LookToSpeakCameraFormat(width: 640, height: 480, frameDuration: CMTime(value: 1001, timescale: 30_000))
+        XCTAssertTrue(fractional.isPreferred(to: vga, target: target))
     }
 
-    func testStandbyRateKeepsARealModelFrameGridAcrossSupportedRanges() {
+    func testCaptureRateKeepsTheSameRealModelFrameGridAcrossSupportedRanges() {
         func interval(_ fps: Int32) -> CMTime { CMTime(value: 1, timescale: fps) }
         let continuous = [interval(30)...interval(15)]
-        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, standby: true), interval(25))
-        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, standby: false), interval(30))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, target: interval(25)), interval(25))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: continuous, target: nil), interval(30))
         let discrete = [interval(60)...interval(60), interval(30)...interval(30), interval(15)...interval(15)]
-        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: discrete, standby: true), interval(30))
-        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: [interval(20)...interval(10)], standby: true), interval(20))
-        XCTAssertNil(LookToSpeakCameraFormat.frameDuration(in: [], standby: true))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: discrete, target: interval(25)), interval(30))
+        XCTAssertEqual(LookToSpeakCameraFormat.frameDuration(in: [interval(20)...interval(10)], target: interval(25)), interval(20))
+        XCTAssertNil(LookToSpeakCameraFormat.frameDuration(in: [], target: interval(25)))
     }
 
-    func testSettledStandbyGazeStaysReadyBetweenChecksAndFocusUsesTheNextFrame() {
+    func testVerifiedFocusSlowsLandmarksUntilAFreshAudibleFrameWithoutAdmittingSpeech() {
+        var activity = LookToSpeakSpeechActivity()
         let config = LookToSpeakSettings.Configuration()
-        let slow = LookToSpeakCameraPhase.verifiedStandby.analysisRate(for: config)
+        XCTAssertEqual(activity.phase(verifiedGaze: false, now: 10), .responsive)
+        XCTAssertEqual(activity.phase(verifiedGaze: true, now: 10), .verifiedQuiet)
+        activity.observe(rms: 20, floor: 60, capturedAt: 10, now: 10)
+        XCTAssertEqual(activity.phase(verifiedGaze: true, now: 10), .verifiedQuiet)
+        activity.observe(rms: 20, floor: 15, capturedAt: 10, now: 10)
+        XCTAssertEqual(activity.phase(verifiedGaze: true, now: 10).analysisRate(for: config), config.cameraFramesPerSecond)
+        activity.observe(rms: 80, floor: 60, capturedAt: 11, now: 10.1)
+        activity.observe(rms: 80, floor: 60, capturedAt: 9, now: 10.1)
+        XCTAssertEqual(activity.phase(verifiedGaze: true, now: 10.4), .responsive)
+        XCTAssertEqual(activity.phase(verifiedGaze: true, now: 10.5), .verifiedQuiet)
+    }
+
+    func testSettledGazeStaysReadyBetweenQuietChecksAndFocusUsesTheNextFrame() {
+        let config = LookToSpeakSettings.Configuration()
+        let slow = LookToSpeakCameraPhase.verifiedQuiet.analysisRate(for: config)
         XCTAssertEqual(slow, 6.25)
-        XCTAssertEqual(LookToSpeakCameraPhase.standby.analysisRate(for: config), config.cameraFramesPerSecond)
+        XCTAssertEqual(LookToSpeakCameraPhase.responsive.analysisRate(for: config), config.cameraFramesPerSecond)
         var cadence = LookToSpeakAnalysisCadence()
         var gate = LookToSpeakGate(configuration: config)
         gate.start(now: 100)
@@ -56,7 +75,7 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertFalse(gate.hasVerifiedGaze(now: focus + config.visualMaximumAge))
         var strict = config
         strict.visualMaximumAge = 0.15
-        XCTAssertEqual(LookToSpeakCameraPhase.verifiedStandby.analysisRate(for: strict), strict.cameraFramesPerSecond)
+        XCTAssertEqual(LookToSpeakCameraPhase.verifiedQuiet.analysisRate(for: strict), strict.cameraFramesPerSecond)
     }
 
     /// Visible progress requires both distinct samples and their real stable duration.

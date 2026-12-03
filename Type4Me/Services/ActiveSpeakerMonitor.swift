@@ -99,7 +99,7 @@ final class ActiveSpeakerMonitor {
     private var predictingGeneration: Int?
     private var lastPredictionRequest: TimeInterval = 0
     private var audio: [Int16] = []
-    private var inferenceRMS = ActiveSpeakerTiming.minimumInferenceRMS
+    private(set) var inferenceRMS = ActiveSpeakerTiming.minimumInferenceRMS
     private var audioWindowEnergy: (sourceEnd: TimeInterval, hasEnergy: Bool)?
     private var lastSubmittedAudioEnd: TimeInterval?
     private var readinessChecks = 0

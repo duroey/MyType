@@ -1,17 +1,35 @@
 import Foundation
 
-enum LookToSpeakCameraPhase: Sendable {
-    case focused, standby, verifiedStandby
-
-    var inStandby: Bool { self != .focused }
+enum LookToSpeakCameraPhase: String, Sendable {
+    case responsive, verifiedQuiet
 
     func analysisRate(for configuration: LookToSpeakSettings.Configuration) -> Double {
         // Four 25 fps frames between checks, with time for one late frame before freshness expires.
         let interval = 4 * ActiveSpeakerInputTiming.standard25.videoFrameInterval
-        guard self == .verifiedStandby,
+        guard self == .verifiedQuiet,
               configuration.visualMaximumAge >= interval + ActiveSpeakerInputTiming.standard25.videoFrameInterval
         else { return configuration.cameraFramesPerSecond }
         return min(configuration.cameraFramesPerSecond, 1 / interval)
+    }
+}
+
+/// Keeps landmark analysis responsive through the current model window after an audible PCM packet.
+struct LookToSpeakSpeechActivity {
+    private var lastAudibleAt: TimeInterval?
+
+    mutating func observe(rms: Float, floor: Double, capturedAt: TimeInterval, now: TimeInterval) {
+        guard floor.isFinite, floor > 0, rms.isFinite, Double(rms) >= floor,
+              capturedAt.isFinite, capturedAt >= 0, now >= capturedAt,
+              now - capturedAt <= ActiveSpeakerTiming.maximumCaptureAge else { return }
+        lastAudibleAt = max(lastAudibleAt ?? capturedAt, capturedAt)
+    }
+
+    func phase(verifiedGaze: Bool, now: TimeInterval) -> LookToSpeakCameraPhase {
+        guard verifiedGaze else { return .responsive }
+        if let lastAudibleAt, now >= lastAudibleAt, now - lastAudibleAt <= ActiveSpeakerTiming.maximumCaptureAge {
+            return .responsive
+        }
+        return .verifiedQuiet
     }
 }
 

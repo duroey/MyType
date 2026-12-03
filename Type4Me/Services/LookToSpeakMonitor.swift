@@ -90,7 +90,8 @@ final class LookToSpeakMonitor {
         var peakIdentityProgress = 0.0
     }
     private var calibrationAttemptDiagnostics: CalibrationAttemptDiagnostics?
-    private var cameraPhase = LookToSpeakCameraPhase.focused
+    private var cameraPhase = LookToSpeakCameraPhase.responsive
+    private var speechActivity = LookToSpeakSpeechActivity()
     private var cameraDeviceID: String?
     private var cameraSourceEpoch: Int?
     private let profileStore: any OwnerFaceProfileStoring
@@ -205,7 +206,8 @@ final class LookToSpeakMonitor {
         if requested {
             guard wasInStandby != inStandby else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            updateCameraPhase(verifiedGaze: gate.hasVerifiedGaze(now: now))
+            speechActivity = LookToSpeakSpeechActivity()
+            updateCameraPhase(verifiedGaze: gate.hasVerifiedGaze(now: now), now: now, expedite: !inStandby)
             if inStandby {
                 finishStartupTiming(now: now)
                 activeSpeaker.enterCameraStandby()
@@ -309,6 +311,7 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   clearReference: Whether partial or invalid calibration must also be discarded.
     private func stopCapture(clearReference: Bool) {
+        speechActivity = LookToSpeakSpeechActivity()
         invalidateFacePresence()
         let diagnosticAttempt = calibrationAttemptDiagnostics
         calibrationAttemptDiagnostics = nil
@@ -449,6 +452,15 @@ final class LookToSpeakMonitor {
             readinessTiming?.record(.microphoneCapture, at: capturedAt)
             readinessTiming?.record(.microphone, at: now)
             recordSynchronizedInputIfNeeded(now: now)
+        }
+    }
+
+    /// The waiting microphone already computed this RMS. It may speed up landmark checks only.
+    func observeWaitingAudioLevel(_ rms: Float, capturedAt: TimeInterval, now: TimeInterval) {
+        guard requested, !isInStandby, !isCalibrating else { return }
+        speechActivity.observe(rms: rms, floor: activeSpeaker.inferenceRMS, capturedAt: capturedAt, now: now)
+        if cameraPhase == .verifiedQuiet {
+            updateCameraPhase(verifiedGaze: true, now: now)
         }
     }
 
@@ -648,15 +660,15 @@ final class LookToSpeakMonitor {
         visualVotes[gate.lastFrameVote, default: 0] += 1
         let elapsed = now - lastVisualDiagnosticAt
         guard elapsed >= ActiveSpeakerTiming.diagnosticInterval else { return }
+        let count = visualVotes.values.reduce(0, +)
+        let rate = String(format: "%.2f", Double(count) / elapsed)
         if isInStandby {
-            let count = visualVotes.values.reduce(0, +)
-            let rate = String(format: "%.2f", Double(count) / elapsed)
             DebugFileLogger.log("look-to-speak: standby face checks=\(count) measuredHz=\(rate)")
         } else {
             let summary = LookToSpeakGate.FrameVote.allCases.compactMap { vote in
                 visualVotes[vote].map { "\(vote.rawValue):\($0)" }
             }.joined(separator: ",")
-            DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state)")
+            DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state) measuredHz=\(rate) analysis=\(cameraPhase.rawValue)")
         }
         lastVisualDiagnosticAt = now
         visualVotes.removeAll(keepingCapacity: true)
@@ -713,8 +725,6 @@ final class LookToSpeakMonitor {
                 guard requested else { return }
             }
             publish(gate.hasReference ? .waitingForAttention : .calibrating)
-        case .captureIntervalChanged(let interval):
-            activeSpeaker.updateCaptureFrameInterval(interval)
         case .observation(let observation, let frame):
             if let startedAt = calibration.startedAt, observation.timestamp < startedAt { return }
             let hadReference = gate.hasReference
@@ -853,11 +863,11 @@ final class LookToSpeakMonitor {
         onFacePresence?(nil, ProcessInfo.processInfo.systemUptime, configuration.visualMaximumAge)
     }
 
-    private func updateCameraPhase(verifiedGaze: Bool) {
-        let phase: LookToSpeakCameraPhase = isInStandby ? (verifiedGaze ? .verifiedStandby : .standby) : .focused
-        guard phase != cameraPhase else { return }
+    private func updateCameraPhase(verifiedGaze: Bool, now: TimeInterval, expedite: Bool = false) {
+        let phase = speechActivity.phase(verifiedGaze: verifiedGaze, now: now)
+        guard phase != cameraPhase || expedite else { return }
         cameraPhase = phase
-        camera?.setPhase(phase, generation: generation)
+        camera?.setPhase(phase, generation: generation, expedite: expedite)
     }
 
     /// Publishes semantic state so every visible surface can localize it on demand.
@@ -870,7 +880,7 @@ final class LookToSpeakMonitor {
         } else { controlState = newState }
         let now = ProcessInfo.processInfo.systemUptime
         let verifiedGaze = gate.hasVerifiedGaze(now: now)
-        updateCameraPhase(verifiedGaze: verifiedGaze)
+        updateCameraPhase(verifiedGaze: verifiedGaze, now: now)
         let visibleState = LookToSpeakReadinessPresentation.resolve(
             state: controlState, monitoring: requested, calibrating: isCalibrating,
             identityAvailable: identityAvailable, speakerAvailable: activeSpeaker.availability,
@@ -951,7 +961,6 @@ final class LookToSpeakMonitor {
 private enum LookToSpeakCameraEvent: Sendable {
     case startup(LookToSpeakStartupTiming.Stage, TimeInterval)
     case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil, at: TimeInterval)
-    case captureIntervalChanged(TimeInterval?)
     case observation(LookToSpeakObservation, ActiveSpeakerVideoFrame?)
     case facePresenceInterrupted
     case speakerFrame(ActiveSpeakerVideoFrame)
@@ -989,7 +998,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var activeGeneration: Int?
     private var configuration = LookToSpeakSettings.Configuration()
     private var analysisCadence = LookToSpeakAnalysisCadence()
-    private var phase = LookToSpeakCameraPhase.focused
+    private var phase = LookToSpeakCameraPhase.responsive
     private var reportedFirstImage = false
     private var initialFrameCount = 0
     private var firstFrameTime: TimeInterval = 0
@@ -1065,35 +1074,16 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
-    func setPhase(_ newPhase: LookToSpeakCameraPhase, generation: Int) {
+    func setPhase(_ newPhase: LookToSpeakCameraPhase, generation: Int, expedite: Bool) {
         queue.async { [self] in
-            guard isCurrent(generation), activeGeneration == generation, phase != newPhase else { return }
-            let wasInStandby = phase.inStandby
+            guard isCurrent(generation), activeGeneration == generation else { return }
             phase = newPhase
-            if newPhase != .verifiedStandby { analysisCadence.analyzeNextFrame() }
-            guard wasInStandby != newPhase.inStandby,
-                  let input = session?.inputs.first as? AVCaptureDeviceInput,
-                  !HardwareCompanionInputConfiguration.matchesProductName(input.device.localizedName) else { return }
-            let device = input.device
-            do {
-                try device.lockForConfiguration()
-                defer { device.unlockForConfiguration() }
-                guard applyFrameDuration(to: device) else { return }
-                let interval = logCaptureRate(device)
-                receive(.captureIntervalChanged(interval), generation)
-            } catch {
-                DebugFileLogger.log("look-to-speak: camera cadence lock unavailable; keeping current rate")
-            }
+            if expedite || newPhase == .responsive { analysisCadence.analyzeNextFrame() }
         }
     }
 
-    /// Uses only durations advertised by the current format, without rebuilding the session.
-    @discardableResult
-    private func applyFrameDuration(to device: AVCaptureDevice) -> Bool {
-        let standby = phase.inStandby && !HardwareCompanionInputConfiguration.matchesProductName(device.localizedName)
-        guard let duration = LookToSpeakCameraFormat.frameDuration(for: device.activeFormat, standby: standby),
-              device.activeVideoMinFrameDuration != duration || device.activeVideoMaxFrameDuration != duration
-        else { return false }
+    /// Apply both negotiated limits even when this format currently advertises the same default.
+    private func applyFrameDuration(_ duration: CMTime, to device: AVCaptureDevice) {
         if duration > device.activeVideoMaxFrameDuration {
             device.activeVideoMaxFrameDuration = duration
             device.activeVideoMinFrameDuration = duration
@@ -1101,16 +1091,16 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
             device.activeVideoMinFrameDuration = duration
             device.activeVideoMaxFrameDuration = duration
         }
-        return true
     }
 
-    private func logCaptureRate(_ device: AVCaptureDevice) -> TimeInterval? {
+    private func logCaptureRate(_ device: AVCaptureDevice, requested: CMTime?) -> TimeInterval? {
         let size = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
         let interval = device.activeVideoMinFrameDuration
         let fixed = interval.isNumeric && interval > .zero && interval == device.activeVideoMaxFrameDuration
             ? interval.seconds : nil
         let fps = fixed.map { String(format: "%.2f", 1 / $0) } ?? "variable"
-        DebugFileLogger.log("look-to-speak: camera configured width=\(size.width) height=\(size.height) fps=\(fps) standby=\(phase.inStandby)")
+        let requestedFPS = requested.map { String(format: "%.2f", 1 / $0.seconds) } ?? "negotiated"
+        DebugFileLogger.log("look-to-speak: camera configured width=\(size.width) height=\(size.height) fps=\(fps) requestedFPS=\(requestedFPS)")
         return fixed
     }
 
@@ -1155,7 +1145,9 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
         do {
             let input = try AVCaptureDeviceInput(device: device)
-            let selection = LookToSpeakCameraFormat.preferred(for: device)
+            let inputTiming: ActiveSpeakerInputTiming =
+                HardwareCompanionInputConfiguration.matchesProductName(device.localizedName) ? .companion20 : .standard25
+            let selection = LookToSpeakCameraFormat.preferred(for: device, inputTiming: inputTiming)
             let session = AVCaptureSession()
             let output = AVCaptureVideoDataOutput()
             output.alwaysDiscardsLateVideoFrames = true
@@ -1184,7 +1176,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                     try device.lockForConfiguration()
                     locked = true
                     device.activeFormat = selection.format
-                    applyFrameDuration(to: device)
+                    applyFrameDuration(selection.mode.frameDuration, to: device)
                 } catch {
                     DebugFileLogger.log("look-to-speak: camera format lock unavailable; using negotiated format")
                 }
@@ -1206,9 +1198,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 tearDown()
                 return
             }
-            let inputTiming: ActiveSpeakerInputTiming =
-                HardwareCompanionInputConfiguration.matchesProductName(device.localizedName) ? .companion20 : .standard25
-            let fixedInterval = logCaptureRate(device)
+            let fixedInterval = logCaptureRate(device, requested: locked ? selection?.mode.frameDuration : nil)
             receive(.started(deviceID: device.uniqueID, inputTiming: inputTiming,
                              captureFrameInterval: inputTiming == .standard25 ? fixedInterval : nil,
                              at: ProcessInfo.processInfo.systemUptime), generation)

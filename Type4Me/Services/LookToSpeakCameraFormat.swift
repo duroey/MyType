@@ -3,45 +3,44 @@ import AVFoundation
 struct LookToSpeakCameraFormat {
     let width: Int32
     let height: Int32
-    let minFrameDuration: CMTime
+    let frameDuration: CMTime
 
     // VGA is the existing capture resolution for face recognition and lip landmarks.
     private var meetsFaceResolution: Bool { min(width, height) >= 480 && max(width, height) >= 640 }
     private var pixels: Int64 { Int64(width) * Int64(height) }
 
-    func isPreferred(to other: Self) -> Bool {
+    func isPreferred(to other: Self, target: CMTime?) -> Bool {
         if meetsFaceResolution != other.meetsFaceResolution { return meetsFaceResolution }
-        if minFrameDuration != other.minFrameDuration { return minFrameDuration < other.minFrameDuration }
+        if frameDuration != other.frameDuration {
+            if let target, frameDuration <= target, other.frameDuration <= target {
+                return frameDuration > other.frameDuration
+            }
+            return frameDuration < other.frameDuration
+        }
         return meetsFaceResolution ? pixels < other.pixels : pixels > other.pixels
     }
 
-    /// At standby use the slowest supported rate that still supplies the model's real frame grid.
-    /// Devices with only slower modes retain their fastest available rate.
-    static func frameDuration(in ranges: [ClosedRange<CMTime>], standby: Bool) -> CMTime? {
+    /// Pick the slowest supported rate that supplies distinct frames on the model grid.
+    /// A nil target preserves the companion camera's existing capture negotiation.
+    static func frameDuration(in ranges: [ClosedRange<CMTime>], target: CMTime?) -> CMTime? {
         let fastest = ranges.map(\.lowerBound).min()
-        guard standby else { return fastest }
-        let target = CMTime(value: 1, timescale: Int32(ActiveSpeakerInputTiming.standard25.rawValue))
+        guard let target else { return fastest }
         return ranges.filter { $0.lowerBound <= target }.map { min(target, $0.upperBound) }.max() ?? fastest
     }
 
-    static func frameDuration(for format: AVCaptureDevice.Format, standby: Bool) -> CMTime? {
-        let ranges: [ClosedRange<CMTime>] = format.videoSupportedFrameRateRanges.compactMap { range in
-            let fast = range.minFrameDuration, slow = range.maxFrameDuration
-            guard fast.isNumeric, slow.isNumeric, fast > .zero, slow >= fast else { return nil }
-            return fast...slow
-        }
-        return frameDuration(in: ranges, standby: standby)
-    }
-
-    static func preferred(for device: AVCaptureDevice) -> (format: AVCaptureDevice.Format, mode: Self)? {
+    static func preferred(for device: AVCaptureDevice, inputTiming: ActiveSpeakerInputTiming) -> (format: AVCaptureDevice.Format, mode: Self)? {
+        let target = inputTiming == .standard25 ? CMTime(value: 1, timescale: Int32(inputTiming.rawValue)) : nil
         var best: (format: AVCaptureDevice.Format, mode: Self)?
         for format in device.formats {
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            guard size.width > 0, size.height > 0,
-                  let interval = format.videoSupportedFrameRateRanges.map(\.minFrameDuration)
-                    .filter({ $0.isNumeric && $0 > .zero }).min() else { continue }
-            let mode = Self(width: size.width, height: size.height, minFrameDuration: interval)
-            if let best, !mode.isPreferred(to: best.mode) { continue }
+            let ranges: [ClosedRange<CMTime>] = format.videoSupportedFrameRateRanges.compactMap { range in
+                let fast = range.minFrameDuration, slow = range.maxFrameDuration
+                guard fast.isNumeric, slow.isNumeric, fast > .zero, slow >= fast else { return nil }
+                return fast...slow
+            }
+            guard size.width > 0, size.height > 0, let interval = frameDuration(in: ranges, target: target) else { continue }
+            let mode = Self(width: size.width, height: size.height, frameDuration: interval)
+            if let best, !mode.isPreferred(to: best.mode, target: target) { continue }
             best = (format, mode)
         }
         return best
