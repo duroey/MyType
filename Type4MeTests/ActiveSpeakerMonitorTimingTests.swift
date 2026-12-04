@@ -186,6 +186,30 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRoomSpeechWaitsForMatchingOwnerMotionAndReusesBufferedInput() async throws {
+        var mouth: LookToSpeakMouthEvidence?
+        let (monitor, worker, clock) = await makeMonitor(.standard25) { _ in mouth }
+        defer { monitor.stop() }
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 400, amplitude: 900)
+        XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+        XCTAssertTrue(worker.jobs.isEmpty)
+
+        mouth = .init(startedAt: clock.now - 0.08, endedAt: clock.now, burstEpoch: 1, sourceEpoch: 2)
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
+        XCTAssertTrue(worker.jobs.isEmpty)
+        mouth = .init(startedAt: 100.01, endedAt: 100.05, burstEpoch: 1, sourceEpoch: 1)
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
+        XCTAssertTrue(worker.jobs.isEmpty)
+
+        let motionStart = clock.now - 0.08
+        mouth = .init(startedAt: motionStart, endedAt: clock.now, burstEpoch: 2, sourceEpoch: 1)
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
+        let job = try XCTUnwrap(worker.jobs.first)
+        XCTAssertLessThan(job.startedAt, motionStart)
+        XCTAssertTrue(job.samples.allSatisfy { $0 == 900 })
+    }
+
     /// Silence and a delayed camera callback still supply a fresh input for the gaze checkmark.
     @MainActor
     func testQuietOverlappingCaptureIsReadyAcrossCallbackDelays() async {
@@ -241,7 +265,10 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     /// A source switch clears all history and rejects the old queued result before another job runs.
     @MainActor
     func testSourceSwitchRejectsOldCompletionAndFreezesEachJobCadence() async throws {
-        let (monitor, worker, clock) = await makeMonitor(.companion20)
+        var track = 1
+        let (monitor, worker, clock) = await makeMonitor(.companion20) { now in
+            .init(startedAt: now - 0.1, endedAt: now, burstEpoch: 1, sourceEpoch: track)
+        }
         defer { monitor.stop() }
         feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
         let old = try XCTUnwrap(worker.jobs.first)
@@ -254,6 +281,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
         let oldGeneration = monitor.sourceGeneration
         monitor.configureInput(deviceID: "ordinary-camera", inputTiming: .standard25)
+        track = 2
         XCTAssertGreaterThan(monitor.sourceGeneration, oldGeneration)
         XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
         XCTAssertNil(monitor.evidenceClockSnapshot)
@@ -352,11 +380,14 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     /// Returns:
     ///   Monitor, inspectable bounded worker and manually advanced monotonic clock.
     @MainActor
-    private func makeMonitor(_ timing: ActiveSpeakerInputTiming) async
+    private func makeMonitor(_ timing: ActiveSpeakerInputTiming,
+                             ownerMouthEvidence: @escaping (TimeInterval) -> LookToSpeakMouthEvidence? = { now in
+                                 .init(startedAt: now - 0.4, endedAt: now, burstEpoch: 1, sourceEpoch: 1)
+                             }) async
         -> (ActiveSpeakerMonitor, Worker, Clock) {
         let worker = Worker()
         let clock = Clock()
-        let monitor = ActiveSpeakerMonitor(worker: worker, uptime: { clock.now })
+        let monitor = ActiveSpeakerMonitor(worker: worker, uptime: { clock.now }, ownerMouthEvidence: ownerMouthEvidence)
         let ready = expectation(description: "fixture model readiness")
         monitor.onAvailabilityChange = { if $0 { ready.fulfill() } }
         monitor.start()

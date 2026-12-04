@@ -99,7 +99,9 @@ final class LookToSpeakMonitor {
     private var enrollmentHandoff = OwnerFaceEnrollmentHandoff()
     private var identityAvailable: Bool?
     private let isEnabled: @Sendable () -> Bool
-    private let activeSpeaker = ActiveSpeakerMonitor()
+    private lazy var activeSpeaker = ActiveSpeakerMonitor { [weak self] now in
+        self?.gate.mouthEvidence(now: now)
+    }
     private struct SpeechAdmission {
         let attentionEpoch: Int
         let sourceGeneration: Int
@@ -741,12 +743,12 @@ final class LookToSpeakMonitor {
                 speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
+            gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
             if !isCalibrating, let frame {
                 activeSpeaker.consumeVideo(frame)
                 recordSynchronizedInputIfNeeded(now: now)
                 if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
-            gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
             recordVisualVote(now: now)
             if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
             if !isCalibrating, frame == nil { invalidateSpeakerFrame() }

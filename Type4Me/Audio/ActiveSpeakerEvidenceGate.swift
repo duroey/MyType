@@ -85,7 +85,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     private var latestWindowStartedAt: TimeInterval?
     private var latestWindowEndedAt: TimeInterval?
     private var latestAnalyzedAt: TimeInterval?
-    private var latestJointPositiveTimes: [TimeInterval] = []
+    private var latestPositiveRuns: [[TimeInterval]] = []
     private var notBefore: TimeInterval = 0
     private var resetBoundaryIsValid = true
     private var authorized = false
@@ -163,22 +163,22 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         latestAnalyzedAt = prediction.analyzedAt
 
         let firstRecentIndex = max(0, prediction.window.rawValue - configuration.recentFrameCount)
-        let jointPositiveTimes = (firstRecentIndex..<prediction.window.rawValue).compactMap {
-            index -> TimeInterval? in
+        let positiveRuns = (firstRecentIndex..<prediction.window.rawValue).split { index in
             let timestamp = prediction.windowStartedAt + Double(index) * prediction.captureFrameInterval
-            guard timestamp >= notBefore,
-                  prediction.avSpeaking[index] >= configuration.avSpeakingThreshold,
-                  prediction.visualSpeaking[index] >= configuration.visualSpeakingThreshold else { return nil }
-            return timestamp
+            return timestamp < notBefore
+                || prediction.avSpeaking[index] < configuration.avSpeakingThreshold
+                || prediction.visualSpeaking[index] < configuration.visualSpeakingThreshold
+        }.map { indices in
+            indices.map { prediction.windowStartedAt + Double($0) * prediction.captureFrameInterval }
         }
-        guard jointPositiveTimes.count >= configuration.minimumPositiveFrames,
-              let firstPositiveAt = jointPositiveTimes.first,
-              let lastPositiveAt = jointPositiveTimes.last,
+        guard positiveRuns.joined().count >= configuration.minimumPositiveFrames,
+              let firstPositiveAt = positiveRuns.first?.first,
+              let lastPositiveAt = positiveRuns.last?.last,
               isFresh(lastPositiveAt, maximumAge: configuration.maximumPositiveAge, now: now) else {
             revoke()
             return
         }
-        latestJointPositiveTimes = jointPositiveTimes
+        latestPositiveRuns = positiveRuns
         if !authorized {
             authorizationEpoch &+= 1
             speechStartedAt = firstPositiveAt
@@ -269,7 +269,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
             guard end.isFinite, end >= boundary, end <= now else { return nil }
         }
         let lowerBound = max(notBefore, boundary)
-        let qualifyingTimes = latestJointPositiveTimes.filter { timestamp in
+        let qualifyingTimes = latestPositiveRuns.joined().filter { timestamp in
             timestamp >= lowerBound && (end.map { timestamp <= $0 } ?? true)
         }
         guard qualifyingTimes.count >= configuration.minimumPositiveFrames,
@@ -277,7 +277,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         return first...last
     }
 
-    /// Keeps the model quorum while requiring a measured mouth anchor in the same window.
+    /// Matches one continuous run of positive model frames to the measured lip movement.
     ///
     /// Args:
     ///   now: Shared monotonic query time.
@@ -285,21 +285,25 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     ///   mouthInterval: Raw lip interval already clipped to the hard boundary.
     ///   registrationTolerance: Small allowance for different camera/model sampling grids.
     /// Returns:
-    ///   Every qualifying model-frame time from one window, or nil without both proofs.
-    ///   One mouth overlap is sufficient; the original three-frame model quorum is unchanged.
+    ///   The latest matching run with a full quorum after the hard boundary.
     func speechEvidenceFrameTimes(
         now: TimeInterval, notBefore boundary: TimeInterval,
         mouthInterval: ClosedRange<TimeInterval>, registrationTolerance: TimeInterval
     ) -> [TimeInterval]? {
-        guard speechEvidenceInterval(now: now, notBefore: boundary) != nil,
+        guard boundary.isFinite, boundary >= 0, boundary <= now, isAuthorized(now: now),
               mouthInterval.lowerBound.isFinite, mouthInterval.upperBound.isFinite,
               mouthInterval.lowerBound >= boundary, mouthInterval.upperBound <= now,
               registrationTolerance.isFinite, registrationTolerance >= 0 else { return nil }
         let start = max(boundary, mouthInterval.lowerBound - registrationTolerance)
         let end = min(now, mouthInterval.upperBound + registrationTolerance)
-        let times = latestJointPositiveTimes.filter { $0 >= max(notBefore, boundary) }
-        guard times.contains(where: { (start...end).contains($0) }) else { return nil }
-        return times
+        for run in latestPositiveRuns.reversed() {
+            let eligible = run.drop(while: { $0 < boundary })
+            if eligible.count >= configuration.minimumPositiveFrames,
+               eligible.contains(where: (start...end).contains) {
+                return Array(eligible)
+            }
+        }
+        return nil
     }
 
     /// Clears live evidence once, while retaining replay protection and reset boundaries.
@@ -313,7 +317,7 @@ struct ActiveSpeakerEvidenceGate: Sendable {
         authorized = false
         speechStartedAt = nil
         latestSpeechAt = nil
-        latestJointPositiveTimes.removeAll(keepingCapacity: true)
+        latestPositiveRuns.removeAll(keepingCapacity: true)
     }
 
     /// Validates a probability without clamping invalid model output into acceptance.

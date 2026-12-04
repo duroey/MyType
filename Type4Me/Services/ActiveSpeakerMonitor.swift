@@ -90,6 +90,7 @@ final class ActiveSpeakerMonitor {
     var authorizationEpoch: Int { gate.authorizationEpoch }
     private let worker: any ActiveSpeakerPredicting
     private let uptime: () -> TimeInterval
+    private let ownerMouthEvidence: (TimeInterval) -> LookToSpeakMouthEvidence?
     private(set) var inputTiming = ActiveSpeakerInputTiming.standard25
     private var startupFrameInterval: TimeInterval?
     private var cameraDeviceID: String?
@@ -124,11 +125,12 @@ final class ActiveSpeakerMonitor {
     private var futureAudioFrames = 0
     private var receivedVideoFrames = 0
     private var quietAudioWindows = 0
+    private var noMouthChecks = 0
 
     /// Creates the production serial model worker without opening either capture device.
-    init() {
-        worker = ActiveSpeakerModelWorker()
-        uptime = { ProcessInfo.processInfo.systemUptime }
+    convenience init(ownerMouthEvidence: @escaping (TimeInterval) -> LookToSpeakMouthEvidence?) {
+        self.init(worker: ActiveSpeakerModelWorker(), uptime: { ProcessInfo.processInfo.systemUptime },
+                  ownerMouthEvidence: ownerMouthEvidence)
     }
 
     /// Injects a bounded inference worker and clock for deterministic lifecycle verification.
@@ -136,9 +138,12 @@ final class ActiveSpeakerMonitor {
     /// Args:
     ///   worker: Production-compatible prediction boundary; fixtures need no model or hardware.
     ///   uptime: Monotonic time source shared by synthetic captures and completion callbacks.
-    init(worker: any ActiveSpeakerPredicting, uptime: @escaping () -> TimeInterval) {
+    ///   ownerMouthEvidence: Latest measured lip movement on the verified camera track.
+    init(worker: any ActiveSpeakerPredicting, uptime: @escaping () -> TimeInterval,
+         ownerMouthEvidence: @escaping (TimeInterval) -> LookToSpeakMouthEvidence?) {
         self.worker = worker
         self.uptime = uptime
+        self.ownerMouthEvidence = ownerMouthEvidence
     }
 
     /// Freezes the actual selected camera's cadence before accepting its first frame.
@@ -421,7 +426,7 @@ final class ActiveSpeakerMonitor {
     ///   notBefore: Hard focus, attention and reset boundary.
     ///   interval: Raw mouth interval clipped to that same boundary.
     /// Returns:
-    ///   All positive speaking-frame times from one fresh window, or nil without both proofs.
+    ///   One contiguous run of positive frames matched to the measured lip motion.
     func speechEvidenceFrameTimes(now: TimeInterval, notBefore: TimeInterval,
                                   matchingMouth interval: ClosedRange<TimeInterval>) -> [TimeInterval]? {
         gate.expire(now: now)
@@ -481,10 +486,20 @@ final class ActiveSpeakerMonitor {
     private func schedulePrediction(now: TimeInterval) {
         let inputTiming = self.inputTiming
         guard running, scoringEnabled, availability == true, predictingGeneration == nil,
-              now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval,
-              let window = synchronizedWindow(now: now),
+              now - lastPredictionRequest >= ActiveSpeakerTiming.inferenceInterval else { return }
+        defer { logDiagnosticsIfNeeded(now: now) }
+        guard let mouth = ownerMouthEvidence(now), mouth.sourceEpoch == cameraEpoch,
+              let motion = mouth.matchingInterval(now: now, notBefore: evidenceNotBefore, tolerance: 0) else {
+            noMouthChecks += 1
+            return
+        }
+        guard let window = synchronizedWindow(now: now),
               lastSubmittedAudioEnd.map({ window.sourceEnd - $0 > 0.5 / Double(ActiveSpeakerMFCC.sampleRate) }) ?? true
         else { return }
+        // Keep capturing both streams. Only score a window that could pass the final lip match.
+        let tolerance = ActiveSpeakerTiming.videoMatchTolerance
+        guard window.endedAt + tolerance >= motion.lowerBound,
+              window.startedAt - tolerance <= motion.upperBound else { return }
 
         if audioWindowEnergy?.sourceEnd != window.sourceEnd {
             let hasEnergy = ActiveSpeakerInputSelection.hasSustainedEnergy(
@@ -493,7 +508,6 @@ final class ActiveSpeakerMonitor {
             audioWindowEnergy = (window.sourceEnd, hasEnergy)
             if !hasEnergy {
                 quietAudioWindows += 1
-                logDiagnosticsIfNeeded(now: now)
             }
         }
         guard audioWindowEnergy?.hasEnergy == true else { return }
@@ -502,7 +516,6 @@ final class ActiveSpeakerMonitor {
             configuration: window.selection
         ) else {
             missingVideoWindows += 1
-            logDiagnosticsIfNeeded(now: now)
             return
         }
         let samples = Array(audio[window.samples])
@@ -549,7 +562,7 @@ final class ActiveSpeakerMonitor {
             return "\(reason.rawValue):\(count)"
         }.joined(separator: ",")
         DebugFileLogger.log(
-            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] readyChecks=\(readyChecks)/\(readinessChecks) lastInferenceMs=\(lastInferenceMilliseconds)"
+            "active-speaker: scheduling predictions=\(completedPredictions) audioFrames=\(receivedAudioFrames) unknownAudioTimes=\(unknownAudioTimes) staleAudioFrames=\(staleAudioFrames) futureAudioFrames=\(futureAudioFrames) videoFrames=\(receivedVideoFrames) quietAudioWindows=\(quietAudioWindows) missingVideoWindows=\(missingVideoWindows) sourceResets=\(sourceResets) resetReasons=[\(reasons)] readyChecks=\(readyChecks)/\(readinessChecks) lastInferenceMs=\(lastInferenceMilliseconds) noMouthChecks=\(noMouthChecks)"
         )
         readinessChecks = 0
         readyChecks = 0
@@ -559,6 +572,7 @@ final class ActiveSpeakerMonitor {
         futureAudioFrames = 0
         receivedVideoFrames = 0
         quietAudioWindows = 0
+        noMouthChecks = 0
         missingVideoWindows = 0
         sourceResets = 0
         sourceResetReasons.removeAll(keepingCapacity: true)

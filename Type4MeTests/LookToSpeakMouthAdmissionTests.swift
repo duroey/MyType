@@ -43,13 +43,32 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
     }
 
     /// Later positive voiced frames remain available to energy checks after a short mouth anchor.
-    func testShortOpeningKeepsTheLaterVoicedBodyInTheSameWindow() throws {
+    func testShortOpeningKeepsTheContinuousVoicedBody() throws {
         let visual = movingVisual()
-        let speaker = speakerGate(start: 100.96, now: 101.39, positives: [3, 6, 7])
+        let speaker = speakerGate(start: 100.96, now: 101.39, positives: [3, 4, 5, 6, 7])
         let interval = try XCTUnwrap(admittedInterval(visual, speaker: speaker, now: 101.39))
         XCTAssertEqual(interval.lowerBound, 101.08, accuracy: 0.000001)
         XCTAssertEqual(interval.upperBound, 101.24, accuracy: 0.000001)
         XCTAssertGreaterThan(interval.upperBound, try XCTUnwrap(visual.mouthEvidence(now: 101.39)).endedAt)
+    }
+
+    func testIsolatedMouthAnchorCannotBorrowLaterPositiveFramesForAQuorum() {
+        let visual = movingVisual()
+        for positives: Set<Int> in [[3, 6, 7], [3, 6, 7, 8, 9]] {
+            let speaker = speakerGate(start: 100.96, now: 101.39, positives: positives)
+            XCTAssertNil(admittedInterval(visual, speaker: speaker, now: 101.39))
+        }
+    }
+
+    func testEnergyCheckReceivesOnlyThePositiveRunMatchedToTheMouth() throws {
+        let speaker = speakerGate(start: 100.96, now: 101.39, positives: [1, 2, 3, 6, 7, 8, 9])
+        let times = try XCTUnwrap(speaker.speechEvidenceFrameTimes(
+            now: 101.39, notBefore: 100, mouthInterval: 101.04...101.08,
+            registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance))
+        XCTAssertEqual(times, [1, 2, 3].map { 100.96 + Double($0) * 0.04 })
+        XCTAssertNil(speaker.speechEvidenceFrameTimes(
+            now: 101.39, notBefore: 101.02, mouthInterval: 101.04...101.08,
+            registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance))
     }
 
     /// Registration may not move an old lip gesture across a new focus/source boundary.
