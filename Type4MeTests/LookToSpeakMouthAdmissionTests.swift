@@ -90,6 +90,25 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
         ))
     }
 
+    /// A pre-click tail may reuse evidence from the same articulation, but never another source or burst.
+    func testClickLeadInNeedsTheSameContinuousSpeakingRunInsideTheEligibleLipInterval() throws {
+        let click = 100.35
+        let boundary = click - FocusStandbyAudio.clickLeadIn
+        let lips = 100.28...100.33
+        func eligible(_ positives: Set<Int>, support: TimeInterval?) -> [TimeInterval]? {
+            speakerGate(start: 100, now: 100.4, positives: positives).speechEvidenceFrameTimes(
+                now: 100.4, notBefore: boundary, mouthInterval: lips,
+                registrationTolerance: ActiveSpeakerTiming.videoMatchTolerance, supportNotBefore: support)
+        }
+        let frames = try XCTUnwrap(eligible([5, 6, 7, 8], support: 100))
+        XCTAssertEqual(frames.count, 2)
+        XCTAssertTrue(frames.allSatisfy { $0 >= boundary && $0 < click })
+        XCTAssertNil(eligible([5, 6, 7, 8], support: nil))      // A different field cannot borrow earlier evidence.
+        XCTAssertNil(eligible([5, 6, 7, 8], support: 100.25))   // Owner/attention changed during the run.
+        XCTAssertNil(eligible([3, 4, 5, 7, 8], support: 100))   // Earlier unrelated speech cannot complete the quorum.
+        XCTAssertNil(eligible([4, 5, 6], support: 100))         // Speech ended before the prefix.
+    }
+
     /// Nearby unrelated speaking moments cannot be joined across either end of a lip burst.
     func testModelPositivesBeforeOrAfterMouthMotionReject() {
         let visual = movingVisual()

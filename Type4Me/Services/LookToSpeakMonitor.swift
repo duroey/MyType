@@ -65,6 +65,7 @@ final class LookToSpeakMonitor {
     var onFacePresence: ((_ present: Bool?, _ capturedAt: TimeInterval, _ maximumAge: TimeInterval) -> Void)?
     var onStateChange: ((LookToSpeakState) -> Void)?
     var onPresentationChange: ((LookToSpeakState) -> Void)?
+    var onSpeakingPrediction: (() -> Void)?
     var onCalibrationChange: ((LookToSpeakCalibrationState) -> Void)?
     var onOwnerProfileChange: ((OwnerFaceProfileState) -> Void)?
     private(set) var state: LookToSpeakState = .disabled
@@ -142,12 +143,15 @@ final class LookToSpeakMonitor {
     ///   isEnabled: Live effective preference probe; tests can disable capture without devices.
     ///   profileStore: Protected local template storage, injectable for hardware-free tests.
     init(isEnabled: @escaping @Sendable () -> Bool = { LookToSpeakSettings.isEnabled() },
-         profileStore: any OwnerFaceProfileStoring = OwnerFaceProfileStore()) {
+         profileStore: any OwnerFaceProfileStoring = OwnerFaceProfileStore(),
+         standbyAudio: FocusStandbyAudio? = nil) {
         self.isEnabled = isEnabled
         self.profileStore = profileStore
         let configuration = LookToSpeakSettings.Configuration.load()
         self.configuration = configuration
         gate = LookToSpeakGate(configuration: configuration)
+        activeSpeaker.standbyAudio = standbyAudio
+        activeSpeaker.onSpeakingPrediction = { [weak self] in self?.onSpeakingPrediction?() }
         activeSpeaker.onAvailabilityChange = { [weak self] available in
             guard let self, self.requested, !self.isCalibrating else { return }
             guard self.isEnabled() else { self.stop(); return }
@@ -179,7 +183,7 @@ final class LookToSpeakMonitor {
 
     /// Starts visual admission after explicit opt-in, with cancellable permission work.
     func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil, inStandby: Bool = false,
-               bufferedSpeechFrom: TimeInterval? = nil) {
+               bufferedEvidenceFrom: TimeInterval? = nil) {
         guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
@@ -221,11 +225,11 @@ final class LookToSpeakMonitor {
                     requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
                     ownerReadyAtFocus: activeSpeaker.hasFreshOwnerCrop(now: now))
                 if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
-                if let bufferedSpeechFrom {
-                    // The current owner track already contains mouth observations from the click.
-                    // Keep their actual times. Admission clips both modalities to this boundary.
+                if let bufferedEvidenceFrom {
+                    // Keep the current owner’s real observations, including support for speech
+                    // spanning a verified click. PCM delivery is bounded separately.
                     gate.expire(now: now)
-                    speechNotBefore = max(speechNotBefore, min(bufferedSpeechFrom, now))
+                    speechNotBefore = max(speechNotBefore, min(bufferedEvidenceFrom, now))
                     speechAdmission = nil
                     activeSpeaker.prepareForNextUtterance(notBefore: speechNotBefore)
                     publish(gate.state)
@@ -444,10 +448,12 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
-    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?) {
+    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?,
+                             precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = []) {
         guard requested, !isInStandby, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
-        activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold)
+        activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold,
+                                   precedingStandbyFrames: precedingStandbyFrames)
         if let capturedAt = timing?.capturedAt, !data.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             guard capturedAt <= now, now - capturedAt <= ActiveSpeakerTiming.maximumCaptureAge else { return }
@@ -568,7 +574,8 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
     func speechEvidenceStart(
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0,
+        includesStandbyClick: Bool = false
     ) -> TimeInterval? {
         guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
               let attentionStart = gate.attentionIntervalStart(now: now) else {
@@ -581,7 +588,8 @@ final class LookToSpeakMonitor {
             recordAdmissionCheck(.mouthNotMeasured, now: now)
             return nil
         }
-        let boundary = max(max(speechNotBefore, activeSpeaker.evidenceNotBefore), max(attentionStart, notBefore))
+        let ownerBoundary = max(speechNotBefore, activeSpeaker.evidenceNotBefore, attentionStart)
+        let boundary = max(ownerBoundary, notBefore)
         // Clip raw lip timestamps before applying registration at model-frame matching.
         guard let matching = mouth.matchingInterval(
             now: now, notBefore: boundary, tolerance: 0
@@ -591,7 +599,8 @@ final class LookToSpeakMonitor {
             return nil
         }
         guard let frames = activeSpeaker.speechEvidenceFrameTimes(
-            now: now, notBefore: boundary, matchingMouth: matching
+            now: now, notBefore: boundary, matchingMouth: matching,
+            supportNotBefore: includesStandbyClick ? ownerBoundary : nil
         ), let first = frames.first else {
             speechAdmission = nil
             let modelReady = activeSpeaker.speechEvidenceStart(now: now, notBefore: boundary) != nil

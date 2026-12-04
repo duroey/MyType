@@ -284,22 +284,29 @@ struct ActiveSpeakerEvidenceGate: Sendable {
     ///   boundary: Hard focus, attention and source-reset lower boundary.
     ///   mouthInterval: Raw lip interval already clipped to the hard boundary.
     ///   registrationTolerance: Small allowance for different camera/model sampling grids.
+    ///   supportNotBefore: Owner/attention boundary when a verified click permits a run to straddle its PCM start.
     /// Returns:
-    ///   The latest matching run with a full quorum after the hard boundary.
+    ///   Eligible timestamps from a single continuous run that met the speaking quorum.
     func speechEvidenceFrameTimes(
         now: TimeInterval, notBefore boundary: TimeInterval,
-        mouthInterval: ClosedRange<TimeInterval>, registrationTolerance: TimeInterval
+        mouthInterval: ClosedRange<TimeInterval>, registrationTolerance: TimeInterval,
+        supportNotBefore: TimeInterval? = nil
     ) -> [TimeInterval]? {
         guard boundary.isFinite, boundary >= 0, boundary <= now, isAuthorized(now: now),
               mouthInterval.lowerBound.isFinite, mouthInterval.upperBound.isFinite,
               mouthInterval.lowerBound >= boundary, mouthInterval.upperBound <= now,
               registrationTolerance.isFinite, registrationTolerance >= 0 else { return nil }
+        let support = supportNotBefore ?? boundary
+        guard support.isFinite, support >= 0, support <= boundary else { return nil }
         let start = max(boundary, mouthInterval.lowerBound - registrationTolerance)
         let end = min(now, mouthInterval.upperBound + registrationTolerance)
         for run in latestPositiveRuns.reversed() {
-            let eligible = run.drop(while: { $0 < boundary })
-            if eligible.count >= configuration.minimumPositiveFrames,
-               eligible.contains(where: (start...end).contains) {
+            let supported = run.drop(while: { $0 < support })
+            guard supported.count >= configuration.minimumPositiveFrames else { continue }
+            // A continuous utterance can straddle the click prefix. Earlier frames can
+            // confirm the same run, but only eligible frames can match lips or select PCM.
+            let eligible = supported.drop(while: { $0 < boundary })
+            if eligible.contains(where: (start...end).contains) {
                 return Array(eligible)
             }
         }

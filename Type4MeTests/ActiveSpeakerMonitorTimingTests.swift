@@ -149,6 +149,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         defer { monitor.stop() }
         monitor.enterCameraStandby()
         let buffer = FocusStandbyAudio()
+        monitor.standbyAudio = buffer
         buffer.configure(owner: 1, standby: true)
         let start = clock.now
         let click = start + 0.08
@@ -163,17 +164,98 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         }
         XCTAssertTrue(worker.jobs.isEmpty)
         monitor.prepareForNextUtterance(notBefore: click)
-        for frame in buffer.resume(clickAt: click, now: clock.now) {
-            monitor.consumeAudio(frame.data, timing: frame.timing)
-        }
+        let frames = buffer.resume(clickAt: click, now: clock.now).frames
+        let tail = try XCTUnwrap(frames.last)
+        monitor.consumeAudio(tail.data, timing: tail.timing, precedingStandbyFrames: frames.dropLast())
         let job = try XCTUnwrap(worker.jobs.first)
         XCTAssertLessThan(job.startedAt, click)
-        XCTAssertEqual(job.samples.first, 200)
+        let firstPacket = Int(((job.startedAt - start) / 0.02).rounded(.down))
+        XCTAssertEqual(job.samples.first, Int16(200 + firstPacket))
         job.complete(at: clock.now)
         await waitForEvidence(monitor, timing: .standard25)
         let matched = try XCTUnwrap(monitor.speechEvidenceFrameTimes(now: clock.now, notBefore: click,
             matchingMouth: click...clock.now))
         XCTAssertTrue(matched.allSatisfy { $0 >= click && $0 < clock.now })
+    }
+
+    @MainActor
+    func testWarmClickHasAFullAlignedModelWindowWithZeroPostclickPacketsAtBothRates() async throws {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, worker, clock) = await makeMonitor(timing)
+            var speakingCallbacks = 0
+            monitor.onSpeakingPrediction = { speakingCallbacks += 1 }
+            monitor.enterCameraStandby()
+            let sourceStart = clock.now
+            let buffer = FocusStandbyAudio()
+            monitor.standbyAudio = buffer
+            buffer.configure(owner: 1, standby: true)
+            var videoIndex = 0
+            for index in 0..<100 {
+                let t = sourceStart + Double(index) * 0.02
+                clock.now = t + 0.02
+                while sourceStart + Double(videoIndex) * timing.videoFrameInterval <= clock.now {
+                    monitor.consumeVideo(.init(timestamp: sourceStart + Double(videoIndex) * timing.videoFrameInterval,
+                                               grayscale: crop(UInt8(videoIndex)), sourceEpoch: 1))
+                    videoIndex += 1
+                }
+                buffer.receive(pcm(Int16(100 + index)), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1)
+            }
+            let click = clock.now
+            buffer.pinClick(at: click)
+            XCTAssertTrue(worker.jobs.isEmpty)
+            monitor.prepareForNextUtterance(notBefore: sourceStart)
+            let promotion = buffer.resume(clickAt: click, now: clock.now)
+            let tail = try XCTUnwrap(promotion.frames.last)
+            monitor.consumeAudio(tail.data, timing: tail.timing, precedingStandbyFrames: promotion.frames.dropLast())
+            let job = try XCTUnwrap(worker.jobs.first)
+            XCTAssertEqual(worker.jobs.count, 1)
+            XCTAssertEqual(job.samples.count, timing.sampleCount(for: .responsive))
+            XCTAssertEqual(Set(job.faces.compactMap(\.first)).count, 10)
+            let firstSample = Int(((job.startedAt - sourceStart) * 16_000).rounded())
+            XCTAssertEqual(job.samples, (firstSample..<(firstSample + job.samples.count)).map { Int16(100 + $0 / 320) })
+            job.complete(at: clock.now)
+            await waitForEvidence(monitor, timing: timing)
+            XCTAssertEqual(speakingCallbacks, 1)
+            let prefix = try XCTUnwrap(promotion.clickAudioStart)
+            let matched = try XCTUnwrap(monitor.speechEvidenceFrameTimes(
+                now: clock.now, notBefore: prefix, matchingMouth: prefix...click, supportNotBefore: sourceStart))
+            XCTAssertTrue(matched.allSatisfy { $0 >= prefix && $0 < click })
+            XCTAssertNil(monitor.speechEvidenceFrameTimes(now: clock.now, notBefore: click, matchingMouth: click...click))
+            monitor.stop()
+        }
+    }
+
+    @MainActor
+    func testDelayedWarmFocusSelectsTheBufferedWordInsteadOfTheLatestSilence() async throws {
+        var motion: LookToSpeakMouthEvidence?
+        let (monitor, worker, clock) = await makeMonitor(.standard25) { _ in motion }
+        defer { monitor.stop() }
+        let start = clock.now
+        monitor.enterCameraStandby()
+        let buffer = FocusStandbyAudio()
+        monitor.standbyAudio = buffer
+        buffer.configure(owner: 1, standby: true)
+        let click = start + 1.50
+        for index in 0..<100 {
+            let time = start + Double(index) * 0.02
+            clock.now = time + 0.02
+            if index == 74 { buffer.pinClick(at: click) }
+            if index.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: time, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+            }
+            let speaking = (70..<76).contains(index)
+            buffer.receive(pcm(speaking ? 300 : 0), timing: .init(sourceStartedAt: time, clock: .uptime), owner: 1)
+        }
+        motion = .init(startedAt: start + 1.40, endedAt: start + 1.52, burstEpoch: 1, sourceEpoch: 1)
+        monitor.prepareForNextUtterance(notBefore: start)
+        let promotion = buffer.resume(clickAt: click, now: clock.now)
+        let last = try XCTUnwrap(promotion.frames.last)
+        monitor.consumeAudio(last.data, timing: last.timing, precedingStandbyFrames: promotion.frames.dropLast())
+        let job = try XCTUnwrap(worker.jobs.first)
+        XCTAssertLessThan(job.startedAt, start + 1.40)
+        XCTAssertGreaterThan(job.startedAt + 9 * job.captureFrameInterval, start + 1.52)
+        XCTAssertEqual(job.samples.filter { $0 == 300 }.count, 6 * 320)
+        XCTAssertEqual(worker.jobs.count, 1)
     }
 
     @MainActor
