@@ -9,9 +9,8 @@ struct FocusOwnerFrame: Sendable {
 /// Model evidence and bounded capture context.
 enum ActiveSpeakerTiming {
     static let modelWindow = ActiveSpeakerWindow.responsive
-    // Even at 20 fps a model window (519 ms), permitted capture lag (450 ms)
-    // and one PCM packet (20 ms) fit within the same second of audio and video.
-    static let maximumContextDuration: TimeInterval = 1
+    // Preserve a complete decision window even if the other input arrives late.
+    static let maximumContextDuration = FocusSpeechWindow.duration + maximumCaptureAge + packetDuration
     static let pendingUtteranceDuration: TimeInterval = 1.8
     static let packetDuration = Double(AudioCaptureEngine.frameDurationMs) / 1000
     static let audioContinuityTolerance = 0.003
@@ -25,13 +24,11 @@ enum ActiveSpeakerTiming {
     static let minimumInferenceEnergyFrames = 3
     static let maximumVideoFrames = 128
     static let minimumPreRollFrames = Int(ceil(pendingUtteranceDuration / packetDuration))
-    /// Keep one model window plus a camera tick and a PCM packet. The faster input
-    /// covers any extra distance back to its partner or a click awaiting focus.
-    static func contextDuration(for timing: ActiveSpeakerInputTiming, newest: TimeInterval,
+    /// Keep the decision window and bounded extra history for a delayed partner or pending click.
+    static func contextDuration(newest: TimeInterval,
                                 otherStream: TimeInterval?, click: TimeInterval? = nil) -> TimeInterval {
-        let regular = timing.decisionDuration
         let alignedEnd = min(newest, otherStream ?? newest, click ?? newest)
-        return min(maximumContextDuration, regular + (newest - alignedEnd))
+        return min(maximumContextDuration, FocusSpeechWindow.duration + (newest - alignedEnd))
     }
     static let minimumTrackOverlap = 0.5
     static let videoSelection = ActiveSpeakerInputSelection.VideoConfiguration(
@@ -70,7 +67,9 @@ final class FocusPresenceMonitor {
     private(set) var evidenceNotBefore: TimeInterval = 0
     private let uptime: () -> TimeInterval
     private(set) var inputTiming = ActiveSpeakerInputTiming.standard25
-    private var startupFrameInterval: TimeInterval?
+    private var captureFrameInterval: TimeInterval?
+    private var pictureInterval: TimeInterval { captureFrameInterval ?? inputTiming.videoFrameInterval }
+    private var expectedPictures: Int { FocusSpeechWindow.pictureCount(frameInterval: pictureInterval) }
     private var cameraDeviceID: String?
     private var running = false
     private var evaluatingWindows = true
@@ -115,19 +114,16 @@ final class FocusPresenceMonitor {
     ///   deviceID: Stable identity of the device that successfully started capture.
     ///   inputTiming: Camera cadence reported by the source.
     func configureInput(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil) {
-        let sourceChanged = cameraDeviceID != deviceID || self.inputTiming != inputTiming
+        let sourceChanged = cameraDeviceID != nil && (cameraDeviceID != deviceID || self.inputTiming != inputTiming)
         cameraDeviceID = deviceID
         self.inputTiming = inputTiming
         updateCaptureFrameInterval(captureFrameInterval)
         if sourceChanged { invalidateSource(reason: .cameraSource) }
     }
 
-    /// A live rate change on the same camera only changes the optional four-frame readiness grid.
-    /// Stored owner observations and PCM keep their original capture timestamps.
+    /// Use the negotiated cadence to count real exposures in the fixed-duration window.
     func updateCaptureFrameInterval(_ interval: TimeInterval?) {
-        startupFrameInterval = interval.flatMap {
-            $0.isFinite && $0 > 0 && $0 < inputTiming.videoFrameInterval ? $0 : nil
-        }
+        captureFrameInterval = interval.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     /// Checks video readiness once fresh camera and microphone samples overlap.
@@ -147,8 +143,8 @@ final class FocusPresenceMonitor {
         let hasFullSpan = audioSampleCount >= fullSamples && fullSpan.map { captureSpan >= $0 } == true
         let count = hasFullSpan ? ActiveSpeakerTiming.modelWindow.rawValue : ActiveSpeakerTiming.startupReadinessFrames
         // A source may negotiate a faster cadence. Count only real exposures on either grid.
-        if hasFullSpan || startupFrameInterval == nil
-            || !observeVideoWindow(now: now, frameCount: count, frameInterval: startupFrameInterval) {
+        if hasFullSpan || pictureInterval >= inputTiming.videoFrameInterval
+            || !observeVideoWindow(now: now, frameCount: count, frameInterval: pictureInterval) {
             observeVideoWindow(now: now, frameCount: count)
         }
         let ready = hasRecentUsableInput(now: now)
@@ -189,6 +185,7 @@ final class FocusPresenceMonitor {
 
     /// Keeps bounded context while a claimed recording owns its original destination.
     func didClaimUtterance() {
+        if winningWindow == nil { pictures.removeAll(keepingCapacity: true) }
         closingEvidenceStart = winningWindow?.start ?? uptime()
         resetWindows()
         evaluateWindow(now: uptime())
@@ -302,7 +299,7 @@ final class FocusPresenceMonitor {
         audioClockSnapshot = timing.clock
         if let click = focusEventAt, let videoEnd = pictures.last?.time, !precedingStandbyFrames.isEmpty {
             // AX can report focus after several capture events. Recover the eligible windows at the original click.
-            let tick = inputTiming.videoFrameInterval
+            let tick = pictureInterval
             for frame in packets {
                 guard let end = timing.clock.uptime(for: frame.timing.sourceStartedAt + ActiveSpeakerTiming.packetDuration),
                       end >= max(click - tick, now - ActiveSpeakerTiming.maximumCaptureAge) else { continue }
@@ -404,7 +401,7 @@ final class FocusPresenceMonitor {
     private func recordPicture(owner: Bool?, at time: TimeInterval) {
         guard pictures.last.map({ $0.time < time }) ?? true else { return }
         pictures.append(.init(time: time, owner: owner))
-        let floor = time - ActiveSpeakerTiming.maximumContextDuration - ActiveSpeakerTiming.maximumCaptureAge
+        let floor = time - ActiveSpeakerTiming.maximumContextDuration
         pictures.removeAll { $0.time < floor }
     }
 
@@ -424,34 +421,36 @@ final class FocusPresenceMonitor {
         return window.packets + newer
     }
 
-    func openWindow(now: TimeInterval, notBefore: TimeInterval = 0) -> FocusSpeechWindow? {
+    func openWindow(now: TimeInterval, notBefore: TimeInterval = 0, endingAfter: TimeInterval = 0) -> FocusSpeechWindow? {
         guard evaluatingWindows, !observingClosure, isSourceCurrent(generation: sourceGeneration, now: now),
               let result = candidates.first(where: {
-                  $0.start >= notBefore && now - $0.end <= ActiveSpeakerTiming.maximumCaptureAge
+                  $0.start >= notBefore && $0.end > endingAfter && now - $0.end <= ActiveSpeakerTiming.maximumCaptureAge
               }) else { winningWindow = nil; return nil }
         winningWindow = result
         return result
     }
 
     private func registerWindow(clock: AudioCaptureClockSnapshot, through videoEnd: TimeInterval) {
-        let count = inputTiming.decisionPacketCount
         let packet = ActiveSpeakerTiming.packetDuration
-        let tick = inputTiming.videoFrameInterval
         // Include complete original packets through the interval represented by the newest exposure.
         guard let lastIndex = packets.lastIndex(where: {
-            clock.uptime(for: $0.timing.sourceStartedAt + packet).map { $0 <= videoEnd + tick + 0.000_001 } == true
-        }), lastIndex + 1 - packets.startIndex >= count else { return }
-        let block = packets[(lastIndex + 1 - count)...lastIndex]
-        guard let first = block.first, let last = block.last,
-              let start = first.timing.capturedAt(using: clock), start >= evidenceNotBefore,
-              let end = clock.uptime(for: last.timing.sourceStartedAt + packet),
+            clock.uptime(for: $0.timing.sourceStartedAt + packet).map { $0 <= videoEnd + pictureInterval + 0.000_001 } == true
+        }) else { return }
+        let last = packets[lastIndex]
+        guard let end = clock.uptime(for: last.timing.sourceStartedAt + packet) else { return }
+        let floor = max(evidenceNotBefore, end - FocusSpeechWindow.duration - 0.000_001)
+        let block = packets[...lastIndex].suffix(FocusSpeechWindow.packetCount).drop {
+            ($0.timing.capturedAt(using: clock) ?? -.infinity) < floor
+        }
+        guard FocusSpeechWindow.opens(block.count, of: FocusSpeechWindow.packetCount), let first = block.first,
+              let start = first.timing.capturedAt(using: clock),
               let threshold = openingThreshold.map({ $0(start) }) ?? Float(activityFloor) else { return }
-        let frames = pictures.filter { $0.time >= start - 0.000_001 && $0.time < end - 0.000_001 }
+        let frames = pictures.filter { $0.time >= floor && $0.time < end - 0.000_001 }
         guard let newest = frames.last?.time,
               lastCandidateEnd?.packet != last.number || lastCandidateEnd?.picture != newest else { return }
         lastCandidateEnd = (last.number, newest)
         let window = FocusSpeechWindow(packets: Array(block), pictures: frames, start: start, end: end,
-                                       expectedPictures: inputTiming.decisionPictureCount, threshold: threshold)
+                                       expectedPictures: expectedPictures, threshold: threshold)
         if window.hasOwner {
             if window.isLoud { candidates.append(window) }
             else { quietAudioWindows += 1 }
@@ -481,12 +480,9 @@ final class FocusPresenceMonitor {
 
     /// During recording the camera can close only on observed absence of the owner.
     private func ownerAbsent(now: TimeInterval, notBefore: TimeInterval) -> Bool {
-        guard let end = pictures.last?.time, fresh(end, now: now),
-              end + inputTiming.videoFrameInterval - notBefore >= FocusSpeechWindow.closingDuration - 0.000_001
-        else { return false }
-        let cutoff = end - FocusSpeechWindow.closingDuration
-        let recent = pictures.filter { $0.time >= notBefore && $0.time > cutoff + 0.000_001 }
-        return FocusSpeechWindow.ownerAbsent(recent, expected: inputTiming.closingPictureCount)
+        guard let last = pictures.last?.time, fresh(last, now: now) else { return false }
+        let floor = max(notBefore, last + pictureInterval - FocusSpeechWindow.duration - 0.000_001)
+        return FocusSpeechWindow.ownerAbsent(pictures.filter { $0.time >= floor }, expected: expectedPictures)
     }
 
     /// Emits bounded scheduling diagnostics without media, device IDs, or face measurements.

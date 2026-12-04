@@ -24,7 +24,6 @@ final class FocusStandbyAudio: @unchecked Sendable {
     private var ring = [Frame?](repeating: nil, count: frameCount)
     private var next = 0
     private var count = 0
-    private var inputTiming = ActiveSpeakerInputTiming.standard25
     private var latestVideo: TimeInterval?
     private var clickStart: TimeInterval?
     private var click: TimeInterval?
@@ -36,11 +35,10 @@ final class FocusStandbyAudio: @unchecked Sendable {
     /// Only capture times cross between the two streams. Standby PCM stays on the capture queue.
     func observeVideo(at time: TimeInterval, inputTiming: ActiveSpeakerInputTiming) -> TimeInterval? {
         lock.withLock {
-            self.inputTiming = inputTiming
             guard standby else { return nil }
             latestVideo = time
             let latestAudio = ring[(next + Self.frameCount - 1) % Self.frameCount]?.timing.capturedAt
-            let shared = ActiveSpeakerTiming.contextDuration(for: inputTiming, newest: time, otherStream: latestAudio, click: click)
+            let shared = ActiveSpeakerTiming.contextDuration(newest: time, otherStream: latestAudio, click: click)
             let pinned = clickStart.map { time - $0 + inputTiming.videoFrameInterval } ?? 0
             return min(ActiveSpeakerTiming.maximumContextDuration, max(shared, pinned))
         }
@@ -77,7 +75,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
                 clickStart = nil
                 evictedClickFrames.removeAll()
             }
-            let duration = ActiveSpeakerTiming.contextDuration(for: inputTiming, newest: captureTime,
+            let duration = ActiveSpeakerTiming.contextDuration(newest: captureTime,
                                                                otherStream: latestVideo, click: click)
             let capacity = min(Self.frameCount, Int(ceil(duration / ActiveSpeakerTiming.packetDuration)))
             while count >= capacity {

@@ -19,7 +19,7 @@ final class FocusStandbyAudioTests: XCTestCase {
         buffer.configure(owner: 1, standby: true)
         for index in 0..<100 { XCTAssertNil(capture(index)) }
         let promotion = buffer.resume(clickAt: nil, now: 2)
-        XCTAssertEqual(promotion.frames.map(\.data), (76..<100).map(packet))
+        XCTAssertEqual(promotion.frames.map(\.data), (52..<100).map(packet))
         XCTAssertTrue(promotion.earlierUtteranceFrames.isEmpty)
         XCTAssertNil(promotion.clickAudioStart)
         XCTAssertTrue(buffer.resume(clickAt: nil, now: 2).frames.isEmpty)
@@ -54,7 +54,7 @@ final class FocusStandbyAudioTests: XCTestCase {
     }
 
     func testOnlyTheLeadingStreamKeepsExtraMediaWhileItsPartnerIsLate() throws {
-        for (timing, regular) in [(ActiveSpeakerInputTiming.standard25, 0.48), (.companion20, 0.60)] {
+        for timing in ActiveSpeakerInputTiming.allCases {
             for lag in [0.0, 0.30] {
                 buffer.configure(owner: 1, standby: true)
                 var latestVideo = 0.0
@@ -69,10 +69,11 @@ final class FocusStandbyAudioTests: XCTestCase {
                 }
                 let frames = buffer.resume(clickAt: nil, now: 2).frames
                 let retained = Double(frames.count) * 0.02
-                XCTAssertEqual(videoDuration, regular, accuracy: 0.0001)
-                XCTAssertEqual(retained, regular + lag, accuracy: timing.videoFrameInterval + 0.021)
+                XCTAssertEqual(videoDuration, FocusSpeechWindow.duration, accuracy: 0.0001)
+                XCTAssertEqual(retained, min(ActiveSpeakerTiming.maximumContextDuration, FocusSpeechWindow.duration + lag),
+                               accuracy: timing.videoFrameInterval + 0.021)
                 XCTAssertGreaterThanOrEqual(frames.count * sampleCount, timing.sampleCount(for: .responsive))
-                XCTAssertTrue(frames.count < FocusStandbyAudio.frameCount)
+                XCTAssertLessThanOrEqual(frames.count, FocusStandbyAudio.frameCount)
             }
         }
     }
@@ -84,8 +85,9 @@ final class FocusStandbyAudioTests: XCTestCase {
         buffer.pinClick(at: click)
         for index in 100..<165 { capture(index) }
         let promotion = buffer.resume(clickAt: click, now: 3.3)
-        XCTAssertEqual(promotion.frames.map(\.data), (115..<165).map(packet))
-        XCTAssertEqual(promotion.earlierUtteranceFrames.map(\.data), (76..<115).map(packet))
+        let contextStart = 165 - FocusStandbyAudio.frameCount
+        XCTAssertEqual(promotion.frames.map(\.data), (contextStart..<165).map(packet))
+        XCTAssertEqual(promotion.earlierUtteranceFrames.map(\.data), (52..<contextStart).map(packet))
         let start = try XCTUnwrap(promotion.clickAudioStart)
         let delivered = (promotion.earlierUtteranceFrames + promotion.frames).compactMap { frame in
             ActiveSpeakerAudioPreRoll.audio(frame.data, startedAt: frame.timing.capturedAt!, notBefore: start)
@@ -107,7 +109,7 @@ final class FocusStandbyAudioTests: XCTestCase {
             for index in 20..<end { capture(index) }
             let now = Double(end) * 0.02
             let taken = buffer.resume(clickAt: click, now: now)
-            XCTAssertEqual(taken.frames.map(\.data), (max(0, end - 24)..<end).map(packet))
+            XCTAssertEqual(taken.frames.map(\.data), (max(0, end - FocusSpeechWindow.packetCount)..<end).map(packet))
             XCTAssertTrue(taken.earlierUtteranceFrames.isEmpty)
             XCTAssertNil(taken.clickAudioStart)
         }

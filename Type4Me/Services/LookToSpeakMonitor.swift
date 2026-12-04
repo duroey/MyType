@@ -105,8 +105,7 @@ final class LookToSpeakMonitor {
         didSet {
             presenceMonitor.openingThreshold = { [weak self] start in
                 guard let self, self.requested, !self.isInStandby, !self.isCalibrating,
-                      let since = self.gate.attentionIntervalStart(now: ProcessInfo.processInfo.systemUptime),
-                      start >= since else { return nil }
+                      self.gate.isAttentive(now: ProcessInfo.processInfo.systemUptime) else { return nil }
                 return self.openingThreshold?(start)
             }
         }
@@ -575,8 +574,10 @@ final class LookToSpeakMonitor {
             recordAdmissionCheck(.attentionUnavailable, now: now)
             return nil
         }
-        let boundary = max(notBefore, speechNotBefore, presenceMonitor.evidenceNotBefore, attentionStart)
-        guard let window = presenceMonitor.openWindow(now: now, notBefore: boundary) else {
+        // The current gaze authorizes this window. Its PCM may already have arrived
+        // while the camera was waking up on the same field and capture source.
+        let boundary = max(notBefore, speechNotBefore, presenceMonitor.evidenceNotBefore)
+        guard let window = presenceMonitor.openWindow(now: now, notBefore: boundary, endingAfter: attentionStart) else {
             speechAdmission = nil
             recordAdmissionCheck(.windowPending, now: now)
             return nil

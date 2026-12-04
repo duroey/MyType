@@ -902,8 +902,10 @@ final class FocusWakeupController {
         // queued cancellation to the frame/poll paths so final validation only returns.
         guard !isFocusRecording else { return }
         guard state == .attentive else {
+            let lostAttention = waitingAttentionEpoch != nil
             resetWaitingAudioState(keepingPreRoll: true)
             waitingAttentionEpoch = nil
+            if lostAttention { attentionMonitor.prepareForNextUtterance() }
             return
         }
         let now = ProcessInfo.processInfo.systemUptime
@@ -1445,6 +1447,9 @@ final class FocusWakeupController {
         if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState(keepingPreRoll: keepPreRoll) }
         focusAudioNotBefore = now
         focusConfirmedAt = confirmedAt ?? now
+        if isAttentionMonitoringRequested, !attentionMonitor.isInStandby {
+            attentionMonitor.prepareForNextUtterance(notBefore: now)
+        }
     }
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
@@ -1931,7 +1936,7 @@ final class FocusWakeupController {
             let release = acousticMode == .quiet ? triggerThreshold * QuietWakeupConfiguration.releaseRatio
                 : RecognitionSession.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold)
             closingSilence = FocusWindowSilence(threshold: release)
-            for packet in admitted.suffix(FocusSpeechWindow.closingPacketCount) {
+            for packet in admitted.suffix(FocusSpeechWindow.packetCount) {
                 initiallyQuiet = closingSilence?.consume(packet.rms) == true
             }
             DebugFileLogger.log("focus wakeup: owner and volume window admitted packets=\(window.packets.count) pictures=\(window.pictures.count) backlog=\(admitted.count - window.packets.count)")

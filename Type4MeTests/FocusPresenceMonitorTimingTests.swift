@@ -203,9 +203,9 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(openingCallbacks, 1)
             let prefix = try XCTUnwrap(promotion.clickAudioStart)
             let win = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: prefix))
-            XCTAssertEqual(win.packets.count, timing.decisionPacketCount)
-            XCTAssertEqual(win.pictures.count, timing.decisionPictureCount)
-            XCTAssertEqual(monitor.admittedPackets()?.map(\.data), promotion.frames.suffix(timing.decisionPacketCount).map(\.data))
+            XCTAssertEqual(win.packets.count, FocusSpeechWindow.packetCount)
+            XCTAssertEqual(win.pictures.count, FocusSpeechWindow.pictureCount(frameInterval: timing.videoFrameInterval))
+            XCTAssertEqual(monitor.admittedPackets()?.map(\.data), promotion.frames.suffix(FocusSpeechWindow.packetCount).map(\.data))
             XCTAssertNil(monitor.openWindow(now: clock.now, notBefore: click))
             monitor.stop()
         }
@@ -288,6 +288,62 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
+    func testColdFocusOpensAtHalfOfTheFixedWindowWithEitherStreamArrivingLast() throws {
+        for audioLast in [true, false] {
+            let (monitor, clock) = makeMonitor(.standard25)
+            defer { monitor.stop() }
+            let start = clock.now
+            for index in 0..<23 {
+                let time = start + Double(index) * 0.02
+                clock.now = time + 0.02
+                if index < 22, index.isMultiple(of: 2) {
+                    monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1))
+                }
+                monitor.consumeAudio(pcm(), timing: .init(sourceStartedAt: time, clock: .uptime))
+            }
+            let picture = FocusOwnerFrame(timestamp: start + 0.44, sourceEpoch: 1)
+            let packet = CapturedAudioFrameTiming(sourceStartedAt: start + 0.46, clock: .uptime)
+            clock.now = start + 0.48
+            if audioLast { monitor.consumeVideo(picture) }
+            else { monitor.consumeAudio(pcm(), timing: packet) }
+            XCTAssertNil(monitor.openWindow(now: clock.now))
+            if audioLast { monitor.consumeAudio(pcm(), timing: packet) }
+            else { monitor.consumeVideo(picture) }
+            let window = try XCTUnwrap(monitor.openWindow(now: clock.now))
+            XCTAssertEqual(window.packets.count, 24)
+            XCTAssertEqual(window.pictures.count, 12)
+            XCTAssertEqual(window.start, start, accuracy: 0.000_001)
+        }
+    }
+
+    @MainActor
+    func testAudioFromBeforeCameraStartupCanWinWithLaterOwnerPicturesInTheSameWindow() throws {
+        let clock = Clock()
+        let monitor = FocusPresenceMonitor(uptime: { clock.now })
+        monitor.start()
+        defer { monitor.stop() }
+        let start = clock.now
+        var original = [Data]()
+        for index in 0..<48 {
+            let time = start + Double(index) * 0.02
+            clock.now = time + 0.02
+            if index == 24 { monitor.configureInput(deviceID: "camera", inputTiming: .standard25) }
+            if index >= 24, index.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1))
+            }
+            let audio = pcm(index < 24 ? Int16(200 + index) : 0)
+            original.append(audio)
+            monitor.consumeAudio(audio, timing: .init(sourceStartedAt: time, clock: .uptime))
+            if index < 46 { XCTAssertNil(monitor.openWindow(now: clock.now)) }
+        }
+        let gazeBegan = start + 0.48
+        let window = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: start, endingAfter: gazeBegan))
+        XCTAssertEqual(window.start, start, accuracy: 0.000_001)
+        XCTAssertEqual(monitor.admittedPackets()?.map(\.data), original)
+        XCTAssertNil(monitor.openWindow(now: clock.now, endingAfter: clock.now))
+    }
+
+    @MainActor
     func testLoudAudioWithAnUnverifiedOrAbsentOwnerCannotOpen() {
         let (monitor, clock) = makeMonitor(.standard25)
         var opened = 0
@@ -362,7 +418,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         defer { monitor.stop() }
         feed(monitor, clock: clock, videoFPS: 20, epoch: 1, ticks: 45)
         let previous = try XCTUnwrap(monitor.openWindow(now: clock.now))
-        XCTAssertEqual(previous.packets.count, ActiveSpeakerInputTiming.companion20.decisionPacketCount)
+        XCTAssertTrue((24...48).contains(previous.packets.count))
         let oldGeneration = monitor.sourceGeneration
 
         monitor.configureInput(deviceID: "ordinary-camera", inputTiming: .standard25)
@@ -372,7 +428,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         XCTAssertNil(monitor.admittedPackets())
         feed(monitor, clock: clock, videoFPS: 25, epoch: 2)
         let current = try XCTUnwrap(monitor.openWindow(now: clock.now))
-        XCTAssertEqual(current.packets.count, ActiveSpeakerInputTiming.standard25.decisionPacketCount)
+        XCTAssertTrue((24...48).contains(current.packets.count))
         XCTAssertGreaterThan(current.firstPacket, previous.lastPacket)
 
         let generation = monitor.sourceGeneration
@@ -419,17 +475,17 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         let (monitor, clock) = makeMonitor(.standard25)
         defer { monitor.stop() }
         let audioStart = clock.now
-        for index in 0..<42 {
+        for index in 0..<48 {
             let packetStart = audioStart + Double(index) * 0.02
             clock.now = packetStart + 0.02
-            monitor.consumeAudio(pcm(index < 21 ? 0 : 100),
+            monitor.consumeAudio(pcm(index < 24 ? 0 : 100),
                                  timing: .init(sourceStartedAt: packetStart, clock: .uptime))
         }
         XCTAssertNil(monitor.openWindow(now: clock.now))
 
-        let sampleCount = monitor.inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
-        let windowStart = clock.now - 0.44
-        for index in 0..<11 {
+        // All twelve exposures lie inside the audio interval, including its last half-open packet.
+        let windowStart = clock.now - 0.445
+        for index in 0..<12 {
             monitor.consumeVideo(.init(timestamp: windowStart + Double(index) * monitor.inputTiming.videoFrameInterval, sourceEpoch: 1))
         }
         let window = try XCTUnwrap(monitor.openWindow(now: clock.now))
@@ -445,26 +501,26 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         monitor.openingThreshold = { _ in 100 }
         let start = clock.now
         var original = [Data]()
-        for index in 0..<30 {
+        for index in 0..<54 {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
                 monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1))
             }
-            let packet = pcm(index < 24 && index.isMultiple(of: 2) ? Int16(200 + index) : Int16(index))
+            let packet = pcm(index < 48 && !index.isMultiple(of: 2) ? Int16(200 + index) : Int16(index))
             original.append(packet)
             monitor.consumeAudio(packet, timing: .init(sourceStartedAt: t, clock: .uptime))
         }
         let accepted = try XCTUnwrap(monitor.openWindow(now: clock.now))
         XCTAssertEqual(accepted.firstPacket, 1)
-        XCTAssertEqual(accepted.lastPacket, 24)
+        XCTAssertEqual(accepted.lastPacket, 48)
         XCTAssertEqual(monitor.admittedPackets()?.map(\.data), original)
-        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(24)))
+        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(48)))
 
         var closures = [String]()
         monitor.onCloseWindow = { closures.append($0) }
         monitor.didClaimUtterance()
-        for index in 30..<110 {
+        for index in 54..<134 {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
@@ -473,7 +529,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             monitor.consumeAudio(pcm(900), timing: .init(sourceStartedAt: t, clock: .uptime))
         }
         XCTAssertTrue(closures.isEmpty, "a visible owner with ongoing sound keeps the recording open")
-        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(24)))
+        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(48)))
     }
 
     @MainActor
@@ -493,7 +549,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             for i in 1...Int(ceil(1.1 / timing.videoFrameInterval)) {
                 clock.now = opened + Double(i) * timing.videoFrameInterval
                 monitor.consumeMissingPicture(owner: false, at: clock.now)
-                if clock.now - opened < 0.84 { XCTAssertTrue(reasons.isEmpty) }
+                if clock.now - opened < 0.84 - 0.000_001 { XCTAssertTrue(reasons.isEmpty) }
             }
             XCTAssertEqual(reasons, ["ownerAbsent"])
             monitor.stop()

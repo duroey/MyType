@@ -32,8 +32,12 @@ struct FocusCaptureRing<Element>: RandomAccessCollection {
 /// Immutable microphone packets and one vote per real camera exposure. All interval
 /// comparisons for a decision use the same capture-clock correlation.
 struct FocusSpeechWindow {
-    static let closingDuration: TimeInterval = 0.960
-    static let closingPacketCount = Int((closingDuration / ActiveSpeakerTiming.packetDuration).rounded())
+    static let duration: TimeInterval = 0.960
+    static let packetCount = Int((duration / ActiveSpeakerTiming.packetDuration).rounded())
+
+    static func pictureCount(frameInterval: TimeInterval) -> Int {
+        max(1, Int((duration / frameInterval).rounded()))
+    }
 
     struct Packet {
         let number: Int
@@ -57,16 +61,16 @@ struct FocusSpeechWindow {
     var firstPacket: Int { packets.first!.number }
     var lastPacket: Int { packets.last!.number }
 
-    // A missing exposure occupies a place in the denominator, without voting either way.
-    private var denominator: Int { max(pictures.count, expectedPictures) }
-    static func sevenEighths(_ votes: Int, of total: Int) -> Bool { total > 0 && votes * 8 >= total * 7 }
-    private func visualQuorum(_ count: Int) -> Bool { Self.sevenEighths(count, of: denominator) }
+    // Missing or not-yet-captured slots contribute no votes. Both thresholds
+    // are measured against the complete window, even just after focus.
+    static func opens(_ votes: Int, of total: Int) -> Bool { total > 0 && votes * 2 >= total }
+    static func closes(_ votes: Int, of total: Int) -> Bool { total > 0 && votes * 8 >= total * 7 }
 
-    var hasOwner: Bool { visualQuorum(pictures.filter { $0.owner == true }.count) }
-    var isLoud: Bool { packets.filter { $0.rms >= threshold }.count * 2 >= packets.count }
+    var hasOwner: Bool { Self.opens(pictures.filter { $0.owner == true }.count, of: max(pictures.count, expectedPictures)) }
+    var isLoud: Bool { Self.opens(packets.filter { $0.rms >= threshold }.count, of: Self.packetCount) }
 
     static func ownerAbsent(_ pictures: [Picture], expected: Int) -> Bool {
-        sevenEighths(pictures.filter { $0.owner == false }.count, of: max(expected, pictures.count))
+        closes(pictures.filter { $0.owner == false }.count, of: max(expected, pictures.count))
     }
 }
 
@@ -74,24 +78,12 @@ struct FocusSpeechWindow {
 /// remains live even while the camera is unplugged or the user disables visual input.
 struct FocusWindowSilence {
     let threshold: Float
-    private var levels = FocusCaptureRing<Bool>(capacity: FocusSpeechWindow.closingPacketCount)
+    private var levels = FocusCaptureRing<Bool>(capacity: FocusSpeechWindow.packetCount)
 
     init(threshold: Float) { self.threshold = threshold }
 
     mutating func consume(_ level: Float) -> Bool {
         levels.append(level.isFinite && level >= 0 && level < threshold)
-        return levels.count == FocusSpeechWindow.closingPacketCount && FocusSpeechWindow.sevenEighths(levels.filter { $0 }.count, of: levels.count)
+        return FocusSpeechWindow.closes(levels.filter { $0 }.count, of: FocusSpeechWindow.packetCount)
     }
-}
-
-extension ActiveSpeakerInputTiming {
-    /// Both supported cameras use the same number of owner observations to open a window.
-    var decisionPictureCount: Int { 12 }
-
-    var decisionPacketCount: Int {
-        Int((Double(decisionPictureCount) * videoFrameInterval / ActiveSpeakerTiming.packetDuration).rounded())
-    }
-
-    var decisionDuration: TimeInterval { Double(decisionPacketCount) * ActiveSpeakerTiming.packetDuration }
-    var closingPictureCount: Int { Int((FocusSpeechWindow.closingDuration / videoFrameInterval).rounded()) }
 }

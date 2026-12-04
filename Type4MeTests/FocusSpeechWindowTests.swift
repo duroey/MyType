@@ -2,34 +2,34 @@ import XCTest
 @testable import Type4Me
 
 final class FocusSpeechWindowTests: XCTestCase {
-    func testOpeningUsesHalfThePacketsAndSevenEighthsOfDistinctExposures() {
-        let timing = ActiveSpeakerInputTiming.standard25
-        XCTAssertEqual(timing.decisionPacketCount, 24)
-        XCTAssertEqual(ActiveSpeakerInputTiming.companion20.decisionPacketCount, 30)
-        for (loudCount, isLoud) in [(11, false), (12, true)] {
-            let packets = (0..<24).map { index in
+    func testOpeningUsesHalfOfTheSame960msWindowOnBothInputs() {
+        XCTAssertEqual(FocusSpeechWindow.packetCount, 48)
+        XCTAssertEqual(FocusSpeechWindow.pictureCount(frameInterval: 1.0 / 25), 24)
+        for loudCount in [23, 24] {
+            let packets = (0..<48).map { index in
                 FocusSpeechWindow.Packet(number: index, data: Data(), timing: .init(sourceStartedAt: Double(index) * 0.02,
                     clock: .uptime), rms: index.isMultiple(of: 2) && index / 2 < loudCount ? 100 : 0)
             }
-            for owners in [10, 11] {
-                let frames = (0..<12).map { FocusSpeechWindow.Picture(time: Double($0) * 0.04, owner: $0 < owners) }
-                let window = FocusSpeechWindow(packets: packets, pictures: frames, start: 0, end: 0.48, expectedPictures: 12, threshold: 100)
-                XCTAssertEqual(window.isLoud, isLoud)
-                XCTAssertEqual(window.hasOwner, owners == 11)
+            for owners in [11, 12] {
+                let frames = (0..<24).map { index in
+                    FocusSpeechWindow.Picture(time: Double(index) * 0.04, owner: index.isMultiple(of: 2) && index / 2 < owners)
+                }
+                let window = FocusSpeechWindow(packets: packets, pictures: frames, start: 0, end: 0.96, expectedPictures: 24, threshold: 100)
+                XCTAssertEqual(window.isLoud, loudCount == 24)
+                XCTAssertEqual(window.hasOwner, owners == 12)
             }
         }
     }
 
-    func testClosingNeedsAFull960msWindowAndSevenEighthsNegativeVotes() {
-        XCTAssertEqual(FocusSpeechWindow.closingPacketCount, 48)
-        XCTAssertEqual(ActiveSpeakerInputTiming.standard25.closingPictureCount, 24)
-        XCTAssertEqual(ActiveSpeakerInputTiming.companion20.closingPictureCount, 19)
+    func testClosingNeedsSevenEighthsOfTheSame960msWindowInNegativeVotes() {
+        XCTAssertEqual(FocusSpeechWindow.duration, 0.96)
+        XCTAssertEqual(FocusSpeechWindow.pictureCount(frameInterval: 1.0 / 20), 19)
         for quiet in [41, 42] {
             var silence = FocusWindowSilence(threshold: 60)
             let quietIndices = (0..<48).sorted { $0 % 4 < $1 % 4 }.prefix(quiet)
             for index in 0..<48 {
                 let end = silence.consume(quietIndices.contains(index) ? 59 : 60)
-                XCTAssertEqual(end, index == 47 && quiet == 42)
+                XCTAssertEqual(end, quietIndices.filter { $0 <= index }.count >= 42)
             }
         }
         for negative in [20, 21] {
