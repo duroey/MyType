@@ -122,10 +122,8 @@ final class CameraCompanionReadinessTests: XCTestCase {
         for state in [LookToSpeakState.waitingForFace, .waitingForOwner] {
             XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
                 state: state, monitoring: true, calibrating: false,
-                identityAvailable: false, speakerAvailable: true, hasVerifiedGaze: false), .identityUnavailable)
-            XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
-                state: state, monitoring: true, calibrating: false,
-                identityAvailable: true, speakerAvailable: false, hasVerifiedGaze: false), .speakerUnavailable)
+                identityAvailable: false, hasVerifiedGaze: false), .identityUnavailable)
+            XCTAssertEqual(resolve(state, hasVerifiedGaze: false), state)
         }
     }
 
@@ -193,13 +191,13 @@ final class CameraCompanionReadinessTests: XCTestCase {
         }
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: true,
-            identityAvailable: nil, speakerAvailable: nil, hasVerifiedGaze: false), .attentive)
+            identityAvailable: nil, hasVerifiedGaze: false), .attentive)
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: false,
-            identityAvailable: false, speakerAvailable: true, hasVerifiedGaze: true), .identityUnavailable)
+            identityAvailable: false, hasVerifiedGaze: true), .identityUnavailable)
         XCTAssertEqual(LookToSpeakReadinessPresentation.resolve(
             state: .attentive, monitoring: true, calibrating: false,
-            identityAvailable: true, speakerAvailable: false, hasVerifiedGaze: true), .speakerUnavailable)
+            identityAvailable: true, hasVerifiedGaze: true), .attentive)
     }
 
     /// Both display languages explain unusable visual input and preserve the manual recording route.
@@ -221,11 +219,11 @@ final class CameraCompanionReadinessTests: XCTestCase {
         )
     }
 
-    /// Resolves normal monitoring with both models available and explicit input readiness.
+    /// Resolves normal monitoring with owner identity available and explicit input readiness.
     private func resolve(_ state: LookToSpeakState, hasVerifiedGaze: Bool) -> LookToSpeakState {
         LookToSpeakReadinessPresentation.resolve(
             state: state, monitoring: true, calibrating: false,
-            identityAvailable: true, speakerAvailable: true, hasVerifiedGaze: hasVerifiedGaze
+            identityAvailable: true, hasVerifiedGaze: hasVerifiedGaze
         )
     }
 }

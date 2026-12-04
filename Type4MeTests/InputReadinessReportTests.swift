@@ -78,6 +78,8 @@ final class InputReadinessReportTests: XCTestCase {
 
     /// Persistent diagnostics render each fixed state again for the newly selected language.
     func testAllMonitoringAndDeliveryMessagesAreBilingual() {
+        XCTAssertEqual(InputReadinessReport.monitoringMessage(.waitingForSpeaker, language: .zh), "已确认注视，等待声音达到起录响度")
+        XCTAssertEqual(InputReadinessReport.monitoringMessage(.waitingForSpeaker, language: .en), "Gaze confirmed. Waiting for sound above the start threshold.")
         let statuses: [FocusWakeupDiagnosticStatus] = [
             .disabled, .waitingForAccessibility, .waitingForMicrophone, .noEditableFocus,
             .manualPaused, .releasingAudio, .audioFailed, .startingAudio,

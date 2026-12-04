@@ -65,19 +65,6 @@ struct FocusSpeechWindow {
     var hasOwner: Bool { visualQuorum(pictures.filter { $0.owner == true }.count) }
     var isLoud: Bool { packets.filter { $0.rms >= threshold }.count * 2 >= packets.count }
 
-    func hasSpeaker(_ scores: [TimeInterval: Bool]) -> Bool {
-        visualQuorum(pictures.filter { $0.owner == true && scores[$0.time] == true }.count)
-    }
-
-    static func ownerStopped(_ pictures: [Picture], scores: [TimeInterval: Bool], expected: Int) -> Bool {
-        let stopped = pictures.filter { $0.owner == true && scores[$0.time] == false }.count
-        return sevenEighths(stopped, of: max(expected, pictures.count))
-    }
-
-    func canStillMatch(_ speaking: Bool, scores: [TimeInterval: Bool]) -> Bool {
-        visualQuorum(pictures.filter { $0.owner == true && (scores[$0.time].map { $0 == speaking } ?? true) }.count)
-    }
-
     static func ownerAbsent(_ pictures: [Picture], expected: Int) -> Bool {
         sevenEighths(pictures.filter { $0.owner == false }.count, of: max(expected, pictures.count))
     }
@@ -98,12 +85,13 @@ struct FocusWindowSilence {
 }
 
 extension ActiveSpeakerInputTiming {
+    /// Both supported cameras use the same number of owner observations to open a window.
+    var decisionPictureCount: Int { 12 }
+
     var decisionPacketCount: Int {
-        let modelSeconds = Double(sampleCount(for: ActiveSpeakerTiming.modelWindow)) / Double(ActiveSpeakerMFCC.sampleRate)
-        return Int(ceil((modelSeconds + videoFrameInterval) / ActiveSpeakerTiming.packetDuration)) + 1
+        Int((Double(decisionPictureCount) * videoFrameInterval / ActiveSpeakerTiming.packetDuration).rounded())
     }
 
     var decisionDuration: TimeInterval { Double(decisionPacketCount) * ActiveSpeakerTiming.packetDuration }
-    var decisionPictureCount: Int { Int((decisionDuration / videoFrameInterval).rounded()) }
     var closingPictureCount: Int { Int((FocusSpeechWindow.closingDuration / videoFrameInterval).rounded()) }
 }

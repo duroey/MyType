@@ -9,13 +9,12 @@ enum LookToSpeakReadinessPresentation {
     ///   monitoring: Whether ordinary visual monitoring is requested.
     ///   calibrating: Whether an explicit face-enrollment attempt owns the camera.
     ///   identityAvailable: Last face-model load result, if known.
-    ///   speakerAvailable: Last audiovisual-model load result, if known.
-    ///   hasVerifiedGaze: Whether fresh owner crops and the attention vote confirm screen-facing gaze.
+    ///   hasVerifiedGaze: Whether fresh owner observations and the attention vote confirm screen-facing gaze.
     /// Returns:
     ///   The visual status for the focused field.
     static func resolve(
         state: LookToSpeakState, monitoring: Bool, calibrating: Bool,
-        identityAvailable: Bool?, speakerAvailable: Bool?, hasVerifiedGaze: Bool
+        identityAvailable: Bool?, hasVerifiedGaze: Bool
     ) -> LookToSpeakState {
         guard monitoring, !calibrating else { return state }
         switch state {
@@ -26,8 +25,7 @@ enum LookToSpeakReadinessPresentation {
             break
         }
         if identityAvailable == false { return .identityUnavailable }
-        if speakerAvailable == false { return .speakerUnavailable }
-        // An absent or unmatched face cannot supply owner crops. Keep that
+        // An absent or unmatched face cannot supply a verified owner track. Keep that
         // actionable waiting reason instead of reporting an analysis failure.
         if state != .attentive { return state }
         guard hasVerifiedGaze else { return .analysisUnavailable }

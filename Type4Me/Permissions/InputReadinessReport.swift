@@ -113,7 +113,7 @@ enum InputReadinessReport {
         case .calibratingAmbient: return zh ? "正在适应环境声音，尚未开始听写" : "Learning ambient sound. Dictation has not started"
         case .cameraUnavailable: return zh ? "摄像头分析已暂停，请重新检查" : "Camera analysis stopped. Check again"
         case .waitingForAttention: return zh ? "等待面向屏幕，尚未开录" : "Waiting for you to face the screen"
-        case .waitingForSpeaker: return zh ? "已看到你，等待确认你在说话" : "Face detected. Waiting to confirm you are speaking"
+        case .waitingForSpeaker: return zh ? "已确认注视，等待声音达到起录响度" : "Gaze confirmed. Waiting for sound above the start threshold."
         case .ready: return zh ? "自动监听已就绪" : "Automatic listening is ready"
         case .recording: return zh ? "正在录音" : "Recording"
         }

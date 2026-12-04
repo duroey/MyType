@@ -19,8 +19,8 @@ enum LookToSpeakSettings {
 
     static func standbyHelp(english: Bool) -> String {
         english
-            ? "While your Mac is unlocked, the camera can recognize you and the microphone keeps the last 80 ms of sound in memory. Click a text field and start speaking. Dictation starts once your voice and lip movement match."
-            : "Mac 解锁时，摄像头提前识别你，麦克风在内存中保留最近 80 毫秒的声音。点进输入框就可以开口，声音和口型匹配后开始听写。"
+            ? "The camera recognizes you and the microphone buffers recent sound in memory. With a text field focused, dictation starts when you look at the screen and the sound is loud enough."
+            : "摄像头提前识别你，麦克风在内存中暂存最近的声音。聚焦输入框后，你看着屏幕、声音够响就会开始听写。"
     }
 
     /// Resolves visual admission under its parent without changing either preference.
@@ -217,8 +217,8 @@ enum LookToSpeakState: Equatable, Sendable {
         switch self {
         case .disabled:
             return english
-                ? "Enable this option to require facing the screen and recent lip movement before automatic recording starts."
-                : "开启后，自动录音需先面向屏幕并出现近期嘴部变化。"
+                ? "When enabled, automatic dictation starts when you look at the screen and the microphone picks up enough sound."
+                : "开启后，你看着屏幕、麦克风收到的声音够响，就会开始听写。"
         case .requestingPermission, .permissionDenied:
             return english
                 ? "Allow camera access in System Settings. Automatic recording waits until visual evidence is available."
@@ -239,8 +239,8 @@ enum LookToSpeakState: Equatable, Sendable {
                 : "看向屏幕。小狗旁边的 ✓ 表示已确认你在注视屏幕。"
         case .attentive:
             return english
-                ? "MyType can see you looking at the screen. Dictation starts when your voice matches your lip movement."
-                : "已确认你在看屏幕。检测到声音和口型吻合后，MyType 会开始听写。"
+                ? "MyType recognizes you looking at the screen. Dictation starts when the sound is loud enough."
+                : "已确认你在看屏幕。声音够响时，MyType 会开始听写。"
         case .analysisUnavailable:
             return english
                 ? "Keep your face visible and check that camera video is continuous. Automatic recording waits for usable input; your recording shortcut remains available."

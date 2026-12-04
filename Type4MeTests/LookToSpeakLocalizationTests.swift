@@ -9,9 +9,15 @@ final class LookToSpeakLocalizationTests: XCTestCase {
         XCTAssertEqual(languages.map { LookToSpeakSettings.standbyTitle(english: $0 == .en) },
                        ["提前开启摄像头和麦克风", "Keep the camera and microphone ready", "提前开启摄像头和麦克风"])
         let help = languages.map { LookToSpeakSettings.standbyHelp(english: $0 == .en) }
-        XCTAssertTrue(help[0].contains("在内存中保留最近 80 毫秒"))
-        XCTAssertTrue(help[1].contains("keeps the last 80 ms of sound in memory"))
+        XCTAssertTrue(help[0].contains("你看着屏幕、声音够响"))
+        XCTAssertTrue(help[1].contains("you look at the screen and the sound is loud enough"))
         XCTAssertEqual(help[2], help[0])
+        for state in [LookToSpeakState.disabled, .attentive] {
+            let hints = languages.map { state.help(english: $0 == .en) }
+            XCTAssertTrue(hints[0].contains("声音够响"))
+            XCTAssertTrue(hints[1].contains("enough sound") || hints[1].contains("loud enough"))
+            XCTAssertEqual(hints[2], hints[0])
+        }
     }
 
     /// Verifies the visible waiting guidance changes language without replacing state.

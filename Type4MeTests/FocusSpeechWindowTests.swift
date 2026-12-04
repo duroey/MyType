@@ -16,10 +16,6 @@ final class FocusSpeechWindowTests: XCTestCase {
                 let window = FocusSpeechWindow(packets: packets, pictures: frames, start: 0, end: 0.48, expectedPictures: 12, threshold: 100)
                 XCTAssertEqual(window.isLoud, isLoud)
                 XCTAssertEqual(window.hasOwner, owners == 11)
-                let ten = Dictionary(uniqueKeysWithValues: frames.prefix(10).map { ($0.time, true) })
-                XCTAssertFalse(window.hasSpeaker(ten))
-                let eleven = Dictionary(uniqueKeysWithValues: frames.prefix(11).map { ($0.time, true) })
-                XCTAssertEqual(window.hasSpeaker(eleven), owners == 11)
             }
         }
     }
@@ -40,9 +36,7 @@ final class FocusSpeechWindowTests: XCTestCase {
             let absent = (0..<24).map { FocusSpeechWindow.Picture(time: Double($0) / 25, owner: $0 < negative ? false : nil) }
             XCTAssertEqual(FocusSpeechWindow.ownerAbsent(absent, expected: 24), negative == 21)
             let owner = absent.map { FocusSpeechWindow.Picture(time: $0.time, owner: true) }
-            let scored = Dictionary(uniqueKeysWithValues: owner.prefix(negative).map { ($0.time, false) })
-            XCTAssertEqual(FocusSpeechWindow.ownerStopped(owner, scores: scored, expected: 24), negative == 21)
-            XCTAssertFalse(FocusSpeechWindow.ownerStopped(absent, scores: scored, expected: 24))
+            XCTAssertFalse(FocusSpeechWindow.ownerAbsent(owner, expected: 24))
         }
     }
 
@@ -62,7 +56,7 @@ final class FocusSpeechWindowTests: XCTestCase {
             let owner = fifo.generation
             if claimFirst { XCTAssertEqual(fifo.claimDirectDelivery(), owner) }
             XCTAssertEqual(fifo.route(Data([102]), packetNumber: 102), .ignored)
-            fifo.requestEnd(at: 2.095, reason: "ownerStopped")
+            fifo.requestEnd(at: 2.095, reason: "ownerAbsent")
             for number in [103, 104, 104, 105, 106] {
                 _ = fifo.route(Data([UInt8(number)]), packetNumber: number, capturedEnd: Double(number) * 0.02)
             }
@@ -71,7 +65,7 @@ final class FocusSpeechWindowTests: XCTestCase {
             if !claimFirst { XCTAssertEqual(fifo.claimDirectDelivery(), owner) }
             var delivered: [FocusExternalAudioHandoffBuffer.Delivery] = []
             while let item = fifo.takeNextDelivery(ownerGeneration: owner) { delivered.append(item) }
-            XCTAssertEqual(delivered, [.audio(Data([103])), .audio(Data([104])), .audio(Data([105])), .end("ownerStopped")])
+            XCTAssertEqual(delivered, [.audio(Data([103])), .audio(Data([104])), .audio(Data([105])), .end("ownerAbsent")])
             XCTAssertEqual(fifo.lastPacketEnd, 2.10)
             fifo.reset()
             fifo.beginBuffering(maxBufferedFrames: 1)

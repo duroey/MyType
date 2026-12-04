@@ -713,7 +713,7 @@ final class FocusWakeupController {
             return self.effectiveStartThreshold()
         }
         attentionMonitor.onCloseWindow = { [weak self] reason in self?.requestWindowEnd(reason) }
-        attentionMonitor.onSpeakingPrediction = { [weak self] in self?.speakerPredictionDidFinish() }
+        attentionMonitor.onOpeningWindow = { [weak self] in self?.openingWindowDidQualify() }
         attentionMonitor.onFacePresence = { [weak self] present, capturedAt, maximumAge in
             guard let self, self.isFocusRecording, !self.usesWindowEndpoint,
                   self.externalAudioHandoff.routeFacePresence(present, at: capturedAt, maximumAge: maximumAge)
@@ -1776,7 +1776,7 @@ final class FocusWakeupController {
 
         if requiresAttention {
             if let evidenceStart = speechAdmission?.speechEvidenceStart {
-                beginSpeakerConfirmedRecording(evidenceStart: evidenceStart, now: now)
+                beginWindowRecording(evidenceStart: evidenceStart, now: now)
             } else {
                 resetWaitingAudioState(keepingPreRoll: true)
             }
@@ -1857,9 +1857,8 @@ final class FocusWakeupController {
         quietCalibrationSpeechPaused = quietGate.threshold == nil
     }
 
-    /// The worker can finish after the last packet of a short word. Recheck the current field,
-    /// owner, lips and stored PCM immediately; the regular packet path can still retry.
-    private func speakerPredictionDidFinish() {
+    /// A camera or audio update can complete the window. Recheck the current field and owner before handoff.
+    private func openingWindowDidQualify() {
         let now = ProcessInfo.processInfo.systemUptime
         guard config.enabled, timer != nil, isAttentionMonitoringRequested,
               !isFocusRecording, !isManualRecordingPaused, Date() >= rearmBlockedUntil,
@@ -1869,10 +1868,10 @@ final class FocusWakeupController {
         if acousticMode == .quiet, let onset = attentionMonitor.confirmedSpeechStartedAt {
             excludeConfirmedSpeechFromAmbient(startedAt: onset, now: now)
         }
-        beginSpeakerConfirmedRecording(evidenceStart: start, now: now)
+        beginWindowRecording(evidenceStart: start, now: now)
     }
 
-    private func beginSpeakerConfirmedRecording(evidenceStart: TimeInterval, now: TimeInterval) {
+    private func beginWindowRecording(evidenceStart: TimeInterval, now: TimeInterval) {
         guard acousticMode != .quiet || quietGate.threshold != nil,
               let window = attentionMonitor.winningWindow, window.start == evidenceStart else { return }
         lastFocusTriggerRMS = window.packets.map(\.rms).max()
@@ -1883,7 +1882,7 @@ final class FocusWakeupController {
     /// A stalled input can finish with the last complete packet already in the FIFO.
     private func requestWindowEnd(_ reason: String) {
         guard usesWindowEndpoint, isFocusRecording, !externalAudioHandoff.endRequested else { return }
-        attentionMonitor.endWindowScoring()
+        attentionMonitor.endWindowEvaluation()
         externalAudioHandoff.requestEnd(at: ProcessInfo.processInfo.systemUptime, reason: reason)
         startExternalAudioDeliveryIfNeeded()
         let generation = externalAudioHandoff.generation
@@ -1931,12 +1930,11 @@ final class FocusWakeupController {
         if let admitted, let window = attentionMonitor.winningWindow {
             let release = acousticMode == .quiet ? triggerThreshold * QuietWakeupConfiguration.releaseRatio
                 : RecognitionSession.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold)
-            attentionMonitor.setReleaseThreshold(release)
             closingSilence = FocusWindowSilence(threshold: release)
             for packet in admitted.suffix(FocusSpeechWindow.closingPacketCount) {
                 initiallyQuiet = closingSilence?.consume(packet.rms) == true
             }
-            DebugFileLogger.log("focus wakeup: audiovisual window admitted packets=\(window.packets.count) pictures=\(window.pictures.count) backlog=\(admitted.count - window.packets.count)")
+            DebugFileLogger.log("focus wakeup: owner and volume window admitted packets=\(window.packets.count) pictures=\(window.pictures.count) backlog=\(admitted.count - window.packets.count)")
         }
         pendingAutomaticStart = PendingAutomaticStart(
             focus: admission.focus, attentionEpoch: admission.attentionEpoch,
