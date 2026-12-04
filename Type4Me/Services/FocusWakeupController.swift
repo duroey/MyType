@@ -1932,8 +1932,8 @@ final class FocusWakeupController {
             let release = acousticMode == .quiet ? triggerThreshold * QuietWakeupConfiguration.releaseRatio
                 : RecognitionSession.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold)
             attentionMonitor.setReleaseThreshold(release)
-            closingSilence = FocusWindowSilence(threshold: release, count: window.packets.count)
-            for packet in admitted.suffix(window.packets.count) {
+            closingSilence = FocusWindowSilence(threshold: release)
+            for packet in admitted.suffix(FocusSpeechWindow.closingPacketCount) {
                 initiallyQuiet = closingSilence?.consume(packet.rms) == true
             }
             DebugFileLogger.log("focus wakeup: audiovisual window admitted packets=\(window.packets.count) pictures=\(window.pictures.count) backlog=\(admitted.count - window.packets.count)")

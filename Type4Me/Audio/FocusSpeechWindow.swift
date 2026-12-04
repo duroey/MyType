@@ -32,6 +32,9 @@ struct FocusCaptureRing<Element>: RandomAccessCollection {
 /// Immutable microphone packets and one vote per real camera exposure. All interval
 /// comparisons for a decision use the same capture-clock correlation.
 struct FocusSpeechWindow {
+    static let closingDuration: TimeInterval = 0.960
+    static let closingPacketCount = Int((closingDuration / ActiveSpeakerTiming.packetDuration).rounded())
+
     struct Packet {
         let number: Int
         let data: Data
@@ -66,8 +69,9 @@ struct FocusSpeechWindow {
         visualQuorum(pictures.filter { $0.owner == true && scores[$0.time] == true }.count)
     }
 
-    func hasStoppedSpeaking(_ scores: [TimeInterval: Bool]) -> Bool {
-        visualQuorum(pictures.filter { $0.owner == true && scores[$0.time] == false }.count)
+    static func ownerStopped(_ pictures: [Picture], scores: [TimeInterval: Bool], expected: Int) -> Bool {
+        let stopped = pictures.filter { $0.owner == true && scores[$0.time] == false }.count
+        return sevenEighths(stopped, of: max(expected, pictures.count))
     }
 
     func canStillMatch(_ speaking: Bool, scores: [TimeInterval: Bool]) -> Bool {
@@ -83,18 +87,13 @@ struct FocusSpeechWindow {
 /// remains live even while the camera is unplugged or the user disables visual input.
 struct FocusWindowSilence {
     let threshold: Float
-    private let count: Int
-    private var levels: FocusCaptureRing<Bool>
+    private var levels = FocusCaptureRing<Bool>(capacity: FocusSpeechWindow.closingPacketCount)
 
-    init(threshold: Float, count: Int) {
-        self.threshold = threshold
-        self.count = count
-        self.levels = .init(capacity: count)
-    }
+    init(threshold: Float) { self.threshold = threshold }
 
     mutating func consume(_ level: Float) -> Bool {
         levels.append(level.isFinite && level >= 0 && level < threshold)
-        return levels.count == count && FocusSpeechWindow.sevenEighths(levels.filter { $0 }.count, of: count)
+        return levels.count == FocusSpeechWindow.closingPacketCount && FocusSpeechWindow.sevenEighths(levels.filter { $0 }.count, of: levels.count)
     }
 }
 
@@ -106,4 +105,5 @@ extension ActiveSpeakerInputTiming {
 
     var decisionDuration: TimeInterval { Double(decisionPacketCount) * ActiveSpeakerTiming.packetDuration }
     var decisionPictureCount: Int { Int((decisionDuration / videoFrameInterval).rounded()) }
+    var closingPictureCount: Int { Int((FocusSpeechWindow.closingDuration / videoFrameInterval).rounded()) }
 }

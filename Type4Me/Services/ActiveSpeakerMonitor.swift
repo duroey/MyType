@@ -110,7 +110,8 @@ final class ActiveSpeakerMonitor {
     var openingThreshold: ((TimeInterval) -> Float?)?
     var onCloseWindow: ((String) -> Void)?
     private var releaseThreshold: Float?
-    private var observingClosure = false
+    private var closingEvidenceStart: TimeInterval?
+    private var observingClosure: Bool { closingEvidenceStart != nil }
     private var packetNumber = 0
     private var packets = FocusCaptureRing<FocusSpeechWindow.Packet>(capacity: ActiveSpeakerTiming.minimumPreRollFrames)
     private var pictures: [FocusSpeechWindow.Picture] = []
@@ -249,7 +250,7 @@ final class ActiveSpeakerMonitor {
 
     /// Keeps bounded context while a claimed recording owns its original destination.
     func didClaimUtterance() {
-        observingClosure = true
+        closingEvidenceStart = winningWindow?.start ?? uptime()
         candidates.removeAll(keepingCapacity: true)
         winningWindow = nil
         lastCandidateEnd = nil
@@ -287,7 +288,7 @@ final class ActiveSpeakerMonitor {
     /// Re-arms with fresh evidence while retaining the warm model context.
     func prepareForNextUtterance(notBefore: TimeInterval? = nil) {
         sourceGeneration &+= 1
-        observingClosure = false
+        closingEvidenceStart = nil
         releaseThreshold = nil
         resetWindows()
         let now = uptime()
@@ -570,14 +571,10 @@ final class ActiveSpeakerMonitor {
     private func schedulePrediction(now: TimeInterval) {
         guard running, scoringEnabled, !notifying else { return }
         defer { logDiagnosticsIfNeeded(now: now) }
-        if observingClosure, releaseThreshold != nil {
-            let frameEnd = pictures.last?.time
-            let absent = frameEnd.map { end in
-                fresh(end, now: now) && FocusSpeechWindow.ownerAbsent(
-                    pictures.filter { $0.time > end - inputTiming.decisionDuration + 0.000_001 },
-                    expected: inputTiming.decisionPictureCount)
-            } ?? false
-            if absent { closeWindow("ownerAbsent"); return }
+        if let start = closingEvidenceStart, releaseThreshold != nil,
+           let reason = visualEndReason(now: now, notBefore: max(start, evidenceNotBefore)) {
+            closeWindow(reason)
+            return
         }
         guard availability == true, let clock = audioClockSnapshot,
               let latest = pictures.last?.time, fresh(latest, now: now) else { return }
@@ -586,12 +583,7 @@ final class ActiveSpeakerMonitor {
         candidates.removeAll {
             now - $0.end > ActiveSpeakerTiming.maximumCaptureAge || !$0.canStillMatch(speaking, scores: scores)
         }
-        if observingClosure {
-            if candidates.contains(where: { $0.hasStoppedSpeaking(scores) }) {
-                closeWindow("ownerStopped")
-                return
-            }
-        } else if candidates.contains(where: { $0.hasSpeaker(scores) }) {
+        if !observingClosure, candidates.contains(where: { $0.hasSpeaker(scores) }) {
             notifying = true
             onSpeakingPrediction?()
             notifying = false
@@ -603,6 +595,20 @@ final class ActiveSpeakerMonitor {
         guard !wanted.isEmpty else { return }
         guard let job = modelJob(for: wanted, now: now) else { missingVideoWindows += 1; return }
         submit(job.window, indices: job.indices, now: now)
+    }
+
+    /// Keep scoring short model inputs while recording. Only the latest full closing
+    /// interval can finish the utterance, including when a delayed inference completes.
+    private func visualEndReason(now: TimeInterval, notBefore: TimeInterval) -> String? {
+        guard let end = pictures.last?.time, fresh(end, now: now),
+              end + inputTiming.videoFrameInterval - notBefore >= FocusSpeechWindow.closingDuration - 0.000_001
+        else { return nil }
+        let cutoff = end - FocusSpeechWindow.closingDuration
+        let recent = pictures.filter { $0.time >= notBefore && $0.time > cutoff + 0.000_001 }
+        let expected = inputTiming.closingPictureCount
+        if FocusSpeechWindow.ownerAbsent(recent, expected: expected) { return "ownerAbsent" }
+        if FocusSpeechWindow.ownerStopped(recent, scores: scores, expected: expected) { return "ownerStopped" }
+        return nil
     }
 
     private func closeWindow(_ reason: String) {

@@ -496,7 +496,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         monitor.setReleaseThreshold(60)
         var completed = worker.jobs.count
         monitor.didClaimUtterance()
-        for index in 30..<68 {
+        for index in 30..<110 {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
@@ -505,9 +505,35 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             monitor.consumeAudio(pcm(900), timing: .init(sourceStartedAt: t, clock: .uptime))
             await finishJobs(worker, at: clock.now, from: completed, visual: 0.01)
             completed = worker.jobs.count
+            if index < 66 { XCTAssertTrue(closures.isEmpty, "a 720 ms visual pause must keep the room audio flowing") }
         }
         XCTAssertEqual(closures, ["ownerStopped"], "the owner stopped moving their lips while the room stayed loud")
         XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(24)))
+    }
+
+    @MainActor
+    func testOnlyThisUtterancesRecentAbsentExposuresCanEndRecording() async {
+        for timing in ActiveSpeakerInputTiming.allCases {
+            let (monitor, _, clock) = await makeMonitor(timing)
+            var reasons: [String] = []
+            monitor.onCloseWindow = { reasons.append($0) }
+            let start = clock.now
+            // These real negative readings belong to the time before this utterance.
+            for i in 0..<25 {
+                clock.now = start + Double(i) * timing.videoFrameInterval
+                monitor.consumeMissingPicture(owner: false, at: clock.now)
+            }
+            monitor.setReleaseThreshold(60)
+            monitor.didClaimUtterance()
+            let opened = clock.now
+            for i in 1...Int(ceil(1.1 / timing.videoFrameInterval)) {
+                clock.now = opened + Double(i) * timing.videoFrameInterval
+                monitor.consumeMissingPicture(owner: false, at: clock.now)
+                if clock.now - opened < 0.84 { XCTAssertTrue(reasons.isEmpty) }
+            }
+            XCTAssertEqual(reasons, ["ownerAbsent"])
+            monitor.stop()
+        }
     }
 
     /// Creates a production monitor whose only external work is supplied by a deterministic fixture.

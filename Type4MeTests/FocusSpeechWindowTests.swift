@@ -20,26 +20,39 @@ final class FocusSpeechWindowTests: XCTestCase {
                 XCTAssertFalse(window.hasSpeaker(ten))
                 let eleven = Dictionary(uniqueKeysWithValues: frames.prefix(11).map { ($0.time, true) })
                 XCTAssertEqual(window.hasSpeaker(eleven), owners == 11)
-                XCTAssertFalse(window.hasStoppedSpeaking([:]))
-                XCTAssertEqual(window.hasStoppedSpeaking(eleven.mapValues { !$0 }), owners == 11)
             }
         }
     }
 
-    func testQuietAndAbsentVotesUseTheSameWindowAndIgnoreUnknowns() {
-        for (count, expected) in [(20, false), (21, true)] {
-            var silence = FocusWindowSilence(threshold: 60, count: 24)
-            let quietIndices = (0..<24).sorted { $0 % 4 < $1 % 4 }.prefix(count)
-            for index in 0..<24 {
+    func testClosingNeedsAFull960msWindowAndSevenEighthsNegativeVotes() {
+        XCTAssertEqual(FocusSpeechWindow.closingPacketCount, 48)
+        XCTAssertEqual(ActiveSpeakerInputTiming.standard25.closingPictureCount, 24)
+        XCTAssertEqual(ActiveSpeakerInputTiming.companion20.closingPictureCount, 19)
+        for quiet in [41, 42] {
+            var silence = FocusWindowSilence(threshold: 60)
+            let quietIndices = (0..<48).sorted { $0 % 4 < $1 % 4 }.prefix(quiet)
+            for index in 0..<48 {
                 let end = silence.consume(quietIndices.contains(index) ? 59 : 60)
-                XCTAssertEqual(end, index == 23 && expected)
+                XCTAssertEqual(end, index == 47 && quiet == 42)
             }
         }
-        for absent in [10, 11] {
-            let frames = (0..<12).map { FocusSpeechWindow.Picture(time: Double($0), owner: $0 < absent ? false : nil) }
-            XCTAssertEqual(FocusSpeechWindow.ownerAbsent(frames, expected: 12), absent == 11)
-            XCTAssertFalse(FocusSpeechWindow.ownerAbsent(Array(frames.prefix(3)), expected: 12))
+        for negative in [20, 21] {
+            let absent = (0..<24).map { FocusSpeechWindow.Picture(time: Double($0) / 25, owner: $0 < negative ? false : nil) }
+            XCTAssertEqual(FocusSpeechWindow.ownerAbsent(absent, expected: 24), negative == 21)
+            let owner = absent.map { FocusSpeechWindow.Picture(time: $0.time, owner: true) }
+            let scored = Dictionary(uniqueKeysWithValues: owner.prefix(negative).map { ($0.time, false) })
+            XCTAssertEqual(FocusSpeechWindow.ownerStopped(owner, scores: scored, expected: 24), negative == 21)
+            XCTAssertFalse(FocusSpeechWindow.ownerStopped(absent, scores: scored, expected: 24))
         }
+    }
+
+    func testHalfSecondPauseBetweenSpokenPacketsDoesNotClose() {
+        var silence = FocusWindowSilence(threshold: 60)
+        for _ in 0..<48 { XCTAssertFalse(silence.consume(500)) }
+        for _ in 0..<24 { XCTAssertFalse(silence.consume(1)) }
+        for _ in 0..<48 { XCTAssertFalse(silence.consume(500)) }
+        for _ in 0..<41 { XCTAssertFalse(silence.consume(1)) }
+        XCTAssertTrue(silence.consume(1))
     }
 
     func testFinalPacketAndBacklogPrecedeEndAcrossBothClaimOrders() throws {
