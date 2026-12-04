@@ -870,6 +870,7 @@ actor RecognitionSession {
         provider: ASRProvider = .stepfun,
         policy: ClipboardOutputPolicy = .cancelProcessed,
         uploadFailed: Bool = false,
+        focusWindowEndpoint: Bool = false,
         audioSender: Task<Void, Never>? = nil,
         recordingDuration: TimeInterval = 10,
         offlineOptions: ASRRequestOptions? = nil,
@@ -897,6 +898,13 @@ actor RecognitionSession {
         // stop path treats the recording as still connecting and replays the
         // startup buffer instead of finalizing the stream under test.
         audioChunkContinuation = AsyncStream<Data>.makeStream().continuation
+        if focusWindowEndpoint {
+            autoStopOnSilence = true
+            usesExternalAudioInput = true
+            focusWindowOwner = sessionGeneration
+            externalFrameBuffer = ExternalAudioFrameBuffer()
+            _ = setupAudioChunkPipeline()
+        }
         recordedAudioForTesting = Data(repeating: 0, count: 320_000)
         doubaoOfflineOptionsTask = offlineOptions.map { options in Task { options } }
         batchFallbackForTesting = batchFallback
@@ -1424,6 +1432,9 @@ actor RecognitionSession {
     private var onAutoStop: (@Sendable (Int) -> Void)?
     private var onAutoCancel: (@Sendable (Int) -> Void)?
     private var autoStopOnSilence = false
+    private var focusWindowOwner: Int?
+    private var pendingFocusEnd: String?
+    private var bufferedWindowOwner: Int?
     private var recordingEndGate: BufferedRecordingEndGate?
     private var allowsFalseStartCancellation = false
     private var autoStopRMSWindow: [Float] = []
@@ -1524,6 +1535,7 @@ actor RecognitionSession {
         autoStopThresholdOverride: Float? = nil,
         quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
+        focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
@@ -1537,6 +1549,7 @@ actor RecognitionSession {
             autoStopThresholdOverride: autoStopThresholdOverride,
             quietWakeup: quietWakeup,
             externalAudioInput: externalAudioInput,
+            focusWindowEndpoint: focusWindowEndpoint,
             selectionAskRequestContext: selectionAskRequestContext,
             onClaimed: onClaimed
         )
@@ -1685,6 +1698,7 @@ actor RecognitionSession {
         autoStopThresholdOverride: Float? = nil,
         quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
+        focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
@@ -1762,7 +1776,9 @@ actor RecognitionSession {
         speechDetected = externalAudioInput && !initialAudioChunks.isEmpty
         self.autoStopOnSilence = autoStopOnSilence
         self.allowsFalseStartCancellation = allowsFalseStartCancellation
-        recordingEndGate = autoStopOnSilence ? BufferedRecordingEndGate(
+        focusWindowOwner = externalAudioInput && focusWindowEndpoint && autoStopOnSilence ? myGeneration : nil
+        pendingFocusEnd = nil
+        recordingEndGate = autoStopOnSilence && focusWindowOwner == nil ? BufferedRecordingEndGate(
             policy: .freeze(autoStopEnabled: autoStopOnSilence, acousticMode: quietWakeup ? .quiet : .noisy,
                             calibratedQuietThreshold: quietWakeup ? autoStopThresholdOverride : nil,
                             isAutomaticTrigger: externalAudioInput),
@@ -2414,6 +2430,12 @@ actor RecognitionSession {
 
         DebugFileLogger.log("ASR pipeline live, flushed \(bufferedChunks.count) buffered chunks")
 
+        if let reason = pendingFocusEnd, focusWindowOwner == myGeneration {
+            pendingFocusEnd = nil
+            await finishFocusWindow(expectedGeneration: myGeneration, reason: reason)
+            return
+        }
+
         // Pre-warm LLM connection for modes with post-processing
         if !currentMode.prompt.isEmpty {
             let runtime = await resolveLLMRuntime(allowsAuthorization: false)
@@ -2448,6 +2470,7 @@ actor RecognitionSession {
         if autoStopOnSilence && allowsFalseStartCancellation {
             scheduleAutoStopFalseStart(expectedGeneration: expectedGeneration)
         }
+
     }
 
     /// Auto-stop triggered by max recording duration timer.
@@ -4757,6 +4780,8 @@ actor RecognitionSession {
 
     /// Clears external audio input state without touching the owner capture stream.
     private func clearExternalAudioInputState() {
+        focusWindowOwner = nil
+        pendingFocusEnd = nil
         usesExternalAudioInput = false
         externalFrameBuffer?.reset()
         externalFrameBuffer = nil
@@ -5529,6 +5554,21 @@ actor RecognitionSession {
         if ended { await finishAutomaticRecording(reason: "lowRMS", owner: expectedGeneration) }
     }
 
+    /// This marker arrives on the same serial delivery queue as the last capture packet.
+    func finishFocusWindow(expectedGeneration: Int, reason: String) async {
+        if bufferedWindowOwner == expectedGeneration, bufferedRecordings.snapshot().activeID == expectedGeneration {
+            autoStopBufferedCapture(id: expectedGeneration)
+            return
+        }
+        guard focusWindowOwner == expectedGeneration, sessionGeneration == expectedGeneration,
+              usesExternalAudioInput, autoStopOnSilence else { return }
+        if state == .starting || (state == .recording && audioChunkContinuation == nil) {
+            pendingFocusEnd = reason
+            return
+        }
+        await finishAutomaticRecording(reason: reason, owner: expectedGeneration)
+    }
+
     /// Fresh camera observations can finish only the automatic recording that owned them.
     func acceptFocusFacePresence(_ present: Bool?, capturedAt: TimeInterval, maximumAge: TimeInterval,
                                  expectedGeneration: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
@@ -5627,7 +5667,7 @@ actor RecognitionSession {
     ///
     /// Returns:
     ///   The threshold used by the current recording's silence gate.
-    private static func autoStopEffectiveThreshold(triggerThreshold: Float?) -> Float {
+    static func autoStopEffectiveThreshold(triggerThreshold: Float?) -> Float {
         let defaults = UserDefaults.standard
         let fallback = Float(defaults.object(forKey: "tf_focusAutoStopRMSThreshold") as? Double ?? 500)
         return resolveAutoStopEffectiveThreshold(
@@ -6419,7 +6459,7 @@ extension RecognitionSession {
     ///   True when microphone capture has started; false when another capture or action owns it.
     func startBufferedRecording(
         mode: ProcessingMode, initialAudioChunks: [Data] = [], externalAudioInput: Bool = false,
-        stopPolicy: RecordingStopPolicy? = nil, autoStopThresholdOverride: Float? = nil,
+        focusWindowEndpoint: Bool = false, stopPolicy: RecordingStopPolicy? = nil, autoStopThresholdOverride: Float? = nil,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async -> Bool {
         guard !Task.isCancelled, Self.supportsBufferedRecording(mode), !isManualInput,
@@ -6438,7 +6478,8 @@ extension RecognitionSession {
         // An older result must no longer follow focus into the new segment's destination.
         requiresCapturedDeliveryTarget = true
         visiblePresentationID = id
-        if let stopPolicy, stopPolicy.enabled {
+        bufferedWindowOwner = externalAudioInput && focusWindowEndpoint && stopPolicy?.enabled == true ? id : nil
+        if let stopPolicy, stopPolicy.enabled, bufferedWindowOwner == nil {
             bufferedEndGate = BufferedRecordingEndGate(
                 policy: stopPolicy,
                 configuration: Self.recordingEndGateConfiguration(triggerThreshold: autoStopThresholdOverride),

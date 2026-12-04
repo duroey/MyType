@@ -17,7 +17,6 @@ final class FocusStandbyAudio: @unchecked Sendable {
 
     static let frameCount = Int(ceil(ActiveSpeakerTiming.maximumContextDuration / ActiveSpeakerTiming.packetDuration))
     static let clickLifetime = ActiveSpeakerTiming.pendingUtteranceDuration
-    static let clickLeadIn: TimeInterval = 0.080
     private let lock = NSLock()
     private var owner: Int?
     private var standby = false
@@ -27,6 +26,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
     private var count = 0
     private var inputTiming = ActiveSpeakerInputTiming.standard25
     private var latestVideo: TimeInterval?
+    private var clickStart: TimeInterval?
     private var click: TimeInterval?
     private var evictedClickFrames: [Frame] = []
     private var lastArrival: Date?
@@ -40,7 +40,9 @@ final class FocusStandbyAudio: @unchecked Sendable {
             guard standby else { return nil }
             latestVideo = time
             let latestAudio = ring[(next + Self.frameCount - 1) % Self.frameCount]?.timing.capturedAt
-            return ActiveSpeakerTiming.contextDuration(for: inputTiming, newest: time, otherStream: latestAudio, click: click)
+            let shared = ActiveSpeakerTiming.contextDuration(for: inputTiming, newest: time, otherStream: latestAudio, click: click)
+            let pinned = clickStart.map { time - $0 + inputTiming.videoFrameInterval } ?? 0
+            return min(ActiveSpeakerTiming.maximumContextDuration, max(shared, pinned))
         }
     }
 
@@ -72,6 +74,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
             }
             if let click, captureTime - click > Self.clickLifetime {
                 self.click = nil
+                clickStart = nil
                 evictedClickFrames.removeAll()
             }
             let duration = ActiveSpeakerTiming.contextDuration(for: inputTiming, newest: captureTime,
@@ -79,9 +82,9 @@ final class FocusStandbyAudio: @unchecked Sendable {
             let capacity = min(Self.frameCount, Int(ceil(duration / ActiveSpeakerTiming.packetDuration)))
             while count >= capacity {
                 let oldest = (next + Self.frameCount - count) % Self.frameCount
-                if let click, let evicted = ring[oldest],
+                if let clickStart, let evicted = ring[oldest],
                    let end = timing.clock.uptime(for: evicted.timing.sourceStartedAt + ActiveSpeakerTiming.packetDuration),
-                   end > click - Self.clickLeadIn {
+                   end > clickStart {
                     evictedClickFrames.append(evicted)
                 }
                 ring[oldest] = nil
@@ -102,6 +105,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
         lock.withLock {
             guard standby else { return }
             click = time
+            clickStart = orderedFrames().first?.timing.capturedAt ?? time
             evictedClickFrames.removeAll()
         }
     }
@@ -114,10 +118,10 @@ final class FocusStandbyAudio: @unchecked Sendable {
             guard standby else { return empty }
             let clickStart = clickAt.flatMap { time -> TimeInterval? in
                 guard time == click, (0...Self.clickLifetime).contains(now - time) else { return nil }
-                return max(0, time - Self.clickLeadIn)
+                return self.clickStart
             }
-            let frames = orderedFrames()
-            var earlier = clickStart == nil ? [] : evictedClickFrames
+            let frames = (clickStart == nil ? [] : evictedClickFrames) + orderedFrames()
+            var earlier: [Frame] = []
             standby = false
             route &+= 1
             clearFrames()
@@ -129,7 +133,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
             for frame in frames {
                 guard let start = frame.timing.capturedAt(using: clock), start <= now,
                       let end = clock.uptime(for: frame.timing.sourceStartedAt + ActiveSpeakerTiming.packetDuration) else { continue }
-                if end > now - ActiveSpeakerTiming.maximumContextDuration {
+                if end - (now - ActiveSpeakerTiming.maximumContextDuration) > 0.5 / Double(ActiveSpeakerMFCC.sampleRate) {
                     context.append(frame)
                 } else if let clickStart, end > clickStart {
                     earlier.append(frame)
@@ -149,6 +153,7 @@ final class FocusStandbyAudio: @unchecked Sendable {
         count = 0
         latestVideo = nil
         click = nil
+        clickStart = nil
         evictedClickFrames.removeAll()
         lastArrival = nil
     }

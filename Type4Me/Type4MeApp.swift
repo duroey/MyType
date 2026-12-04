@@ -1762,6 +1762,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             isAutomaticTrigger: source == .focusWakeup
         )
         let autoStopOnSilence = stopPolicy.enabled
+        let focusWindowEndpoint = autoStopOnSilence && source == .focusWakeup
+            && focusWakeupController?.usesWindowEndpoint == true
         NSLog("[Type4Me] >>> %@: Record START (mode: %@)", source.rawValue, effectiveMode.name)
         DebugFileLogger.log(
             "\(source.rawValue) record start mode=\(effectiveMode.name) "
@@ -1809,7 +1811,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let eventContinuation = self.recognitionEventContinuation
                 let started = await self.session.startBufferedRecording(
                     mode: effectiveMode, initialAudioChunks: initialAudioChunks,
-                    externalAudioInput: externalAudioInput, stopPolicy: stopPolicy,
+                    externalAudioInput: externalAudioInput, focusWindowEndpoint: focusWindowEndpoint, stopPolicy: stopPolicy,
                     autoStopThresholdOverride: autoStopThresholdOverride,
                     onClaimed: { id in
                         eventContinuation?.yield(.captureClaimed(
@@ -1872,6 +1874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 autoStopThresholdOverride: stopPolicy.quietThreshold ?? autoStopThresholdOverride,
                 quietWakeup: stopPolicy.quietThreshold != nil,
                 externalAudioInput: externalAudioInput,
+                focusWindowEndpoint: focusWindowEndpoint,
                 onClaimed: onClaimed
             )
             self.finishRecordingStartAttempt(token: startToken)

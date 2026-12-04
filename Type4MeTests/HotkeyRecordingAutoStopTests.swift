@@ -102,6 +102,52 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertEqual(fixture.autoCancels.withLock { $0 }, 0)
     }
 
+    func testFocusWindowDrainsPartialAudioBeforeEndAndFinalTranscript() async throws {
+        let session = RecognitionSession()
+        let client = HotkeyFinalOnlyASR()
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "fixture"]))
+        await session.prepareRecordingStopForTesting(client: client, config: config, provider: .volcano,
+                                                    focusWindowEndpoint: true)
+        let active = await session.activeRecordingGenerationForStop()
+        let owner = try XCTUnwrap(active)
+        let frames = (101...105).map { pcmFrame(amplitude: Int16($0)) }
+        for packet in frames { await session.acceptExternalAudioFrame(packet, expectedGeneration: owner) }
+        await session.finishFocusWindow(expectedGeneration: owner - 1, reason: "quiet")
+        await assertRecording(session)
+        await session.finishFocusWindow(expectedGeneration: owner, reason: "quiet")
+        await session.finishFocusWindow(expectedGeneration: owner, reason: "quiet")
+        let received = await client.audioAtEnd
+        let ends = await client.endAudioCount
+        let text = await session.stoppedTextForTesting()
+        XCTAssertEqual(received, frames.reduce(into: Data()) { $0.append($1) })
+        XCTAssertEqual(ends, 1)
+        XCTAssertEqual(text, "苹果放在桌上")
+    }
+
+    func testOverlappingFocusWindowOnlySealsOnItsOwnEndMarker() async throws {
+        let session = RecognitionSession()
+        let client = HotkeyFinalOnlyASR()
+        let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "fixture"]))
+        await session.prepareBufferedPipelineForTesting(processor: { _ in })
+        await session.setBufferedRecognizerForTesting { (client, config) }
+        let started = await session.startBufferedRecording(
+            mode: .direct, initialAudioChunks: [pcmFrame(amplitude: 300)], externalAudioInput: true,
+            focusWindowEndpoint: true, stopPolicy: .freeze(autoStopEnabled: true, acousticMode: .quiet,
+                calibratedQuietThreshold: 50, isAutomaticTrigger: true))
+        XCTAssertTrue(started)
+        let active = await session.bufferedSnapshotForTesting()
+        let owner = try XCTUnwrap(active.activeID)
+        await feedFaceAbsence(session, owner: owner, duration: 2)
+        await session.finishFocusWindow(expectedGeneration: owner - 1, reason: "ownerStopped")
+        let stillActive = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(stillActive.activeID, owner)
+        await session.acceptExternalAudioFrame(pcmFrame(amplitude: 105), expectedGeneration: owner)
+        await session.finishFocusWindow(expectedGeneration: owner, reason: "ownerStopped")
+        let sealed = await session.bufferedSnapshotForTesting()
+        XCTAssertNil(sealed.activeID)
+        XCTAssertEqual(sealed.pendingIDs, [owner])
+    }
+
     func testFaceAbsenceSealsOnlyTheOwningAutomaticBuffer() async throws {
         let defaults = UserDefaults.standard
         let key = FocusAutoStopSilenceSetting.storageKey
@@ -327,12 +373,15 @@ private actor HotkeyFinalOnlyASR: SpeechRecognizer {
     private let stream: AsyncStream<RecognitionEvent>
     private let continuation: AsyncStream<RecognitionEvent>.Continuation
     private(set) var endAudioCount = 0
+    private var received = Data()
+    private(set) var audioAtEnd = Data()
 
     init() { (stream, continuation) = AsyncStream.makeStream() }
     var events: AsyncStream<RecognitionEvent> { stream }
     func connect(config: any ASRProviderConfig, options: ASRRequestOptions) async throws {}
-    func sendAudio(_ data: Data) async throws {}
+    func sendAudio(_ data: Data) async throws { received.append(data) }
     func endAudio() async throws {
+        audioAtEnd = received
         endAudioCount += 1
         let text = "苹果放在桌上"
         continuation.yield(.transcript(RecognitionTranscript(

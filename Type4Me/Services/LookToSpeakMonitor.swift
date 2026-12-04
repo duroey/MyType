@@ -100,37 +100,38 @@ final class LookToSpeakMonitor {
     private var enrollmentHandoff = OwnerFaceEnrollmentHandoff()
     private var identityAvailable: Bool?
     private let isEnabled: @Sendable () -> Bool
-    private lazy var activeSpeaker = ActiveSpeakerMonitor { [weak self] now in
-        self?.gate.mouthEvidence(now: now)
+    private let activeSpeaker = ActiveSpeakerMonitor()
+    var openingThreshold: ((TimeInterval) -> Float?)? {
+        didSet {
+            activeSpeaker.openingThreshold = { [weak self] start in
+                guard let self, self.requested, !self.isInStandby, !self.isCalibrating,
+                      let since = self.gate.attentionIntervalStart(now: ProcessInfo.processInfo.systemUptime),
+                      start >= since else { return nil }
+                return self.openingThreshold?(start)
+            }
+        }
     }
-    private struct SpeechAdmission {
-        let attentionEpoch: Int
-        let sourceGeneration: Int
-        let speakerEpoch: Int
-        let mouthBurstEpoch: Int
-        let notBefore: TimeInterval
-        let audioStartedAt: TimeInterval
-        let speakingStartedAt: TimeInterval
-        let positiveFrameTimes: [TimeInterval]
+    var onCloseWindow: ((String) -> Void)? {
+        didSet { activeSpeaker.onCloseWindow = onCloseWindow }
     }
-    private var speechAdmission: SpeechAdmission?
+    private var speechAdmission: (attentionEpoch: Int, sourceGeneration: Int, speakingStartedAt: TimeInterval)?
     private var speechNotBefore: TimeInterval = 0
     private var readinessTiming: LookToSpeakStartupTiming?
     var speakerSourceGeneration: Int { activeSpeaker.sourceGeneration }
     var acceptsStandbyAudio: Bool { isInStandby && requested && !isCalibrating }
-    /// Positive model-frame timestamps used independently from the longer first-audio lead.
-    var speakerEvidenceFrameTimes: [TimeInterval] { speechAdmission?.positiveFrameTimes ?? [] }
-    /// Raw speech onset for ambient exclusion, never the earlier first-phoneme audio lead.
+    var winningWindow: FocusSpeechWindow? { activeSpeaker.winningWindow }
+    func admittedPackets() -> [FocusSpeechWindow.Packet]? { activeSpeaker.admittedPackets() }
+    func reevaluate() { activeSpeaker.reevaluate() }
+    func endWindowScoring() { activeSpeaker.endWindowScoring() }
+    func latestPacket(for timing: CapturedAudioFrameTiming?) -> FocusSpeechWindow.Packet? { activeSpeaker.latestPacket(for: timing) }
+    func setReleaseThreshold(_ level: Float) { activeSpeaker.setReleaseThreshold(level) }
     var confirmedSpeechStartedAt: TimeInterval? {
-        guard requested, let speechAdmission,
-              speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
-              speechAdmission.attentionEpoch == gate.authorizationEpoch,
-              speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch else { return nil }
+        guard requested, let speechAdmission, speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
+              speechAdmission.attentionEpoch == gate.authorizationEpoch else { return nil }
         return speechAdmission.speakingStartedAt
     }
     private enum AdmissionCheck: String, CaseIterable {
-        case attentionUnavailable, mouthNotMeasured, mouthBeforeBoundary
-        case speakerUnconfirmed, mouthModelMismatch, accepted
+        case attentionUnavailable, speakerUnconfirmed, accepted
     }
     private var admissionChecks: [AdmissionCheck: Int] = [:]
     private var lastAdmissionDiagnosticAt: TimeInterval = 0
@@ -283,13 +284,13 @@ final class LookToSpeakMonitor {
     }
 
     /// Requires fresh speech for the next segment while preserving live visual attention.
-    func prepareForNextUtterance() {
+    func prepareForNextUtterance(notBefore: TimeInterval? = nil) {
         guard isEnabled() else { stop(); return }
         guard requested, !isInStandby, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
-        speechNotBefore = ProcessInfo.processInfo.systemUptime
+        speechNotBefore = notBefore ?? ProcessInfo.processInfo.systemUptime
         speechAdmission = nil
-        activeSpeaker.prepareForNextUtterance()
+        activeSpeaker.prepareForNextUtterance(notBefore: speechNotBefore)
         publish(gate.state)
     }
 
@@ -449,11 +450,11 @@ final class LookToSpeakMonitor {
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
     func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?,
-                             precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = []) {
+                             precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = [], focusEventAt: TimeInterval? = nil) {
         guard requested, !isInStandby, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
         activeSpeaker.consumeAudio(data, timing: timing, quietThreshold: quietThreshold,
-                                   precedingStandbyFrames: precedingStandbyFrames)
+                                   precedingStandbyFrames: precedingStandbyFrames, focusEventAt: focusEventAt)
         if let capturedAt = timing?.capturedAt, !data.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             guard capturedAt <= now, now - capturedAt <= ActiveSpeakerTiming.maximumCaptureAge else { return }
@@ -472,10 +473,8 @@ final class LookToSpeakMonitor {
         }
     }
 
-    /// Frozen clock correlation used by the latest audiovisual evidence and its PCM pre-roll.
-    var speakerClockSnapshot: AudioCaptureClockSnapshot? { activeSpeaker.evidenceClockSnapshot }
+    /// Earliest PCM still attributable to the current visual source.
     var speakerContextStart: TimeInterval { activeSpeaker.evidenceNotBefore }
-    var speakerInputTiming: ActiveSpeakerInputTiming? { activeSpeaker.evidenceInputTiming }
 
     /// Freezes admission after claim while leaving warm capture owned by the caller.
     func didClaimUtterance() { activeSpeaker.didClaimUtterance() }
@@ -574,8 +573,7 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   A recent visual speech onset, or nil for stale, unavailable or old evidence.
     func speechEvidenceStart(
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0,
-        includesStandbyClick: Bool = false
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
     ) -> TimeInterval? {
         guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
               let attentionStart = gate.attentionIntervalStart(now: now) else {
@@ -583,55 +581,15 @@ final class LookToSpeakMonitor {
             recordAdmissionCheck(.attentionUnavailable, now: now)
             return nil
         }
-        guard let mouth = gate.mouthEvidence(now: now) else {
+        let boundary = max(notBefore, speechNotBefore, activeSpeaker.evidenceNotBefore, attentionStart)
+        guard let window = activeSpeaker.openWindow(now: now, notBefore: boundary) else {
             speechAdmission = nil
-            recordAdmissionCheck(.mouthNotMeasured, now: now)
+            recordAdmissionCheck(.speakerUnconfirmed, now: now)
             return nil
         }
-        let ownerBoundary = max(speechNotBefore, activeSpeaker.evidenceNotBefore, attentionStart)
-        let boundary = max(ownerBoundary, notBefore)
-        // Clip raw lip timestamps before applying registration at model-frame matching.
-        guard let matching = mouth.matchingInterval(
-            now: now, notBefore: boundary, tolerance: 0
-        ) else {
-            speechAdmission = nil
-            recordAdmissionCheck(.mouthBeforeBoundary, now: now)
-            return nil
-        }
-        guard let frames = activeSpeaker.speechEvidenceFrameTimes(
-            now: now, notBefore: boundary, matchingMouth: matching,
-            supportNotBefore: includesStandbyClick ? ownerBoundary : nil
-        ), let first = frames.first else {
-            speechAdmission = nil
-            let modelReady = activeSpeaker.speechEvidenceStart(now: now, notBefore: boundary) != nil
-            recordAdmissionCheck(modelReady ? .mouthModelMismatch : .speakerUnconfirmed, now: now)
-            return nil
-        }
-        let audioStartedAt: TimeInterval
-        let speakingStartedAt: TimeInterval
-        if let speechAdmission, speechAdmission.attentionEpoch == gate.authorizationEpoch,
-           speechAdmission.sourceGeneration == activeSpeaker.sourceGeneration,
-           speechAdmission.speakerEpoch == activeSpeaker.authorizationEpoch,
-           speechAdmission.mouthBurstEpoch == mouth.burstEpoch,
-           speechAdmission.notBefore == boundary {
-            audioStartedAt = speechAdmission.audioStartedAt
-            speakingStartedAt = speechAdmission.speakingStartedAt
-        } else {
-            // Audio lead preserves the first phoneme; it never expands visual/model matching.
-            audioStartedAt = max(boundary, min(mouth.startedAt, first) - ActiveSpeakerTiming.audioLeadIn)
-            speakingStartedAt = Self.confirmedSpeechOnset(
-                mouthStartedAt: mouth.startedAt, firstPositiveAt: first, notBefore: boundary
-            )
-        }
-        // Freeze both onset boundaries while refreshing this burst's positive PCM intervals.
-        speechAdmission = SpeechAdmission(
-            attentionEpoch: gate.authorizationEpoch, sourceGeneration: activeSpeaker.sourceGeneration,
-            speakerEpoch: activeSpeaker.authorizationEpoch, mouthBurstEpoch: mouth.burstEpoch,
-            notBefore: boundary, audioStartedAt: audioStartedAt,
-            speakingStartedAt: speakingStartedAt, positiveFrameTimes: frames
-        )
+        speechAdmission = (gate.authorizationEpoch, activeSpeaker.sourceGeneration, window.start)
         recordAdmissionCheck(.accepted, now: now)
-        return audioStartedAt
+        return window.start
     }
 
     /// Separates confirmed speaking time from the earlier recording pre-roll boundary.
@@ -760,7 +718,7 @@ final class LookToSpeakMonitor {
             }
             recordVisualVote(now: now)
             if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
-            if !isCalibrating, frame == nil { invalidateSpeakerFrame() }
+
             if isCalibrating {
                 if !hadReference, gate.hasReference {
                     camera?.beginIdentityEnrollment(after: observation.timestamp, sourceEpoch: observation.sourceEpoch,
@@ -796,6 +754,8 @@ final class LookToSpeakMonitor {
             guard isCalibrating, cameraSourceEpoch == sourceEpoch else { return }
             enrollmentHandoff.accept(profile, epoch: sourceEpoch)
             advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
+        case .unverifiedPicture(let time, let owner):
+            if !isCalibrating { activeSpeaker.consumeMissingPicture(owner: owner, at: time) }
         case .speakerUnavailable:
             if !isCalibrating { invalidateSpeakerFrame() }
         case .ownerLost:
@@ -974,6 +934,7 @@ private enum LookToSpeakCameraEvent: Sendable {
     case started(deviceID: String, inputTiming: ActiveSpeakerInputTiming, captureFrameInterval: TimeInterval? = nil, at: TimeInterval)
     case observation(LookToSpeakObservation, ActiveSpeakerVideoFrame?)
     case facePresenceInterrupted
+    case unverifiedPicture(TimeInterval, owner: Bool?)
     case speakerFrame(ActiveSpeakerVideoFrame)
     case speakerUnavailable
     case ownerLost
@@ -1015,6 +976,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var firstFrameTime: TimeInterval = 0
     private var trackedFace: CGRect?
     private var speakerSourceEpoch = 0
+    private var excludedFace: (bounds: CGRect, at: TimeInterval)?
     private var reportedAnalysisFailure = false
     private var captureClockMapper = CaptureClockTimestampMapper()
     private let identityQueue = DispatchQueue(label: "com.mytype.look-to-speak.identity", qos: .userInitiated)
@@ -1354,8 +1316,10 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                     receive(.observation(observation, frame), generation)
                 } else if let frame {
                     receive(.speakerFrame(frame), generation)
-                } else if !enrollingOwner {
-                    receive(.speakerUnavailable, generation)
+                }
+                if frame == nil, !enrollingOwner {
+                    let presence: Bool? = allowsSpeakerFrames && ownerAbsent(at: timestamp) ? false : nil
+                    receive(.unverifiedPicture(timestamp, owner: presence), generation)
                 }
             } catch {
                 invalidateVisualSource(now: ProcessInfo.processInfo.systemUptime)
@@ -1662,6 +1626,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 receive(.enrollmentCandidate(profile, sourceEpoch: speakerSourceEpoch), generation)
             }
         } else if let ownerProfile, sourceEpoch == speakerSourceEpoch {
+            excludedFace = nil
+            if faceCount == 1, let candidate = candidates.first,
+               OwnerFaceProfile.normalized(candidate.1) != nil,
+               OwnerFaceMatcher.match([candidate.1], profile: ownerProfile) == nil {
+                excludedFace = (candidate.0, timestamp)
+            }
             let before = ownerTracker.epoch
             ownerTracker.applyRecognition(candidates, profile: ownerProfile,
                 capturedSingleTrackedOwner: capturedSingleTrackedOwner, currentFaces: latestFaces.map(\.boundingBox),
@@ -1676,11 +1646,25 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
+    /// A missing crop is unknown unless recent detections identify an empty scene
+    /// or the same single face that the identity encoder explicitly rejected.
+    private func ownerAbsent(at time: TimeInterval) -> Bool {
+        guard latestFacesAt > 0, (0...configuration.visualMaximumAge).contains(time - latestFacesAt) else { return false }
+        if latestFaces.isEmpty { return true }
+        guard latestFaces.count == 1, let current = latestFaces.first?.boundingBox, let excludedFace,
+              (0...OwnerFaceSettings.maximumResultAge).contains(time - excludedFace.at) else { return false }
+        let overlap = current.intersection(excludedFace.bounds)
+        let union = current.width * current.height + excludedFace.bounds.width * excludedFace.bounds.height
+            - overlap.width * overlap.height
+        return !overlap.isNull && union > 0 && overlap.width * overlap.height / union >= ActiveSpeakerTiming.minimumTrackOverlap
+    }
+
     /// Revokes worker-side identity as well as crops after a camera-analysis discontinuity.
     ///
     /// Args:
     ///   now: Failure uptime; every earlier in-flight identity result becomes ineligible.
     private func invalidateVisualSource(now: TimeInterval) {
+        excludedFace = nil
         latestFaces.removeAll(keepingCapacity: true)
         latestFacesAt = 0
         ownerTracker.invalidate(now: now)
@@ -1826,6 +1810,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         analysisCadence = LookToSpeakAnalysisCadence()
         reportedFirstImage = false
         initialFrameCount = 0
+        excludedFace = nil
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0
         ownerTracker.invalidate(now: ProcessInfo.processInfo.systemUptime)

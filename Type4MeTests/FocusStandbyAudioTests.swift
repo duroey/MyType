@@ -30,7 +30,7 @@ final class FocusStandbyAudioTests: XCTestCase {
         XCTAssertTrue(buffer.resume(clickAt: nil, now: 2.02).frames.isEmpty)
     }
 
-    func testClickInsidePacketPreservesOnlyTheLast80msBeforeMouseUpInTheUtterance() throws {
+    func testClickInsidePacketPinsTheOriginalWindowBeforeMouseUp() throws {
         buffer.configure(owner: 1, standby: true)
         for index in 0..<10 { capture(index) }
         // The click lands five milliseconds into an in-flight packet. Focus is confirmed 275 ms later.
@@ -40,7 +40,7 @@ final class FocusStandbyAudioTests: XCTestCase {
         let promotion = buffer.resume(clickAt: click, now: 0.48)
         XCTAssertEqual(promotion.frames.map(\.data), (0..<24).map(packet))
         let start = try XCTUnwrap(promotion.clickAudioStart)
-        XCTAssertEqual(start, 0.125, accuracy: 1e-9)
+        XCTAssertEqual(start, 0, accuracy: 1e-9)
         var delivered = Data()
         for frame in promotion.frames {
             if let pcm = ActiveSpeakerAudioPreRoll.audio(frame.data, startedAt: frame.timing.capturedAt!, notBefore: start) {
@@ -49,7 +49,7 @@ final class FocusStandbyAudioTests: XCTestCase {
         }
         XCTAssertNotNil(capture(24))
         delivered.append(packet(24))
-        let expected = (2000..<8000).map { Int16($0).littleEndian }.withUnsafeBytes { Data($0) }
+        let expected = (0..<8000).map { Int16($0).littleEndian }.withUnsafeBytes { Data($0) }
         XCTAssertEqual(delivered, expected)
     }
 
@@ -85,7 +85,7 @@ final class FocusStandbyAudioTests: XCTestCase {
         for index in 100..<165 { capture(index) }
         let promotion = buffer.resume(clickAt: click, now: 3.3)
         XCTAssertEqual(promotion.frames.map(\.data), (115..<165).map(packet))
-        XCTAssertEqual(promotion.earlierUtteranceFrames.map(\.data), (96..<115).map(packet))
+        XCTAssertEqual(promotion.earlierUtteranceFrames.map(\.data), (76..<115).map(packet))
         let start = try XCTUnwrap(promotion.clickAudioStart)
         let delivered = (promotion.earlierUtteranceFrames + promotion.frames).compactMap { frame in
             ActiveSpeakerAudioPreRoll.audio(frame.data, startedAt: frame.timing.capturedAt!, notBefore: start)

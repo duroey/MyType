@@ -93,7 +93,7 @@ final class LookToSpeakMouthAdmissionTests: XCTestCase {
     /// A pre-click tail may reuse evidence from the same articulation, but never another source or burst.
     func testClickLeadInNeedsTheSameContinuousSpeakingRunInsideTheEligibleLipInterval() throws {
         let click = 100.35
-        let boundary = click - FocusStandbyAudio.clickLeadIn
+        let boundary = click - 0.08
         let lips = 100.28...100.33
         func eligible(_ positives: Set<Int>, support: TimeInterval?) -> [TimeInterval]? {
             speakerGate(start: 100, now: 100.4, positives: positives).speechEvidenceFrameTimes(

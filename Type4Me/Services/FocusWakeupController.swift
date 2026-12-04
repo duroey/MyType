@@ -47,6 +47,7 @@ struct FocusExternalAudioHandoffBuffer {
     enum Delivery: Equatable {
         case audio(Data)
         case facePresence(Bool?, capturedAt: TimeInterval, maximumAge: TimeInterval)
+        case end(String)
     }
 
     private(set) var phase: Phase = .inactive
@@ -55,6 +56,27 @@ struct FocusExternalAudioHandoffBuffer {
     private var maxBufferedFrames = 0
     private var deliveryFrames: [Delivery] = []
     private var deliveryReadIndex = 0
+    private var tail: (decision: TimeInterval, reason: String)?
+    private(set) var sealed = false
+    private(set) var lastPacketEnd: TimeInterval?
+    private var sealedReason: String?
+    private var lastRoutedPacket: Int?
+    private var retainUntilClaim = false
+    var endRequested: Bool { tail != nil }
+
+    /// Pin the packet crossing the decision uptime. Already queued older callbacks must drain first.
+    mutating func requestEnd(at time: TimeInterval, reason: String) {
+        guard phase != .inactive, tail == nil, !sealed else { return }
+        tail = (time, reason)
+        if let lastPacketEnd, lastPacketEnd > time { seal() }
+    }
+
+    mutating func seal() {
+        guard let tail, !sealed else { return }
+        sealed = true
+        sealedReason = tail.reason
+        if phase == .direct { deliveryFrames.append(.end(tail.reason)) }
+    }
 
     var hasPendingDelivery: Bool {
         deliveryReadIndex < deliveryFrames.count
@@ -64,9 +86,15 @@ struct FocusExternalAudioHandoffBuffer {
     ///
     /// Args:
     ///   maxBufferedFrames: Maximum number of post-trigger frames retained before claim.
-    mutating func beginBuffering(maxBufferedFrames: Int) {
+    mutating func beginBuffering(maxBufferedFrames: Int, afterPacket: Int? = nil) {
+        lastRoutedPacket = afterPacket
+        retainUntilClaim = afterPacket != nil
         generation &+= 1
         self.maxBufferedFrames = max(0, maxBufferedFrames)
+        tail = nil
+        lastPacketEnd = nil
+        sealedReason = nil
+        sealed = false
         bufferedFrames.removeAll(keepingCapacity: true)
         deliveryFrames.removeAll(keepingCapacity: true)
         deliveryReadIndex = 0
@@ -80,12 +108,21 @@ struct FocusExternalAudioHandoffBuffer {
     ///
     /// Returns:
     ///   How the frame was retained or queued for ordered delivery.
-    mutating func route(_ frame: Data) -> RouteResult {
+    mutating func route(_ frame: Data, packetNumber: Int? = nil, capturedEnd: TimeInterval? = nil) -> RouteResult {
+        guard phase != .inactive, !sealed else { return .ignored }
+        if let packetNumber {
+            if let lastRoutedPacket, packetNumber <= lastRoutedPacket { return .ignored }
+            lastRoutedPacket = packetNumber
+        }
+        lastPacketEnd = capturedEnd
+        defer {
+            if let tail, capturedEnd.map({ $0 > tail.decision }) ?? true { seal() }
+        }
         switch phase {
         case .buffering:
             guard maxBufferedFrames > 0 else { return .ignored }
             bufferedFrames.append(frame)
-            if bufferedFrames.count > maxBufferedFrames {
+            if !retainUntilClaim, bufferedFrames.count > maxBufferedFrames {
                 bufferedFrames.removeFirst(bufferedFrames.count - maxBufferedFrames)
             }
             return .buffered
@@ -101,7 +138,7 @@ struct FocusExternalAudioHandoffBuffer {
 
     /// Queue visual observations behind any audio already captured for this recording.
     mutating func routeFacePresence(_ present: Bool?, at time: TimeInterval, maximumAge: TimeInterval) -> Bool {
-        guard phase == .direct else { return false }
+        guard phase == .direct, !sealed else { return false }
         deliveryFrames.append(.facePresence(present, capturedAt: time, maximumAge: maximumAge))
         return true
     }
@@ -115,6 +152,7 @@ struct FocusExternalAudioHandoffBuffer {
         deliveryFrames.append(contentsOf: bufferedFrames.map(Delivery.audio))
         bufferedFrames.removeAll(keepingCapacity: true)
         phase = .direct
+        if let reason = sealedReason { deliveryFrames.append(.end(reason)) }
         return generation
     }
 
@@ -144,6 +182,10 @@ struct FocusExternalAudioHandoffBuffer {
     mutating func reset() {
         generation &+= 1
         phase = .inactive
+        tail = nil
+        sealed = false
+        sealedReason = nil
+        lastPacketEnd = nil
         bufferedFrames.removeAll(keepingCapacity: true)
         deliveryFrames.removeAll(keepingCapacity: true)
         deliveryReadIndex = 0
@@ -352,7 +394,6 @@ final class FocusWakeupController {
     private var isAttentionMonitoringRequested = false
     private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
     private var waitingAttentionEpoch: Int?
-    private var waitingSpeechEvidenceStart: TimeInterval?
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
     private var timer: Timer?
@@ -360,7 +401,6 @@ final class FocusWakeupController {
     private var focusClickMonitor: Any?
     private var currentFocus: FocusSignature?
     private var focusAudioNotBefore: TimeInterval = 0
-    private var includesStandbyClick = false
     private var focusConfirmedAt: TimeInterval = 0
     private var audioStandby = false
     private var standbyClick: (at: TimeInterval, point: CGPoint)?
@@ -381,7 +421,6 @@ final class FocusWakeupController {
     private var config: Config
     private var focusRetentionPolicy: FocusWakeupRetentionPolicy<FocusSignature>
     private var lastFocusTriggerRMS: Float?
-    private var lastSpeakerEnergyDiagnosticAt: TimeInterval = 0
     private var acousticMode = FocusAcousticMode.noisy
     private var quietGate = QuietWakeupGate()
     private var quietCalibrationLastFrameAt: TimeInterval?
@@ -488,6 +527,10 @@ final class FocusWakeupController {
             DebugFileLogger.log("focus wakeup: explicit monitoring recovery ready")
         }
     }
+    private var closingSilence: FocusWindowSilence?
+    private var stagingStandby = false
+    private(set) var usesWindowEndpoint = false
+    private var tailWatchdog: Task<Void, Never>?
     private var externalAudioHandoff = FocusExternalAudioHandoffBuffer()
     private var externalAudioDeliveryTask: Task<Void, Never>?
     private var externalAudioDeliveryTaskGeneration: Int?
@@ -662,9 +705,17 @@ final class FocusWakeupController {
             // A click can land while the previous input field's microphone is draining.
             self.checkFocusedElement()
         }
+        attentionMonitor.openingThreshold = { [weak self] start in
+            guard let self else { return nil }
+            if self.acousticMode == .quiet {
+                return self.quietGate.confirmedSpeakerThreshold(before: start)
+            }
+            return self.effectiveStartThreshold()
+        }
+        attentionMonitor.onCloseWindow = { [weak self] reason in self?.requestWindowEnd(reason) }
         attentionMonitor.onSpeakingPrediction = { [weak self] in self?.speakerPredictionDidFinish() }
         attentionMonitor.onFacePresence = { [weak self] present, capturedAt, maximumAge in
-            guard let self, self.isFocusRecording,
+            guard let self, self.isFocusRecording, !self.usesWindowEndpoint,
                   self.externalAudioHandoff.routeFacePresence(present, at: capturedAt, maximumAge: maximumAge)
             else { return }
             self.startExternalAudioDeliveryIfNeeded()
@@ -800,7 +851,6 @@ final class FocusWakeupController {
         guard validatePendingAutomaticStart(),
               let automaticStartClaim, automaticStartClaim.claim() else { return false }
         appState?.isLookToSpeakStartPending = false
-        attentionMonitor.didClaimUtterance()
         return true
     }
 
@@ -834,7 +884,6 @@ final class FocusWakeupController {
         let wasRequested = isAttentionMonitoringRequested
         isAttentionMonitoringRequested = false
         waitingAttentionEpoch = nil
-        waitingSpeechEvidenceStart = nil
         if keepCameraReady {
             attentionMonitor.start(inStandby: true)
         } else if wasRequested || force || attentionMonitor.isInStandby, !attentionMonitor.isCalibrating {
@@ -927,8 +976,8 @@ final class FocusWakeupController {
         guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
         let evidenceStart: TimeInterval?
         if requiringSpeech {
-            guard let start = attentionMonitor.speechEvidenceStart(
-                now: now, notBefore: focusAudioNotBefore, includesStandbyClick: includesStandbyClick
+            guard !stagingStandby, let start = attentionMonitor.speechEvidenceStart(
+                now: now, notBefore: focusAudioNotBefore
             ) else { return nil }
             evidenceStart = start
         } else { evidenceStart = nil }
@@ -964,7 +1013,6 @@ final class FocusWakeupController {
         rmsWindow.removeAll(keepingCapacity: true)
         if !keepingPreRoll { preRollFrames.removeAll(keepingCapacity: true) }
         consecutiveSpeechFrames = 0
-        waitingSpeechEvidenceStart = nil
         quietGate.rearm()
     }
 
@@ -1131,7 +1179,8 @@ final class FocusWakeupController {
         isManualRecordingPaused = false
         lastFocusTriggerRMS = nil
         if wasAutomaticRecording {
-            attentionMonitor.prepareForNextUtterance()
+            let cutoff = externalAudioHandoff.sealed ? externalAudioHandoff.lastPacketEnd : nil
+            attentionMonitor.prepareForNextUtterance(notBefore: cutoff)
         } else {
             stopAttentionMonitoring()
         }
@@ -1143,6 +1192,7 @@ final class FocusWakeupController {
         if wasAutomaticRecording {
             rearmBlockedUntil = Date()
             startAttentionMonitoringIfNeeded()
+            attentionMonitor.reevaluate()
             DebugFileLogger.log("focus wakeup: capture released; next automatic utterance armed without cooldown")
         } else {
             rearmBlockedUntil = Date().addingTimeInterval(config.rearmDelay)
@@ -1276,6 +1326,11 @@ final class FocusWakeupController {
             matchedClick = click.at
         }
         standbyClick = nil
+        stagingStandby = true
+        defer {
+            stagingStandby = false
+            attentionMonitor.reevaluate()
+        }
         let wasInStandby = audioStandby
         let warm = standby && (isMonitoringAudio || monitorAudio.state == .starting)
         let boundary: TimeInterval
@@ -1292,8 +1347,7 @@ final class FocusWakeupController {
         audioStandby = false
         let clickAudioStart = wasInStandby && warm ? buffered.clickAudioStart : nil
         let audioStart = clickAudioStart ?? boundary
-        beginFocusWindow(at: audioStart, confirmedAt: confirmedAt, keepPreRoll: warm && !wasInStandby,
-                         includesStandbyClick: clickAudioStart != nil)
+        beginFocusWindow(at: audioStart, confirmedAt: confirmedAt, keepPreRoll: warm && !wasInStandby)
         pendingAudioCoverage = warm ? audioStart : nil
         let focusOrigin = matchedClick.map { "focusSource=click clickUptime=\($0)" } ?? "focusSource=probe"
         DebugFileLogger.log(
@@ -1301,7 +1355,7 @@ final class FocusWakeupController {
                 + " focusUptime=\(confirmedAt) \(focusOrigin)"
         )
         // The same verified owner can supply model evidence across the click. PCM delivery
-        // and the required overlap with actual lip motion still start at audioStart.
+        // starts at the first packet of the successful window on this receiver.
         let evidenceFrom = clickAudioStart != nil ? contextStart : boundary
         startAudioMonitoring(clickAt: matchedClick, bufferedEvidenceFrom: wasInStandby && warm ? evidenceFrom : nil)
         if warm, !wasInStandby, isAttentionMonitoringRequested {
@@ -1316,7 +1370,7 @@ final class FocusWakeupController {
             let context = buffered.frames.drop(while: { ($0.timing.capturedAt(using: clock) ?? -.infinity) < contextStart })
             DebugFileLogger.log("focus wakeup: standby audio promoted frames=\(context.count) clickLeadIn=\(clickAudioStart != nil)")
             attentionMonitor.consumeSpeakerAudio(last.data, timing: last.timing, quietThreshold: speakerQuietThreshold,
-                                                 precedingStandbyFrames: context.dropLast())
+                                                 precedingStandbyFrames: context.dropLast(), focusEventAt: matchedClick)
             let now = ProcessInfo.processInfo.systemUptime
             let freshness = min(maximumAdmissionAudioAge, ActiveSpeakerTiming.maximumCaptureAge)
             for frame in buffered.earlierUtteranceFrames + context {
@@ -1387,11 +1441,9 @@ final class FocusWakeupController {
     }
 
     /// Opens a receiver's PCM interval, optionally extending it to a verified standby click prefix.
-    private func beginFocusWindow(at now: TimeInterval, confirmedAt: TimeInterval? = nil, keepPreRoll: Bool = false,
-                                  includesStandbyClick: Bool = false) {
+    private func beginFocusWindow(at now: TimeInterval, confirmedAt: TimeInterval? = nil, keepPreRoll: Bool = false) {
         if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState(keepingPreRoll: keepPreRoll) }
         focusAudioNotBefore = now
-        self.includesStandbyClick = includesStandbyClick
         focusConfirmedAt = confirmedAt ?? now
     }
 
@@ -1448,7 +1500,10 @@ final class FocusWakeupController {
                 self.wirelessMonitoringRecovery.captureFailed(error,
                     usesWirelessPet: self.monitoringUsesWirelessPet, now: ProcessInfo.processInfo.systemUptime)
                 self.microphonePermissionGate.recordCaptureFailure(error)
-                if let captureError = error as? AudioCaptureError,
+                if self.externalAudioHandoff.endRequested {
+                    self.externalAudioHandoff.seal()
+                    self.startExternalAudioDeliveryIfNeeded()
+                } else if let captureError = error as? AudioCaptureError,
                    let owner = self.externalAudioSessionGeneration {
                     let session = self.session
                     self.resetExternalAudioHandoff()
@@ -1606,8 +1661,16 @@ final class FocusWakeupController {
                 cancelPendingAutomaticStart(reason: "queued attention expired")
                 return
             }
-            if externalAudioHandoff.route(data) == .queuedForDirectDelivery {
+            let end = timing.flatMap { $0.clock.uptime(for: $0.sourceStartedAt + ActiveSpeakerTiming.packetDuration) }
+            let packet = usesWindowEndpoint ? attentionMonitor.latestPacket(for: timing) : nil
+            let routed = externalAudioHandoff.route(data, packetNumber: packet?.number, capturedEnd: end)
+            guard routed != .ignored else { return }
+            if routed == .queuedForDirectDelivery {
                 startExternalAudioDeliveryIfNeeded()
+            }
+            if closingSilence != nil, !externalAudioHandoff.endRequested {
+                let level = packet?.rms ?? AudioCaptureEngine.pcm16FrameStats(from: data).rms
+                if closingSilence?.consume(level) == true { requestWindowEnd("quiet") }
             }
             return
         }
@@ -1789,51 +1852,6 @@ final class FocusWakeupController {
             ? max(config.preRollFrames, ActiveSpeakerTiming.minimumPreRollFrames) : config.preRollFrames
     }
 
-    /// Selects original PCM only from the admitted source and capture interval.
-    ///
-    /// Args:
-    ///   frames: Bounded monitor frames retained before model confirmation.
-    ///   notBefore: Authorized attention, focus, and speech lead-in boundary.
-    ///   sourceGeneration: Camera/audio source frozen by the speaker decision.
-    /// Returns:
-    ///   Sample-trimmed PCM, including the frame containing the first eligible sample.
-    private func speakerAuthorizedAudio(
-        _ frames: [PreRollFrame], notBefore: TimeInterval, sourceGeneration: Int
-    ) -> [Data] {
-        var firstSample: TimeInterval?
-        let chunks: [Data] = frames.compactMap { frame in
-            guard frame.speakerSourceGeneration == sourceGeneration,
-                  let projected = speakerFrameTiming(frame),
-                  let pcm = ActiveSpeakerAudioPreRoll.audio(frame.data, startedAt: projected.startedAt,
-                      notBefore: notBefore, samplesPerSecond: projected.sampleRate) else { return nil }
-            if firstSample == nil {
-                let skipped = (frame.data.count - pcm.count) / MemoryLayout<Int16>.size
-                firstSample = projected.startedAt + Double(skipped) / projected.sampleRate
-            }
-            return pcm
-        }
-        if let firstSample {
-            let missingMs = Int((max(0, firstSample - notBefore) * 1_000).rounded())
-            DebugFileLogger.log("focus wakeup: authorized PCM handoff missingMs=\(missingMs)")
-        }
-        return chunks
-    }
-
-    /// Projects retained PCM with the exact clock correlation that produced its speaker evidence.
-    ///
-    /// Args:
-    ///   frame: Original bounded pre-roll frame and its capture-clock identity.
-    /// Returns:
-    ///   Capture time, sample rate and model cadence in one uptime domain, or nil across clock epochs.
-    private func speakerFrameTiming(_ frame: PreRollFrame)
-        -> (startedAt: TimeInterval, sampleRate: Double, frameInterval: TimeInterval)? {
-        guard let timing = frame.timing, let clock = attentionMonitor.speakerClockSnapshot,
-              let inputTiming = attentionMonitor.speakerInputTiming,
-              let startedAt = timing.capturedAt(using: clock),
-              let interval = clock.uptimeDuration(inputTiming.videoFrameInterval) else { return nil }
-        return (startedAt, Double(ActiveSpeakerMFCC.sampleRate) * clock.relativeRate, interval)
-    }
-
     private func excludeConfirmedSpeechFromAmbient(startedAt: TimeInterval, now: TimeInterval) {
         quietGate.excludeSpeech(startedAt: startedAt, endedAt: now)
         quietCalibrationSpeechPaused = quietGate.threshold == nil
@@ -1854,59 +1872,29 @@ final class FocusWakeupController {
         beginSpeakerConfirmedRecording(evidenceStart: start, now: now)
     }
 
-    /// Applies the existing energy threshold to the already confirmed speaking interval.
-    ///
-    /// Args:
-    ///   evidenceStart: Actual audiovisual onset including the bounded authorized lead-in.
-    ///   now: Current uptime after the local model has returned its decision.
     private func beginSpeakerConfirmedRecording(evidenceStart: TimeInterval, now: TimeInterval) {
-        if waitingSpeechEvidenceStart != evidenceStart {
-            resetWaitingAudioState(keepingPreRoll: true)
-            waitingSpeechEvidenceStart = evidenceStart
-        }
-        let speakingFrames = attentionMonitor.speakerEvidenceFrameTimes
-        guard !speakingFrames.isEmpty else { return }
-        var pcm = Data()
-        for frame in preRollFrames where frame.speakerSourceGeneration == attentionMonitor.speakerSourceGeneration {
-            guard let projected = speakerFrameTiming(frame) else { continue }
-            if let samples = ActiveSpeakerAudioPreRoll.speakingAudio(
-                frame.data, startedAt: projected.startedAt, speakingFrameTimes: speakingFrames,
-                notBefore: evidenceStart, now: now,
-                samplesPerSecond: projected.sampleRate, frameInterval: projected.frameInterval
-            ) { pcm.append(samples) }
-        }
-        // Re-form energy frames after joining eligible PCM; tiny original slices are not separate frames.
-        let levels = stride(from: 0, to: pcm.count, by: AudioCaptureEngine.frameByteSize).map { offset in
-            AudioCaptureEngine.pcm16FrameStats(from: pcm.subdata(
-                in: offset..<min(pcm.count, offset + AudioCaptureEngine.frameByteSize)
-            )).rms
-        }
-        guard levels.count >= config.speechFrames else {
-            logSpeakerEnergyWait("insufficientSpeakingAudio", now: now)
-            return
-        }
-        let speechLevels = levels.sorted().suffix(config.speechFrames)
-        let measured = speechLevels.reduce(0, +) / Float(speechLevels.count)
-        let threshold = acousticMode == .quiet
-            ? quietGate.confirmedSpeakerThreshold(before: evidenceStart) : effectiveStartThreshold()
-        guard measured >= threshold else {
-            logSpeakerEnergyWait("speakingEnergyBelowThreshold", now: now)
-            return
-        }
-        lastFocusTriggerRMS = measured
-        DebugFileLogger.log("active-speaker: audiovisual start confirmed; bufferedFrames=\(preRollFrames.count)")
-        startFocusRecording(initialFrames: preRollFrames, triggerThreshold: threshold)
+        guard acousticMode != .quiet || quietGate.threshold != nil,
+              let window = attentionMonitor.winningWindow, window.start == evidenceStart else { return }
+        lastFocusTriggerRMS = window.packets.map(\.rms).max()
+        startFocusRecording(initialFrames: preRollFrames, triggerThreshold: window.threshold)
     }
 
-    /// Reports a bounded energy-stage reason without recording speech or microphone identifiers.
-    ///
-    /// Args:
-    ///   reason: Fixed internal category chosen by the speaking-energy check.
-    ///   now: Monotonic time used to cap diagnostic writes.
-    private func logSpeakerEnergyWait(_ reason: String, now: TimeInterval) {
-        guard now - lastSpeakerEnergyDiagnosticAt >= ActiveSpeakerTiming.diagnosticInterval else { return }
-        lastSpeakerEnergyDiagnosticAt = now
-        DebugFileLogger.log("focus wakeup: speaker energy waiting reason=\(reason)")
+    /// Captures the one pending packet including any earlier callbacks still in transit.
+    /// A stalled input can finish with the last complete packet already in the FIFO.
+    private func requestWindowEnd(_ reason: String) {
+        guard usesWindowEndpoint, isFocusRecording, !externalAudioHandoff.endRequested else { return }
+        attentionMonitor.endWindowScoring()
+        externalAudioHandoff.requestEnd(at: ProcessInfo.processInfo.systemUptime, reason: reason)
+        startExternalAudioDeliveryIfNeeded()
+        let generation = externalAudioHandoff.generation
+        tailWatchdog?.cancel()
+        tailWatchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(ActiveSpeakerTiming.maximumCaptureAge))
+            guard !Task.isCancelled, let self, self.externalAudioHandoff.generation == generation,
+                  !self.externalAudioHandoff.sealed else { return }
+            self.externalAudioHandoff.seal()
+            self.startExternalAudioDeliveryIfNeeded()
+        }
     }
 
     /// Freezes this utterance's receiver before entering the shared recording pipeline.
@@ -1925,24 +1913,31 @@ final class FocusWakeupController {
             return
         }
         let initialAudio: [Data]
-        if LookToSpeakSettings.isEnabled() {
-            guard let evidenceStart = admission.speechEvidenceStart else {
-                resetWaitingAudioState()
-                lastFocusTriggerRMS = nil
-                return
-            }
-            guard let sourceGeneration = admission.speakerSourceGeneration else { return }
-            initialAudio = speakerAuthorizedAudio(
-                initialFrames, notBefore: evidenceStart, sourceGeneration: sourceGeneration
-            )
+        let visual = admission.speakerSourceGeneration != nil
+        let admitted = visual ? attentionMonitor.admittedPackets() : nil
+        if visual {
+            guard let admitted, !admitted.isEmpty else { return }
+            initialAudio = admitted.map(\.data)
         } else {
             initialAudio = initialFrames.map(\.data)
         }
-        let initialChunks = Self.chunkAudioFrames(initialAudio)
+        let initialChunks = visual ? initialAudio : Self.chunkAudioFrames(initialAudio)
         resetWaitingAudioState()
         isFocusRecording = true
         lastRecordingWasQuiet = acousticMode == .quiet
         resetExternalAudioHandoff()
+        usesWindowEndpoint = visual
+        var initiallyQuiet = false
+        if let admitted, let window = attentionMonitor.winningWindow {
+            let release = acousticMode == .quiet ? triggerThreshold * QuietWakeupConfiguration.releaseRatio
+                : RecognitionSession.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold)
+            attentionMonitor.setReleaseThreshold(release)
+            closingSilence = FocusWindowSilence(threshold: release, count: window.packets.count)
+            for packet in admitted.suffix(window.packets.count) {
+                initiallyQuiet = closingSilence?.consume(packet.rms) == true
+            }
+            DebugFileLogger.log("focus wakeup: audiovisual window admitted packets=\(window.packets.count) pictures=\(window.pictures.count) backlog=\(admitted.count - window.packets.count)")
+        }
         pendingAutomaticStart = PendingAutomaticStart(
             focus: admission.focus, attentionEpoch: admission.attentionEpoch,
             speakerSourceGeneration: admission.speakerSourceGeneration
@@ -1951,7 +1946,7 @@ final class FocusWakeupController {
         let handoffCapacity = FocusExternalAudioHandoffCapacityPolicy.frameCapacity(
             preRollFrames: effectivePreRollFrames
         )
-        externalAudioHandoff.beginBuffering(maxBufferedFrames: handoffCapacity)
+        externalAudioHandoff.beginBuffering(maxBufferedFrames: handoffCapacity, afterPacket: admitted?.last?.number)
 
         let modes = ModeStorage().load()
         let mode = Self.resolvedFocusWakeupMode(
@@ -1964,6 +1959,8 @@ final class FocusWakeupController {
             sessionDidFinish()
             return
         }
+        if initiallyQuiet { requestWindowEnd("quiet") }
+        else if visual { attentionMonitor.didClaimUtterance() }
         DebugFileLogger.log(
             "focus wakeup: external audio awaiting claim capacity=\(handoffCapacity) frames"
         )
@@ -2016,6 +2013,8 @@ final class FocusWakeupController {
             switch delivery {
             case .audio(let frame):
                 await session.acceptExternalAudioFrame(frame, expectedGeneration: sessionGeneration)
+            case .end(let reason):
+                await session.finishFocusWindow(expectedGeneration: sessionGeneration, reason: reason)
             case .facePresence(let present, let time, let maximumAge):
                 await session.acceptFocusFacePresence(present, capturedAt: time, maximumAge: maximumAge,
                                                       expectedGeneration: sessionGeneration)
@@ -2038,6 +2037,10 @@ final class FocusWakeupController {
     ///   cancelDelivery: False on normal capture release, because the delivery task may
     ///     still be finishing recognition and polishing. Owner checks stop it taking new frames.
     private func resetExternalAudioHandoff(cancelDelivery: Bool = true) {
+        tailWatchdog?.cancel()
+        tailWatchdog = nil
+        closingSilence = nil
+        usesWindowEndpoint = false
         pendingAutomaticStart = nil
         _ = automaticStartClaim?.cancelUnlessClaimed()
         automaticStartClaim = nil

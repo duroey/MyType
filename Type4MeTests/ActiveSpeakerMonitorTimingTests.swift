@@ -55,7 +55,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             monitor.prepareForNextUtterance()
             XCTAssertEqual(visible(), .attentive)
             XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
-            XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
+            XCTAssertNil(monitor.openWindow(now: clock.now)?.start)
             XCTAssertTrue(worker.jobs.isEmpty)
             monitor.invalidateSource(reason: .audioContinuity)
             XCTAssertEqual(visible(), .attentive)
@@ -153,7 +153,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         buffer.configure(owner: 1, standby: true)
         let start = clock.now
         let click = start + 0.08
-        for index in 0..<22 {
+        for index in 0..<26 {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
@@ -163,19 +163,19 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             if index == 3 { buffer.pinClick(at: click) }
         }
         XCTAssertTrue(worker.jobs.isEmpty)
-        monitor.prepareForNextUtterance(notBefore: click)
+        monitor.prepareForNextUtterance(notBefore: start)
         let frames = buffer.resume(clickAt: click, now: clock.now).frames
         let tail = try XCTUnwrap(frames.last)
         monitor.consumeAudio(tail.data, timing: tail.timing, precedingStandbyFrames: frames.dropLast())
         let job = try XCTUnwrap(worker.jobs.first)
         XCTAssertLessThan(job.startedAt, click)
-        let firstPacket = Int(((job.startedAt - start) / 0.02).rounded(.down))
+        let firstPacket = Int(((job.startedAt - start) * 16_000).rounded()) / 320
         XCTAssertEqual(job.samples.first, Int16(200 + firstPacket))
-        job.complete(at: clock.now)
-        await waitForEvidence(monitor, timing: .standard25)
-        let matched = try XCTUnwrap(monitor.speechEvidenceFrameTimes(now: clock.now, notBefore: click,
-            matchingMouth: click...clock.now))
-        XCTAssertTrue(matched.allSatisfy { $0 >= click && $0 < clock.now })
+        await finishJobs(worker, at: clock.now)
+        let window = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: start))
+        XCTAssertLessThan(window.start, click)
+        let entire = frames.filter { $0.timing.sourceStartedAt >= window.start - 0.000_001 }
+        XCTAssertEqual(monitor.admittedPackets()?.map(\.data), entire.map(\.data))
     }
 
     @MainActor
@@ -213,22 +213,21 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             XCTAssertEqual(Set(job.faces.compactMap(\.first)).count, 10)
             let firstSample = Int(((job.startedAt - sourceStart) * 16_000).rounded())
             XCTAssertEqual(job.samples, (firstSample..<(firstSample + job.samples.count)).map { Int16(100 + $0 / 320) })
-            job.complete(at: clock.now)
-            await waitForEvidence(monitor, timing: timing)
-            XCTAssertEqual(speakingCallbacks, 1)
+            await finishJobs(worker, at: clock.now)
+            XCTAssertGreaterThanOrEqual(speakingCallbacks, 1, "\(timing) selected crops \(worker.jobs.map { $0.faces.compactMap(\.first) }), packets \(promotion.frames.count)")
             let prefix = try XCTUnwrap(promotion.clickAudioStart)
-            let matched = try XCTUnwrap(monitor.speechEvidenceFrameTimes(
-                now: clock.now, notBefore: prefix, matchingMouth: prefix...click, supportNotBefore: sourceStart))
-            XCTAssertTrue(matched.allSatisfy { $0 >= prefix && $0 < click })
-            XCTAssertNil(monitor.speechEvidenceFrameTimes(now: clock.now, notBefore: click, matchingMouth: click...click))
+            let win = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: prefix))
+            XCTAssertEqual(win.packets.count, timing.decisionPacketCount)
+            XCTAssertEqual(win.pictures.count, timing.decisionPictureCount)
+            XCTAssertEqual(monitor.admittedPackets()?.map(\.data), promotion.frames.suffix(timing.decisionPacketCount).map(\.data))
+            XCTAssertNil(monitor.openWindow(now: clock.now, notBefore: click))
             monitor.stop()
         }
     }
 
     @MainActor
-    func testDelayedWarmFocusSelectsTheBufferedWordInsteadOfTheLatestSilence() async throws {
-        var motion: LookToSpeakMouthEvidence?
-        let (monitor, worker, clock) = await makeMonitor(.standard25) { _ in motion }
+    func testSixLoudPacketsInStandbyCannotOpenAWholeDecisionWindow() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
         defer { monitor.stop() }
         let start = clock.now
         monitor.enterCameraStandby()
@@ -246,16 +245,45 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             let speaking = (70..<76).contains(index)
             buffer.receive(pcm(speaking ? 300 : 0), timing: .init(sourceStartedAt: time, clock: .uptime), owner: 1)
         }
-        motion = .init(startedAt: start + 1.40, endedAt: start + 1.52, burstEpoch: 1, sourceEpoch: 1)
         monitor.prepareForNextUtterance(notBefore: start)
         let promotion = buffer.resume(clickAt: click, now: clock.now)
         let last = try XCTUnwrap(promotion.frames.last)
         monitor.consumeAudio(last.data, timing: last.timing, precedingStandbyFrames: promotion.frames.dropLast())
-        let job = try XCTUnwrap(worker.jobs.first)
-        XCTAssertLessThan(job.startedAt, start + 1.40)
-        XCTAssertGreaterThan(job.startedAt + 9 * job.captureFrameInterval, start + 1.52)
-        XCTAssertEqual(job.samples.filter { $0 == 300 }.count, 6 * 320)
+        XCTAssertTrue(worker.jobs.isEmpty)
+        XCTAssertNil(monitor.openWindow(now: clock.now))
+    }
+
+    @MainActor
+    func testDelayedFocusRechecksTheFullWindowAtTheVerifiedClick() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
+        defer { monitor.stop() }
+        monitor.enterCameraStandby()
+        let buffer = FocusStandbyAudio()
+        monitor.standbyAudio = buffer
+        buffer.configure(owner: 1, standby: true)
+        let start = clock.now, click = start + 0.8
+        for i in 0..<53 {
+            let t = start + Double(i) * 0.02
+            clock.now = t + 0.02
+            if i.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: t, grayscale: crop(UInt8(i)), sourceEpoch: 1))
+            }
+            _ = buffer.receive(pcm((16..<40).contains(i) ? 300 : 0), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1)
+            if i == 39 { buffer.pinClick(at: click) }
+        }
+        let promotion = buffer.resume(clickAt: click, now: clock.now)
+        let boundary = try XCTUnwrap(promotion.clickAudioStart)
+        monitor.prepareForNextUtterance(notBefore: boundary)
+        let last = try XCTUnwrap(promotion.frames.last)
+        monitor.consumeAudio(last.data, timing: last.timing, precedingStandbyFrames: promotion.frames.dropLast(), focusEventAt: click)
         XCTAssertEqual(worker.jobs.count, 1)
+        await finishJobs(worker, at: clock.now)
+        let window = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: boundary))
+        XCTAssertLessThanOrEqual(window.end, click + 0.000_001, "oldest packet \(promotion.frames.first!.timing.sourceStartedAt), click boundary \(boundary), selected images \(worker.jobs.map { $0.faces.compactMap(\.first) })")
+        let replay = try XCTUnwrap(monitor.admittedPackets())
+        XCTAssertEqual(replay.first?.number, window.firstPacket)
+        XCTAssertEqual(replay.last?.timing, last.timing)
+        XCTAssertGreaterThan(replay.count, window.packets.count)
     }
 
     @MainActor
@@ -269,27 +297,13 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
-    func testRoomSpeechWaitsForMatchingOwnerMotionAndReusesBufferedInput() async throws {
-        var mouth: LookToSpeakMouthEvidence?
-        let (monitor, worker, clock) = await makeMonitor(.standard25) { _ in mouth }
+    func testRoomSpeechWithNegativeVisualScoresDoesNotOpen() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
         defer { monitor.stop() }
-        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 400, amplitude: 900)
-        XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
-        XCTAssertTrue(worker.jobs.isEmpty)
-
-        mouth = .init(startedAt: clock.now - 0.08, endedAt: clock.now, burstEpoch: 1, sourceEpoch: 2)
-        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
-        XCTAssertTrue(worker.jobs.isEmpty)
-        mouth = .init(startedAt: 100.01, endedAt: 100.05, burstEpoch: 1, sourceEpoch: 1)
-        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
-        XCTAssertTrue(worker.jobs.isEmpty)
-
-        let motionStart = clock.now - 0.08
-        mouth = .init(startedAt: motionStart, endedAt: clock.now, burstEpoch: 2, sourceEpoch: 1)
-        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, ticks: 1, amplitude: 900)
-        let job = try XCTUnwrap(worker.jobs.first)
-        XCTAssertLessThan(job.startedAt, motionStart)
-        XCTAssertTrue(job.samples.allSatisfy { $0 == 900 })
+        feed(monitor, clock: clock, videoFPS: 25, epoch: 1, amplitude: 900)
+        XCTAssertFalse(worker.jobs.isEmpty)
+        await finishJobs(worker, at: clock.now, visual: 0.1)
+        XCTAssertNil(monitor.openWindow(now: clock.now))
     }
 
     /// Silence and a delayed camera callback still supply a fresh input for the gaze checkmark.
@@ -324,12 +338,12 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         let start = clock.now
         var original: [Int16] = []
         var index = 0
-        for tick in 0..<50 {
+        for tick in 0..<57 {
             let value = Int16(100 + tick)
             original.append(contentsOf: repeatElement(value, count: AudioCaptureEngine.samplesPerFrame))
             clock.now = start + Double(tick + 1) * 0.02
             monitor.consumeAudio(pcm(value), timing: .init(sourceStartedAt: start + Double(tick) * 0.02, clock: .uptime))
-            if index < 10 {
+            if index < 12 {
                 let capturedAt = start + 0.465 + Double(index) / 25
                 if capturedAt <= clock.now - 0.14 {
                     monitor.consumeVideo(.init(timestamp: capturedAt, grayscale: crop(UInt8(index)), sourceEpoch: 1))
@@ -347,10 +361,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     /// A source switch clears all history and rejects the old queued result before another job runs.
     @MainActor
     func testSourceSwitchRejectsOldCompletionAndFreezesEachJobCadence() async throws {
-        var track = 1
-        let (monitor, worker, clock) = await makeMonitor(.companion20) { now in
-            .init(startedAt: now - 0.1, endedAt: now, burstEpoch: 1, sourceEpoch: track)
-        }
+        let (monitor, worker, clock) = await makeMonitor(.companion20)
         defer { monitor.stop() }
         feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
         let old = try XCTUnwrap(worker.jobs.first)
@@ -363,7 +374,6 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
         let oldGeneration = monitor.sourceGeneration
         monitor.configureInput(deviceID: "ordinary-camera", inputTiming: .standard25)
-        track = 2
         XCTAssertGreaterThan(monitor.sourceGeneration, oldGeneration)
         XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
         XCTAssertNil(monitor.evidenceClockSnapshot)
@@ -400,16 +410,16 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         let (monitor, worker, clock) = await makeMonitor(.companion20)
         defer { monitor.stop() }
         feed(monitor, clock: clock, videoFPS: 22, epoch: 1)
-        try XCTUnwrap(worker.jobs.first).complete(at: clock.now)
+        await finishJobs(worker, at: clock.now)
         await waitForEvidence(monitor, timing: .companion20)
-        XCTAssertNotNil(monitor.speechEvidenceStart(now: clock.now))
+        XCTAssertNotNil(monitor.openWindow(now: clock.now)?.start)
         let generation = monitor.sourceGeneration
         clock.now += ActiveSpeakerTiming.maximumVideoGap + 0.001
         monitor.consumeVideo(.init(timestamp: clock.now, grayscale: crop(99), sourceEpoch: 1))
         XCTAssertGreaterThan(monitor.sourceGeneration, generation)
         XCTAssertNil(monitor.evidenceInputTiming)
         XCTAssertNil(monitor.evidenceClockSnapshot)
-        XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
+        XCTAssertNil(monitor.openWindow(now: clock.now)?.start)
         XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
         XCTAssertEqual(monitor.inputTiming, .companion20, "discontinuity cannot dynamically retune cadence")
     }
@@ -424,7 +434,7 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         await waitForEvidence(monitor, timing: .companion20)
         clock.now += ActiveSpeakerTiming.maximumCaptureAge + 0.001
         XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
-        XCTAssertNil(monitor.speechEvidenceStart(now: clock.now))
+        XCTAssertNil(monitor.openWindow(now: clock.now)?.start)
         monitor.consumeAudio(pcm(), timing: nil)
         XCTAssertNil(monitor.evidenceInputTiming)
         XCTAssertNil(monitor.evidenceClockSnapshot)
@@ -444,15 +454,60 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
         XCTAssertTrue(worker.jobs.isEmpty)
 
         let sampleCount = monitor.inputTiming.sampleCount(for: ActiveSpeakerTiming.modelWindow)
-        let windowStart = clock.now - Double(sampleCount) / Double(ActiveSpeakerMFCC.sampleRate)
-        for index in 0..<ActiveSpeakerTiming.modelWindow.rawValue {
+        let windowStart = clock.now - 0.44
+        for index in 0..<11 {
             monitor.consumeVideo(.init(timestamp: windowStart + Double(index) * monitor.inputTiming.videoFrameInterval,
                                        grayscale: crop(UInt8(index)), sourceEpoch: 1))
         }
-
         let job = try XCTUnwrap(worker.jobs.first)
-        XCTAssertEqual(job.samples, Array(repeating: Int16(100), count: sampleCount))
-        XCTAssertEqual(job.faces.compactMap(\.first), (0..<10).map(UInt8.init))
+        let first = Int(((job.startedAt - audioStart) * 16_000).rounded())
+        XCTAssertEqual(job.samples, (first..<(first + sampleCount)).map { Int16($0 < 21 * 320 ? 0 : 100) })
+        XCTAssertEqual(Set(job.faces.compactMap(\.first)).count, 10)
+    }
+
+    @MainActor
+    func testDelayedOpeningRetainsTheWholeWinningWindowAndEveryLaterPacket() async throws {
+        let (monitor, worker, clock) = await makeMonitor(.standard25)
+        defer { monitor.stop() }
+        monitor.openingThreshold = { _ in 100 }
+        let start = clock.now
+        var original = [Data]()
+        for index in 0..<30 {
+            let t = start + Double(index) * 0.02
+            clock.now = t + 0.02
+            if index.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: t, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+            }
+            let packet = pcm(index < 24 && index.isMultiple(of: 2) ? Int16(200 + index) : Int16(index))
+            original.append(packet)
+            monitor.consumeAudio(packet, timing: .init(sourceStartedAt: t, clock: .uptime))
+        }
+        XCTAssertEqual(worker.jobs.count, 1)
+        XCTAssertNil(monitor.openWindow(now: clock.now))
+        await finishJobs(worker, at: clock.now)
+        let accepted = try XCTUnwrap(monitor.openWindow(now: clock.now))
+        XCTAssertEqual(accepted.firstPacket, 1)
+        XCTAssertEqual(accepted.lastPacket, 24)
+        XCTAssertEqual(monitor.admittedPackets()?.map(\.data), original)
+        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(24)))
+
+        var closures = [String]()
+        monitor.onCloseWindow = { closures.append($0) }
+        monitor.setReleaseThreshold(60)
+        var completed = worker.jobs.count
+        monitor.didClaimUtterance()
+        for index in 30..<68 {
+            let t = start + Double(index) * 0.02
+            clock.now = t + 0.02
+            if index.isMultiple(of: 2) {
+                monitor.consumeVideo(.init(timestamp: t, grayscale: crop(UInt8(index)), sourceEpoch: 1))
+            }
+            monitor.consumeAudio(pcm(900), timing: .init(sourceStartedAt: t, clock: .uptime))
+            await finishJobs(worker, at: clock.now, from: completed, visual: 0.01)
+            completed = worker.jobs.count
+        }
+        XCTAssertEqual(closures, ["ownerStopped"], "the owner stopped moving their lips while the room stayed loud")
+        XCTAssertEqual(accepted.packets.map(\.data), Array(original.prefix(24)))
     }
 
     /// Creates a production monitor whose only external work is supplied by a deterministic fixture.
@@ -462,14 +517,10 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
     /// Returns:
     ///   Monitor, inspectable bounded worker and manually advanced monotonic clock.
     @MainActor
-    private func makeMonitor(_ timing: ActiveSpeakerInputTiming,
-                             ownerMouthEvidence: @escaping (TimeInterval) -> LookToSpeakMouthEvidence? = { now in
-                                 .init(startedAt: now - 0.4, endedAt: now, burstEpoch: 1, sourceEpoch: 1)
-                             }) async
-        -> (ActiveSpeakerMonitor, Worker, Clock) {
+    private func makeMonitor(_ timing: ActiveSpeakerInputTiming) async -> (ActiveSpeakerMonitor, Worker, Clock) {
         let worker = Worker()
         let clock = Clock()
-        let monitor = ActiveSpeakerMonitor(worker: worker, uptime: { clock.now }, ownerMouthEvidence: ownerMouthEvidence)
+        let monitor = ActiveSpeakerMonitor(worker: worker, uptime: { clock.now })
         let ready = expectation(description: "fixture model readiness")
         monitor.onAvailabilityChange = { if $0 { ready.fulfill() } }
         monitor.start()
@@ -501,6 +552,16 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             }
             monitor.consumeAudio(pcm(amplitude), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime),
                                  quietThreshold: quietThreshold)
+        }
+    }
+
+    @MainActor
+    private func finishJobs(_ worker: Worker, at time: TimeInterval, from first: Int = 0, visual: Float = 0.99) async {
+        var next = first
+        while next < worker.jobs.count && next < first + 20 {
+            worker.jobs[next].complete(at: time, visual: visual)
+            next += 1
+            try? await Task.sleep(for: .milliseconds(1))
         }
     }
 
@@ -553,9 +614,9 @@ final class ActiveSpeakerMonitorTimingTests: XCTestCase {
             ///
             /// Args:
             ///   time: Deterministic inference-completion uptime.
-            func complete(at time: TimeInterval) {
+            func complete(at time: TimeInterval, visual: Float = 0.99) {
                 completion(.success(.init(windowStartedAt: startedAt,
-                    avSpeaking: Array(repeating: 0.99, count: 10), visualSpeaking: Array(repeating: 0.99, count: 10),
+                    avSpeaking: Array(repeating: 0.99, count: 10), visualSpeaking: Array(repeating: visual, count: 10),
                     analyzedAt: time, sourceEpoch: sourceEpoch, window: .responsive,
                     captureFrameInterval: captureFrameInterval)))
             }
