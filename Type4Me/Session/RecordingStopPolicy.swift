@@ -44,29 +44,25 @@ struct RecordingStopPolicy: Equatable, Sendable {
     }
 }
 
-/// Independent loudness and face-presence endpoints for one recording.
+/// Frames a recording's PCM for the shared rolling silence rule.
 struct BufferedRecordingEndGate: Sendable {
     struct Configuration: Sendable {
         static let defaultNoisyThreshold: Float = 500
         static let defaultNoisyWindowFrames = 50
         static let maximumNoisyWindowFrames = 500
 
-        let silenceSeconds: Double
         let noisyThreshold: Float
         let noisyWindowFrames: Int
 
         /// Freezes validated tuning without consulting mutable application preferences.
         ///
         /// Args:
-        ///   silenceSeconds: Duration of each rolling endpoint window.
-        ///   noisyThreshold: RMS threshold used by the legacy noisy algorithm.
+        ///   noisyThreshold: RMS threshold used by noisy-mode detection.
         ///   noisyWindowFrames: Number of capture frames in its rolling RMS average.
         init(
-            silenceSeconds: Double,
             noisyThreshold: Float,
             noisyWindowFrames: Int = Self.defaultNoisyWindowFrames
         ) {
-            self.silenceSeconds = RecordingEndWindow.normalizedSeconds(silenceSeconds)
             self.noisyThreshold = noisyThreshold.isFinite && noisyThreshold > 0
                 ? noisyThreshold : Self.defaultNoisyThreshold
             self.noisyWindowFrames = min(
@@ -80,8 +76,7 @@ struct BufferedRecordingEndGate: Sendable {
     private let policy: RecordingStopPolicy
     private let configuration: Configuration
     let releaseThreshold: Float
-    private var silenceWindow: RecordingEndWindow
-    private var faceWindow: FaceAbsenceEndWindow
+    private var silenceWindow: FocusWindowSilence
     private var pendingFrame = Data()
     private var noisyWindow: [Float] = []
     private var noisyWindowIndex = 0
@@ -97,35 +92,33 @@ struct BufferedRecordingEndGate: Sendable {
 
     /// Frozen values for the stop-reason log, including the lower quiet-mode release threshold.
     var silenceDescription: String {
-        "threshold=\(releaseThreshold) window=\(configuration.silenceSeconds)s requiredFraction=\(RecordingEndWindow.requiredFraction)"
+        "threshold=\(releaseThreshold) window=\(FocusSpeechWindow.duration)s"
     }
 
     /// Creates an end gate using the capture engine's mono PCM16 frame format.
     ///
     /// Args:
     ///   policy: Shared frozen recording policy.
-    ///   configuration: Frozen silence duration and noisy-mode tuning.
+    ///   configuration: Frozen noisy-mode tuning.
     ///   hadSpeech: Whether the automatic trigger already established speech before this capture.
     init(
         policy: RecordingStopPolicy,
         configuration: Configuration,
-        hadSpeech: Bool = false,
-        startedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+        hadSpeech: Bool = false
     ) {
         self.policy = policy
         self.configuration = configuration
         self.hadSpeech = hadSpeech
         releaseThreshold = policy.quietThreshold.map { $0 * QuietWakeupConfiguration.releaseRatio }
             ?? configuration.noisyThreshold
-        silenceWindow = RecordingEndWindow(seconds: configuration.silenceSeconds)
-        faceWindow = FaceAbsenceEndWindow(seconds: configuration.silenceSeconds, startedAt: startedAt)
+        silenceWindow = FocusWindowSilence(threshold: releaseThreshold)
         pendingFrame.reserveCapacity(Self.frameBytes)
         noisyWindow.reserveCapacity(configuration.noisyWindowFrames)
     }
 
     /// Adds independent speech evidence, such as an actual change in the ASR transcript.
     ///
-    /// ASR delivery time does not alter the coverage measured from audio and camera frames.
+    /// ASR delivery time does not alter the silence votes from captured audio frames.
     mutating func markSpeech() {
         guard !ended else { return }
         hadSpeech = true
@@ -155,21 +148,16 @@ struct BufferedRecordingEndGate: Sendable {
     /// Counts each original 20 ms RMS reading once in the silence window.
     mutating func consumeFrame(_ rms: Float) -> Bool {
         guard policy.enabled, !ended else { return ended }
-        guard rms.isFinite, rms >= 0 else { silenceWindow.reset(); return false }
+        guard rms.isFinite, rms >= 0 else {
+            silenceWindow.reset()
+            return false
+        }
         if !hadSpeech {
             let onsetLevel = policy.quietThreshold == nil ? noisyOnsetAverage(rms) : rms
             guard onsetLevel >= releaseThreshold else { return false }
             hadSpeech = true
         }
-        ended = silenceWindow.append(matches: rms < releaseThreshold,
-                                     microseconds: Int64(AudioCaptureEngine.frameDurationMs) * 1_000)
-        return ended
-    }
-
-    mutating func consumeFace(present: Bool?, at time: TimeInterval, now: TimeInterval,
-                              maximumAge: TimeInterval) -> Bool {
-        guard policy.enabled, !ended else { return ended }
-        ended = faceWindow.consume(present: present, at: time, now: now, maximumAge: maximumAge)
+        ended = silenceWindow.consume(rms)
         return ended
     }
 

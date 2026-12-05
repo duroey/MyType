@@ -928,7 +928,7 @@ actor RecognitionSession {
     ///
     /// Args:
     ///   policy: Start-time stop ownership, including explicit quiet fallback.
-    ///   configuration: Deterministic RMS and silence limits, without reading user preferences.
+    ///   configuration: Deterministic RMS tuning, without reading user preferences.
     func configureRecordingEndGateForTesting(
         policy: RecordingStopPolicy, configuration: BufferedRecordingEndGate.Configuration
     ) {
@@ -5569,22 +5569,6 @@ actor RecognitionSession {
         await finishAutomaticRecording(reason: reason, owner: expectedGeneration)
     }
 
-    /// Fresh camera observations can finish only the automatic recording that owned them.
-    func acceptFocusFacePresence(_ present: Bool?, capturedAt: TimeInterval, maximumAge: TimeInterval,
-                                 expectedGeneration: Int, now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
-        if bufferedRecordings.snapshot().activeID == expectedGeneration {
-            if bufferedEndGate?.consumeFace(present: present, at: capturedAt, now: now, maximumAge: maximumAge) == true {
-                DebugFileLogger.log("buffered recording auto-stop: faceAbsent owner=\(expectedGeneration)")
-                autoStopBufferedCapture(id: expectedGeneration)
-            }
-            return
-        }
-        guard sessionGeneration == expectedGeneration, autoStopOnSilence, state == .recording,
-              recordingEndGate?.consumeFace(present: present, at: capturedAt, now: now, maximumAge: maximumAge) == true
-        else { return }
-        await finishAutomaticRecording(reason: "faceAbsent", owner: expectedGeneration)
-    }
-
     private func finishAutomaticRecording(reason: String, owner: Int) async {
         guard owner == sessionGeneration, autoStopOnSilence, state == .recording else { return }
         DebugFileLogger.log("recording auto-stop: \(reason) owner=\(owner) \(recordingEndGate?.silenceDescription ?? "")")
@@ -5685,7 +5669,6 @@ actor RecognitionSession {
     ///   Bounded end-gate tuning captured before the recording begins to consume frames.
     private static func recordingEndGateConfiguration(triggerThreshold: Float?) -> BufferedRecordingEndGate.Configuration {
         BufferedRecordingEndGate.Configuration(
-            silenceSeconds: RecordingEndWindow.defaultSeconds,
             noisyThreshold: Self.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold),
             noisyWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
                 ?? BufferedRecordingEndGate.Configuration.defaultNoisyWindowFrames

@@ -29,6 +29,8 @@ struct FocusCaptureRing<Element>: RandomAccessCollection {
     }
 }
 
+extension FocusCaptureRing: Sendable where Element: Sendable {}
+
 /// Immutable microphone packets and one vote per real camera exposure. All interval
 /// comparisons for a decision use the same capture-clock correlation.
 struct FocusSpeechWindow {
@@ -76,11 +78,13 @@ struct FocusSpeechWindow {
 
 /// Only scalar votes are duplicated beside the capture FIFO. The microphone endpoint
 /// remains live even while the camera is unplugged or the user disables visual input.
-struct FocusWindowSilence {
+struct FocusWindowSilence: Sendable {
     let threshold: Float
     private var levels = FocusCaptureRing<Bool>(capacity: FocusSpeechWindow.packetCount)
 
     init(threshold: Float) { self.threshold = threshold }
+
+    mutating func reset() { levels.clear() }
 
     mutating func consume(_ level: Float) -> Bool {
         levels.append(level.isFinite && level >= 0 && level < threshold)

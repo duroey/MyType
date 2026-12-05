@@ -46,7 +46,6 @@ struct FocusExternalAudioHandoffBuffer {
 
     enum Delivery: Equatable {
         case audio(Data)
-        case facePresence(Bool?, capturedAt: TimeInterval, maximumAge: TimeInterval)
         case end(String)
     }
 
@@ -134,13 +133,6 @@ struct FocusExternalAudioHandoffBuffer {
         case .inactive:
             return .ignored
         }
-    }
-
-    /// Queue visual observations behind any audio already captured for this recording.
-    mutating func routeFacePresence(_ present: Bool?, at time: TimeInterval, maximumAge: TimeInterval) -> Bool {
-        guard phase == .direct, !sealed else { return false }
-        deliveryFrames.append(.facePresence(present, capturedAt: time, maximumAge: maximumAge))
-        return true
     }
 
     /// Atomically moves every retained claim frame into the ordered delivery queue.
@@ -714,12 +706,6 @@ final class FocusWakeupController {
         }
         attentionMonitor.onCloseWindow = { [weak self] reason in self?.requestWindowEnd(reason) }
         attentionMonitor.onOpeningWindow = { [weak self] in self?.openingWindowDidQualify() }
-        attentionMonitor.onFacePresence = { [weak self] present, capturedAt, maximumAge in
-            guard let self, self.isFocusRecording, !self.usesWindowEndpoint,
-                  self.externalAudioHandoff.routeFacePresence(present, at: capturedAt, maximumAge: maximumAge)
-            else { return }
-            self.startExternalAudioDeliveryIfNeeded()
-        }
         attentionMonitor.onStateChange = { [weak self] state in
             self?.attentionStateDidChange(state)
         }
@@ -2018,9 +2004,6 @@ final class FocusWakeupController {
                 await session.acceptExternalAudioFrame(frame, expectedGeneration: sessionGeneration)
             case .end(let reason):
                 await session.finishFocusWindow(expectedGeneration: sessionGeneration, reason: reason)
-            case .facePresence(let present, let time, let maximumAge):
-                await session.acceptFocusFacePresence(present, capturedAt: time, maximumAge: maximumAge,
-                                                      expectedGeneration: sessionGeneration)
             }
         }
 

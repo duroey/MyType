@@ -87,21 +87,21 @@ final class RecordingStopPolicyTests: XCTestCase {
         XCTAssertTrue(gate.hasDetectedSpeech)
         XCTAssertFalse(gate.consume(waveform(amplitude: 123, frames: 100)))
         XCTAssertTrue(gate.hasDetectedSpeech)
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 36)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 41)))
         XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
         XCTAssertTrue(gate.hasDetectedSpeech)
         XCTAssertTrue(gate.consume(waveform(amplitude: 100, frames: 1)))
     }
 
-    func testSlidingWindowAllowsThreeScatteredLoudFramesOutOfForty() {
-        for loud in [[1, 19, 39], [0, 10, 20, 30]] {
+    func testSlidingWindowAllowsSixScatteredLoudFramesOutOfFortyEight() {
+        for loud in [[0, 10, 20, 30, 40, 45], [0, 8, 16, 24, 32, 40, 46]] {
             var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration, hadSpeech: true)
             let threshold = gate.releaseThreshold
-            for index in 0..<40 {
+            for index in 0..<48 {
                 let ended = gate.consumeFrame(loud.contains(index) ? threshold : 0)
-                XCTAssertEqual(ended, index == 39 && loud.count == 3)
+                XCTAssertEqual(ended, index == 47 && loud.count == 6)
             }
-            // With four loud frames, the oldest loud reading falls out on the next frame.
+            // The next quiet frame replaces the oldest loud frame.
             XCTAssertTrue(gate.consumeFrame(0))
         }
     }
@@ -115,7 +115,7 @@ final class RecordingStopPolicyTests: XCTestCase {
         var automatic = BufferedRecordingEndGate(
             policy: quietPolicy, configuration: configuration, hadSpeech: true
         )
-        XCTAssertFalse(automatic.consume(waveform(amplitude: 0, frames: 39)))
+        XCTAssertFalse(automatic.consume(waveform(amplitude: 0, frames: 41)))
         XCTAssertTrue(automatic.consume(waveform(amplitude: 0, frames: 1)))
     }
 
@@ -141,7 +141,7 @@ final class RecordingStopPolicyTests: XCTestCase {
         var incomplete = BufferedRecordingEndGate(
             policy: quietPolicy, configuration: configuration, hadSpeech: true
         )
-        let silence = waveform(amplitude: 0, frames: 40)
+        let silence = waveform(amplitude: 0, frames: 42)
         XCTAssertFalse(incomplete.consume(silence.dropLast()))
         XCTAssertTrue(incomplete.consume(silence.suffix(1)))
     }
@@ -153,12 +153,12 @@ final class RecordingStopPolicyTests: XCTestCase {
             calibratedQuietThreshold: nil, isAutomaticTrigger: false
         )
         let tuning = BufferedRecordingEndGate.Configuration(
-            silenceSeconds: 0.8, noisyThreshold: 183, noisyWindowFrames: 2
+            noisyThreshold: 183, noisyWindowFrames: 2
         )
         var gate = BufferedRecordingEndGate(policy: policy, configuration: tuning)
         XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 100)))
         XCTAssertFalse(gate.consume(waveform(amplitude: 220, frames: 20)))
-        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 36)))
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 41)))
         XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
     }
 
@@ -172,40 +172,9 @@ final class RecordingStopPolicyTests: XCTestCase {
             var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
             XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 30)))
             gate.markSpeech()
-            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 9)))
+            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 11)))
             XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
         }
-    }
-
-    func testTimeWeightedFaceAbsenceCanEndLoudSpeech() {
-        for presentSeconds in [0.060, 0.061] {
-            var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration,
-                                                hadSpeech: true, startedAt: 100)
-            XCTAssertFalse(gate.consume(waveform(amplitude: 500, frames: 40)))
-            func face(_ present: Bool, _ offset: Double) -> Bool {
-                gate.consumeFace(present: present, at: 100 + offset, now: 100 + offset, maximumAge: 0.45)
-            }
-            XCTAssertFalse(face(true, 0))
-            for offset in [presentSeconds, 0.15, 0.39, 0.61, 0.79] { XCTAssertFalse(face(false, offset)) }
-            // The frame count is identical. Only the run with 740 ms of face absence qualifies.
-            XCTAssertEqual(face(true, 0.8), presentSeconds == 0.060)
-        }
-    }
-
-    func testQuietCanEndWithAVisibleFaceAndCameraInterruptionsCannotEndSpeech() {
-        var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration,
-                                            hadSpeech: true, startedAt: 10)
-        func face(_ present: Bool?, _ time: Double, deliveredAt: Double? = nil) -> Bool {
-            gate.consumeFace(present: present, at: time, now: deliveredAt ?? time, maximumAge: 0.3)
-        }
-        XCTAssertFalse(face(false, 9.9))
-        for t in [10.0, 10.2, 10.4] { XCTAssertFalse(face(false, t)) }
-        XCTAssertFalse(face(nil, 10.5))
-        XCTAssertFalse(face(false, 10.45))
-        XCTAssertFalse(face(false, 10.6, deliveredAt: 11.1))
-        for t in [11.2, 11.4, 12.0, 12.2, 12.4] { XCTAssertFalse(face(false, t)) }
-        for t in [12.5, 12.7, 12.9, 13.1, 13.3] { XCTAssertFalse(face(true, t)) }
-        XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 40)))
     }
 
     private var quietPolicy: RecordingStopPolicy {
@@ -216,7 +185,7 @@ final class RecordingStopPolicyTests: XCTestCase {
     }
 
     private var configuration: BufferedRecordingEndGate.Configuration {
-        .init(silenceSeconds: 0.8, noisyThreshold: 183, noisyWindowFrames: 50)
+        .init(noisyThreshold: 183, noisyWindowFrames: 50)
     }
 
     /// Produces signed PCM16 alternating samples with an exact, nonzero RMS and no DC bias.

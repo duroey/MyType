@@ -46,13 +46,16 @@ final class QuietWakeupGateTests: XCTestCase {
     }
 
     func testReleaseHysteresisAndScatteredDips() {
-        var gate = endGate(seconds: 0.8)
+        var gate = BufferedRecordingEndGate(
+            policy: .freeze(autoStopEnabled: true, acousticMode: .quiet, calibratedQuietThreshold: 50,
+                            isAutomaticTrigger: true),
+            configuration: .init(noisyThreshold: 500), hadSpeech: true)
         XCTAssertEqual(gate.releaseThreshold, 30, accuracy: 0.0001)
         for _ in 0..<100 { XCTAssertFalse(gate.consumeFrame(40)) }
         for index in 0..<400 { XCTAssertFalse(gate.consumeFrame(index % 20 < 3 ? 10 : 110)) }
         for _ in 0..<30 { XCTAssertFalse(gate.consumeFrame(20)) }
-        for _ in 0..<5 { XCTAssertFalse(gate.consumeFrame(110)) }
-        for _ in 0..<36 { XCTAssertFalse(gate.consumeFrame(20)) }
+        for _ in 0..<7 { XCTAssertFalse(gate.consumeFrame(110)) }
+        for _ in 0..<41 { XCTAssertFalse(gate.consumeFrame(20)) }
         XCTAssertTrue(gate.consumeFrame(20))
     }
 
@@ -68,22 +71,6 @@ final class QuietWakeupGateTests: XCTestCase {
         XCTAssertEqual(FocusAcousticMode.quiet.label(english: false), "安静模式")
         XCTAssertEqual(FocusAcousticMode.quiet.label(english: true), "Quiet Mode")
         XCTAssertEqual(FocusAcousticMode.noisy.label(english: false), "嘈杂模式")
-    }
-
-    func testSharedDelayControlsRelease() {
-        for seconds in [0.1, 0.8, 1.0, 2.0] {
-            var gate = endGate(seconds: seconds)
-            let frames = Int(ceil(seconds * 50))
-            for _ in 0..<(frames - 1) { XCTAssertFalse(gate.consumeFrame(0)) }
-            XCTAssertTrue(gate.consumeFrame(0))
-        }
-    }
-
-    private func endGate(seconds: Double) -> BufferedRecordingEndGate {
-        BufferedRecordingEndGate(
-            policy: .freeze(autoStopEnabled: true, acousticMode: .quiet, calibratedQuietThreshold: 50,
-                            isAutomaticTrigger: true),
-            configuration: .init(silenceSeconds: seconds, noisyThreshold: 500), hadSpeech: true)
     }
 
     /// Both calibration entry points use the same full ambient window and threshold calculation.

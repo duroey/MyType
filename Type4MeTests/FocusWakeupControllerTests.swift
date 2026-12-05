@@ -316,22 +316,6 @@ final class FocusWakeupControllerTests: XCTestCase {
         XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: generation))
     }
 
-    func testFacePresenceUsesTheClaimedGenerationAndSharesAudioDeliveryOrder() throws {
-        var handoff = FocusExternalAudioHandoffBuffer()
-        handoff.beginBuffering(maxBufferedFrames: 2)
-        XCTAssertFalse(handoff.routeFacePresence(false, at: 1, maximumAge: 0.45))
-        XCTAssertEqual(handoff.route(Data([1])), .buffered)
-        let owner = try XCTUnwrap(handoff.claimDirectDelivery())
-        XCTAssertTrue(handoff.routeFacePresence(false, at: 2, maximumAge: 0.45))
-        XCTAssertEqual(handoff.route(Data([2])), .queuedForDirectDelivery)
-        XCTAssertTrue(handoff.routeFacePresence(nil, at: 3, maximumAge: 0.45))
-        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .audio(Data([1])))
-        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .facePresence(false, capturedAt: 2, maximumAge: 0.45))
-        XCTAssertEqual(handoff.takeNextDelivery(ownerGeneration: owner), .audio(Data([2])))
-        handoff.reset()
-        XCTAssertNil(handoff.takeNextDelivery(ownerGeneration: owner))
-    }
-
     func testExternalAudioHandoffUsesConfiguredFrameLimit() {
         var handoff = FocusExternalAudioHandoffBuffer()
         let dropped = Data([1])

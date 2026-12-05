@@ -74,26 +74,27 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         let current = try XCTUnwrap(activeGeneration)
         await feed(fixture.session, amplitude: 1_000, frames: 10, generation: current)
         await feed(fixture.session, amplitude: 0, frames: 250, generation: current - 1)
-        await feedFaceAbsence(fixture.session, owner: current, duration: 0.8)
         await assertRecording(fixture.session)
         XCTAssertEqual(fixture.autoStops.withLock { $0 }, 0)
         await feed(fixture.session, amplitude: 0, frames: 60, generation: current)
         await assertManualOutput(fixture)
     }
 
-    func testFaceAbsenceEndsOnlyTheOwningAutomaticRecordingAndDeliversFinalASR() async throws {
+    func testAutomaticAudioStopUsesTheOwningCaptureAndDeliversFinalASR() async throws {
         let fixture = try await makeFixture(acousticMode: .quiet, quietThreshold: 50)
         await fixture.session.configureRecordingEndGateForTesting(
             policy: .freeze(autoStopEnabled: true, acousticMode: .quiet,
                             calibratedQuietThreshold: 50, isAutomaticTrigger: true),
-            configuration: .init(silenceSeconds: 0.8, noisyThreshold: 183)
+            configuration: .init(noisyThreshold: 183)
         )
         let active = await fixture.session.activeRecordingGenerationForStop()
         let owner = try XCTUnwrap(active)
         await feed(fixture.session, amplitude: 1_000, frames: 45, generation: owner)
-        await feedFaceAbsence(fixture.session, owner: owner - 1, duration: 0.8)
+        await feed(fixture.session, amplitude: 0, frames: 48, generation: owner - 1)
         await assertRecording(fixture.session)
-        await feedFaceAbsence(fixture.session, owner: owner, duration: 0.8)
+        await feed(fixture.session, amplitude: 0, frames: 41, generation: owner)
+        await assertRecording(fixture.session)
+        await feed(fixture.session, amplitude: 0, frames: 1, generation: owner)
         let text = await fixture.session.stoppedTextForTesting()
         let ends = await fixture.client.endAudioCount
         XCTAssertEqual(text, "苹果放在桌上")
@@ -137,7 +138,8 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertTrue(started)
         let active = await session.bufferedSnapshotForTesting()
         let owner = try XCTUnwrap(active.activeID)
-        await feedFaceAbsence(session, owner: owner, duration: 2)
+        let silence = pcmFrame(amplitude: 0)
+        for _ in 0..<48 { await session.acceptExternalAudioFrame(silence, expectedGeneration: owner) }
         await session.finishFocusWindow(expectedGeneration: owner - 1, reason: "ownerAbsent")
         let stillActive = await session.bufferedSnapshotForTesting()
         XCTAssertEqual(stillActive.activeID, owner)
@@ -148,15 +150,7 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertEqual(sealed.pendingIDs, [owner])
     }
 
-    func testFaceAbsenceSealsOnlyTheOwningAutomaticBufferAtTheDefaultDuration() async throws {
-        let defaults = UserDefaults.standard
-        let key = "tf_focusAutoStopSilenceSeconds"
-        let savedDelay = defaults.object(forKey: key)
-        defaults.set(0.8, forKey: key)
-        defer {
-            if let savedDelay { defaults.set(savedDelay, forKey: key) }
-            else { defaults.removeObject(forKey: key) }
-        }
+    func testAudioOnlyFocusSealsBufferedCaptureOnTheFortySecondQuietFrame() async throws {
         let session = RecognitionSession()
         let client = HotkeyFinalOnlyASR()
         let config = try XCTUnwrap(VolcanoASRConfig(credentials: ["apiKey": "synthetic-not-used"]))
@@ -170,29 +164,17 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertTrue(started)
         let initial = await session.bufferedSnapshotForTesting()
         let owner = try XCTUnwrap(initial.activeID)
-        let start = ProcessInfo.processInfo.systemUptime
-        await feedFaceAbsence(session, owner: owner - 1, duration: 1.0, start: start)
+        let silence = pcmFrame(amplitude: 0)
+        for _ in 0..<48 { await session.acceptExternalAudioFrame(silence, expectedGeneration: owner - 1) }
         let ongoing = await session.bufferedSnapshotForTesting()
         XCTAssertEqual(ongoing.activeID, owner)
-        await feedFaceAbsence(session, owner: owner, duration: 0.8, start: start)
-        let afterLegacyDelay = await session.bufferedSnapshotForTesting()
-        XCTAssertEqual(afterLegacyDelay.activeID, owner)
-        await feedFaceAbsence(session, owner: owner, duration: 1.0, start: start)
+        for _ in 0..<41 { await session.acceptExternalAudioFrame(silence, expectedGeneration: owner) }
+        let beforeThreshold = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(beforeThreshold.activeID, owner)
+        await session.acceptExternalAudioFrame(silence, expectedGeneration: owner)
         let sealed = await session.bufferedSnapshotForTesting()
         XCTAssertNil(sealed.activeID)
         XCTAssertEqual(sealed.pendingIDs, [owner])
-    }
-
-    private func feedFaceAbsence(
-        _ session: RecognitionSession, owner: Int, duration: TimeInterval,
-        start: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) async {
-        let steps = Int(ceil(duration / 0.1))
-        for step in 0...steps {
-            let time = start + duration * Double(step) / Double(steps)
-            await session.acceptFocusFacePresence(false, capturedAt: time, maximumAge: 0.45,
-                                                  expectedGeneration: owner, now: time)
-        }
     }
 
     /// A shortcut remains manual when Auto Focus changes during the captured sentence.
@@ -302,7 +284,7 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         )
         await session.configureRecordingEndGateForTesting(
             policy: policy,
-            configuration: .init(silenceSeconds: 0.8, noisyThreshold: 183, noisyWindowFrames: 2)
+            configuration: .init(noisyThreshold: 183, noisyWindowFrames: 2)
         )
         // The shortcut's microphone level independently established speech before this stop fixture.
         await session.prepareRecordingStopForTesting(client: client, config: config, recordingDuration: 2) { nil }
