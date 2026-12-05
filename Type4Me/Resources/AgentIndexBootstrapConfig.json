@@ -21,7 +21,7 @@
     "pi", "tau", "prime-agent", "omp", "omo", "stepcode", "qwen", "commandcode", "deepseek-tui",
     "deepseek-harness", "openclaw", "qclaw", "kimi", "kimi-work", "kiro", "kiro-ide", "cortex",
     "hermes", "augure-desktop", "grok", "goose", "codebuddy", "forge", "devin",
-    "piebald", "warp", "positron", "posit-assistant", "zcode", "zed", "antigravity-cli",
+    "piebald", "warp", "positron", "posit-assistant", "zcode", "zed",
     "qwenpaw", "gptme", "qoder", "shelley", "vibe", "aider", "evener", "reasonix", "icodemate",
     "roocode", "cline", "poolside", "omnigent", "codebuff", "crush"
   ]

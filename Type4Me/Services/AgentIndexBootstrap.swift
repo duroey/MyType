@@ -59,6 +59,7 @@ enum AgentIndexBootstrap {
                   Set(disabledAgents).count == disabledAgents.count,
                   !disabledAgents.contains("claude"), !disabledAgents.contains("codex"),
                   !disabledAgents.contains("workbuddy"), !disabledAgents.contains("antigravity"),
+                  !disabledAgents.contains("antigravity-cli"),
                   disabledAgents.allSatisfy({ $0.range(of: "^[a-z][a-z0-9-]{0,63}$", options: .regularExpression) != nil }) else {
                 throw AgentIndexError.invalidConfiguration
             }
@@ -195,13 +196,16 @@ enum AgentIndexBootstrap {
         [agents.antigravity]
         dirs = [\(quote(home.appendingPathComponent(".gemini/antigravity").path))]
 
+        [agents.antigravity-cli]
+        dirs = [\(quote(home.appendingPathComponent(".gemini/antigravity-cli").path))]
+
         [index_scope]
         active_days = \(configuration.indexDays)
         reconcile_interval = \(quote(configuration.indexReconciliationInterval))
 
         [source_sync]
         reconcile_interval = \(quote(configuration.sourceReconciliationInterval))
-        reconcile_agents = ["claude", "codex", "workbuddy", "antigravity"]
+        reconcile_agents = ["claude", "codex", "workbuddy", "antigravity", "antigravity-cli"]
 
         [vector]
         enabled = \(semanticEnabled)

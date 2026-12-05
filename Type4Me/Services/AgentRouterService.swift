@@ -22,7 +22,7 @@ struct AgentRouterResult: Equatable, Sendable {
         case requestedOpen, openedWithoutContinuation, matchedPreview, selectionRequired, noMatch, noSessions
         case noPreviousActivity, noPendingSelection, unsupported, cancelled, failed, catalogUnavailable
         case historySearchUnavailable, historyMappingUnavailable, handoffPrepared, handoffBusy
-        case historyIndexUpdating, historyTimeUnavailable
+        case historyIndexUpdating, historyTimeUnavailable, historyReadOnly
         case newTaskPrepared, newTaskBusy
         case sessionAccessRequired
     }
@@ -56,7 +56,7 @@ struct AgentRouterResult: Equatable, Sendable {
         switch outcome {
         case .requestedOpen, .openedWithoutContinuation: return "agent_launched"
         case .matchedPreview: return "agent_matched"
-        case .selectionRequired: return "agent_selection_required"
+        case .selectionRequired, .historyReadOnly: return "agent_selection_required"
         case .handoffPrepared: return "agent_handoff_prepared"
         case .handoffBusy: return "agent_handoff_busy"
         case .newTaskPrepared: return "agent_new_task_prepared"
@@ -92,6 +92,9 @@ struct AgentRouterResult: Equatable, Sendable {
         case .selectionRequired:
             return zh ? "再按 Agent 快捷键说“第一条”，或点击列表中的会话。"
                 : "Press the Agent shortcut again and say “the first one”, or click a conversation in the list."
+        case .historyReadOnly:
+            return zh ? "已显示匹配的历史内容，暂不能跳到原会话。"
+                : "Matching history is shown; opening the original session is unavailable."
         case .noMatch:
             let base = zh ? "没有找到足够匹配的事情，请换个称呼或查看事情列表。" : "No confident activity match. Try another name or browse activities."
             guard !unavailableApplications.isEmpty else { return base }
@@ -395,7 +398,10 @@ actor AgentRouterService {
         do {
             let catalog = try await catalogProvider()
             guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
-            guard !catalog.sessions.isEmpty else {
+            let canSearchArchive: Bool
+            if case .search = intent { canSearchArchive = contentSearchProvider != nil }
+            else { canSearchArchive = false }
+            guard !catalog.sessions.isEmpty || canSearchArchive else {
                 return AgentRouterResult(
                     outcome: catalog.unavailableApplications.contains(.codex) ? .catalogUnavailable : .noSessions,
                     unavailableApplications: catalog.unavailableApplications
@@ -426,11 +432,11 @@ actor AgentRouterService {
                 let traceID = UUID().uuidString
                 let started = ContinuousClock.now
                 logSearch(traceID, search: search, catalog: catalog)
-                if !unavailable.isEmpty {
-                    return AgentRouterResult(outcome: .catalogUnavailable, unavailableApplications: unavailable)
-                }
                 let rememberQuery = search.agent == nil && search.messageInterval == nil && !search.isRefinement
                 if search.text.isEmpty, search.messageInterval == nil {
+                    if !unavailable.isEmpty {
+                        return AgentRouterResult(outcome: .catalogUnavailable, unavailableApplications: unavailable)
+                    }
                     return presentSelection(query: query,
                                             candidates: Array(scoped.prefix(configuration.maximumSuggestedCandidates)),
                                             launch: launch, rememberQuery: false)
@@ -449,7 +455,7 @@ actor AgentRouterService {
                         guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
                         if let hits {
                             let eligible = hits.filter { hit in
-                                guard search.agent == nil || hit.agent == search.agent else { return false }
+                                guard AgentsViewSearchService.matchesSource(hit.agent, requested: search.agent) else { return false }
                                 guard let interval = search.messageInterval else { return true }
                                 guard let timestamp = hit.timestamp else { return false }
                                 return timestamp >= interval.start && timestamp < interval.end
@@ -458,24 +464,6 @@ actor AgentRouterService {
                             let unmapped = eligible.filter { AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) == nil }.count
                             DebugFileLogger.log("agent search trace=\(traceID) hits_codex=\(hits.filter { $0.agent == "codex" }.count) hits_claude=\(hits.filter { $0.agent == "claude" }.count) hits_workbuddy=\(hits.filter { $0.agent == "workbuddy" }.count) hits_antigravity=\(hits.filter { $0.agent == "antigravity" }.count) eligible=\(eligible.count) unmapped=\(unmapped) shown_codex=\(matched.filter { $0.application == .codex }.count) shown_claude=\(matched.filter { $0.application == .claudeCode }.count) shown_workbuddy=\(matched.filter { $0.application == .workBuddy }.count) shown_antigravity=\(matched.filter { $0.application == .antigravity }.count) elapsed=\(started.duration(to: .now))")
                             guard !eligible.isEmpty else { return AgentRouterResult(outcome: .noMatch) }
-                            let codexHits = eligible.filter { $0.agent == "codex" }
-                            if !codexHits.isEmpty, !codexHits.contains(where: {
-                                AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
-                            }) {
-                                return AgentRouterResult(outcome: .historyMappingUnavailable, application: .codex)
-                            }
-                            let workBuddyHits = eligible.filter { $0.agent == "workbuddy" }
-                            if !workBuddyHits.isEmpty, !workBuddyHits.contains(where: {
-                                AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
-                            }) {
-                                return AgentRouterResult(outcome: .historyMappingUnavailable, application: .workBuddy)
-                            }
-                            let antigravityHits = eligible.filter { $0.agent == "antigravity" }
-                            if !antigravityHits.isEmpty, !antigravityHits.contains(where: {
-                                AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) != nil
-                            }) {
-                                return AgentRouterResult(outcome: .historyMappingUnavailable, application: .antigravity)
-                            }
                             guard !matched.isEmpty else {
                                 return AgentRouterResult(outcome: .historyMappingUnavailable)
                             }
@@ -491,6 +479,9 @@ actor AgentRouterService {
                     } catch {
                         return AgentRouterResult(outcome: owns(owner) ? .historySearchUnavailable : .cancelled)
                     }
+                }
+                if !unavailable.isEmpty {
+                    return AgentRouterResult(outcome: .catalogUnavailable, unavailableApplications: unavailable)
                 }
                 // Session activity time cannot stand in for an eligible conversation message.
                 guard search.messageInterval == nil else { return AgentRouterResult(outcome: .historyTimeUnavailable) }
@@ -673,7 +664,7 @@ actor AgentRouterService {
         }
     }
 
-    /// Joins ranked history evidence only to known native desktop conversations.
+    /// Preserves ranked archive evidence even when a native navigation target cannot be resolved.
     ///
     /// Args:
     ///   hits: Ranked historical message matches; their scores are not probabilities.
@@ -681,7 +672,7 @@ actor AgentRouterService {
     ///   sessions: Native identities used to verify provider and engine mappings.
     ///
     /// Returns:
-    ///   Distinct native conversations with transient evidence, without a recency fallback.
+    ///   Distinct conversations with transient evidence. Archive-only rows never become navigation targets.
     private func historyCandidates(
         hits: [AgentsViewSearchHit], candidates: [AgentActivityCandidate], sessions: [AgentSessionDescriptor]
     ) -> [AgentActivityCandidate] {
@@ -689,13 +680,23 @@ actor AgentRouterService {
         var seen: Set<String> = []
         var result: [AgentActivityCandidate] = []
         for hit in hits {
-            guard let session = AgentsViewSearchService.nativeSession(for: hit, in: sessions),
-                  let candidate = lookup[session.id], seen.insert(session.id).inserted else { continue }
-            result.append(AgentActivityCandidate(
-                activityID: candidate.activityID, activityTitle: candidate.activityTitle,
-                session: session, score: 0,
-                evidence: AgentActivityEvidence(snippet: hit.snippet, timestamp: hit.timestamp, ordinal: hit.ordinal)
-            ))
+            if let session = AgentsViewSearchService.nativeSession(for: hit, in: sessions),
+               let candidate = lookup[session.id] {
+                guard seen.insert(session.id).inserted else { continue }
+                result.append(AgentActivityCandidate(
+                    activityID: candidate.activityID, activityTitle: candidate.activityTitle,
+                    session: session, score: 0,
+                    evidence: AgentActivityEvidence(snippet: hit.snippet, timestamp: hit.timestamp, ordinal: hit.ordinal)
+                ))
+            } else if let app = AgentsViewSearchService.archiveApplication(for: hit.agent) {
+                let identity = "archive:\(hit.agent):\(hit.sessionID)"
+                guard seen.insert(identity).inserted else { continue }
+                let archive = AgentSessionDescriptor(sessionID: identity, application: app, title: "", workspacePath: nil,
+                    updatedAt: hit.timestamp?.timeIntervalSince1970 ?? 0, matchTexts: [], openCapability: .unsupported)
+                result.append(AgentActivityCandidate(activityID: UUID(), activityTitle: "", session: archive, score: 0,
+                    evidence: AgentActivityEvidence(snippet: hit.snippet, timestamp: hit.timestamp,
+                                                    ordinal: hit.ordinal, archiveSource: hit.agent)))
+            }
             if result.count >= configuration.maximumSuggestedCandidates { break }
         }
         return result
@@ -788,7 +789,7 @@ actor AgentRouterService {
             guard !Task.isCancelled else { return }
             await router.finishSelection(requestID: requestID, selected: selected)
         }
-        return AgentRouterResult(outcome: .selectionRequired)
+        return AgentRouterResult(outcome: shown.allSatisfy(\.isArchiveOnly) ? .historyReadOnly : .selectionRequired)
     }
 
     /// Persists an edit only for the active picker and updates its frozen labels.
@@ -801,7 +802,10 @@ actor AgentRouterService {
     /// Throws:
     ///   Stale picker or store validation/persistence error.
     private func rename(activityID: UUID, name: String, requestID: UUID) async throws {
-        guard pendingSelection?.id == requestID else { throw AgentActivityStoreError.unknownActivity }
+        guard let pending = pendingSelection, pending.id == requestID,
+              pending.candidates.contains(where: { $0.activityID == activityID && !$0.isArchiveOnly }) else {
+            throw AgentActivityStoreError.unknownActivity
+        }
         let store = store
         try await performEdit(requestID: requestID) { try await store.rename(activityID: activityID, title: name) }
         guard pendingSelection?.id == requestID else { throw AgentActivityStoreError.unknownActivity }
@@ -821,7 +825,8 @@ actor AgentRouterService {
     ///   A stale picker, association, or persistence error.
     private func link(sessionKey: String, activityID: UUID, requestID: UUID) async throws {
         guard let pending = pendingSelection, pending.id == requestID,
-              let target = pending.candidates.first(where: { $0.activityID == activityID }) else {
+              let target = pending.candidates.first(where: { $0.activityID == activityID && !$0.isArchiveOnly }),
+              pending.candidates.contains(where: { $0.session.id == sessionKey && !$0.isArchiveOnly }) else {
             throw AgentActivityStoreError.unknownActivity
         }
         let store = store
@@ -867,6 +872,7 @@ actor AgentRouterService {
     ///   Accepted request status, or a concrete routing failure.
     private func open(_ candidate: AgentActivityCandidate, launch: Bool, owner: Int, queryAlias: String? = nil) async -> AgentRouterResult {
         guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
+        guard !candidate.isArchiveOnly else { return AgentRouterResult(outcome: .historyReadOnly) }
         do {
             let catalog = try await catalogProvider()
             guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }

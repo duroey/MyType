@@ -309,7 +309,14 @@ final class AgentsViewSearchServiceTests: XCTestCase {
     /// Accepts the desktop Antigravity provider and maps only one exact UUID in its owning native catalog.
     func testAntigravityRequestDecodeAndExactNativeMapping() throws {
         let request = try AgentsViewSearchService.request(query: "fixture", configuration: .init(), agent: "antigravity")
-        XCTAssertTrue(request.url?.query?.contains("agent=antigravity") == true)
+        let filter = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "agent" }?.value
+        XCTAssertEqual(filter, "antigravity,antigravity-cli")
+        let cli = try XCTUnwrap(AgentsViewSearchService.decodeResponse(payload([
+            ["session_id": "antigravity-cli:" + codexID, "agent": "antigravity-cli", "snippet": "CLI fixture"],
+        ]), configuration: .init(), agent: "antigravity").first)
+        XCTAssertEqual(cli.agent, "antigravity-cli")
+        XCTAssertNil(AgentsViewSearchService.nativeSession(for: cli, in: [descriptor(id: codexID, application: .antigravity)]))
         let hit = try XCTUnwrap(AgentsViewSearchService.decodeResponse(payload([
             ["session_id": "antigravity:" + codexID, "agent": "antigravity", "snippet": "visible fixture"],
         ]), configuration: .init()).first)

@@ -486,8 +486,9 @@ actor AgentsViewSearchService {
         ]
         if !timeOnly, mode == .semantic { components.queryItems?.append(URLQueryItem(name: "scope", value: "top")) }
         if let agent {
-            guard ["codex", "claude", "workbuddy", "antigravity"].contains(agent) else { throw AgentsViewSearchError.invalidConfiguration }
-            components.queryItems?.append(URLQueryItem(name: "agent", value: agent))
+            guard archiveApplication(for: agent) != nil else { throw AgentsViewSearchError.invalidConfiguration }
+            let filter = agent == "antigravity" ? "antigravity,antigravity-cli" : agent
+            components.queryItems?.append(URLQueryItem(name: "agent", value: filter))
         }
         if let messageInterval {
             guard messageInterval.duration > 0, messageInterval.duration.isFinite,
@@ -556,14 +557,14 @@ actor AgentsViewSearchService {
         var hits: [AgentsViewSearchHit] = []
         var indexes: [String: Int] = [:]
         for hit in decoded.matches {
-            guard agent == nil || hit.agent == agent else { continue }
+            guard matchesSource(hit.agent, requested: agent) else { continue }
             guard !excludeSubordinate || !hit.subordinate else { continue }
             if let messageInterval {
                 guard let timestamp = hit.timestamp, timestamp >= messageInterval.start,
                       timestamp < messageInterval.end else { continue }
             }
             guard !hit.sessionID.isEmpty, hit.sessionID.count <= configuration.maximumSessionIdentifierCharacters,
-                  !hit.sessionID.contains("\0"), ["codex", "claude", "workbuddy", "antigravity"].contains(hit.agent),
+                  !hit.sessionID.contains("\0"), archiveApplication(for: hit.agent) != nil,
                   hit.ordinal.map({ $0 >= 0 }) ?? true,
                   hit.ordinalRange.map({ $0.count <= configuration.maximumOrdinalRangeEntries && $0.allSatisfy { $0 >= 0 } }) ?? true,
                   hit.score.map({ $0.isFinite }) ?? true else { continue }
@@ -582,6 +583,22 @@ actor AgentsViewSearchService {
             }
         }
         return hits
+    }
+
+    /// Groups backend sources for a user-facing provider filter without changing recorded source identity.
+    nonisolated static func matchesSource(_ source: String, requested: String?) -> Bool {
+        requested == nil || requested == source || (requested == "antigravity" && source == "antigravity-cli")
+    }
+
+    /// Labels evidence by provider without granting any desktop navigation authority.
+    nonisolated static func archiveApplication(for source: String) -> AgentDesktopApplication? {
+        switch source {
+        case "codex": return .codex
+        case "claude": return .claudeCode
+        case "workbuddy": return .workBuddy
+        case "antigravity", "antigravity-cli": return .antigravity
+        default: return nil
+        }
     }
 
     /// Joins a search identity to one exact native conversation without guessing from paths.

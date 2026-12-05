@@ -22,7 +22,7 @@ enum AgentActivityPickerCopy {
         case title, cancel, rename, namePlaceholder, save, saving, shortcuts, updated
         case unavailable, emptyTitle, emptyDetail, renameFailed, linkFailed, missingName, invalidName, staleActivity, link
         case weakMatch, rememberName
-        case historyEvidence, evidenceTime, historyReview
+        case historyEvidence, evidenceTime, historyReview, historyReadOnly
     }
 
     /// Renders interface copy without translating user-supplied activity or session names.
@@ -57,6 +57,7 @@ enum AgentActivityPickerCopy {
         case .rememberName: copy = ("打开后会记住这个称呼", "This name will be remembered after opening the session")
         case .historyEvidence: copy = ("历史内容", "History excerpt")
         case .evidenceTime: copy = ("消息时间", "Message time")
+        case .historyReadOnly: copy = ("可以查看命中的片段；暂时无法打开原会话。", "You can review the excerpts; opening the original session is unavailable.")
         case .historyReview: copy = ("请核对历史内容，选择要继续的会话。", "Review the history excerpts and choose the conversation to continue.")
         }
         return language == .zh ? copy.0 : copy.1
@@ -92,7 +93,9 @@ enum AgentActivityPickerCopy {
     nonisolated static func notices(query: String, candidates: [AgentActivityCandidate]) -> [Label] {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let first = candidates.first else { return [] }
-        if candidates.contains(where: { $0.evidence != nil }) { return [.historyReview, .rememberName] }
+        if candidates.contains(where: { $0.evidence != nil }) {
+            return candidates.contains(where: \.canOpen) ? [.historyReview, .rememberName] : [.historyReadOnly]
+        }
         return first.score < AgentFuzzyMatcher.defaultThreshold
             ? [.weakMatch, .rememberName]
             : [.rememberName]
@@ -360,11 +363,13 @@ struct AgentActivityPickerView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .lineLimit(2)
                 Spacer(minLength: 0)
-                Button(copy(.rename)) { beginRename(group, segmentIndex: segmentIndex) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(textColor.opacity(0.65))
-                    .disabled(state.isUpdating)
+                if group.candidates.contains(where: { !$0.isArchiveOnly }) {
+                    Button(copy(.rename)) { beginRename(group, segmentIndex: segmentIndex) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(textColor.opacity(0.65))
+                        .disabled(state.isUpdating)
+                }
             }
             if state.editingActivityID == group.id, editingSegmentIndex == segmentIndex {
                 HStack(spacing: 8) {
@@ -413,15 +418,17 @@ struct AgentActivityPickerView: View {
                             .font(.system(size: 13, weight: .medium))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
-                        HStack(spacing: 4) {
-                            Text(copy(.updated))
-                            Text(
-                                Date(timeIntervalSince1970: candidate.session.updatedAt),
-                                format: AgentActivityPickerCopy.timestampFormat(language: language)
-                            )
+                        if !candidate.isArchiveOnly {
+                            HStack(spacing: 4) {
+                                Text(copy(.updated))
+                                Text(
+                                    Date(timeIntervalSince1970: candidate.session.updatedAt),
+                                    format: AgentActivityPickerCopy.timestampFormat(language: language)
+                                )
+                            }
+                            .font(.system(size: 10))
+                            .foregroundStyle(textColor.opacity(0.6))
                         }
-                        .font(.system(size: 10))
-                        .foregroundStyle(textColor.opacity(0.6))
                         if let evidence = candidate.evidence {
                             Text(copy(.historyEvidence))
                                 .font(.system(size: 10, weight: .medium))
@@ -448,7 +455,7 @@ struct AgentActivityPickerView: View {
                         }
                     }
                     Spacer(minLength: 8)
-                    Text(candidate.application.displayName)
+                    Text(candidate.sourceDisplayName)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(textColor.opacity(0.65))
                         .padding(.horizontal, 7)
@@ -476,14 +483,14 @@ struct AgentActivityPickerView: View {
         }
         .contextMenu {
             Menu(copy(.link)) {
-                ForEach(groups.filter { $0.id != candidate.activityID }) { target in
+                ForEach(groups.filter { $0.id != candidate.activityID && $0.candidates.contains { !$0.isArchiveOnly } }) { target in
                     Button(AgentSessionDescriptor.displayTitle(target.title, language: language)) {
                         state.onLink?(candidate.session.id, target.id)
                     }
                         .disabled(state.isUpdating)
                 }
             }
-            .disabled(groups.count < 2 || state.isUpdating)
+            .disabled(candidate.isArchiveOnly || groups.filter { $0.candidates.contains { !$0.isArchiveOnly } }.count < 2 || state.isUpdating)
         }
     }
 

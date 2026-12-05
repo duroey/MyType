@@ -19,6 +19,7 @@ struct AgentActivityEvidence: Equatable, Sendable {
     let snippet: String
     let timestamp: Date?
     let ordinal: Int?
+    var archiveSource: String? = nil
 }
 
 struct AgentActivityCandidate: Equatable, Identifiable, Sendable {
@@ -32,7 +33,9 @@ struct AgentActivityCandidate: Equatable, Identifiable, Sendable {
     var sessionID: String { session.sessionID }
     var sessionTitle: String { session.title }
     var application: AgentDesktopApplication { session.application }
-    var canOpen: Bool { session.canOpenExistingConversation }
+    var isArchiveOnly: Bool { evidence?.archiveSource != nil }
+    var sourceDisplayName: String { evidence?.archiveSource == "antigravity-cli" ? "Antigravity CLI" : session.sourceDisplayName }
+    var canOpen: Bool { !isArchiveOnly && session.canOpenExistingConversation }
 }
 
 enum AgentActivityStoreError: LocalizedError, Equatable {

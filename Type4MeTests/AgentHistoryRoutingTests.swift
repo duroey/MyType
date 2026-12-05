@@ -286,9 +286,11 @@ final class AgentHistoryRoutingTests: XCTestCase {
             sessions: [descriptor("work-recent", title: "MyType", application: .workBuddy)], capture: capture
         ) { _ in [.init(sessionID: "workbuddy:work-missing", agent: "workbuddy", snippet: "MyType")] }
         let result = await router.handle("WorkBuddy里的MyType")
-        XCTAssertEqual(result.outcome, .historyMappingUnavailable)
-        XCTAssertEqual(result.application, .workBuddy)
-        XCTAssertTrue(capture.snapshot().0.isEmpty)
+        XCTAssertEqual(result.outcome, .historyReadOnly)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.first?.application, .workBuddy)
+        XCTAssertEqual(rows.first?.canOpen, false)
+        await router.cancelPendingSelection()
         XCTAssertTrue(capture.snapshot().1.isEmpty)
     }
 
@@ -423,8 +425,8 @@ final class AgentHistoryRoutingTests: XCTestCase {
         XCTAssertNotEqual(unavailable.message(language: .zh), unavailable.message(language: .en))
     }
 
-    /// Reports a missing Codex catalog instead of presenting Claude as a complete result.
-    func testUnavailableCatalogCannotSilentlyHideOneProvider() async throws {
+    /// Keeps available archive results when one native desktop catalog cannot be read.
+    func testUnavailableNativeCatalogDoesNotHideOtherArchiveResults() async throws {
         let engineID = "22222222-2222-4222-8222-222222222222"
         let claude = AgentSessionDescriptor(
             sessionID: "local_other", application: .claudeCode, title: "MyType", workspacePath: nil,
@@ -436,8 +438,8 @@ final class AgentHistoryRoutingTests: XCTestCase {
             return [AgentsViewSearchHit(sessionID: engineID, agent: "claude", snippet: "MyType")]
         }
         let incomplete = await router.handle("MyType", launch: false)
-        XCTAssertEqual(incomplete.outcome, .catalogUnavailable)
-        XCTAssertTrue(capture.snapshot().0.isEmpty)
+        XCTAssertEqual(incomplete.outcome, .selectionRequired)
+        await router.cancelPendingSelection()
         let scoped = await router.handle("Claude里聊MyType", launch: false)
         XCTAssertEqual(scoped.outcome, .selectionRequired)
         let rows = await offeredRows(capture)
@@ -460,8 +462,27 @@ final class AgentHistoryRoutingTests: XCTestCase {
             [AgentsViewSearchHit(sessionID: "codex:missing", agent: "codex", snippet: "MyType")]
         }
         let unmapped = await missing.handle("MyType", launch: false)
-        XCTAssertEqual(unmapped.outcome, .historyMappingUnavailable)
-        XCTAssertEqual(unmapped.application, .codex)
+        XCTAssertEqual(unmapped.outcome, .historyReadOnly)
+        await missing.cancelPendingSelection()
+    }
+
+    func testAntigravityCLIHistoryShowsWithNoDesktopCatalogOrNavigation() async throws {
+        let capture = Capture()
+        let router = makeRouter(sessions: [], capture: capture, unavailable: [.antigravity]) { _ in
+            [.init(sessionID: "antigravity-cli:11111111-1111-4111-8111-111111111111",
+                   agent: "antigravity-cli", snippet: "CLI excerpt")]
+        }
+        let result = await router.handle("Antigravity里的fixture")
+        XCTAssertEqual(result.outcome, .historyReadOnly)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.sourceDisplayName, "Antigravity CLI")
+        XCTAssertEqual(rows.first?.evidence?.snippet, "CLI excerpt")
+        XCTAssertEqual(rows.first?.canOpen, false)
+        let selection = await router.handle("第一条")
+        XCTAssertEqual(selection.outcome, .unsupported)
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        await router.cancelPendingSelection()
     }
 
     /// Verifies an unnamed native session survives history matching and reaches the chooser.
@@ -588,8 +609,11 @@ final class AgentHistoryRoutingTests: XCTestCase {
         let hit = AgentsViewSearchHit(sessionID: "codex:missing", agent: "codex", snippet: "目标事情")
         let router = makeRouter(sessions: [descriptor("recent", title: "目标事情")], capture: capture) { _ in [hit] }
         let result = await router.handle("目标事情")
-        XCTAssertEqual(result.outcome, .historyMappingUnavailable)
-        XCTAssertTrue(capture.snapshot().0.isEmpty)
+        XCTAssertEqual(result.outcome, .historyReadOnly)
+        let rows = await offeredRows(capture)
+        XCTAssertEqual(rows.first?.evidence?.snippet, "目标事情")
+        XCTAssertEqual(rows.first?.canOpen, false)
+        await router.cancelPendingSelection()
         XCTAssertTrue(capture.snapshot().1.isEmpty)
     }
 
