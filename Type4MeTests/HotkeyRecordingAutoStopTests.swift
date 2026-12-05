@@ -148,9 +148,9 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertEqual(sealed.pendingIDs, [owner])
     }
 
-    func testFaceAbsenceSealsOnlyTheOwningAutomaticBuffer() async throws {
+    func testFaceAbsenceSealsOnlyTheOwningAutomaticBufferAtTheDefaultDuration() async throws {
         let defaults = UserDefaults.standard
-        let key = FocusAutoStopSilenceSetting.storageKey
+        let key = "tf_focusAutoStopSilenceSeconds"
         let savedDelay = defaults.object(forKey: key)
         defaults.set(0.8, forKey: key)
         defer {
@@ -170,17 +170,23 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
         XCTAssertTrue(started)
         let initial = await session.bufferedSnapshotForTesting()
         let owner = try XCTUnwrap(initial.activeID)
-        await feedFaceAbsence(session, owner: owner - 1, duration: 0.8)
+        let start = ProcessInfo.processInfo.systemUptime
+        await feedFaceAbsence(session, owner: owner - 1, duration: 1.0, start: start)
         let ongoing = await session.bufferedSnapshotForTesting()
         XCTAssertEqual(ongoing.activeID, owner)
-        await feedFaceAbsence(session, owner: owner, duration: 0.8)
+        await feedFaceAbsence(session, owner: owner, duration: 0.8, start: start)
+        let afterLegacyDelay = await session.bufferedSnapshotForTesting()
+        XCTAssertEqual(afterLegacyDelay.activeID, owner)
+        await feedFaceAbsence(session, owner: owner, duration: 1.0, start: start)
         let sealed = await session.bufferedSnapshotForTesting()
         XCTAssertNil(sealed.activeID)
         XCTAssertEqual(sealed.pendingIDs, [owner])
     }
 
-    private func feedFaceAbsence(_ session: RecognitionSession, owner: Int, duration: TimeInterval) async {
-        let start = ProcessInfo.processInfo.systemUptime
+    private func feedFaceAbsence(
+        _ session: RecognitionSession, owner: Int, duration: TimeInterval,
+        start: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) async {
         let steps = Int(ceil(duration / 0.1))
         for step in 0...steps {
             let time = start + duration * Double(step) / Double(steps)
@@ -210,13 +216,9 @@ final class HotkeyRecordingAutoStopTests: XCTestCase {
     /// A shortcut buffer rejects stale audio and only seals after its explicit manual stop.
     func testHotkeyBufferWaitsForManualStopAndRejectsOldGenerationSilence() async throws {
         let defaults = UserDefaults.standard
-        let savedDelay = defaults.object(forKey: FocusAutoStopSilenceSetting.storageKey)
         let savedWindow = defaults.object(forKey: "tf_focusAutoStopRMSWindowFrames")
-        defaults.set(0.8, forKey: FocusAutoStopSilenceSetting.storageKey)
         defaults.set(2, forKey: "tf_focusAutoStopRMSWindowFrames")
         defer {
-            if let savedDelay { defaults.set(savedDelay, forKey: FocusAutoStopSilenceSetting.storageKey) }
-            else { defaults.removeObject(forKey: FocusAutoStopSilenceSetting.storageKey) }
             if let savedWindow { defaults.set(savedWindow, forKey: "tf_focusAutoStopRMSWindowFrames") }
             else { defaults.removeObject(forKey: "tf_focusAutoStopRMSWindowFrames") }
         }

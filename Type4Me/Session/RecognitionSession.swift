@@ -5685,7 +5685,7 @@ actor RecognitionSession {
     ///   Bounded end-gate tuning captured before the recording begins to consume frames.
     private static func recordingEndGateConfiguration(triggerThreshold: Float?) -> BufferedRecordingEndGate.Configuration {
         BufferedRecordingEndGate.Configuration(
-            silenceSeconds: Self.focusAutoStopSilenceSeconds(),
+            silenceSeconds: RecordingEndWindow.defaultSeconds,
             noisyThreshold: Self.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold),
             noisyWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
                 ?? BufferedRecordingEndGate.Configuration.defaultNoisyWindowFrames
@@ -5724,14 +5724,6 @@ actor RecognitionSession {
         return defaults.object(forKey: "tf_focusFalseStartTimeoutSeconds") == nil
             ? 3.0
             : defaults.double(forKey: "tf_focusFalseStartTimeoutSeconds")
-    }
-
-    /// Reads the focus auto-submit silence duration.
-    ///
-    /// Returns:
-    ///   The normalized user-configured silence duration in seconds.
-    private static func focusAutoStopSilenceSeconds() -> Double {
-        FocusAutoStopSilenceSetting.read()
     }
 
     /// Preserves the RMS stop threshold after ASR has confirmed speech text.

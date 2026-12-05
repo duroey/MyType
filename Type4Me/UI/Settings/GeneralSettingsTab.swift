@@ -45,7 +45,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = LookToSpeakSettings.standbyDefault
     @State private var isConfirmingForgetOwner = false
     @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
-    @AppStorage(FocusAutoStopSilenceSetting.storageKey) private var focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.defaultSeconds
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
     @AppStorage(AudioInputDevicePreferenceStore.modeKey) private var microphonePreferenceMode = AudioInputDevicePreferenceMode.systemDefault.rawValue
@@ -68,7 +67,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @State private var noiseCalibrationTask: Task<Void, Never>?
     @State private var noiseCalibrationRequestID: UUID?
     @State private var noiseCalibrationStatus: NoiseCalibrationFeedback = .idle
-    @State private var focusAutoStopSilenceText = FocusAutoStopSilenceSetting.formatted(FocusAutoStopSilenceSetting.defaultSeconds)
     @State private var launcherModes: [ProcessingMode] = ModeStorage().load()
     @State private var launcherHotkeyRecordingTarget: RecordingTarget?
     @State private var launcherInstallations: [AgentDesktopInstallation] = []
@@ -848,8 +846,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     SettingsDivider()
                     focusWakeupModeRow
                     SettingsDivider()
-                    autoStopSilenceRow
-                    SettingsDivider()
                     lookToSpeakRow
                 }
                 .padding(.leading, Self.focusChildIndent)
@@ -861,8 +857,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         settingsToggleRow(
             L("自动聚焦听写", "Focus Auto Dictation"),
             subtitle: L(
-                "总开关。聚焦文本框后开口开始，开启后可设置声音触发、停顿输入和注视启动。",
-                "Master switch. Speak into a focused text field to begin. Turn on to configure sound triggers, pause-to-type and Look to Speak."
+                "聚焦文本框后开口开始，开启后可设置声音触发和注视启动。",
+                "Speak into a focused text field to begin. Turn on to configure sound triggers and Look to Speak."
             ),
             isOn: Binding(
                 get: { focusWakeupEnabled },
@@ -1044,8 +1040,8 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            Text(L("两种算法共用下方的底噪校准和自动提交延迟。",
-                   "Both algorithms use the noise calibration and auto-submit delay below."))
+            Text(L("两种模式共用下方的底噪校准。",
+                   "Both modes use the noise floor calibration below."))
                 .font(.caption)
                 .foregroundStyle(TF.settingsTextTertiary)
             if appState.quietCalibrationSecondsRemaining > 0 {
@@ -1125,50 +1121,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             }
         }
         .padding(.vertical, 6)
-    }
-
-    private var autoStopSilenceRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Text(L("自动提交延迟", "Auto Submit Delay").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(TF.settingsTextTertiary)
-                Text("|")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary.opacity(0.5))
-                Text(L("说话停止后多久打字", "Silence before typing"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary)
-            }
-            HStack(spacing: 8) {
-                FixedWidthTextField(
-                    text: Binding(
-                        get: { focusAutoStopSilenceText },
-                        set: { updateAutoStopSilenceText($0) }
-                    ),
-                    placeholder: FocusAutoStopSilenceSetting.formatted(FocusAutoStopSilenceSetting.defaultSeconds),
-                    commitOnReturnOrOutsideClick: true,
-                    onEditingEnded: { commitAutoStopSilenceText($0) }
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-
-                Text(L("秒", "sec"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(TF.settingsTextSecondary)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(TF.settingsCardAlt)
-            )
-        }
-        .padding(.vertical, 6)
-        .onAppear {
-            syncAutoStopSilenceTextFromStoredValue()
-        }
     }
 
     private var focusWakeupModeRow: some View {
@@ -1716,35 +1668,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         if appState.lookToSpeakCalibration.isRunning {
             NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
         }
-    }
-
-    /// Syncs the editable silence delay field from persisted settings.
-    ///
-    /// Migrates legacy fast values to the current default while keeping the UI
-    /// text in one-decimal-place form.
-    private func syncAutoStopSilenceTextFromStoredValue() {
-        let normalized = FocusAutoStopSilenceSetting.normalized(focusAutoStopSilenceSeconds)
-        focusAutoStopSilenceSeconds = normalized
-        focusAutoStopSilenceText = FocusAutoStopSilenceSetting.formatted(normalized)
-    }
-
-    /// Updates the persisted silence delay from editable settings text.
-    ///
-    /// Args:
-    ///   text: User-entered seconds text.
-    private func updateAutoStopSilenceText(_ text: String) {
-        focusAutoStopSilenceText = text
-        focusAutoStopSilenceSeconds = FocusAutoStopSilenceSetting.parsed(text)
-    }
-
-    /// Commits the editable silence delay when text editing ends.
-    ///
-    /// Args:
-    ///   text: Final user-entered seconds text.
-    private func commitAutoStopSilenceText(_ text: String) {
-        let normalized = FocusAutoStopSilenceSetting.parsed(text)
-        focusAutoStopSilenceSeconds = normalized
-        focusAutoStopSilenceText = FocusAutoStopSilenceSetting.formatted(normalized)
     }
 
     // MARK: - Permission Row

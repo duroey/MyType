@@ -2,6 +2,7 @@ import Foundation
 
 /// Measures the share of a complete rolling time window using microseconds of observed media.
 struct RecordingEndWindow: Sendable {
+    static let defaultSeconds: TimeInterval = 1.0
     static let requiredFraction = 0.925
     private let length: Int64
     private var elapsed: Int64 = 0
@@ -10,8 +11,12 @@ struct RecordingEndWindow: Sendable {
     private var first = 0
 
     init(seconds: TimeInterval) {
-        let duration = FocusAutoStopSilenceSetting.normalized(seconds)
+        let duration = Self.normalizedSeconds(seconds)
         length = Int64(exactly: (duration * 1_000_000).rounded()) ?? .max
+    }
+
+    static func normalizedSeconds(_ seconds: TimeInterval) -> TimeInterval {
+        seconds.isFinite ? max(seconds, 0.1) : defaultSeconds
     }
 
     mutating func reset() {

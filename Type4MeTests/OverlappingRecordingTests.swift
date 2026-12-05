@@ -396,9 +396,6 @@ final class OverlappingRecordingTests: XCTestCase {
     /// Raises:
     ///   Error: Capture ownership was not assigned.
     func testFocusCaptureRearmsBeforeOlderPolishingCompletes() async throws {
-        let previousDelay = UserDefaults.standard.object(forKey: FocusAutoStopSilenceSetting.storageKey)
-        UserDefaults.standard.set(0.8, forKey: FocusAutoStopSilenceSetting.storageKey)
-        defer { UserDefaults.standard.set(previousDelay, forKey: FocusAutoStopSilenceSetting.storageKey) }
         let session = RecognitionSession()
         let released = OSAllocatedUnfairLock(initialState: [Int]())
         let claimed = OSAllocatedUnfairLock(initialState: [Int]())

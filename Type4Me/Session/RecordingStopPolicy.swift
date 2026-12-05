@@ -66,7 +66,7 @@ struct BufferedRecordingEndGate: Sendable {
             noisyThreshold: Float,
             noisyWindowFrames: Int = Self.defaultNoisyWindowFrames
         ) {
-            self.silenceSeconds = FocusAutoStopSilenceSetting.normalized(silenceSeconds)
+            self.silenceSeconds = RecordingEndWindow.normalizedSeconds(silenceSeconds)
             self.noisyThreshold = noisyThreshold.isFinite && noisyThreshold > 0
                 ? noisyThreshold : Self.defaultNoisyThreshold
             self.noisyWindowFrames = min(
