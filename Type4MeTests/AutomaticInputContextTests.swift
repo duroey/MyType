@@ -157,11 +157,51 @@ final class AutomaticInputContextTests: XCTestCase {
             XCTAssertEqual(prompts.count, requests)
             if requests == 2 {
                 let selection = try XCTUnwrap(prompts.last)
-                XCTAssertEqual(selection.system, VoicePolishQuestionLayout.instructions)
+                XCTAssertEqual(selection.system, VoicePolishLayout.instructions)
                 XCTAssertTrue(selection.user.contains("4. 午餐是在南馆领取吗？"))
                 XCTAssertFalse(selection.user.contains("NEARBY_PROJECT_TERM"))
             }
         }
+    }
+
+    func testVoicePolishRetriesFromTheSourceWhenADetailGoesMissing() async throws {
+        let raw = "第一点，通知定在周三，哦不，周五。第二点，让客户端同事一起审一下。第三点，复查失败日志。记得顺带记录重试和首次失败之间的完整时间差。"
+        let truncated = "1. 通知定在周五。\n\n2. 让客户端同事一起审一下。\n\n3. 复查失败日志。"
+        let final = truncated + "记得顺带记录重试和首次失败之间的完整时间差。"
+        let client = AutomaticContextClient(polishedReplies: [truncated, final])
+        let session = RecognitionSession()
+        await session.setInjectedLLMClientForTesting(client)
+        var mode = ProcessingMode.formalWriting
+        mode.punctuationMode = .preserve
+        let result = await session.processIntelliSenseForTesting(
+            text: raw, mode: mode, startingSnapshot: .unavailable, settings: IntelliSenseSettings(),
+            currentTarget: { Self.editorTarget }, capture: { _, _ in Self.editorSnapshot }
+        )
+
+        XCTAssertEqual(result?.text, final)
+        let requests = await client.preparedPrompts
+        XCTAssertEqual(requests.count, 2)
+        let retry = try XCTUnwrap(requests.last)
+        XCTAssertTrue(retry.user.contains("<transcript>\n\(raw)\n</transcript>"))
+        XCTAssertFalse(retry.user.contains("NEARBY_PROJECT_TERM"))
+    }
+
+    func testVoicePolishFallsBackToTheCompleteNumberedTranscriptAfterOneFailedRetry() async {
+        let raw = "第一点，通知定在周三，哦不，周五。第二点，让客户端同事一起审一下。第三点，复查失败日志。记得顺带记录重试和首次失败之间的完整时间差。"
+        let expected = "1. 通知定在周五。\n\n2. 让客户端同事一起审一下。\n\n3. 复查失败日志。记得顺带记录重试和首次失败之间的完整时间差。"
+        let client = AutomaticContextClient(polishedReplies: ["周三发通知。周五发通知。", "周五发通知。"])
+        let session = RecognitionSession()
+        await session.setInjectedLLMClientForTesting(client)
+        var mode = ProcessingMode.formalWriting
+        mode.punctuationMode = .preserve
+        let result = await session.processIntelliSenseForTesting(
+            text: raw, mode: mode, startingSnapshot: .unavailable, settings: IntelliSenseSettings(),
+            currentTarget: { Self.editorTarget }, capture: { _, _ in Self.editorSnapshot }
+        )
+
+        XCTAssertEqual(result?.text, expected)
+        let requests = await client.prompts.count
+        XCTAssertEqual(requests, 2)
     }
 
     /// The manual editor and automation retain their original captured context.
@@ -238,16 +278,19 @@ private actor AutomaticContextClient: LLMClient {
     private(set) var prompts: [String] = []
     private(set) var preparedPrompts: [LLMPreparedPrompt] = []
     private let paragraphBreaks: String
+    private var polishedReplies: [String]
 
-    init(paragraphBreaks: String = "[]") {
+    init(paragraphBreaks: String = "[]", polishedReplies: [String] = []) {
         self.paragraphBreaks = paragraphBreaks
+        self.polishedReplies = polishedReplies
     }
 
     /// Records the generated prompt and returns the provided transcript without network I/O.
     func process(text: String, prompt: String, config: LLMConfig, inputBoundary: LLMInputBoundary) async throws -> String {
         prompts.append(prompt)
         preparedPrompts.append(.make(text: text, prompt: prompt, inputBoundary: inputBoundary))
-        return inputBoundary == .paragraphBreakSelection ? paragraphBreaks : text
+        if inputBoundary == .paragraphBreakSelection { return paragraphBreaks }
+        return polishedReplies.isEmpty ? text : polishedReplies.removeFirst()
     }
 
     /// Implements the unused prewarming hook for this in-memory client.

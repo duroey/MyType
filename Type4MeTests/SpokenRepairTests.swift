@@ -52,4 +52,30 @@ final class SpokenRepairTests: XCTestCase {
             XCTAssertEqual(SpokenTranscriptRepair.clean(text, supportedBy: text), text)
         }
     }
+
+    func testLocalRepairRemovesAnExplicitWeekdayOrSameUnitReplacement() {
+        let raw = "会议约在周三，哦不，周五。原来的另一场仍在周三。预算定在 12 元，哦不，15 元。"
+        XCTAssertEqual(
+            SpokenTranscriptRepair.clean(raw, supportedBy: raw),
+            "会议约在周五。原来的另一场仍在周三。预算定在 15 元。"
+        )
+        let unsafe = "她说“周三，哦不，周五”。预算从 12 元到 15 元。"
+        XCTAssertEqual(SpokenTranscriptRepair.clean(unsafe, supportedBy: unsafe), unsafe)
+    }
+
+    func testVoicePolishValidationDistinguishesRepairFromLostSpeech() {
+        let raw = "周三见，不对，周五见。会上还需要核对摄像头重新连接后的自动恢复步骤。"
+        let validation = VoicePolishValidation(transcript: raw)
+        XCTAssertNil(validation.issue(in: "周五见。会上还需要核对摄像头重新连接后的自动恢复步骤。"))
+        XCTAssertEqual(
+            validation.issue(in: "周三见，周五见。会上还需要核对摄像头重新连接后的自动恢复步骤。"),
+            .retainedCorrection
+        )
+        XCTAssertEqual(validation.issue(in: "周五见。"), .missingContent)
+
+        let alternatives = "周三或周五都可以，周四也有空。条件是能取得到场人员的许可。"
+        XCTAssertNil(VoicePolishValidation(transcript: alternatives).issue(in: alternatives))
+        let literalURL = "请把 https://example.org/search?q=result 发给我。"
+        XCTAssertNil(VoicePolishValidation(transcript: literalURL).issue(in: literalURL))
+    }
 }

@@ -412,6 +412,7 @@ final class ModeStorageTests: XCTestCase {
             ProcessingMode.previousListFocusedFormalWritingPromptTemplate,
             ProcessingMode.previousParagraphFocusedFormalWritingPromptTemplate,
             ProcessingMode.previousSpokenRepairFormalWritingPromptTemplate,
+            ProcessingMode.previousTopicFocusedFormalWritingPromptTemplate,
         ]
         for prompt in previousPrompts {
             previousMode.prompt = prompt

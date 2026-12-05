@@ -4843,17 +4843,9 @@ actor RecognitionSession {
         ownerGeneration: Int
     ) async -> (text: String, rejected: Bool) {
         if currentMode.id == ProcessingMode.formalWritingId {
-            let polished = currentMode.cleanSpokenRepetitions(output, supportedBy: input)
-            guard currentMode.prompt == ProcessingMode.formalWritingPromptTemplate,
-                  !cancellationSkipsLLM, ownsSession(ownerGeneration), let runtime,
-                  let layout = VoicePolishQuestionLayout(collapsed: polished) else { return (polished, false) }
-            let result = await performFormattingRetry(
-                text: layout.numberedSentences, prompt: VoicePolishQuestionLayout.instructions,
-                runtime: runtime, inputBoundary: .paragraphBreakSelection, timeoutSeconds: 4
+            return await finalizeVoicePolish(
+                output: output, input: input, runtime: runtime, ownerGeneration: ownerGeneration
             )
-            guard ownsSession(ownerGeneration), !cancellationSkipsLLM else { return (polished, false) }
-            historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0) + result.durationSeconds
-            return (result.text.flatMap(layout.applying) ?? polished, false)
         }
         guard currentMode.id == ProcessingMode.intelliSenseId else {
             return (output, false)
@@ -4880,6 +4872,66 @@ actor RecognitionSession {
             DebugFileLogger.log("intelli sense guard rejected reason=\(reason.rawValue)")
             return (result.finalText, true)
         }
+    }
+
+    /// Checks the built-in mode against the transcript before any layout-only pass.
+    private func finalizeVoicePolish(
+        output: String,
+        input: String,
+        runtime: ResolvedLLMRuntime?,
+        ownerGeneration: Int
+    ) async -> (text: String, rejected: Bool) {
+        guard currentMode.prompt == ProcessingMode.formalWritingPromptTemplate,
+              ownsSession(ownerGeneration), !cancellationSkipsLLM else { return (output, false) }
+
+        let validation = VoicePolishValidation(transcript: input)
+        let sourceOutline = VoicePolishLayout.spokenOutline(in: validation.source)
+        let fallback = sourceOutline?.text ?? validation.source
+        let expectedItems = sourceOutline?.itemCount ?? ListStructureIntentAnalyzer.listItemCount(in: input)
+
+        func render(_ candidate: String) -> String {
+            let cleaned = SpokenTranscriptRepair.clean(candidate, supportedBy: input)
+            return VoicePolishLayout.spokenOutline(in: cleaned)?.text ?? cleaned
+        }
+
+        func issue(in candidate: String) -> String? {
+            if let issue = validation.issue(in: candidate) { return issue.rawValue }
+            guard expectedItems < 2 || ListStructureIntentAnalyzer.listItemCount(in: candidate) >= expectedItems else {
+                return "missingItems"
+            }
+            return nil
+        }
+
+        let polished = render(output)
+        if let reason = issue(in: polished) {
+            DebugFileLogger.log("voice polish initial draft failed review reason=\(reason)")
+            guard let runtime else { return (fallback, true) }
+            let redo = """
+            逐句核对整段口述后再出稿。保留原文中每件独立事项以及它的条件、理由、例子和补充。优先保留原词和原句。只删除明确废弃的说法、无意义的口水词和结巴。核对每一次改口，保留最后确认的说法。将并列独立事项按原顺序编号换段，只返回完整正文。
+            """
+            let result = await performFormattingRetry(
+                text: input, prompt: redo, runtime: runtime,
+                inputBoundary: .isolatedTranscript(.empty), timeoutSeconds: 8, operation: "voice polish redo"
+            )
+            guard ownsSession(ownerGeneration), !cancellationSkipsLLM else { return (fallback, true) }
+            historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0) + result.durationSeconds
+            if let text = result.text {
+                let revised = render(text)
+                if issue(in: revised) == nil { return (revised, false) }
+            }
+            DebugFileLogger.log("voice polish used transcript after failed review")
+            return (fallback, true)
+        }
+
+        guard let runtime, let layout = VoicePolishLayout(collapsed: polished) else { return (polished, false) }
+        let result = await performFormattingRetry(
+            text: layout.numberedSentences, prompt: VoicePolishLayout.instructions,
+            runtime: runtime, inputBoundary: .paragraphBreakSelection,
+            timeoutSeconds: 4, operation: "voice polish paragraph layout"
+        )
+        guard ownsSession(ownerGeneration), !cancellationSkipsLLM else { return (polished, false) }
+        historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0) + result.durationSeconds
+        return (result.text.flatMap(layout.applying) ?? polished, false)
     }
 
     /// Keeps learned reference data outside processing instructions for every supported mode.
@@ -5249,7 +5301,7 @@ actor RecognitionSession {
         )
         let retryOutcome = await performFormattingRetry(
             text: sourceText, prompt: retryPrompt, runtime: runtime,
-            inputBoundary: .inline, timeoutSeconds: 15
+            inputBoundary: .inline, timeoutSeconds: 15, operation: "translation retry"
         )
         guard ownerGeneration == sessionGeneration else { throw CancellationError() }
         historyLLMDurationSeconds = (historyLLMDurationSeconds ?? 0)
@@ -5329,11 +5381,11 @@ actor RecognitionSession {
         prompt: String,
         runtime: ResolvedLLMRuntime,
         inputBoundary: LLMInputBoundary,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        operation: String
     ) async -> TimedLLMResult {
         let ownerGeneration = sessionGeneration
         let modeName = currentMode.name
-        let operation = inputBoundary == .paragraphBreakSelection ? "question layout" : "translation retry"
         let requestStartedAt = Date()
         return await withCheckedContinuation { continuation in
             let finished = OSAllocatedUnfairLock(initialState: false)

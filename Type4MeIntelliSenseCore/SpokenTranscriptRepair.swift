@@ -25,6 +25,22 @@ public enum SpokenTranscriptRepair {
     private static let alternatives = try! NSRegularExpression(pattern:
         #"[？?]|分别|各自|依次|各有|各剩|不同|或者|还是|要么|二选一|两者|都可以|均可|[两二2][种档项组次个杯瓶箱台桶]|[和与跟]"#
     )
+    private static let explicitReplacementCue =
+        #"[，,、…]+[ \t]*(?:哦不|噢不|啊不|不对|说错了)[ \t，,、…]*(?:应该是|改成|改到)?[ \t]*"#
+    private static let explicitReplacementEnd = #"(?=[ \t]*[吧了呢]?(?:[。！？!?；;，,\n]|$))"#
+    private static let weekday = #"(?:周|星期|礼拜)[一二三四五六日天]"#
+    private static let amount = #"[0-9０-９]+(?:[.．][0-9０-９]+)?"#
+    private static let explicitReplacements = [
+        try! NSRegularExpression(pattern:
+            "(?<discard>(?<old>" + weekday + ")" + explicitReplacementCue + ")"
+            + "(?<new>" + weekday + ")" + explicitReplacementEnd
+        ),
+        try! NSRegularExpression(pattern:
+            #"(?<![\p{N}./])(?<discard>(?<old>"# + amount
+            + #"[ \t]*(?<unit>元|块|人|件|台|张|分钟|小时|天|毫秒|秒|%|％))"#
+            + explicitReplacementCue + ")(?<new>" + amount + #"[ \t]*\k<unit>)"# + explicitReplacementEnd
+        ),
+    ]
 
     /// A replacement must be independently supported by the original transcript and the model output.
     public static func clean(_ output: String, supportedBy input: String) -> String {
@@ -43,6 +59,17 @@ public enum SpokenTranscriptRepair {
               text.range(of: #"原话|原样|这两个字|这个词|说了两遍|重复说"#, options: .regularExpression) == nil else { return [] }
         let string = text as NSString
         let full = NSRange(location: 0, length: string.length)
+        let replacements = explicitReplacements.flatMap { regex in
+            regex.matches(in: text, range: full).compactMap { hit -> Match? in
+                func value(_ name: String) -> String {
+                    string.substring(with: hit.range(withName: name)).filter { !$0.isWhitespace }
+                }
+                let old = value("old")
+                let new = value("new")
+                guard old != new else { return nil }
+                return Match(discard: hit.range(withName: "discard"), evidence: "replacement \(old) → \(new)")
+            }
+        }
         let restarts = opening.matches(in: text, range: full).map { hit in
             Match(discard: hit.range(withName: "discard"), evidence: "opening " + string.substring(with: hit.range(withName: "word")))
         }
@@ -59,6 +86,6 @@ public enum SpokenTranscriptRepair {
                 .components(separatedBy: .whitespaces).joined()
             return Match(discard: hit.range(withName: "discard"), evidence: "estimate " + estimate)
         }
-        return restarts + estimates
+        return restarts + estimates + replacements
     }
 }

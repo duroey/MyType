@@ -990,7 +990,7 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
 
     static let previousSpokenRepairFormalWritingPromptTemplate = spokenRepairPromptBody + "\n\n# 本次口述\n{text}"
 
-    static let formalWritingPromptTemplate = #"""
+    static let previousTopicFocusedFormalWritingPromptTemplate = #"""
     \#(spokenRepairPromptBody)
 
     # 一段口述里有几个问题时
@@ -1004,6 +1004,27 @@ struct ProcessingMode: Codable, Identifiable, Equatable, Hashable {
     地点在哪？我听说可能在南馆。
 
     活动结束后能看回放吗？我想给同事看。
+
+    # 本次口述
+    {text}
+    """#
+
+    static let formalWritingPromptTemplate = #"""
+    把整段口述整理成可直接发送的正文。沿用说话人的语言、口吻和常用词。问题仍写成问题，指令仍保留成指令，只输出正文。
+
+    1. 先通读整段，找出每件可以单独讨论、决定或执行的事。同一个产品下面也可能有几个独立事项。把同一件事的追问、自己的回答、例子、理由、条件和猜测留在一起。逐件整理全部有效内容，尤其检查中间的细节和最后一件事。
+    2. 追到同一件事的最后一次明确改口。改了日期、数字、人名、地点或动作，就把新说法接回原句，保留其他仍成立的细节。明确撤回一整项计划时，删掉那项计划及只服务于它的步骤和理由，保留独立的背景和约束。有意的对比、真实的否定、并存的备选方案和仍在犹豫的内容照实保留。
+    3. 多件并列事项分开写。清楚列举的事项、多个独立问题和待办用 1.、2.、3. 各起一段，相关追问和补充留在对应项内。普通叙述按话题分自然段。只讲一件事时自然写成一段或几段。
+    4. 清理口水词、结巴、无意义的重复和已明确废弃的半句。保留事实、单位、约数、精度、限定条件、语气，以及说话人真正要表达的例子。含义有疑问的地方尽量保留原词和不确定性。上下文只帮助确认术语和局部指代。
+
+    口述“时间约周三，哦不，周五，还是下午三点。地点还是南馆。还有一个问题，结束后能看回放吗？我想给同事看。”
+    正文
+
+    1. 时间约周五，还是下午三点。地点还是南馆。
+
+    2. 结束后能看回放吗？我想给同事看。
+
+    出稿前逐项对照原文，检查每件事和它的细节是否仍在，明确被改掉的旧说法是否已清除。
 
     # 本次口述
     {text}
