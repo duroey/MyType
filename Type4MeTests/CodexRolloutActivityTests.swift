@@ -136,7 +136,7 @@ final class CodexRolloutActivityTests: XCTestCase {
         XCTAssertEqual(completions, 0)
     }
 
-    func testStaleOrNonDesktopRolloutsDoNotCreateRunningRows() throws {
+    func testStaleOrUnlockedRolloutsDoNotCreateRunningRows() throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.home) }
         var activity = CodexRolloutActivity(home: fixture.home)
@@ -148,12 +148,34 @@ final class CodexRolloutActivityTests: XCTestCase {
         try fixture.writer.close()
         XCTAssertTrue(activity.snapshot(loadSessions: { [fixture.session] }).running.isEmpty,
                       "A residual file without a live writer cannot count as active")
+    }
 
-        let unrelated = try makeFixture(originator: "codex_cli_rs")
-        defer { try? FileManager.default.removeItem(at: unrelated.home) }
-        try append(event("task_started", id: "cli"), to: unrelated.transcript)
-        activity = CodexRolloutActivity(home: unrelated.home)
-        XCTAssertTrue(activity.snapshot(loadSessions: { [unrelated.session] }).running.isEmpty)
+    func testLiveCodexRolloutsDoNotDependOnClientOriginator() throws {
+        for originator in ["orca_desktop", "codex_cli_rs", "another_codex_client"] {
+            let fixture = try makeFixture(originator: originator)
+            defer { try? FileManager.default.removeItem(at: fixture.home) }
+            let turnID = "active-" + originator
+            var activity = CodexRolloutActivity(home: fixture.home)
+            try append(event("task_started", id: turnID), to: fixture.transcript)
+
+            let snapshot = activity.snapshot(loadSessions: { [fixture.session] })
+            XCTAssertEqual(snapshot.running[fixture.session.id]?.turn.id, turnID, originator)
+
+            try append(event("task_complete", id: turnID), to: fixture.transcript)
+            let finished = activity.snapshot(loadSessions: { [fixture.session] })
+            XCTAssertTrue(finished.running.isEmpty, originator)
+            XCTAssertEqual(finished.terminalUpdates.count, 1, originator)
+        }
+    }
+
+    func testRolloutMustMatchTheCatalogSessionID() throws {
+        let fixture = try makeFixture(originator: "orca_desktop")
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let header = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"22222222-2222-4222-8222-222222222222\"}}\n"
+        try Data(header.utf8).write(to: fixture.transcript)
+        try append(event("task_started", id: "unrelated"), to: fixture.transcript)
+        var activity = CodexRolloutActivity(home: fixture.home)
+        XCTAssertTrue(activity.snapshot(loadSessions: { [fixture.session] }).running.isEmpty)
     }
 
     @MainActor

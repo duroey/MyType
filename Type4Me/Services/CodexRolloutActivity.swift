@@ -82,7 +82,6 @@ struct CodexRolloutActivity {
         struct Payload: Decodable {
             let type: String?
             let id: String?
-            let originator: String?
             let turn_id: String?
             let started_at: TimeInterval?
             let completed_at: TimeInterval?
@@ -128,7 +127,6 @@ struct CodexRolloutActivity {
     private static let questionMarker = Data("request_user_input_async".utf8)
     private static let answerMarker = Data("<send_user_message_question_reply>".utf8)
     private static let outputMarker = Data("function_call_output".utf8)
-    private static let desktopOriginators: Set<String> = ["Codex Desktop", "codex_work_desktop"]
     private static let lifecycleMarkers = ["task_started", "task_complete", "turn_aborted"].map { Data($0.utf8) }
     private static let visibleMessageMarkers = ["response_item", "assistant", "output_text"].map { Data($0.utf8) }
     private let home: URL
@@ -274,8 +272,7 @@ struct CodexRolloutActivity {
             guard let header = try? file.read(upToCount: min(configuration.maximumTranscriptTailBytes, 262_144)),
                   let end = header.firstIndex(of: 0x0A),
                   let record = try? decoder.decode(Record.self, from: header[..<end]),
-                  record.type == "session_meta", record.payload.id == session.sessionID,
-                  let originator = record.payload.originator, Self.desktopOriginators.contains(originator) else {
+                  record.type == "session_meta", record.payload.id == session.sessionID else {
                 cursors.removeValue(forKey: session.id)
                 return nil
             }
