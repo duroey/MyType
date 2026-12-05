@@ -466,21 +466,26 @@ final class AgentHistoryRoutingTests: XCTestCase {
         await missing.cancelPendingSelection()
     }
 
-    func testAntigravityCLIHistoryShowsWithNoDesktopCatalogOrNavigation() async throws {
+    func testAntigravityCLIHistoryUsesOfficialAppFallbackWithoutNativeCatalog() async throws {
         let capture = Capture()
-        let router = makeRouter(sessions: [], capture: capture, unavailable: [.antigravity]) { _ in
+        let identity = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
+        let router = makeRouter(sessions: [], capture: capture, unavailable: [.antigravity],
+                                antigravityArchiveOpener: { id in
+            XCTAssertEqual(id, identity)
+            return false
+        }) { _ in
             [.init(sessionID: "antigravity-cli:11111111-1111-4111-8111-111111111111",
                    agent: "antigravity-cli", snippet: "CLI excerpt")]
         }
         let result = await router.handle("Antigravity里的fixture")
-        XCTAssertEqual(result.outcome, .historyReadOnly)
+        XCTAssertEqual(result.outcome, .selectionRequired)
         let rows = await offeredRows(capture)
         XCTAssertEqual(rows.count, 1)
         XCTAssertEqual(rows.first?.sourceDisplayName, "Antigravity CLI")
         XCTAssertEqual(rows.first?.evidence?.snippet, "CLI excerpt")
-        XCTAssertEqual(rows.first?.canOpen, false)
+        XCTAssertEqual(rows.first?.canOpen, true)
         let selection = await router.handle("第一条")
-        XCTAssertEqual(selection.outcome, .unsupported)
+        XCTAssertEqual(selection.outcome, .openedProviderOnly)
         XCTAssertTrue(capture.snapshot().1.isEmpty)
         await router.cancelPendingSelection()
     }
@@ -714,6 +719,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
         unavailable: [AgentDesktopApplication] = [], absent: [AgentDesktopApplication] = [],
         accessCheck: @escaping @Sendable () throws -> Void = {},
         chooser: AgentRouterService.CandidateChooser? = nil,
+        antigravityArchiveOpener: @escaping AgentRouterService.AntigravityArchiveOpener = { _ in false },
         now: @escaping @Sendable () -> Date = { Date() },
         search: @escaping AgentRouterService.ContentSearchProvider
     ) -> AgentRouterService {
@@ -722,6 +728,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
             store: store ?? AgentActivityStore(accessCheck: accessCheck, fileURL: root.appendingPathComponent("activities.json")),
             catalogProvider: { .init(sessions: sessions, unavailableApplications: unavailable, absentApplications: absent) },
             opener: { capture.open($0) },
+            antigravityArchiveOpener: antigravityArchiveOpener,
             chooser: { query, rows, rename, link in
                 capture.offered(rows)
                 if let chooser { return await chooser(query, rows, rename, link) }

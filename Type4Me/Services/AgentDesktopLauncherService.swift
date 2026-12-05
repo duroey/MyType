@@ -316,6 +316,29 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                        waitForReadReceipt: waitForReadReceipt)
     }
 
+    /// Routes a CLI archive hit to the official app. Returns true only for verified exact navigation.
+    @MainActor
+    func openAntigravityArchive(_ identity: UUID) async throws -> Bool {
+        try AgentSessionPrivacy.requireAccess()
+        try Task.checkCancellation()
+        guard let applicationURL = detectInstallation(for: .antigravity).applicationURL else {
+            throw AgentDesktopLauncherError.applicationNotInstalled(.antigravity)
+        }
+        try validateApplication(applicationURL, application: .antigravity)
+        do {
+            try await AntigravityDesktopNavigator.open(sessionID: identity.uuidString, applicationURL: applicationURL,
+                                                       waitForReadReceipt: true)
+            return true
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            try AgentSessionPrivacy.requireAccess()
+            try await openApplication(applicationURL, destinationURL: nil, application: .antigravity)
+            return false
+        }
+    }
+
     /// Opens the chosen desktop agent, project, or supported existing chat.
     ///
     /// Args:

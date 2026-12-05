@@ -22,7 +22,7 @@ struct AgentRouterResult: Equatable, Sendable {
         case requestedOpen, openedWithoutContinuation, matchedPreview, selectionRequired, noMatch, noSessions
         case noPreviousActivity, noPendingSelection, unsupported, cancelled, failed, catalogUnavailable
         case historySearchUnavailable, historyMappingUnavailable, handoffPrepared, handoffBusy
-        case historyIndexUpdating, historyTimeUnavailable, historyReadOnly
+        case historyIndexUpdating, historyTimeUnavailable, historyReadOnly, openedProviderOnly
         case newTaskPrepared, newTaskBusy
         case sessionAccessRequired
     }
@@ -50,11 +50,11 @@ struct AgentRouterResult: Equatable, Sendable {
         self.unavailableApplications = unavailableApplications
     }
 
-    var handled: Bool { outcome == .requestedOpen || outcome == .openedWithoutContinuation }
+    var handled: Bool { outcome == .requestedOpen || outcome == .openedWithoutContinuation || outcome == .openedProviderOnly }
     var message: String { message(language: AppLanguage.current) }
     var historyStatus: String {
         switch outcome {
-        case .requestedOpen, .openedWithoutContinuation: return "agent_launched"
+        case .requestedOpen, .openedWithoutContinuation, .openedProviderOnly: return "agent_launched"
         case .matchedPreview: return "agent_matched"
         case .selectionRequired, .historyReadOnly: return "agent_selection_required"
         case .handoffPrepared: return "agent_handoff_prepared"
@@ -92,6 +92,9 @@ struct AgentRouterResult: Equatable, Sendable {
         case .selectionRequired:
             return zh ? "再按 Agent 快捷键说“第一条”，或点击列表中的会话。"
                 : "Press the Agent shortcut again and say “the first one”, or click a conversation in the list."
+        case .openedProviderOnly:
+            return zh ? "已打开 Antigravity，但未能定位这条原会话。"
+                : "Opened Antigravity, but could not locate the original conversation."
         case .historyReadOnly:
             return zh ? "已显示匹配的历史内容，暂不能跳到原会话。"
                 : "Matching history is shown; opening the original session is unavailable."
@@ -242,6 +245,7 @@ struct AgentActivityQuery: Equatable, Sendable {
 actor AgentRouterService {
     typealias CatalogProvider = @Sendable () async throws -> AgentSessionCatalogSnapshot
     typealias SessionOpener = @Sendable (AgentSessionDescriptor) async throws -> Void
+    typealias AntigravityArchiveOpener = @Sendable (UUID) async throws -> Bool
     typealias RenameHandler = @Sendable (UUID, String) async throws -> Void
     typealias LinkHandler = @Sendable (String, UUID) async throws -> Void
     typealias CandidateChooser = @MainActor @Sendable (
@@ -276,6 +280,7 @@ actor AgentRouterService {
     private let accessRequester: @MainActor @Sendable () -> Void
     private let catalogProvider: CatalogProvider
     private let opener: SessionOpener
+    private let antigravityArchiveOpener: AntigravityArchiveOpener
     private let chooser: CandidateChooser
     private let resultSink: ResultSink
     private let matcher: AgentFuzzyMatcher
@@ -301,6 +306,7 @@ actor AgentRouterService {
     ///   store: Serialized persistent activity associations.
     ///   catalogProvider: Bounded metadata-only session loader.
     ///   opener: Existing-session navigation request.
+    ///   antigravityArchiveOpener: Official app route, returning whether the exact conversation opened.
     ///   chooser: Asynchronous candidate panel.
     ///   resultSink: Receives the later outcome of a panel choice.
     ///   matcher: Existing similarity scores and confidence limits.
@@ -320,6 +326,9 @@ actor AgentRouterService {
         },
         opener: @escaping SessionOpener = { session in
             try await AgentDesktopLauncherService.shared.openExistingConversation(session)
+        },
+        antigravityArchiveOpener: @escaping AntigravityArchiveOpener = { identity in
+            try await AgentDesktopLauncherService.shared.openAntigravityArchive(identity)
         },
         chooser: @escaping CandidateChooser = { query, candidates, rename, link in
             await AgentActivityPickerPanelController.shared.choose(
@@ -342,6 +351,7 @@ actor AgentRouterService {
         self.store = store
         self.catalogProvider = catalogProvider
         self.opener = opener
+        self.antigravityArchiveOpener = antigravityArchiveOpener
         self.chooser = chooser
         self.resultSink = resultSink
         self.matcher = matcher
@@ -789,7 +799,7 @@ actor AgentRouterService {
             guard !Task.isCancelled else { return }
             await router.finishSelection(requestID: requestID, selected: selected)
         }
-        return AgentRouterResult(outcome: shown.allSatisfy(\.isArchiveOnly) ? .historyReadOnly : .selectionRequired)
+        return AgentRouterResult(outcome: shown.allSatisfy({ $0.isArchiveOnly && !$0.canOpen }) ? .historyReadOnly : .selectionRequired)
     }
 
     /// Persists an edit only for the active picker and updates its frozen labels.
@@ -872,6 +882,9 @@ actor AgentRouterService {
     ///   Accepted request status, or a concrete routing failure.
     private func open(_ candidate: AgentActivityCandidate, launch: Bool, owner: Int, queryAlias: String? = nil) async -> AgentRouterResult {
         guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
+        if let identity = candidate.antigravityArchiveID {
+            return await openAntigravityArchive(identity, candidate: candidate, launch: launch, owner: owner)
+        }
         guard !candidate.isArchiveOnly else { return AgentRouterResult(outcome: .historyReadOnly) }
         do {
             let catalog = try await catalogProvider()
@@ -919,6 +932,38 @@ actor AgentRouterService {
             return AgentRouterResult(outcome: .cancelled)
         } catch {
             return AgentRouterResult(outcome: owns(owner) ? .failed : .cancelled, activityTitle: candidate.activityTitle, application: candidate.application)
+        }
+    }
+
+    /// Does not persist an archive lead as the last native conversation or as an activity alias.
+    private func openAntigravityArchive(_ identity: UUID, candidate: AgentActivityCandidate,
+                                        launch: Bool, owner: Int) async -> AgentRouterResult {
+        guard launch else {
+            return .init(outcome: .matchedPreview, activityTitle: candidate.activityTitle, application: .antigravity)
+        }
+        let route = antigravityArchiveOpener
+        let task = Task {
+            try self.accessCheck()
+            try Task.checkCancellation()
+            return try await route(identity)
+        }
+        openingTask = task
+        openingOwner = owner
+        defer {
+            if openingOwner == owner {
+                openingTask = nil
+                openingOwner = nil
+            }
+        }
+        do {
+            let exact = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            guard owns(owner) else { return .init(outcome: .cancelled) }
+            return .init(outcome: exact ? .requestedOpen : .openedProviderOnly,
+                         activityTitle: candidate.activityTitle, application: .antigravity)
+        } catch is CancellationError {
+            return .init(outcome: .cancelled)
+        } catch {
+            return .init(outcome: owns(owner) ? .failed : .cancelled, application: .antigravity)
         }
     }
 

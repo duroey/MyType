@@ -2342,7 +2342,8 @@ final class AppState {
     ///   and failure for other routing outcomes.
     nonisolated static func agentRoutingFeedbackStatus(for result: AgentRouterResult) -> MacActionResultStatus {
         if result.outcome == .matchedPreview || result.outcome == .selectionRequired || result.outcome == .cancelled
-            || result.outcome == .handoffPrepared || result.outcome == .newTaskPrepared || result.outcome == .historyIndexUpdating {
+            || result.outcome == .handoffPrepared || result.outcome == .newTaskPrepared || result.outcome == .historyIndexUpdating
+            || result.outcome == .historyReadOnly {
             return .unsure
         }
         return result.handled ? .success : .failure

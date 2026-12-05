@@ -22,7 +22,7 @@ enum AgentActivityPickerCopy {
         case title, cancel, rename, namePlaceholder, save, saving, shortcuts, updated
         case unavailable, emptyTitle, emptyDetail, renameFailed, linkFailed, missingName, invalidName, staleActivity, link
         case weakMatch, rememberName
-        case historyEvidence, evidenceTime, historyReview, historyReadOnly
+        case historyEvidence, evidenceTime, historyReview, historyReadOnly, officialAntigravity
     }
 
     /// Renders interface copy without translating user-supplied activity or session names.
@@ -57,6 +57,7 @@ enum AgentActivityPickerCopy {
         case .rememberName: copy = ("打开后会记住这个称呼", "This name will be remembered after opening the session")
         case .historyEvidence: copy = ("历史内容", "History excerpt")
         case .evidenceTime: copy = ("消息时间", "Message time")
+        case .officialAntigravity: copy = ("在 Antigravity 官方客户端打开", "Open in the official Antigravity app")
         case .historyReadOnly: copy = ("可以查看命中的片段；暂时无法打开原会话。", "You can review the excerpts; opening the original session is unavailable.")
         case .historyReview: copy = ("请核对历史内容，选择要继续的会话。", "Review the history excerpts and choose the conversation to continue.")
         }
@@ -94,7 +95,8 @@ enum AgentActivityPickerCopy {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let first = candidates.first else { return [] }
         if candidates.contains(where: { $0.evidence != nil }) {
-            return candidates.contains(where: \.canOpen) ? [.historyReview, .rememberName] : [.historyReadOnly]
+            guard candidates.contains(where: \.canOpen) else { return [.historyReadOnly] }
+            return candidates.contains(where: { $0.canOpen && !$0.isArchiveOnly }) ? [.historyReview, .rememberName] : [.historyReview]
         }
         return first.score < AgentFuzzyMatcher.defaultThreshold
             ? [.weakMatch, .rememberName]
@@ -447,8 +449,8 @@ struct AgentActivityPickerView: View {
                                 .foregroundStyle(textColor.opacity(0.6))
                             }
                         }
-                        if !candidate.canOpen {
-                            Text(copy(.unavailable))
+                        if candidate.antigravityArchiveID != nil || !candidate.canOpen {
+                            Text(copy(candidate.antigravityArchiveID == nil ? .unavailable : .officialAntigravity))
                                 .font(.system(size: 11))
                                 .foregroundStyle(textColor.opacity(0.65))
                                 .multilineTextAlignment(.leading)
