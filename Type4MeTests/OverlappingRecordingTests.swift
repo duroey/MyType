@@ -402,13 +402,12 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.prepareBufferedPipelineForTesting { _ in }
         await session.setOnCaptureReleased { id in released.withLock { $0.append(id) } }
         let policy = RecordingStopPolicy.freeze(
-            autoStopEnabled: true, acousticMode: .quiet,
-            calibratedQuietThreshold: 50, isAutomaticTrigger: true
+            autoStopEnabled: true, isAutomaticTrigger: true
         )
         let speechFrame = Data(Array(repeating: [UInt8(100), UInt8(0)], count: AudioCaptureEngine.samplesPerFrame).joined())
         let started = await session.startBufferedRecording(
             mode: .direct, initialAudioChunks: [speechFrame], externalAudioInput: true,
-            stopPolicy: policy, onClaimed: { id in claimed.withLock { $0.append(id) } }
+            stopPolicy: policy, autoStopThresholdOverride: 50, onClaimed: { id in claimed.withLock { $0.append(id) } }
         )
         XCTAssertTrue(started)
         let first = try XCTUnwrap(claimed.withLock { $0.first })
@@ -453,7 +452,7 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.setOnCaptureReleased { id in released.withLock { $0.append(id) } }
         let policy = RecordingStopPolicy.freeze(
             autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(source: .hotkey, focusWakeupEnabled: false),
-            acousticMode: .quiet, calibratedQuietThreshold: 50, isAutomaticTrigger: false
+            isAutomaticTrigger: false
         )
         let started = await session.startBufferedRecording(
             mode: .direct, externalAudioInput: true, stopPolicy: policy
@@ -487,17 +486,17 @@ final class OverlappingRecordingTests: XCTestCase {
         await session.setState(.idle)
     }
 
-    /// Retains low-volume manual speech recognized by the quiet gate, even without live ASR.
+    /// Retains low-volume manual speech recognized by the fixed gate, even without live ASR.
     ///
     /// Raises:
     ///   Error: The capture could not be created.
-    func testQuietManualBufferDoesNotDiscardLowVolumeSpeech() async throws {
+    func testFixedThresholdManualBufferRetainsLowVolumeSpeech() async throws {
         let session = RecognitionSession()
         await session.prepareBufferedPipelineForTesting { _ in }
         let started = await session.startBufferedRecording(
             mode: .direct,
-            stopPolicy: .freeze(autoStopEnabled: true, acousticMode: .quiet,
-                                calibratedQuietThreshold: 50, isAutomaticTrigger: false)
+            stopPolicy: .freeze(autoStopEnabled: true, isAutomaticTrigger: false),
+            autoStopThresholdOverride: 50
         )
         XCTAssertTrue(started)
         let initial = await session.bufferedSnapshotForTesting()

@@ -3,70 +3,36 @@ import Foundation
 /// Frozen end-of-recording behavior, independent of the shortcut and processing mode.
 struct RecordingStopPolicy: Equatable, Sendable {
     let enabled: Bool
-    let quietThreshold: Float?
     let allowsFalseStartCancellation: Bool
-    let usesUncalibratedQuietFallback: Bool
 
-    /// Resolves shared acoustic settings without reading preferences or touching capture devices.
-    ///
-    /// Args:
-    ///   autoStopEnabled: Whether this capture is allowed to end automatically on silence.
-    ///   acousticMode: Acoustic mode selected when capture starts.
-    ///   calibratedQuietThreshold: Valid onset threshold for the currently selected microphone.
-    ///   isAutomaticTrigger: Whether detected speech, rather than an explicit user action, started capture.
-    /// Returns:
-    ///   Explicit starts use a declared generic fallback when quiet calibration is unavailable;
-    ///   automatic quiet starts still require a verified threshold.
-    static func freeze(
-        autoStopEnabled: Bool,
-        acousticMode: FocusAcousticMode,
-        calibratedQuietThreshold: Float?,
-        isAutomaticTrigger: Bool
-    ) -> Self {
-        guard autoStopEnabled else {
-            return Self(enabled: false, quietThreshold: nil, allowsFalseStartCancellation: false,
-                        usesUncalibratedQuietFallback: false)
-        }
-        switch acousticMode {
-        case .quiet:
-            guard let threshold = calibratedQuietThreshold, threshold.isFinite, threshold > 0 else {
-                return Self(enabled: !isAutomaticTrigger, quietThreshold: nil, allowsFalseStartCancellation: false,
-                            usesUncalibratedQuietFallback: !isAutomaticTrigger)
-            }
-            return Self(enabled: true, quietThreshold: threshold, allowsFalseStartCancellation: false,
-                        usesUncalibratedQuietFallback: false)
-        case .noisy:
-            return Self(
-                enabled: true, quietThreshold: nil,
-                allowsFalseStartCancellation: isAutomaticTrigger, usesUncalibratedQuietFallback: false
-            )
-        }
+    static func freeze(autoStopEnabled: Bool, isAutomaticTrigger: Bool) -> Self {
+        Self(enabled: autoStopEnabled, allowsFalseStartCancellation: autoStopEnabled && isAutomaticTrigger)
     }
 }
 
 /// Frames a recording's PCM for the shared rolling silence rule.
 struct BufferedRecordingEndGate: Sendable {
     struct Configuration: Sendable {
-        static let defaultNoisyThreshold: Float = 500
-        static let defaultNoisyWindowFrames = 50
-        static let maximumNoisyWindowFrames = 500
+        static let defaultThreshold: Float = 500
+        static let defaultSpeechWindowFrames = 50
+        static let maximumSpeechWindowFrames = 500
 
-        let noisyThreshold: Float
-        let noisyWindowFrames: Int
+        let threshold: Float
+        let speechWindowFrames: Int
 
         /// Freezes validated tuning without consulting mutable application preferences.
         ///
         /// Args:
-        ///   noisyThreshold: RMS threshold used by noisy-mode detection.
-        ///   noisyWindowFrames: Number of capture frames in its rolling RMS average.
+        ///   threshold: RMS threshold used to detect speech and silence.
+        ///   speechWindowFrames: Number of capture frames in its rolling RMS average.
         init(
-            noisyThreshold: Float,
-            noisyWindowFrames: Int = Self.defaultNoisyWindowFrames
+            threshold: Float,
+            speechWindowFrames: Int = Self.defaultSpeechWindowFrames
         ) {
-            self.noisyThreshold = noisyThreshold.isFinite && noisyThreshold > 0
-                ? noisyThreshold : Self.defaultNoisyThreshold
-            self.noisyWindowFrames = min(
-                max(noisyWindowFrames, 1), Self.maximumNoisyWindowFrames
+            self.threshold = threshold.isFinite && threshold > 0
+                ? threshold : Self.defaultThreshold
+            self.speechWindowFrames = min(
+                max(speechWindowFrames, 1), Self.maximumSpeechWindowFrames
             )
         }
     }
@@ -78,9 +44,9 @@ struct BufferedRecordingEndGate: Sendable {
     let releaseThreshold: Float
     private var silenceWindow: FocusWindowSilence
     private var pendingFrame = Data()
-    private var noisyWindow: [Float] = []
-    private var noisyWindowIndex = 0
-    private var noisyWindowSum: Float = 0
+    private var speechWindow: [Float] = []
+    private var speechWindowIndex = 0
+    private var speechWindowSum: Float = 0
     private var hadSpeech: Bool
     private var ended = false
 
@@ -90,7 +56,7 @@ struct BufferedRecordingEndGate: Sendable {
     /// its normalized UI meter level never reaches the legacy speech threshold.
     var hasDetectedSpeech: Bool { hadSpeech }
 
-    /// Frozen values for the stop-reason log, including the lower quiet-mode release threshold.
+    /// Frozen values for the stop-reason log, including the effective threshold.
     var silenceDescription: String {
         "threshold=\(releaseThreshold) window=\(FocusSpeechWindow.duration)s"
     }
@@ -99,7 +65,7 @@ struct BufferedRecordingEndGate: Sendable {
     ///
     /// Args:
     ///   policy: Shared frozen recording policy.
-    ///   configuration: Frozen noisy-mode tuning.
+    ///   configuration: Frozen acoustic tuning.
     ///   hadSpeech: Whether the automatic trigger already established speech before this capture.
     init(
         policy: RecordingStopPolicy,
@@ -109,11 +75,10 @@ struct BufferedRecordingEndGate: Sendable {
         self.policy = policy
         self.configuration = configuration
         self.hadSpeech = hadSpeech
-        releaseThreshold = policy.quietThreshold.map { $0 * QuietWakeupConfiguration.releaseRatio }
-            ?? configuration.noisyThreshold
+        releaseThreshold = configuration.threshold
         silenceWindow = FocusWindowSilence(threshold: releaseThreshold)
         pendingFrame.reserveCapacity(Self.frameBytes)
-        noisyWindow.reserveCapacity(configuration.noisyWindowFrames)
+        speechWindow.reserveCapacity(configuration.speechWindowFrames)
     }
 
     /// Adds independent speech evidence, such as an actual change in the ASR transcript.
@@ -153,24 +118,23 @@ struct BufferedRecordingEndGate: Sendable {
             return false
         }
         if !hadSpeech {
-            let onsetLevel = policy.quietThreshold == nil ? noisyOnsetAverage(rms) : rms
-            guard onsetLevel >= releaseThreshold else { return false }
+            guard onsetAverage(rms) >= releaseThreshold else { return false }
             hadSpeech = true
         }
         ended = silenceWindow.consume(rms)
         return ended
     }
 
-    private mutating func noisyOnsetAverage(_ rms: Float) -> Float {
-        if noisyWindow.count < configuration.noisyWindowFrames {
-            noisyWindow.append(rms)
-            noisyWindowSum += rms
+    private mutating func onsetAverage(_ rms: Float) -> Float {
+        if speechWindow.count < configuration.speechWindowFrames {
+            speechWindow.append(rms)
+            speechWindowSum += rms
         } else {
-            noisyWindowSum += rms - noisyWindow[noisyWindowIndex]
-            noisyWindow[noisyWindowIndex] = rms
-            noisyWindowIndex = (noisyWindowIndex + 1) % configuration.noisyWindowFrames
+            speechWindowSum += rms - speechWindow[speechWindowIndex]
+            speechWindow[speechWindowIndex] = rms
+            speechWindowIndex = (speechWindowIndex + 1) % configuration.speechWindowFrames
         }
-        return noisyWindowSum / Float(noisyWindow.count)
+        return speechWindowSum / Float(speechWindow.count)
     }
 
     /// Decodes PCM16 without assuming Data storage alignment or native byte order.

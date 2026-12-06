@@ -344,14 +344,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await askAnythingCoordinator.restoreAfterLaunch() }
         let appState = self.appState
         let focusWakeupController = FocusWakeupController(appState: appState, session: session)
-        focusWakeupController.onRecordingStartRequested = { [weak self] mode, chunks, threshold, quiet in
+        focusWakeupController.onRecordingStartRequested = { [weak self] mode, chunks, threshold in
             self?.requestRecordingStart(
                 mode: mode,
                 source: .focusWakeup,
                 autoStopOnSilenceOverride: true,
                 initialAudioChunks: chunks,
                 autoStopThresholdOverride: threshold,
-                quietWakeup: quiet,
                 externalAudioInput: true
             ) ?? false
         }
@@ -836,6 +835,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in
+                self?.appState.ambientCalibrationSeconds = NoiseFloorCalibrationConfiguration.duration
                 self?.focusWakeupController?.stop()
             }
         }
@@ -844,13 +844,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: .noiseFloorCalibrationDidFinish,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            let quietThreshold = notification.userInfo?["quietThreshold"] as? Float
-            let result = notification.userInfo?["calibrationResult"] as? NoiseFloorCalibrationResult
+        ) { [weak self] _ in
             MainActor.assumeIsolated { [weak self] in
-                if let result, NoiseFloorCalibrator.canApply(result), let quietThreshold {
-                    self?.focusWakeupController?.applyQuietCalibration(quietThreshold)
-                }
+                self?.appState.ambientCalibrationSeconds = 0
                 self?.syncFocusWakeupState()
             }
         }
@@ -1703,7 +1699,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   autoStopOnSilenceOverride: Optional end-RMS-gate override.
     ///   initialAudioChunks: Audio captured before the shared session starts.
     ///   autoStopThresholdOverride: Trigger threshold forwarded to the end gate.
-    ///   quietWakeup: Frozen quiet-room end policy supplied by the triggering monitor.
     ///   externalAudioInput: Whether another capture stream supplies audio frames.
     ///
     /// Returns:
@@ -1715,7 +1710,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoStopOnSilenceOverride: Bool? = nil,
         initialAudioChunks: [Data] = [],
         autoStopThresholdOverride: Float? = nil,
-        quietWakeup: Bool = false,
         externalAudioInput: Bool = false
     ) -> Bool {
         guard !isEditingManualInput, !hardwareCompanionInputTransitionInProgress else { return false }
@@ -1749,26 +1743,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             focusWakeupEnabled: Self.isFocusWakeupEnabledSetting(),
             autoStopOnSilenceOverride: autoStopOnSilenceOverride
         )
-        let acousticMode = source == .focusWakeup
-            ? (quietWakeup ? FocusAcousticMode.quiet : .noisy)
-            : FocusWakeupSettings.effectiveAcousticMode()
         let stopPolicy = RecordingStopPolicy.freeze(
-            autoStopEnabled: requestedAutoStop,
-            acousticMode: acousticMode,
-            calibratedQuietThreshold: requestedAutoStop
-                ? (source == .focusWakeup
-                    ? autoStopThresholdOverride : focusWakeupController?.calibratedQuietThresholdForRecording())
-                : nil,
-            isAutomaticTrigger: source == .focusWakeup
+            autoStopEnabled: requestedAutoStop, isAutomaticTrigger: source == .focusWakeup
         )
+        let recordingThreshold = autoStopThresholdOverride ?? (requestedAutoStop
+            ? FocusVoiceStandard.openingThreshold(deviceUID: AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid)
+            : nil)
         let autoStopOnSilence = stopPolicy.enabled
         let focusWindowEndpoint = autoStopOnSilence && source == .focusWakeup
             && focusWakeupController?.usesWindowEndpoint == true
         NSLog("[Type4Me] >>> %@: Record START (mode: %@)", source.rawValue, effectiveMode.name)
         DebugFileLogger.log(
             "\(source.rawValue) record start mode=\(effectiveMode.name) "
-                + "autoStopOnSilence=\(autoStopOnSilence) acousticMode=\(acousticMode.rawValue) "
-                + "uncalibratedQuietEndFallback=\(stopPolicy.usesUncalibratedQuietFallback)"
+                + "autoStopOnSilence=\(autoStopOnSilence) threshold=\(recordingThreshold.map(String.init(describing:)) ?? "default")"
         )
         if source != .focusWakeup {
             focusWakeupController?.pauseForManualRecording()
@@ -1812,7 +1799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let started = await self.session.startBufferedRecording(
                     mode: effectiveMode, initialAudioChunks: initialAudioChunks,
                     externalAudioInput: externalAudioInput, focusWindowEndpoint: focusWindowEndpoint, stopPolicy: stopPolicy,
-                    autoStopThresholdOverride: autoStopThresholdOverride,
+                    autoStopThresholdOverride: recordingThreshold,
                     onClaimed: { id in
                         eventContinuation?.yield(.captureClaimed(
                             token: startToken, presentationID: id, externalAudio: externalAudioInput
@@ -1871,8 +1858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 autoStopOnSilence: autoStopOnSilence,
                 allowsFalseStartCancellation: stopPolicy.allowsFalseStartCancellation,
                 initialAudioChunks: initialAudioChunks,
-                autoStopThresholdOverride: stopPolicy.quietThreshold ?? autoStopThresholdOverride,
-                quietWakeup: stopPolicy.quietThreshold != nil,
+                autoStopThresholdOverride: recordingThreshold,
                 externalAudioInput: externalAudioInput,
                 focusWindowEndpoint: focusWindowEndpoint,
                 onClaimed: onClaimed

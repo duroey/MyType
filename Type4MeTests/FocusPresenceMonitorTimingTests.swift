@@ -270,10 +270,10 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
-    func testQuietSpeechCanOpenAtItsCalibratedThreshold() {
+    func testSoftSpeechCanOpenAtItsFixedVoiceThreshold() {
         for threshold: Float? in [nil, 50, 250] {
             let (monitor, clock) = makeMonitor(.standard25)
-            feed(monitor, clock: clock, videoFPS: 25, epoch: 1, amplitude: 55, quietThreshold: threshold)
+            feed(monitor, clock: clock, videoFPS: 25, epoch: 1, amplitude: 55, voiceThreshold: threshold)
             XCTAssertEqual(monitor.openWindow(now: clock.now) != nil, threshold == 50)
             monitor.stop()
         }
@@ -575,7 +575,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
     ///   ticks: Number of original 20 ms PCM packets to deliver.
     @MainActor
     private func feed(_ monitor: FocusPresenceMonitor, clock: Clock, videoFPS: Double, epoch: Int, ticks: Int = 32,
-                      amplitude: Int16 = 100, quietThreshold: Float? = nil) {
+                      amplitude: Int16 = 100, voiceThreshold: Float? = nil) {
         let start = clock.now + 0.02
         var nextVideo = start
         var frame = 0
@@ -587,7 +587,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
                 nextVideo = start + Double(frame) / videoFPS
             }
             monitor.consumeAudio(pcm(amplitude), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime),
-                                 quietThreshold: quietThreshold)
+                                 voiceThreshold: voiceThreshold)
         }
     }
 

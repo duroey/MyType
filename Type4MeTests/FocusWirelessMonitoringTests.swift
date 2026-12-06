@@ -15,15 +15,12 @@ final class FocusWirelessMonitoringTests: XCTestCase {
         }
     }
 
-    /// Having a quiet-room threshold must not bypass wireless capture-time admission.
-    func testCalibratedQuietWirelessWaitingRejectsRecoveredSpeech() {
+    /// A recovered wireless packet must not displace the next live packet.
+    func testWirelessWaitingRetainsLiveFrameAfterRejectingRecoveredSpeech() {
         let controller = FocusWakeupController(appState: AppState(), session: RecognitionSession())
-        controller.configureWaitingFocusForTesting(beganAt: 90, wireless: true,
-            mode: .quiet, calibratedThreshold: 50)
-        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0)
+        controller.configureWaitingFocusForTesting(beganAt: 90, wireless: true)
         controller.consumeNonvisualWaitingAudioForTesting(rms: 2_000, startedAt: 98.5, now: 100.02)
         XCTAssertEqual(controller.preRollFrameCountForTesting, 0)
-        XCTAssertEqual(controller.quietCalibrationRemainingForTesting, 0, "Admission must preserve a valid calibration")
         controller.consumeNonvisualWaitingAudioForTesting(rms: 20, startedAt: 100.01, now: 100.03)
         XCTAssertEqual(controller.preRollFrameCountForTesting, 1)
     }

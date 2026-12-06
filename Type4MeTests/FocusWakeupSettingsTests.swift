@@ -46,41 +46,33 @@ final class FocusWakeupSettingsTests: XCTestCase {
     }
 
     /// Re-enabling the parent restores the saved child choice without rewriting it.
-    func testParentTogglePreservesVisualAndAcousticPreferences() throws {
+    func testParentTogglePreservesVisualPreference() throws {
         let defaults = try makeDefaults()
         defer { clearDefaults(defaults) }
         defaults.set(true, forKey: LookToSpeakSettings.enabledKey)
-        defaults.set(FocusAcousticMode.quiet.rawValue, forKey: FocusAcousticMode.storageKey)
 
         defaults.set(false, forKey: FocusWakeupSettings.enabledKey)
         XCTAssertFalse(LookToSpeakSettings.isEnabled(userDefaults: defaults))
-        XCTAssertEqual(FocusWakeupSettings.effectiveAcousticMode(userDefaults: defaults), .noisy)
         XCTAssertTrue(defaults.bool(forKey: LookToSpeakSettings.enabledKey))
-        XCTAssertEqual(defaults.string(forKey: FocusAcousticMode.storageKey), FocusAcousticMode.quiet.rawValue)
 
         defaults.set(true, forKey: FocusWakeupSettings.enabledKey)
         XCTAssertTrue(LookToSpeakSettings.isEnabled(userDefaults: defaults))
-        XCTAssertEqual(FocusWakeupSettings.effectiveAcousticMode(userDefaults: defaults), .quiet)
     }
 
-    /// Ignores the stored child mode without changing explicit URL auto-stop admission.
+    /// An explicit URL auto-stop request can still use the shared gate.
     func testParentOffRetainsExplicitURLStopOverride() throws {
         let defaults = try makeDefaults()
         defer { clearDefaults(defaults) }
         defaults.set(false, forKey: FocusWakeupSettings.enabledKey)
-        defaults.set(FocusAcousticMode.quiet.rawValue, forKey: FocusAcousticMode.storageKey)
 
         let policy = RecordingStopPolicy.freeze(
             autoStopEnabled: RMSGatePolicy.usesEndGateForPipelineStart(
                 source: .urlScheme, focusWakeupEnabled: FocusWakeupSettings.isEnabled(userDefaults: defaults),
                 autoStopOnSilenceOverride: true
             ),
-            acousticMode: FocusWakeupSettings.effectiveAcousticMode(userDefaults: defaults),
-            calibratedQuietThreshold: nil, isAutomaticTrigger: false
+            isAutomaticTrigger: false
         )
         XCTAssertTrue(policy.enabled)
-        XCTAssertNil(policy.quietThreshold)
-        XCTAssertFalse(policy.usesUncalibratedQuietFallback)
         XCTAssertFalse(RMSGatePolicy.usesEndGateForPipelineStart(
             source: .hotkey, focusWakeupEnabled: false
         ))

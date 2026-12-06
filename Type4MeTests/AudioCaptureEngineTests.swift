@@ -43,9 +43,8 @@ final class AudioCaptureEngineTests: XCTestCase {
             var asrChunks: [Data] = []
             var meter: Float = 0
             var gate = BufferedRecordingEndGate(
-                policy: .freeze(autoStopEnabled: true, acousticMode: .quiet, calibratedQuietThreshold: 50,
-                                isAutomaticTrigger: true),
-                configuration: .init(noisyThreshold: 500), hadSpeech: true
+                policy: .freeze(autoStopEnabled: true, isAutomaticTrigger: true),
+                configuration: .init(threshold: 50), hadSpeech: true
             )
             var stopped = false
             engine.onAudioChunk = { asrChunks.append($0) }

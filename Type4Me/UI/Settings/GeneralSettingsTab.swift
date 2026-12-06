@@ -44,7 +44,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = LookToSpeakSettings.standbyDefault
     @State private var isConfirmingForgetOwner = false
-    @AppStorage(FocusAcousticMode.storageKey) private var focusAcousticMode = FocusAcousticMode.noisy.rawValue
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
     @AppStorage(AudioInputDevicePreferenceStore.modeKey) private var microphonePreferenceMode = AudioInputDevicePreferenceMode.systemDefault.rawValue
@@ -108,7 +107,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                 let seconds = NoiseFloorCalibrationConfiguration.formattedSeconds(duration)
                 return english ? "Keep quiet for \(seconds) seconds" : "请保持安静 \(seconds) 秒"
             case .calibrated(let noiseFloor, let threshold):
-                return english ? "Noise \(noiseFloor), trigger threshold \(threshold)" : "底噪 \(noiseFloor)，触发阈值 \(threshold)"
+                return english ? "Noise \(noiseFloor), initial threshold \(threshold)" : "底噪 \(noiseFloor)，初始阈值 \(threshold)"
             case .recordingActive:
                 return english ? "Recording is active; cannot recalibrate" : "正在录音，不能重新校准底噪"
             case .failed:
@@ -840,8 +839,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             if focusWakeupEnabled {
                 VStack(alignment: .leading, spacing: 0) {
                     SettingsDivider()
-                    focusAcousticModeRow
-                    SettingsDivider()
                     noiseCalibrationRow
                     SettingsDivider()
                     focusWakeupModeRow
@@ -1028,33 +1025,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         guard LookToSpeakSettings.isEnabled() else { return }
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") else { return }
         NSWorkspace.shared.open(url)
-    }
-
-    /// Selects the next focus recording's acoustic policy without interrupting audio.
-    private var focusAcousticModeRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L("声音触发模式", "Sound Trigger Mode"))
-            Picker(L("声音触发模式", "Sound Trigger Mode"), selection: $focusAcousticMode) {
-                Text(L("嘈杂模式", "Noisy Mode")).tag(FocusAcousticMode.noisy.rawValue)
-                Text(L("安静模式", "Quiet Mode")).tag(FocusAcousticMode.quiet.rawValue)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            Text(L("两种模式共用下方的底噪校准。",
-                   "Both modes use the noise floor calibration below."))
-                .font(.caption)
-                .foregroundStyle(TF.settingsTextTertiary)
-            if appState.quietCalibrationSecondsRemaining > 0 {
-                if let reason = appState.quietCalibrationPauseReason {
-                    Text(reason.message(english: language == "en"))
-                } else {
-                    let seconds = NoiseFloorCalibrationConfiguration.formattedSeconds(appState.quietCalibrationSecondsRemaining)
-                    Text(L("请保持安静，校准剩余 \(seconds) 秒",
-                           "Stay quiet: \(seconds)s of calibration remaining"))
-                }
-            }
-        }
-        .padding(.vertical, 6)
     }
 
     /// Applies a mutually exclusive microphone feature setting from the UI.
@@ -1596,7 +1566,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             return
         }
 
-        let calibrationMode = FocusAcousticMode.resolve(focusAcousticMode)
         let calibrationDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
         let duration = NoiseFloorCalibrationConfiguration.duration
         let requestID = UUID()
@@ -1605,17 +1574,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         NotificationCenter.default.post(name: .noiseFloorCalibrationWillStart, object: nil)
 
         noiseCalibrationTask = Task { @MainActor in
-            var quietThreshold: Float?
-            var acceptedResult: NoiseFloorCalibrationResult?
             defer {
-                var userInfo: [String: Any]?
-                if let acceptedResult {
-                    userInfo = ["calibrationResult": acceptedResult]
-                    if let quietThreshold { userInfo?["quietThreshold"] = quietThreshold }
-                }
                 // Every start releases the coordinator, including cancellation before capture opens.
-                NotificationCenter.default.post(name: .noiseFloorCalibrationDidFinish, object: nil,
-                    userInfo: userInfo)
+                NotificationCenter.default.post(name: .noiseFloorCalibrationDidFinish, object: nil)
                 noiseCalibrationTask = nil
                 if noiseCalibrationRequestID == requestID { noiseCalibrationRequestID = nil }
             }
@@ -1626,16 +1587,14 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             let result = await NoiseFloorCalibrator.calibrate(
                 duration: duration,
                 minSamples: NoiseFloorCalibrationConfiguration.requiredFrames,
-                source: "settings",
-                acousticMode: calibrationMode
+                source: "settings"
             )
             guard Self.shouldApplyNoiseCalibrationResult(
                 requestID: requestID, currentRequestID: noiseCalibrationRequestID,
                 parentEnabled: FocusWakeupSettings.isEnabled(), isCancelled: Task.isCancelled
             ) else { return }
             let sameDevice = calibrationDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
-            let sameMode = calibrationMode == FocusAcousticMode.resolve(focusAcousticMode)
-            guard sameDevice && sameMode else {
+            guard sameDevice else {
                 noiseCalibrationStatus = .idle
                 return
             }
@@ -1644,11 +1603,9 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
                     noiseCalibrationStatus = .idle
                     return
                 }
-                acceptedResult = result
                 noiseCalibrationStatus = .calibrated(
                     noiseFloor: Int((result.noiseFloor ?? 0).rounded()), threshold: Int(result.threshold.rounded())
                 )
-                if calibrationMode == .quiet { quietThreshold = result.threshold }
             } else {
                 noiseCalibrationStatus = .failed
             }
@@ -1719,7 +1676,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             automaticFocusEnabled: focusWakeupEnabled, lookEnabled: focusWakeupEnabled && lookToSpeakEnabled,
             lookState: appState.lookToSpeakState, cameraAuthorized: cameraAuthorizationStatus == .authorized,
             monitoringStatus: automaticMonitoringStatus,
-            calibrationSeconds: appState.quietCalibrationSecondsRemaining,
+            calibrationSeconds: appState.ambientCalibrationSeconds,
             usesLocalCredentials: KeychainService.usesLocalCredentialStorage
         )
     }

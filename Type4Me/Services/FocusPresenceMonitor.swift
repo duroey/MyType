@@ -258,7 +258,7 @@ final class FocusPresenceMonitor {
     /// Args:
     ///   data: Existing 16 kHz PCM16 bytes from the shared monitor, never another microphone.
     ///   timing: Source PTS and capture-time correlation, preserved through actor delivery.
-    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float? = nil,
+    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float? = nil,
                       precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = [], focusEventAt: TimeInterval? = nil) {
         guard running else { return }
         receivedAudioFrames += 1
@@ -276,7 +276,7 @@ final class FocusPresenceMonitor {
             return
         }
         let defaultFloor = ActiveSpeakerTiming.minimumInferenceRMS
-        activityFloor = min(defaultFloor, quietThreshold.map(Double.init) ?? defaultFloor)
+        activityFloor = min(defaultFloor, voiceThreshold.map(Double.init) ?? defaultFloor)
         switch audioClockEpoch.observe(timing.clock.id) {
         case .obsolete:
             invalidateSource(reason: .audioTime)

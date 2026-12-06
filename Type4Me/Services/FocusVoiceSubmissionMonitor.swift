@@ -81,6 +81,6 @@ final class FocusVoiceSubmissionMonitor {
     private func needsSample(_ sample: FocusVoiceStandard.Sample) -> Bool {
         FocusWakeupSettings.isEnabled()
             && AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid == sample.deviceUID
-            && FocusVoiceStandard.openingThreshold(deviceUID: sample.deviceUID, acousticMode: .quiet) == nil
+            && FocusVoiceStandard.openingThreshold(deviceUID: sample.deviceUID) == nil
     }
 }

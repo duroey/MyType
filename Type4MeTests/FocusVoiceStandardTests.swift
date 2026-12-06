@@ -11,12 +11,12 @@ final class FocusVoiceStandardTests: XCTestCase {
         XCTAssertTrue(FocusVoiceStandard.record(.init(deviceUID: "a", rms: 400), defaults: defaults))
         XCTAssertFalse(FocusVoiceStandard.record(.init(deviceUID: "a", rms: 200), defaults: defaults))
         XCTAssertFalse(FocusVoiceStandard.record(.init(deviceUID: "a", rms: 800), defaults: defaults))
-        let first = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "a", acousticMode: .noisy, defaults: defaults))
+        let first = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "a", defaults: defaults))
         XCTAssertEqual(first, 240, accuracy: 0.001)
-        XCTAssertNil(FocusVoiceStandard.openingThreshold(deviceUID: "b", acousticMode: .quiet, defaults: defaults))
+        XCTAssertNil(FocusVoiceStandard.openingThreshold(deviceUID: "b", defaults: defaults))
 
         XCTAssertTrue(FocusVoiceStandard.record(.init(deviceUID: "b", rms: 150), defaults: defaults))
-        let second = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "b", acousticMode: .quiet, defaults: defaults))
+        let second = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "b", defaults: defaults))
         XCTAssertEqual(second, 90, accuracy: 0.001)
     }
 
@@ -37,12 +37,10 @@ final class FocusVoiceStandardTests: XCTestCase {
         XCTAssertNil(FocusVoiceStandard.speechLevel(in: [pcm]))
     }
 
-    func testQuietGateUsesTheFixedThresholdBeforeAmbientCalibration() {
-        var gate = QuietWakeupGate()
-        for _ in 1..<QuietWakeupConfiguration.onsetFrames {
-            XCTAssertFalse(gate.consume(180, openingThreshold: 160))
-        }
-        XCTAssertTrue(gate.consume(180, openingThreshold: 160))
-        XCTAssertNil(gate.threshold)
+    func testFixedOpeningThresholdBelowTheFallbackFloorIsRetainedForStop() {
+        let threshold = RecognitionSession.resolveAutoStopEffectiveThreshold(
+            noiseSnapshot: nil, fallbackThreshold: 500, triggerThreshold: 90
+        )
+        XCTAssertEqual(threshold, 90)
     }
 }

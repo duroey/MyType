@@ -9,16 +9,13 @@ enum FocusVoiceStandard {
 
     private static let storageKey = "tf_focusVoiceStandardByDevice"
     private static let onsetRatio: Float = 0.6
+    private static let minimumRMS: Float = 50
 
-    static func openingThreshold(
-        deviceUID: String?, acousticMode: FocusAcousticMode, defaults: UserDefaults = .standard
-    ) -> Float? {
+    static func openingThreshold(deviceUID: String?, defaults: UserDefaults = .standard) -> Float? {
         guard let deviceUID, let value = defaults.dictionary(forKey: storageKey)?[deviceUID] as? NSNumber else { return nil }
         let level = value.floatValue
         guard isValid(level) else { return nil }
-        let minimum = acousticMode == .quiet
-            ? QuietWakeupConfiguration.minimumThreshold : RecognitionSession.autoStopMinRMSThreshold
-        return max(minimum, level * onsetRatio)
+        return max(minimumRMS, level * onsetRatio)
     }
 
     @MainActor @discardableResult
@@ -49,7 +46,7 @@ enum FocusVoiceStandard {
         let sorted = levels.sorted()
         guard !sorted.isEmpty else { return nil }
         let strong = sorted[Int(Double(sorted.count - 1) * 0.90)]
-        let minimum = max(QuietWakeupConfiguration.minimumThreshold, strong * 0.5)
+        let minimum = max(minimumRMS, strong * 0.5)
         let active = sorted.drop { $0 < minimum }
         // A click or a few unusually loud frames cannot establish the standard.
         guard active.count >= 12 else { return nil }

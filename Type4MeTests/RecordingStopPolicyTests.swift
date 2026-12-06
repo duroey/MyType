@@ -3,83 +3,25 @@ import XCTest
 @testable import Type4Me
 
 final class RecordingStopPolicyTests: XCTestCase {
-    /// Verifies a manual Agent command inherits the calibrated quiet gate without false-start cancellation.
-    func testManualQuietRecordingUsesSharedCalibration() {
-        let policy = RecordingStopPolicy.freeze(
-            autoStopEnabled: true, acousticMode: .quiet,
-            calibratedQuietThreshold: 50, isAutomaticTrigger: false
-        )
-        XCTAssertTrue(policy.enabled)
-        XCTAssertEqual(policy.quietThreshold, 50)
-        XCTAssertFalse(policy.allowsFalseStartCancellation)
-    }
-
-    /// Verifies missing or invalid quiet calibration cannot silently select the noisy gate.
-    func testAutomaticQuietRecordingWithoutUsableCalibrationRequiresManualStop() {
-        let thresholds: [Float?] = [nil, 0, -1, .nan, .infinity]
-        for threshold in thresholds {
-            let policy = RecordingStopPolicy.freeze(
-                autoStopEnabled: true, acousticMode: .quiet,
-                calibratedQuietThreshold: threshold, isAutomaticTrigger: true
-            )
-            XCTAssertFalse(policy.enabled)
-            XCTAssertNil(policy.quietThreshold)
-            XCTAssertFalse(policy.allowsFalseStartCancellation)
-            XCTAssertFalse(policy.usesUncalibratedQuietFallback)
+    func testOnlyEnabledAutomaticStartsAllowFalseStartCancellation() {
+        for enabled in [false, true] {
+            for isAutomatic in [false, true] {
+                let policy = RecordingStopPolicy.freeze(autoStopEnabled: enabled, isAutomaticTrigger: isAutomatic)
+                XCTAssertEqual(policy.enabled, enabled)
+                XCTAssertEqual(policy.allowsFalseStartCancellation, enabled && isAutomatic)
+            }
         }
     }
 
-    /// An explicit start can end generically without claiming an unmeasured quiet calibration.
-    func testExplicitQuietStartWithoutCalibrationUsesDeclaredGenericFallback() {
-        for threshold: Float? in [nil, 0, -1, .nan, .infinity] {
-            let policy = RecordingStopPolicy.freeze(
-                autoStopEnabled: true, acousticMode: .quiet,
-                calibratedQuietThreshold: threshold, isAutomaticTrigger: false
-            )
-            XCTAssertTrue(policy.enabled)
-            XCTAssertNil(policy.quietThreshold)
-            XCTAssertTrue(policy.usesUncalibratedQuietFallback)
-            XCTAssertFalse(policy.allowsFalseStartCancellation)
-        }
-    }
-
-    /// Verifies only an enabled automatic noisy trigger permits legacy false-start cancellation.
-    func testFalseStartCancellationIsRestrictedToAutomaticNoisyTriggers() {
-        for automatic in [false, true] {
-            let policy = RecordingStopPolicy.freeze(
-                autoStopEnabled: true, acousticMode: .noisy,
-                calibratedQuietThreshold: 50, isAutomaticTrigger: automatic
-            )
-            XCTAssertTrue(policy.enabled)
-            XCTAssertNil(policy.quietThreshold)
-            XCTAssertEqual(policy.allowsFalseStartCancellation, automatic)
-        }
-        let quiet = RecordingStopPolicy.freeze(
-            autoStopEnabled: true, acousticMode: .quiet,
-            calibratedQuietThreshold: 50, isAutomaticTrigger: true
-        )
-        XCTAssertFalse(quiet.allowsFalseStartCancellation)
-        XCTAssertFalse(quiet.usesUncalibratedQuietFallback)
-    }
-
-    /// Verifies an explicit disabled setting wins over mode, calibration, and trigger type.
     func testDisabledAutoStopNeverEndsBufferedAudio() {
-        for mode in FocusAcousticMode.allCases {
-            let policy = RecordingStopPolicy.freeze(
-                autoStopEnabled: false, acousticMode: mode,
-                calibratedQuietThreshold: 50, isAutomaticTrigger: true
-            )
-            XCTAssertFalse(policy.enabled)
-            XCTAssertNil(policy.quietThreshold)
-            XCTAssertFalse(policy.allowsFalseStartCancellation)
-            var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
-            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 150)))
-        }
+        let policy = RecordingStopPolicy.freeze(autoStopEnabled: false, isAutomaticTrigger: true)
+        var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 150)))
     }
 
-    /// Replays the low-amplitude continuous speech that the old 183 RMS gate incorrectly stopped.
-    func testQuietGateKeepsContinuousLowVolumeSpeechAndEndsRealSilence() {
-        var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration)
+    /// Verifies a fixed low threshold retains continuous speech and closes on silence.
+    func testFixedThresholdKeepsContinuousLowVolumeSpeechAndEndsRealSilence() {
+        var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration)
         XCTAssertFalse(gate.hasDetectedSpeech)
         XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 100)))
         XCTAssertFalse(gate.hasDetectedSpeech)
@@ -95,7 +37,7 @@ final class RecordingStopPolicyTests: XCTestCase {
 
     func testSlidingWindowAllowsSixScatteredLoudFramesOutOfFortyEight() {
         for loud in [[0, 10, 20, 30, 40, 45], [0, 8, 16, 24, 32, 40, 46]] {
-            var gate = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration, hadSpeech: true)
+            var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
             let threshold = gate.releaseThreshold
             for index in 0..<48 {
                 let ended = gate.consumeFrame(loud.contains(index) ? threshold : 0)
@@ -108,12 +50,12 @@ final class RecordingStopPolicyTests: XCTestCase {
 
     /// Verifies manual starts can wait for speech, while an already-triggered capture can end in silence.
     func testInitialSpeechOwnershipDistinguishesManualAndAutomaticCapture() {
-        var manual = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration)
+        var manual = BufferedRecordingEndGate(policy: policy, configuration: configuration)
         XCTAssertFalse(manual.consume(waveform(amplitude: 0, frames: 200)))
-        XCTAssertFalse(manual.consume(waveform(amplitude: 100, frames: 10)))
+        XCTAssertFalse(manual.consume(waveform(amplitude: 100, frames: 30)))
         XCTAssertTrue(manual.consume(waveform(amplitude: 0, frames: 50)))
         var automatic = BufferedRecordingEndGate(
-            policy: quietPolicy, configuration: configuration, hadSpeech: true
+            policy: policy, configuration: configuration, hadSpeech: true
         )
         XCTAssertFalse(automatic.consume(waveform(amplitude: 0, frames: 41)))
         XCTAssertTrue(automatic.consume(waveform(amplitude: 0, frames: 1)))
@@ -122,10 +64,10 @@ final class RecordingStopPolicyTests: XCTestCase {
     /// Verifies chunk size, nonzero Data indices, and partial PCM samples cannot change the end boundary.
     func testPCMFramingSurvivesLargeChunksDataSlicesAndOddByteBoundaries() {
         let audio = waveform(amplitude: 93, frames: 10) + waveform(amplitude: 0, frames: 50)
-        var whole = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration)
+        var whole = BufferedRecordingEndGate(policy: policy, configuration: configuration)
         XCTAssertTrue(whole.consume(audio))
 
-        var split = BufferedRecordingEndGate(policy: quietPolicy, configuration: configuration)
+        var split = BufferedRecordingEndGate(policy: policy, configuration: configuration)
         let prefixBytes = 17
         let wrapped = Data(repeating: 0xff, count: prefixBytes) + audio + Data([0xff])
         var offset = prefixBytes
@@ -139,21 +81,20 @@ final class RecordingStopPolicyTests: XCTestCase {
         XCTAssertTrue(split.consume(Data()))
 
         var incomplete = BufferedRecordingEndGate(
-            policy: quietPolicy, configuration: configuration, hadSpeech: true
+            policy: policy, configuration: configuration, hadSpeech: true
         )
         let silence = waveform(amplitude: 0, frames: 42)
         XCTAssertFalse(incomplete.consume(silence.dropLast()))
         XCTAssertTrue(incomplete.consume(silence.suffix(1)))
     }
 
-    /// Noisy-mode onset still requires speech. Its endpoint uses the same per-frame fraction.
-    func testNoisyGatePreservesOnsetAndCountsIndividualQuietFrames() {
+    /// The rolling onset still requires speech before the per-frame closing vote is counted.
+    func testGatePreservesOnsetAndCountsIndividualQuietFrames() {
         let policy = RecordingStopPolicy.freeze(
-            autoStopEnabled: true, acousticMode: .noisy,
-            calibratedQuietThreshold: nil, isAutomaticTrigger: false
+            autoStopEnabled: true, isAutomaticTrigger: false
         )
         let tuning = BufferedRecordingEndGate.Configuration(
-            noisyThreshold: 183, noisyWindowFrames: 2
+            threshold: 183, speechWindowFrames: 2
         )
         var gate = BufferedRecordingEndGate(policy: policy, configuration: tuning)
         XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 100)))
@@ -164,28 +105,19 @@ final class RecordingStopPolicyTests: XCTestCase {
 
     /// Arrival of an ASR result cannot erase observed media time.
     func testTranscriptUpdatesPreserveTheMeasuredWindow() {
-        for mode in FocusAcousticMode.allCases {
-            let policy = RecordingStopPolicy.freeze(
-                autoStopEnabled: true, acousticMode: mode,
-                calibratedQuietThreshold: 50, isAutomaticTrigger: false
-            )
-            var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
-            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 30)))
-            gate.markSpeech()
-            XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 11)))
-            XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
-        }
+        var gate = BufferedRecordingEndGate(policy: policy, configuration: configuration, hadSpeech: true)
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 30)))
+        gate.markSpeech()
+        XCTAssertFalse(gate.consume(waveform(amplitude: 0, frames: 11)))
+        XCTAssertTrue(gate.consume(waveform(amplitude: 0, frames: 1)))
     }
 
-    private var quietPolicy: RecordingStopPolicy {
-        RecordingStopPolicy.freeze(
-            autoStopEnabled: true, acousticMode: .quiet,
-            calibratedQuietThreshold: 50, isAutomaticTrigger: false
-        )
+    private var policy: RecordingStopPolicy {
+        RecordingStopPolicy.freeze(autoStopEnabled: true, isAutomaticTrigger: false)
     }
 
     private var configuration: BufferedRecordingEndGate.Configuration {
-        .init(noisyThreshold: 183, noisyWindowFrames: 50)
+        .init(threshold: 50, speechWindowFrames: 50)
     }
 
     /// Produces signed PCM16 alternating samples with an exact, nonzero RMS and no DC bias.

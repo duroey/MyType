@@ -1444,7 +1444,7 @@ actor RecognitionSession {
     private var autoStopRecordedSpeechProfile = false
     private var autoStopSpeechProfileCandidateRMS: Float = 0
     private var autoStopFalseStartTask: Task<Void, Never>?
-    static let autoStopMinRMSThreshold: Float = 120
+    private static let autoStopMinRMSThreshold: Float = 120
 
     // MARK: - Toggle
 
@@ -1515,7 +1515,6 @@ actor RecognitionSession {
     ///
     /// Args:
     ///   mode: Processing mode used for the current recording.
-    ///   quietWakeup: Whether this externally triggered session uses the quiet-room end gate.
     ///   requestedAt: Time when the user requested recording, used for startup diagnostics.
     ///   autoStopOnSilence: Whether focus wakeup may end on the measured silence or face-absence fraction.
     ///   allowsFalseStartCancellation: Enables the short false-trigger timeout only for automatic wakeup.
@@ -1534,7 +1533,6 @@ actor RecognitionSession {
         allowsFalseStartCancellation: Bool = false,
         initialAudioChunks: [Data] = [],
         autoStopThresholdOverride: Float? = nil,
-        quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
         focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
@@ -1548,7 +1546,6 @@ actor RecognitionSession {
             allowsFalseStartCancellation: allowsFalseStartCancellation,
             initialAudioChunks: initialAudioChunks,
             autoStopThresholdOverride: autoStopThresholdOverride,
-            quietWakeup: quietWakeup,
             externalAudioInput: externalAudioInput,
             focusWindowEndpoint: focusWindowEndpoint,
             selectionAskRequestContext: selectionAskRequestContext,
@@ -1676,7 +1673,6 @@ actor RecognitionSession {
     ///   purpose: Frozen behavior and mode for this recording session.
     ///   recognitionSetup: Frozen ASR settings for an already captured segment or its recovery.
     ///   preparedRecognition: Completed speech recognition that must not be uploaded again.
-    ///   quietWakeup: Whether this externally triggered session uses the quiet-room end gate.
     ///   requestedAt: Time when the user requested recording, used for startup diagnostics.
     ///   autoStopOnSilence: Whether focus wakeup may end on the measured silence or face-absence fraction.
     ///   allowsFalseStartCancellation: Enables the short false-trigger timeout only for automatic wakeup.
@@ -1697,7 +1693,6 @@ actor RecognitionSession {
         allowsFalseStartCancellation: Bool = false,
         initialAudioChunks: [Data] = [],
         autoStopThresholdOverride: Float? = nil,
-        quietWakeup: Bool = false,
         externalAudioInput: Bool = false,
         focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
@@ -1782,9 +1777,7 @@ actor RecognitionSession {
         focusWindowOwner = externalAudioInput && focusWindowEndpoint && autoStopOnSilence ? myGeneration : nil
         pendingFocusEnd = nil
         recordingEndGate = autoStopOnSilence && focusWindowOwner == nil ? BufferedRecordingEndGate(
-            policy: .freeze(autoStopEnabled: autoStopOnSilence, acousticMode: quietWakeup ? .quiet : .noisy,
-                            calibratedQuietThreshold: quietWakeup ? autoStopThresholdOverride : nil,
-                            isAutomaticTrigger: externalAudioInput),
+            policy: .freeze(autoStopEnabled: autoStopOnSilence, isAutomaticTrigger: externalAudioInput),
             configuration: Self.recordingEndGateConfiguration(triggerThreshold: autoStopThresholdOverride),
             hadSpeech: externalAudioInput && !initialAudioChunks.isEmpty
         ) : nil
@@ -5617,7 +5610,9 @@ actor RecognitionSession {
             return
         }
 
-        if allowsFalseStartCancellation { updateNoisySpeechProfile(data) }
+        if allowsFalseStartCancellation, FocusVoiceStandard.openingThreshold(deviceUID: recordingAudioDeviceUID) == nil {
+            updateSpeechProfile(data)
+        }
         let ended = recordingEndGate?.consume(data) == true
         if recordingEndGate?.hasDetectedSpeech == true { markSpeechDetected() }
         if ended { await finishAutomaticRecording(reason: "lowRMS", owner: expectedGeneration) }
@@ -5646,8 +5641,8 @@ actor RecognitionSession {
         await stopRecording(expectedGeneration: owner)
     }
 
-    /// Retains the noisy-mode speech profile independently of the recording endpoint.
-    private func updateNoisySpeechProfile(_ data: Data) {
+    /// Retains the initial speech profile independently of the recording endpoint.
+    private func updateSpeechProfile(_ data: Data) {
         let rms = Self.rms16(data)
         let defaults = UserDefaults.standard
         let windowFrames = max(
@@ -5738,9 +5733,9 @@ actor RecognitionSession {
     ///   Bounded end-gate tuning captured before the recording begins to consume frames.
     private static func recordingEndGateConfiguration(triggerThreshold: Float?) -> BufferedRecordingEndGate.Configuration {
         BufferedRecordingEndGate.Configuration(
-            noisyThreshold: Self.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold),
-            noisyWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
-                ?? BufferedRecordingEndGate.Configuration.defaultNoisyWindowFrames
+            threshold: Self.autoStopEffectiveThreshold(triggerThreshold: triggerThreshold),
+            speechWindowFrames: (UserDefaults.standard.object(forKey: "tf_focusAutoStopRMSWindowFrames") as? Int)
+                ?? BufferedRecordingEndGate.Configuration.defaultSpeechWindowFrames
         )
     }
 
@@ -5759,7 +5754,7 @@ actor RecognitionSession {
         triggerThreshold: Float?
     ) -> Float {
         if let triggerThreshold, triggerThreshold.isFinite, triggerThreshold > 0 {
-            return max(triggerThreshold, Self.autoStopMinRMSThreshold)
+            return triggerThreshold
         }
         if let noiseSnapshot {
             return max(noiseSnapshot.threshold, Self.autoStopMinRMSThreshold)
@@ -5986,7 +5981,7 @@ actor RecognitionSession {
         guard !isManualInput, !isAutomationTarget, FocusWakeupSettings.isEnabled(),
               let uid = recordingAudioDeviceUID,
               AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid == uid,
-              FocusVoiceStandard.openingThreshold(deviceUID: uid, acousticMode: .quiet) == nil,
+              FocusVoiceStandard.openingThreshold(deviceUID: uid) == nil,
               let level = FocusVoiceStandard.speechLevel(in: replayingRecording?.chunks ?? [audioForReplay()]) else { return nil }
         return .init(deviceUID: uid, rms: level)
     }
@@ -6506,7 +6501,7 @@ extension RecognitionSession {
     ///   initialAudioChunks: Pre-trigger audio owned by this new segment.
     ///   externalAudioInput: Reuses the Focus microphone instead of opening another device stream.
     ///   stopPolicy: Frozen acoustic policy shared with normal recording.
-    ///   autoStopThresholdOverride: Trigger threshold for the noisy-mode end gate.
+    ///   autoStopThresholdOverride: Trigger threshold frozen for the end gate.
     ///   onClaimed: Synchronous ownership notification before accepting subsequent frames.
     /// Returns:
     ///   True when microphone capture has started; false when another capture or action owns it.

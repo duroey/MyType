@@ -126,7 +126,6 @@ enum NoiseFloorCalibrator {
     ///   duration: Time window in seconds used to sample ambient audio.
     ///   minSamples: Minimum number of 20ms frames required to accept the result.
     ///   source: Short label written to diagnostic logs.
-    ///   acousticMode: Algorithm whose threshold is being calibrated; quiet leaves legacy learning untouched.
     ///
     /// Returns:
     ///   Calibration result using the Python MyType response shape.
@@ -134,8 +133,7 @@ enum NoiseFloorCalibrator {
     static func calibrate(
         duration: TimeInterval,
         minSamples: Int,
-        source: String,
-        acousticMode: FocusAcousticMode = .noisy
+        source: String
     ) async -> NoiseFloorCalibrationResult {
         guard FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
             return cancelledResult(duration: duration)
@@ -166,8 +164,7 @@ enum NoiseFloorCalibrator {
         }
 
         return await withTaskCancellationHandler {
-            await measure(duration: duration, minSamples: minSamples, source: source,
-                          acousticMode: acousticMode, run: run)
+            await measure(duration: duration, minSamples: minSamples, source: source, run: run)
         } onCancel: {
             run.cancel()
         }
@@ -220,13 +217,12 @@ enum NoiseFloorCalibrator {
     ///   duration: Requested ambient sample duration.
     ///   minSamples: Required complete PCM frames.
     ///   source: Fixed diagnostic label used by the caller.
-    ///   acousticMode: Algorithm captured for this calibration.
     ///   run: Cancellation owner retained until the local capture has stopped.
     /// Returns:
     ///   Measurement metadata, or a failure without applying calibration state.
     private static func measure(
         duration: TimeInterval, minSamples: Int, source: String,
-        acousticMode: FocusAcousticMode, run: NoiseFloorCalibrationRun
+        run: NoiseFloorCalibrationRun
     ) async -> NoiseFloorCalibrationResult {
         guard run.isActive, FocusWakeupSettings.isEnabled(), !Task.isCancelled else {
             return cancelledResult(duration: duration)
@@ -335,8 +331,7 @@ enum NoiseFloorCalibrator {
         }
         let calibration = calibrationStatistics(for: values)
         let floor = calibration.noiseFloor
-        let threshold = acousticMode == .quiet
-            ? (QuietWakeupGate.calibratedThreshold(samples: values) ?? calibration.threshold) : calibration.threshold
+        let threshold = calibration.threshold
         // Serialize committing metadata with the main-actor setting change. A
         // cancelled run stays revoked even if Auto Focus is immediately enabled again.
         let committed = await MainActor.run {
@@ -347,13 +342,11 @@ enum NoiseFloorCalibrator {
                 return false
             }
             return run.commitIfActive {
-                if acousticMode == .noisy {
-                    FocusWakeupLearningStore.resetForNoiseCalibration()
-                    NoiseFloorStore.update(
-                        noiseFloor: floor, threshold: threshold, samples: values.count, source: source,
-                        companionDeviceUID: requiresCompanion ? capturedDeviceUID : nil
-                    )
-                }
+                FocusWakeupLearningStore.resetForNoiseCalibration()
+                NoiseFloorStore.update(
+                    noiseFloor: floor, threshold: threshold, samples: values.count, source: source,
+                    companionDeviceUID: requiresCompanion ? capturedDeviceUID : nil
+                )
             }
         }
         guard committed, run.isActive, !Task.isCancelled else { return cancelledResult(duration: duration) }

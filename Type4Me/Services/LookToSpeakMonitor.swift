@@ -111,7 +111,6 @@ final class LookToSpeakMonitor {
     var onCloseWindow: ((String) -> Void)? {
         didSet { presenceMonitor.onCloseWindow = onCloseWindow }
     }
-    private var speechAdmission: (attentionEpoch: Int, sourceGeneration: Int, speakingStartedAt: TimeInterval)?
     private var speechNotBefore: TimeInterval = 0
     private var readinessTiming: LookToSpeakStartupTiming?
     var speakerSourceGeneration: Int { presenceMonitor.sourceGeneration }
@@ -121,11 +120,6 @@ final class LookToSpeakMonitor {
     func reevaluate() { presenceMonitor.reevaluate() }
     func endWindowEvaluation() { presenceMonitor.endWindowEvaluation() }
     func latestPacket(for timing: CapturedAudioFrameTiming?) -> FocusSpeechWindow.Packet? { presenceMonitor.latestPacket(for: timing) }
-    var confirmedSpeechStartedAt: TimeInterval? {
-        guard requested, let speechAdmission, speechAdmission.sourceGeneration == presenceMonitor.sourceGeneration,
-              speechAdmission.attentionEpoch == gate.authorizationEpoch else { return nil }
-        return speechAdmission.speakingStartedAt
-    }
     private enum AdmissionCheck: String, CaseIterable {
         case attentionUnavailable, windowPending, accepted
     }
@@ -211,7 +205,6 @@ final class LookToSpeakMonitor {
                 presenceMonitor.enterCameraStandby()
                 gate.prepareForNextUtterance(now: now)
                 speechNotBefore = now
-                speechAdmission = nil
             } else {
                 readinessTiming = .init(
                     requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
@@ -222,7 +215,6 @@ final class LookToSpeakMonitor {
                     // spanning a verified click. PCM delivery is bounded separately.
                     gate.expire(now: now)
                     speechNotBefore = max(speechNotBefore, min(bufferedEvidenceFrom, now))
-                    speechAdmission = nil
                     presenceMonitor.prepareForNextUtterance(notBefore: speechNotBefore)
                     publish(gate.state)
                 } else {
@@ -236,7 +228,6 @@ final class LookToSpeakMonitor {
         requested = true
         speechNotBefore = ProcessInfo.processInfo.systemUptime
         if !inStandby { readinessTiming = .init(requestedAt: speechNotBefore, focusAt: focusAt, clickAt: clickAt) }
-        speechAdmission = nil
         presenceMonitor.start()
         if inStandby { presenceMonitor.enterCameraStandby() }
         generation &+= 1
@@ -280,7 +271,6 @@ final class LookToSpeakMonitor {
         guard requested, !isInStandby, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = notBefore ?? ProcessInfo.processInfo.systemUptime
-        speechAdmission = nil
         presenceMonitor.prepareForNextUtterance(notBefore: speechNotBefore)
         publish(gate.state)
     }
@@ -342,7 +332,6 @@ final class LookToSpeakMonitor {
             camera?.stop()
         }
         presenceMonitor.stop()
-        speechAdmission = nil
         enrollmentHandoff.reset()
         ownerProfile = nil
         cameraSourceEpoch = nil
@@ -439,11 +428,11 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
-    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, quietThreshold: Float?,
+    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float?,
                              precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = [], focusEventAt: TimeInterval? = nil) {
         guard requested, !isInStandby, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
-        presenceMonitor.consumeAudio(data, timing: timing, quietThreshold: quietThreshold,
+        presenceMonitor.consumeAudio(data, timing: timing, voiceThreshold: voiceThreshold,
                                    precedingStandbyFrames: precedingStandbyFrames, focusEventAt: focusEventAt)
         if let capturedAt = timing?.capturedAt, !data.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
@@ -504,7 +493,6 @@ final class LookToSpeakMonitor {
         identityAvailable = nil
         enrollmentHandoff.reset()
         speechNotBefore = now
-        speechAdmission = nil
         calibrationCameraStarted = false
         gate.recalibrate(now: now)
         gate.start(now: now, enrollingOwner: true)
@@ -567,7 +555,6 @@ final class LookToSpeakMonitor {
     ) -> TimeInterval? {
         guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
               let attentionStart = gate.attentionIntervalStart(now: now) else {
-            speechAdmission = nil
             recordAdmissionCheck(.attentionUnavailable, now: now)
             return nil
         }
@@ -575,11 +562,9 @@ final class LookToSpeakMonitor {
         // while the camera was waking up on the same field and capture source.
         let boundary = max(notBefore, speechNotBefore, presenceMonitor.evidenceNotBefore)
         guard let window = presenceMonitor.openWindow(now: now, notBefore: boundary, endingAfter: attentionStart) else {
-            speechAdmission = nil
             recordAdmissionCheck(.windowPending, now: now)
             return nil
         }
-        speechAdmission = (gate.authorizationEpoch, presenceMonitor.sourceGeneration, window.start)
         recordAdmissionCheck(.accepted, now: now)
         return window.start
     }
@@ -695,7 +680,6 @@ final class LookToSpeakMonitor {
             }
             if let cameraSourceEpoch, cameraSourceEpoch != observation.sourceEpoch {
                 presenceMonitor.invalidateSource(reason: .videoTrack)
-                speechAdmission = nil
             }
             cameraSourceEpoch = observation.sourceEpoch
             gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
@@ -748,7 +732,6 @@ final class LookToSpeakMonitor {
             guard !isCalibrating else { return }
             presenceMonitor.invalidateSource(reason: .videoTrack)
             gate.invalidate(.waitingForOwner)
-            speechAdmission = nil
             publish(.waitingForOwner)
         case .unavailable(let unavailableState):
             cameraSourceEpoch = nil

@@ -1757,8 +1757,7 @@ final class AudioLevelMeter: @unchecked Sendable {
 @Observable
 @MainActor
 final class AppState {
-    var quietCalibrationSecondsRemaining: TimeInterval = 0
-    var quietCalibrationPauseReason: NoiseFloorCalibrationPauseReason?
+    var ambientCalibrationSeconds: TimeInterval = 0
     var lookToSpeakState: LookToSpeakState = .disabled
     var lookToSpeakCalibration: LookToSpeakCalibrationState = .notCalibrated
     var lookToSpeakOwnerProfile: OwnerFaceProfileState = .notEnrolled

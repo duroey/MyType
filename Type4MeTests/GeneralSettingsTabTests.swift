@@ -9,8 +9,8 @@ final class GeneralSettingsTabTests: XCTestCase {
         XCTAssertEqual(progress.message(english: true), "Keep quiet for 1.5 seconds")
 
         let result = GeneralSettingsTab.NoiseCalibrationFeedback.calibrated(noiseFloor: 12, threshold: 50)
-        XCTAssertEqual(result.message(english: false), "底噪 12，触发阈值 50")
-        XCTAssertEqual(result.message(english: true), "Noise 12, trigger threshold 50")
+        XCTAssertEqual(result.message(english: false), "底噪 12，初始阈值 50")
+        XCTAssertEqual(result.message(english: true), "Noise 12, initial threshold 50")
     }
 
     /// The shared calibration window retains its fractional duration in both languages.
