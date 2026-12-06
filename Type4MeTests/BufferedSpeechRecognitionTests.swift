@@ -332,13 +332,13 @@ final class BufferedSpeechRecognitionTests: XCTestCase {
     ///   An XCTest failure if the offline adapter configuration is unavailable.
     private func makeOfflineRecognition(
         _ client: ScriptedBufferedASR,
-        loadOptions: @escaping BufferedSpeechRecognition.OfflineOptionsLoader
+        loadOptions: @escaping BufferedSpeechRecognition.RequestOptionsLoader
     ) throws -> BufferedSpeechRecognition {
         let config = try XCTUnwrap(DoubaoOfflineASRConfig(credentials: ["runtimeDirectory": "/fixture"]))
         let setup = try XCTUnwrap(BufferedASRSetup(provider: .doubaoOffline, config: config,
                                                    options: .init(hotwords: ["original vocabulary"])))
         return BufferedSpeechRecognition(
-            setup: setup, client: client, loadOfflineOptions: loadOptions, onTranscript: { _ in }
+            setup: setup, client: client, loadRequestOptions: loadOptions, onTranscript: { _ in }
         )
     }
 

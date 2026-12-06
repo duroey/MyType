@@ -67,10 +67,10 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
         case cancelled
     }
 
-    typealias OfflineOptionsLoader = @Sendable (ASRRequestOptions) async -> ASRRequestOptions
+    typealias RequestOptionsLoader = @Sendable (ASRRequestOptions) async -> ASRRequestOptions
 
     private let initialSetup: BufferedASRSetup
-    private let offlineOptionsTask: Task<ASRRequestOptions, Never>?
+    private let requestOptionsTask: Task<ASRRequestOptions, Never>?
     private let client: any SpeechRecognizer
     private let configuration: Configuration
     private let onTranscript: @Sendable (RecognitionTranscript) -> Void
@@ -101,23 +101,23 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     /// Args:
     ///   setup: Immutable provider, credentials, mode and request options.
     ///   client: A newly created recognizer owned exclusively by this segment.
-    ///   loadOfflineOptions: Reads the bound input using the existing AX capture deadline.
+    ///   loadRequestOptions: Reads the bound input using the existing AX capture deadline.
     ///   configuration: Memory, packet and timeout limits.
     ///   onTranscript: Live caption callback carrying only this segment's text.
     init(
         setup: BufferedASRSetup, client: any SpeechRecognizer,
-        loadOfflineOptions: OfflineOptionsLoader? = nil,
+        loadRequestOptions: RequestOptionsLoader? = nil,
         configuration: Configuration = .init(),
         onTranscript: @escaping @Sendable (RecognitionTranscript) -> Void
     ) {
         initialSetup = setup
-        if setup.provider == .doubaoOffline, let loadOfflineOptions {
-            offlineOptionsTask = Task {
+        if let loadRequestOptions {
+            requestOptionsTask = Task {
                 guard !Task.isCancelled else { return setup.options }
-                return await loadOfflineOptions(setup.options)
+                return await loadRequestOptions(setup.options)
             }
         } else {
-            offlineOptionsTask = nil
+            requestOptionsTask = nil
         }
         self.client = client
         var limits = configuration
@@ -144,7 +144,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     ///   The frozen settings, or nil when the requesting task or the segment was cancelled.
     func resolvedSetup() async -> BufferedASRSetup? {
         var setup = initialSetup
-        if let offlineOptionsTask { setup.options = await offlineOptionsTask.value }
+        if let requestOptionsTask { setup.options = await requestOptionsTask.value }
         guard !Task.isCancelled, !lock.withLock({ discarded }) else { return nil }
         return setup
     }
@@ -192,7 +192,7 @@ final class BufferedSpeechRecognition: @unchecked Sendable {
     /// Cancels this segment only, promptly releasing any consumer waiting for its result.
     func cancel() {
         lock.withLock { discarded = true }
-        offlineOptionsTask?.cancel()
+        requestOptionsTask?.cancel()
         resolve(.cancelled)
     }
 

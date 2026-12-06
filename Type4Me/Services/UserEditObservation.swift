@@ -17,7 +17,7 @@ struct UserEditObservationTiming: Equatable, Sendable {
     var maximumPendingAnalyses: Int = 4
 
     static let production = Self(
-        stableWindow: .milliseconds(800),
+        stableWindow: .seconds(3),
         readRetryDelay: .milliseconds(100),
         observationTimeout: .seconds(60),
         resolverBudget: .milliseconds(10),

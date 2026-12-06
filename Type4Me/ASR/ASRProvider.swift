@@ -70,6 +70,17 @@ enum ASRProvider: String, CaseIterable, Codable, Sendable {
 
     /// Whether this provider runs entirely on-device (no network required).
     var isLocal: Bool { self == .sherpa || self == .doubaoOffline }
+
+    /// These adapters consume the hotwords carried by an individual request.
+    var acceptsRequestHotwords: Bool {
+        switch self {
+        case .doubaoOffline, .sherpa, .volcano, .stepfun, .azure, .deepgram, .cartesia, .assemblyai,
+             .elevenlabs, .gemini, .grok, .soniox, .metaMuse:
+            return true
+        default:
+            return false
+        }
+    }
 }
 
 // MARK: - Credential Field Descriptor

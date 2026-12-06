@@ -1166,7 +1166,7 @@ struct ASRProviderDetailView: View, SettingsCardHelpers {
         let biasSettings = ASRBiasSettingsStorage.load()
         return ASRRequestOptions(
             enablePunc: enablePunc,
-            hotwords: HotwordStorage.load(),
+            hotwords: HotwordStorage.loadEffective(),
             boostingTableID: biasSettings.boostingTableID,
             bypassProxy: ProxyBypassMode.current.bypassASR
         )

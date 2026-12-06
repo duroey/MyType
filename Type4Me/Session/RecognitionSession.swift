@@ -67,8 +67,8 @@ actor RecognitionSession {
     private(set) var state: SessionState = .idle {
         didSet {
             if state == .idle || state == .resetting {
-                doubaoOfflineOptionsTask?.cancel()
-                doubaoOfflineOptionsTask = nil
+                asrRequestOptionsTask?.cancel()
+                asrRequestOptionsTask = nil
                 doubaoOfflineReplay?.task.cancel()
                 doubaoOfflineReplay = nil
             }
@@ -347,7 +347,7 @@ actor RecognitionSession {
     private let injectionEngine = TextInjectionEngine()
     let historyStore = HistoryStore.shared
     private var asrClient: (any SpeechRecognizer)?
-    private var doubaoOfflineOptionsTask: Task<ASRRequestOptions, Never>?
+    private var asrRequestOptionsTask: Task<ASRRequestOptions, Never>?
     private var doubaoOfflineReplay: (generation: Int, task: Task<String?, Never>)?
     private var recognitionResources: ASRSessionResources {
         #if DEBUG
@@ -906,7 +906,7 @@ actor RecognitionSession {
             _ = setupAudioChunkPipeline()
         }
         recordedAudioForTesting = Data(repeating: 0, count: 320_000)
-        doubaoOfflineOptionsTask = offlineOptions.map { options in Task { options } }
+        asrRequestOptionsTask = offlineOptions.map { options in Task { options } }
         batchFallbackForTesting = batchFallback
         offlineReplayClientForTesting = offlineReplayClient
         capturesTextOutputForTesting = true
@@ -1799,16 +1799,14 @@ actor RecognitionSession {
         onClaimed?(myGeneration)
 
         // Bind this dictation before correction learning or credential reads can suspend the actor.
-        let offlineTarget: ConcurrentRecordingTarget?
+        let asrContextTarget: ConcurrentRecordingTarget?
+        let requestedProvider = recognitionSetup?.provider ?? KeychainService.selectedASRProvider
         if !manualInput, replayingRecording == nil, case .input(let mode) = purpose,
-           mode.supportsOutputFormatting, (recognitionSetup?.provider ?? KeychainService.selectedASRProvider) == .doubaoOffline {
-            offlineTarget = ConcurrentRecordingTarget.capture()
+           mode.supportsOutputFormatting, ProperNounPromptReferences.needsASRContext(for: requestedProvider) {
+            asrContextTarget = ConcurrentRecordingTarget.capture()
         } else {
-            offlineTarget = nil
+            asrContextTarget = nil
         }
-        await CorrectionLearningCoordinator.shared.flushPendingCorrection()
-        guard sessionGeneration == myGeneration else { return }
-
         guard !Task.isCancelled,
               sessionGeneration == myGeneration,
               state == .starting else {
@@ -1834,7 +1832,7 @@ actor RecognitionSession {
         // wrong application. In that case the natural frontmost app at paste time
         // receives the text, guarded by the frontmost confirmation below.
         let frontmostApplication = replayingRecording?.target?.application
-            ?? offlineTarget?.application ?? FocusedInputResolver.currentApplication()
+            ?? asrContextTarget?.application ?? FocusedInputResolver.currentApplication()
         let isSelf = frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
         if isSelf {
             targetApplication = nil
@@ -2197,17 +2195,16 @@ actor RecognitionSession {
             bypassProxy: ProxyBypassMode.current.bypassASR
         )
 
-        // Freeze the complete offline request, including vocabulary, for live ASR and every replay.
+        // Freeze contextual hotwords once so live recognition and recovery use the same evidence.
         let localOptionsTask: Task<ASRRequestOptions, Never>?
-        if provider == .doubaoOffline, requestOptions.doubaoOfflineContext == nil,
-           currentMode.supportsOutputFormatting, let offlineTarget {
-            localOptionsTask = Task { await offlineTarget.doubaoOfflineOptions(from: requestOptions) }
-        } else if provider == .doubaoOffline {
+        if requestOptions.doubaoOfflineContext == nil, currentMode.supportsOutputFormatting, let asrContextTarget {
+            localOptionsTask = Task { await asrContextTarget.asrOptions(from: requestOptions, provider: provider) }
+        } else if provider == .doubaoOffline || recognitionSetup != nil {
             localOptionsTask = Task { requestOptions }
         } else {
             localOptionsTask = nil
         }
-        doubaoOfflineOptionsTask = localOptionsTask
+        asrRequestOptionsTask = localOptionsTask
 
         // Reset text state and clean up previous pipeline
         currentTranscript = .empty
@@ -4998,8 +4995,11 @@ actor RecognitionSession {
             return (prompt, originalBoundary)
         }
         guard sessionGeneration == ownerGeneration, !Task.isCancelled else { return nil }
+        let nearbyText = context.snapshot.availability == .full ? ProperNounPromptReferences.nearbyText(
+            before: context.snapshot.contextBeforeCursor, after: context.snapshot.contextAfterCursor
+        ) : ""
         let data = ProperNounPromptReferences.data(
-            text: text, snapshot: vocabulary, bundleIdentifier: context.snapshot.bundleIdentifier
+            text: text, snapshot: vocabulary, bundleIdentifier: context.snapshot.bundleIdentifier, nearbyText: nearbyText
         )
         return (prompt, llmInputBoundaryForCurrentMode(properNounReferenceData: data))
     }
@@ -5998,8 +5998,8 @@ actor RecognitionSession {
         if let batchFallbackForTesting { return await batchFallbackForTesting() }
         #endif
         let options: ASRRequestOptions
-        if provider == .doubaoOffline, let doubaoOfflineOptionsTask {
-            options = await doubaoOfflineOptionsTask.value
+        if let asrRequestOptionsTask {
+            options = await asrRequestOptionsTask.value
             guard ownsSession(generation), !Task.isCancelled else { return nil }
         } else {
             options = ASRRequestOptions(enablePunc: true, hotwords: HotwordStorage.loadEffective())
@@ -6522,7 +6522,7 @@ extension RecognitionSession {
                 return false
             }
         }
-        let recognizer = makeBufferedRecognizer(id: id, doubaoOfflineTarget: target)
+        let recognizer = makeBufferedRecognizer(id: id, asrTarget: target)
         if let recognizer {
             bufferedRecognizers[id] = recognizer
             for chunk in initialAudioChunks { recognizer.append(chunk) }
@@ -6596,11 +6596,11 @@ extension RecognitionSession {
     ///
     /// Args:
     ///   id: Capture identity used to reject late captions after cancellation or replacement.
-    ///   doubaoOfflineTarget: Input owned by the new capture for local prompt hints.
+    ///   asrTarget: Input owned by the new capture for contextual recognition hints.
     /// Returns:
     ///   An independent recognizer, or nil for modes that require serial resource ownership.
     private func makeBufferedRecognizer(
-        id: Int, doubaoOfflineTarget: ConcurrentRecordingTarget?
+        id: Int, asrTarget: ConcurrentRecordingTarget?
     ) -> BufferedSpeechRecognition? {
         let setup: BufferedASRSetup
         let client: any SpeechRecognizer
@@ -6634,11 +6634,15 @@ extension RecognitionSession {
         client = created
         #endif
         let queue = bufferedRecordings
-        let loadOfflineOptions: BufferedSpeechRecognition.OfflineOptionsLoader? = doubaoOfflineTarget.map { target in
-            { @Sendable options in await target.doubaoOfflineOptions(from: options) }
+        let loadRequestOptions: BufferedSpeechRecognition.RequestOptionsLoader?
+        if let asrTarget, ProperNounPromptReferences.needsASRContext(for: setup.provider) {
+            let provider = setup.provider
+            loadRequestOptions = { @Sendable options in await asrTarget.asrOptions(from: options, provider: provider) }
+        } else {
+            loadRequestOptions = nil
         }
         return BufferedSpeechRecognition(
-            setup: setup, client: client, loadOfflineOptions: loadOfflineOptions,
+            setup: setup, client: client, loadRequestOptions: loadRequestOptions,
             configuration: .liveCapture(
                 policy: setup.capabilities.sessionPolicy, maximumBytes: queue.configuration.maximumSegmentBytes
             )

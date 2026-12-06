@@ -4,6 +4,46 @@ import XCTest
 @testable import Type4MeIntelliSenseCore
 
 final class ProperNounPromptReferencesTests: XCTestCase {
+    func testAutomaticallyLearnedWordsAreScopedToRelevantRecognitionAndPolishingRequests() throws {
+        let asrReference = LearnedCorrectionReference(
+            wrongText: "冯记", correctedText: "冯骥", bundleIdentifier: "com.example.editor",
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        let polishReference = LearnedCorrectionReference(
+            wrongText: "Sean", correctedText: "Shawn", bundleIdentifier: "com.example.editor",
+            contextualUse: .init(scopesHotword: true, observedInASR: false)
+        )
+        let snapshot = ProperNounPromptReferences.Snapshot(
+            references: [asrReference, polishReference], hotwords: ["Manual", "冯骥", "Shawn"]
+        )
+        XCTAssertEqual(snapshot.globalHotwords, ["Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "制作人冯骥和 Shawn", global: snapshot.globalHotwords
+        ), ["冯骥", "Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "这是冯记与冯骥的区别", global: snapshot.globalHotwords
+        ), ["Manual"])
+        XCTAssertNil(ProperNounPromptReferences.data(text: "冯记提到", snapshot: snapshot))
+        let data = try XCTUnwrap(ProperNounPromptReferences.data(
+            text: "冯记提到 Sean 也在场。", snapshot: snapshot, nearbyText: "制作人冯骥和编辑 Shawn"
+        ))
+        XCTAssertTrue(data.contains("冯骥"))
+        XCTAssertTrue(data.contains("Shawn"))
+    }
+
+    func testScopedCapitalizationUsesTheObservedAndPreferredCases() {
+        let reference = LearnedCorrectionReference(
+            wrongText: "typeless", correctedText: "Typeless", bundleIdentifier: "com.example.editor",
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        XCTAssertNotNil(ProperNounPromptReferences.data(
+            text: "Use typeless", references: [reference], nearbyText: "Our Typeless setup"
+        ))
+        XCTAssertNil(ProperNounPromptReferences.data(
+            text: "Use Typeless", references: [reference], nearbyText: "Our Typeless setup"
+        ))
+    }
+
     /// Only matched mistakes are sent, with whole-word matching for Latin names.
     func testFiltersUnrelatedAndPartialLatinMatches() throws {
         let references = [reference("ghosty", "Ghostty"), reference("cat", "CatApp"), reference("加号", "佳豪")]

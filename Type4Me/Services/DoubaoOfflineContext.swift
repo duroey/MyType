@@ -21,7 +21,8 @@ struct DoubaoOfflineContext: Equatable, Sendable {
     /// Returns:
     ///   Offline request options for this recording, including only verified hints.
     static func capture(
-        options: ASRRequestOptions, focus: FocusedInputResolver.Snapshot, identity: ContextInputIdentity
+        options: ASRRequestOptions, focus: FocusedInputResolver.Snapshot, identity: ContextInputIdentity,
+        includeNativeContext: Bool
     ) async -> ASRRequestOptions {
         let target = TargetApplicationContext(
             processIdentifier: focus.application.processIdentifier,
@@ -40,7 +41,8 @@ struct DoubaoOfflineContext: Equatable, Sendable {
         guard !Task.isCancelled else { return options }
         return requestOptions(from: options, snapshot: captured.snapshot,
                               expectedIdentity: identity, capturedIdentity: captured.binding?.identity,
-                              vocabulary: try? ProperNounPromptReferences.loadSnapshot())
+                              vocabulary: try? ProperNounPromptReferences.loadSnapshot(),
+                              includeNativeContext: includeNativeContext)
     }
 
     /// Freezes the vocabulary and its active corrections from the same dictionary transaction.
@@ -56,13 +58,22 @@ struct DoubaoOfflineContext: Equatable, Sendable {
     static func requestOptions(
         from options: ASRRequestOptions, snapshot: IntelliSenseContextSnapshot,
         expectedIdentity: ContextInputIdentity, capturedIdentity: ContextInputIdentity?,
-        vocabulary: @autoclosure () -> ProperNounPromptReferences.Snapshot?
+        vocabulary: @autoclosure () -> ProperNounPromptReferences.Snapshot?, includeNativeContext: Bool = true
     ) -> ASRRequestOptions {
-        guard let capturedIdentity, expectedIdentity.matches(capturedIdentity) else { return options }
+        guard let capturedIdentity, expectedIdentity.matches(capturedIdentity),
+              snapshot.availability == .full || snapshot.availability == .appAndControl else { return options }
         let dictionary = vocabulary()
         var result = options
-        if let dictionary { result.hotwords = dictionary.hotwords }
-        result.doubaoOfflineContext = Self(snapshot: snapshot, vocabulary: dictionary)
+        if let dictionary {
+            let nearbyText = snapshot.availability == .full ? ProperNounPromptReferences.nearbyText(
+                before: snapshot.contextBeforeCursor, after: snapshot.contextAfterCursor
+            ) : ""
+            result.hotwords = ProperNounPromptReferences.asrHotwords(
+                in: dictionary, nearbyText: nearbyText,
+                global: includeNativeContext ? dictionary.globalHotwords : options.hotwords
+            )
+        }
+        if includeNativeContext { result.doubaoOfflineContext = Self(snapshot: snapshot, vocabulary: dictionary) }
         return result
     }
 
@@ -77,8 +88,11 @@ struct DoubaoOfflineContext: Equatable, Sendable {
 
         leftText = snapshot.availability == .full ? Self.promptText(snapshot.contextBeforeCursor) : ""
         rightText = snapshot.availability == .full ? Self.promptText(snapshot.contextAfterCursor) : ""
+        let nearbyText = ProperNounPromptReferences.nearbyText(before: leftText, after: rightText)
         corrections = vocabulary.map {
-            ProperNounPromptReferences.offlineASRReferences(in: $0, bundleIdentifier: bundleIdentifier)
+            ProperNounPromptReferences.offlineASRReferences(
+                in: $0, bundleIdentifier: bundleIdentifier, nearbyText: nearbyText
+            )
                 .compactMap { reference in
                     let original = Self.promptText(reference.wrongText)
                     let modified = Self.promptText(reference.correctedText)

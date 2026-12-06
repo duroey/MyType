@@ -164,13 +164,32 @@ enum HotwordStorage {
     static func saveOrThrow(_ words: [String], notifyChanges: Bool) throws {
         try CorrectionVocabularyMutation.lock.withLock {
             let oldWords = notifyChanges ? readFile(userFileURL) : []
+            let removed = notifyChanges ? Set(oldWords.map { $0.lowercased() })
+                .subtracting(words.map { $0.lowercased() }) : []
+            let oldReferences = removed.isEmpty ? [] : ((try? LearnedCorrectionReferenceStorage.load()) ?? [])
             try writeFileOrThrow(words, to: userFileURL)
+            defer {
+                cacheLock.lock()
+                cachedUser = nil
+                cacheLock.unlock()
+            }
+            let retained = oldReferences.filter {
+                $0.contextualUse == nil || !removed.contains($0.correctedText.lowercased())
+            }
+            if retained.count != oldReferences.count {
+                do {
+                    try LearnedCorrectionReferenceStorage.save(retained)
+                } catch let writeError {
+                    do { try writeFileOrThrow(oldWords, to: userFileURL) }
+                    catch let rollbackError {
+                        throw CorrectionLearningPersistenceError(writeError: writeError, rollbackError: rollbackError)
+                    }
+                    throw writeError
+                }
+            }
             if notifyChanges {
                 CorrectionVocabularyMutation.noteManualHotwordsChange(from: oldWords, to: words)
             }
-            cacheLock.lock()
-            cachedUser = nil
-            cacheLock.unlock()
         }
         if notifyChanges { publishCorrectionLearningChange() }
     }
@@ -218,9 +237,9 @@ enum HotwordStorage {
 
     // MARK: - Effective (merge both stores)
 
-    /// Returns the user's hotwords (managed via Settings UI).
+    /// Returns the vocabulary eligible for a global hotword list or cloud table.
     static func loadEffective() -> [String] {
-        return load()
+        (try? ProperNounPromptReferences.loadSnapshot().globalHotwords) ?? []
     }
 
     // MARK: - Cloud-compatible words

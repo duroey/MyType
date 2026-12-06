@@ -47,8 +47,12 @@ struct ConcurrentRecordingTarget: @unchecked Sendable {
     ///   options: ASR settings captured at the start of the segment.
     /// Returns:
     ///   A request with permitted hints, or the original options if focus or privacy checks fail.
-    func doubaoOfflineOptions(from options: ASRRequestOptions) async -> ASRRequestOptions {
-        await DoubaoOfflineContext.capture(options: options, focus: focus, identity: identity)
+    func asrOptions(from options: ASRRequestOptions, provider: ASRProvider) async -> ASRRequestOptions {
+        guard provider.acceptsRequestHotwords,
+              provider != .volcano || options.boostingTableID?.isEmpty != false else { return options }
+        return await DoubaoOfflineContext.capture(
+            options: options, focus: focus, identity: identity, includeNativeContext: provider == .doubaoOffline
+        )
     }
 
     /// Revalidates the captured owner and control without switching focus.

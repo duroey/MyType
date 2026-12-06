@@ -435,6 +435,29 @@ private extension Optional where Wrapped == [ChineseTokenSpan] {
 }
 
 final class CorrectionLearningStoreTests: XCTestCase {
+    func testAConfirmedASREditCanExtendAnEarlierPolishingReference() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let earlier = CorrectionCandidate(
+            wrongText: "Sean", correctedText: "Shawn", sourceRecordID: "polish",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference, observedInASR: false
+        )
+        let later = CorrectionCandidate(
+            wrongText: "Sean", correctedText: "Shawn", sourceRecordID: "asr",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference, observedInASR: true
+        )
+        let firstReceipt = try XCTUnwrap(store.learn(earlier))
+        let laterReceipt = try XCTUnwrap(store.learn(later))
+        XCTAssertNil(try store.learn(later))
+        XCTAssertEqual(persistence.references.compactMap { $0.contextualUse?.observedInASR }, [false, true])
+        XCTAssertTrue(persistence.references.allSatisfy { $0.contextualUse?.scopesHotword == true })
+
+        try store.undo(firstReceipt)
+        XCTAssertEqual(persistence.hotwords, ["Shawn"])
+        try store.undo(laterReceipt)
+        XCTAssertEqual(persistence.hotwords, [])
+    }
+
     func testProperNameCorrectionCreatesASRHotwordAndContextReferenceOnly() throws {
         let persistence = FakeCorrectionPersistence()
         let store = CorrectionLearningStore(persistence: persistence)
@@ -762,7 +785,7 @@ final class CorrectionLearningEligibilityTests: XCTestCase {
     func testUserEditObservationTimingMatchesDesign() {
         let timing = UserEditObservationTiming.production
         XCTAssertEqual(timing.observationTimeout, .seconds(60))
-        XCTAssertEqual(timing.stableWindow, .milliseconds(800))
+        XCTAssertEqual(timing.stableWindow, .seconds(3))
         XCTAssertEqual(timing.readRetryDelay, .milliseconds(100))
         XCTAssertEqual(timing.resolverBudget, .milliseconds(10))
         XCTAssertEqual(timing.evidenceDecayHalfLifeDays, 90)

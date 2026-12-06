@@ -3,11 +3,17 @@ import Darwin
 
 /// A user-confirmed spelling example for contextual polishing, never a replacement rule.
 struct LearnedCorrectionReference: Codable, Equatable, Sendable {
+    struct ContextualUse: Codable, Equatable, Sendable {
+        let scopesHotword: Bool
+        let observedInASR: Bool
+    }
+
     let id: UUID
     let wrongText: String
     let correctedText: String
     let bundleIdentifier: String
     let createdAt: Date
+    let contextualUse: ContextualUse?
 
     /// Creates an independently undoable example from a proper-name correction.
     ///
@@ -18,12 +24,13 @@ struct LearnedCorrectionReference: Codable, Equatable, Sendable {
     ///   id: Stable ownership identity used by undo.
     ///   createdAt: Observation time for bounded, recent-first prompt selection.
     init(wrongText: String, correctedText: String, bundleIdentifier: String,
-         id: UUID = UUID(), createdAt: Date = Date()) {
+         id: UUID = UUID(), createdAt: Date = Date(), contextualUse: ContextualUse? = nil) {
         self.id = id
         self.wrongText = wrongText
         self.correctedText = correctedText
         self.bundleIdentifier = bundleIdentifier
         self.createdAt = createdAt
+        self.contextualUse = contextualUse
     }
 }
 

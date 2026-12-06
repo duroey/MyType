@@ -155,6 +155,30 @@ final class DoubaoOfflineProtocolTests: XCTestCase {
         XCTAssertEqual(options.doubaoOfflineContext?.corrections, [.init(originalWord: "麦泰普", modifiedWord: "MyType")])
     }
 
+    func testScopedWordReachesNativeAndInlineHotwordRequestsWithVerifiedContext() {
+        let identity = ContextInputIdentity(window: nil, controlIdentifier: "editor", controlDocument: "first",
+                                            windowDocument: nil, windowTitle: nil)
+        let reference = LearnedCorrectionReference(
+            wrongText: "冯记", correctedText: "冯骥", bundleIdentifier: "com.example.editor",
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        let vocabulary = ProperNounPromptReferences.Snapshot(references: [reference], hotwords: ["冯骥", "Manual"])
+        for includeNativeContext in [true, false] {
+            let options = DoubaoOfflineContext.requestOptions(
+                from: .init(hotwords: ["Manual"]), snapshot: cursorSnapshot(before: "制作人冯骥"),
+                expectedIdentity: identity, capturedIdentity: identity, vocabulary: vocabulary,
+                includeNativeContext: includeNativeContext
+            )
+            XCTAssertEqual(options.hotwords, ["冯骥", "Manual"])
+            if includeNativeContext {
+                XCTAssertEqual(options.doubaoOfflineContext?.corrections,
+                               [.init(originalWord: "冯记", modifiedWord: "冯骥")])
+            } else {
+                XCTAssertNil(options.doubaoOfflineContext)
+            }
+        }
+    }
+
     private func cursorSnapshot(
         before: String, after: String = "", availability: ContextAvailability = .full
     ) -> IntelliSenseContextSnapshot {
