@@ -70,6 +70,7 @@ final class AgentInboxUITests: XCTestCase {
                 opener: { session in
                     XCTAssertTrue(read.isEmpty)
                     opened.append(session)
+                    return .conversation
                 },
                 markRead: { read.append($0.id) }
             )
@@ -99,18 +100,25 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertNil(model.failure)
     }
 
-    /// Rejects unsupported navigation without substituting the session's workspace.
+    /// An application-only route keeps a notification unread and renders feedback in the active language.
     @MainActor
-    func testUnsupportedSessionDoesNotLaunchAReplacementConversation() async {
-        var opened = false
-        var markedRead = false
-        let model = AgentInboxViewModel(
-            opener: { _ in opened = true }, markRead: { _ in markedRead = true }
-        )
-        await model.open(fixture(status: .completed, capability: .unsupported))
-        XCTAssertFalse(opened)
-        XCTAssertFalse(markedRead)
-        XCTAssertEqual(model.failure, .cannotOpen)
+    func testApplicationOnlyOpeningKeepsInboxItemUnread() async {
+        for application in AgentDesktopApplication.allCases {
+            let item = fixture(application: application, status: .completed, capability: .unsupported)
+            let model = AgentInboxViewModel(opener: { session in
+                XCTAssertEqual(session, item.session)
+                return .applicationOnly
+            }, markRead: { _ in XCTFail("Opening only the application must preserve the inbox item") })
+            await model.open(item)
+            XCTAssertEqual(model.failedID, item.id)
+            XCTAssertEqual(model.failure, .openedApplicationOnly)
+            XCTAssertNil(model.openingID)
+            for language in [AppLanguage.zh, .en, .zh] {
+                let message = AgentInboxCopy.text(.openedApplicationOnly, language: language, application: application)
+                XCTAssertEqual(message, language == .zh ? "已打开 \(application.displayName)，未能定位原会话。"
+                    : "Opened \(application.displayName). The original conversation could not be located.")
+            }
+        }
     }
 
     /// Ensures only completed events reveal the panel and only manual opening requests focus.
@@ -185,7 +193,7 @@ final class AgentInboxUITests: XCTestCase {
         let controller = AgentInboxPanelController(
             storeProvider: { store }, present: { _ in isPresented = true }, dismiss: { isPresented = false }
         )
-        let model = AgentInboxViewModel(opener: { _ in }, markRead: { store.acknowledgeOpened($0) })
+        let model = AgentInboxViewModel(opener: { _ in .conversation }, markRead: { store.acknowledgeOpened($0) })
         controller.show()
         await model.open(selected)
         XCTAssertTrue(isPresented)
@@ -212,6 +220,7 @@ final class AgentInboxUITests: XCTestCase {
                     finish = continuation
                     started.fulfill()
                 }
+                return .conversation
             }, markRead: { _ in markedRead = true }
         )
         let opening = Task { await model.open(fixture(status: .completed)) }
@@ -231,7 +240,10 @@ final class AgentInboxUITests: XCTestCase {
             let item = fixture(application: provider, status: .completed)
             var acknowledged: [AgentInboxItem] = []
             let model = AgentInboxViewModel(
-                opener: { _ in XCTFail("Acknowledging must not navigate") },
+                opener: { _ in
+                    XCTFail("Acknowledging must not navigate")
+                    return .conversation
+                },
                 markRead: { acknowledged.append($0) }
             )
             model.acknowledge(item)

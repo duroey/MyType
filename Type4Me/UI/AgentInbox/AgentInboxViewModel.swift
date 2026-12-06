@@ -4,7 +4,7 @@ import Combine
 enum AgentInboxCopy {
     enum Label: CaseIterable {
         case title, close, emptyTitle, emptyDetail, unread, open, opening
-        case openFailed, cannotOpen, monitoringUnavailable, dismiss, dismissHint, showInbox, entryDetail
+        case openFailed, cannotOpen, openApplication, openedApplicationOnly, monitoringUnavailable, dismiss, dismissHint, showInbox, entryDetail
         case acknowledge, acknowledgeHint
         case running, waiting, idle, completed, interrupted, failed, unknown, input, approval
     }
@@ -17,7 +17,7 @@ enum AgentInboxCopy {
     ///
     /// Returns:
     ///   Chinese or English display text.
-    static func text(_ label: Label, language: AppLanguage) -> String {
+    static func text(_ label: Label, language: AppLanguage, application: AgentDesktopApplication? = nil) -> String {
         let values: (String, String)
         switch label {
         case .title: values = ("Agent 消息", "Agent inbox")
@@ -31,6 +31,9 @@ enum AgentInboxCopy {
         case .opening: values = ("正在打开会话…", "Opening conversation…")
         case .openFailed: values = ("会话未能打开，请检查对应应用后重试。", "Could not open this conversation. Check its app and try again.")
         case .cannotOpen: values = ("暂时无法定位原会话，请到对应应用查看。", "This conversation cannot be opened directly yet. Check its app.")
+        case .openApplication: values = ("在官方客户端中打开", "Open in the official app")
+        case .openedApplicationOnly:
+            return AgentConversationOpenResult.applicationOnlyMessage(application, language: language)
         case .monitoringUnavailable: values = ("消息监听暂不可用，请检查应用配置。", "Live updates are unavailable. Check the app configuration.")
         case .dismiss: values = ("从队列移除", "Remove from inbox")
         case .dismissHint: values = ("仅隐藏这条消息，不会结束会话或批准操作。", "Hides this update without stopping the conversation or approving anything.")
@@ -111,24 +114,25 @@ enum AgentInboxCopy {
 
 @MainActor
 final class AgentInboxViewModel: ObservableObject {
-    typealias Opener = @MainActor (AgentSessionDescriptor) async throws -> Void
+    typealias Opener = @MainActor (AgentSessionDescriptor) async throws -> AgentConversationOpenResult
 
     @Published private(set) var openingID: String?
     @Published private(set) var failedID: String?
     @Published private(set) var failure: AgentInboxCopy.Label?
     private let opener: Opener
     private let markRead: (AgentInboxItem) -> Void
+    private var navigationTask: Task<AgentConversationOpenResult, Error>?
     private var generation = 0
     var isBusy: Bool { openingID != nil }
 
     /// Creates a queue navigator with replaceable app launching and read receipts.
     ///
     /// Args:
-    ///   opener: Opens the exact original conversation; production never substitutes a directory.
+    ///   opener: Opens the selected conversation or its official application.
     ///   markRead: Acknowledges the selected snapshot after navigation or an explicit Got it action.
     init(
         opener: @escaping Opener = { session in
-            try await AgentDesktopLauncherService.shared.open(session, waitForReadReceipt: true)
+            try await AgentDesktopLauncherService.shared.openConversation(.session(session), waitForReadReceipt: true)
         },
         markRead: @escaping (AgentInboxItem) -> Void
     ) {
@@ -147,7 +151,7 @@ final class AgentInboxViewModel: ObservableObject {
         markRead(item)
     }
 
-    /// Opens an exact session when the user selects its queue row.
+    /// Opens the selected queue conversation, falling back to its official application.
     ///
     /// Args:
     ///   item: Selected queue snapshot, including its native identity.
@@ -158,22 +162,39 @@ final class AgentInboxViewModel: ObservableObject {
         guard !isBusy else { return }
         failure = nil
         failedID = nil
-        guard item.session.canOpenExistingConversation else {
+        guard !item.session.isChatGPTConversation || item.session.canOpenExistingConversation else {
             failedID = item.id
             failure = .cannotOpen
             return
         }
         openingID = item.id
         let token = generation
+        let opener = opener
+        let task = Task {
+            try Task.checkCancellation()
+            return try await opener(item.session)
+        }
+        navigationTask = task
+        defer {
+            if generation == token {
+                openingID = nil
+                navigationTask = nil
+            }
+        }
         do {
-            try await opener(item.session)
+            let result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: { task.cancel() }
             try Task.checkCancellation()
             guard generation == token else { return }
-            openingID = nil
-            markRead(item)
+            if result == .conversation {
+                markRead(item)
+            } else {
+                failedID = item.id
+                failure = .openedApplicationOnly
+            }
         } catch {
             guard generation == token else { return }
-            openingID = nil
             if error is WorkBuddyNavigationNotice { return }
             if error is CancellationError { return }
             if !Task.isCancelled, (error as? URLError)?.code != .cancelled {
@@ -191,6 +212,8 @@ final class AgentInboxViewModel: ObservableObject {
     ///   Nothing. Native sessions and in-memory queue items remain unchanged.
     func resetPresentation() {
         generation &+= 1
+        navigationTask?.cancel()
+        navigationTask = nil
         openingID = nil
         failedID = nil
         failure = nil

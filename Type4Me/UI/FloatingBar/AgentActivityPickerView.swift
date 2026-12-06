@@ -20,9 +20,9 @@ struct AgentActivityPickerGroup: Identifiable {
 enum AgentActivityPickerCopy {
     enum Label: CaseIterable {
         case title, cancel, rename, namePlaceholder, save, saving, shortcuts, updated
-        case unavailable, emptyTitle, emptyDetail, renameFailed, linkFailed, missingName, invalidName, staleActivity, link
+        case unavailable, openApplication, emptyTitle, emptyDetail, renameFailed, linkFailed, missingName, invalidName, staleActivity, link
         case weakMatch, rememberName
-        case historyEvidence, evidenceTime, historyReview, historyReadOnly, officialAntigravity
+        case historyEvidence, evidenceTime, historyReview
     }
 
     /// Renders interface copy without translating user-supplied activity or session names.
@@ -45,6 +45,7 @@ enum AgentActivityPickerCopy {
         case .shortcuts: copy = ("按 1–9 选择，Return 打开，Esc 取消", "Choose with 1–9, Return to open, Esc to cancel")
         case .updated: copy = ("更新于", "Updated")
         case .unavailable: copy = ("暂不支持定位原会话", "Opening this existing session is not supported yet")
+        case .openApplication: copy = ("在官方客户端中打开", "Open in the official app")
         case .emptyTitle: copy = ("没有找到事项", "No activities found")
         case .emptyDetail: copy = ("先在桌面 Agent 中创建会话，再打开此列表。", "Create a session in a desktop agent, then open this list again.")
         case .renameFailed: copy = ("称呼未保存，请重试。", "The name was not saved. Try again.")
@@ -57,9 +58,7 @@ enum AgentActivityPickerCopy {
         case .rememberName: copy = ("打开后会记住这个称呼", "This name will be remembered after opening the session")
         case .historyEvidence: copy = ("历史内容", "History excerpt")
         case .evidenceTime: copy = ("消息时间", "Message time")
-        case .officialAntigravity: copy = ("在 Antigravity 官方客户端打开", "Open in the official Antigravity app")
-        case .historyReadOnly: copy = ("可以查看命中的片段；暂时无法打开原会话。", "You can review the excerpts; opening the original session is unavailable.")
-        case .historyReview: copy = ("请核对历史内容，选择要继续的会话。", "Review the history excerpts and choose the conversation to continue.")
+        case .historyReview: copy = ("请核对历史内容并选择一条打开。", "Review the history excerpts and choose a result to open.")
         }
         return language == .zh ? copy.0 : copy.1
     }
@@ -95,8 +94,8 @@ enum AgentActivityPickerCopy {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let first = candidates.first else { return [] }
         if candidates.contains(where: { $0.evidence != nil }) {
-            guard candidates.contains(where: \.canOpen) else { return [.historyReadOnly] }
-            return candidates.contains(where: { $0.canOpen && !$0.isArchiveOnly }) ? [.historyReview, .rememberName] : [.historyReview]
+            return candidates.contains(where: { $0.session.canOpenExistingConversation && !$0.isArchiveOnly })
+                ? [.historyReview, .rememberName] : [.historyReview]
         }
         return first.score < AgentFuzzyMatcher.defaultThreshold
             ? [.weakMatch, .rememberName]
@@ -449,8 +448,8 @@ struct AgentActivityPickerView: View {
                                 .foregroundStyle(textColor.opacity(0.6))
                             }
                         }
-                        if candidate.antigravityArchiveID != nil || !candidate.canOpen {
-                            Text(copy(candidate.antigravityArchiveID == nil ? .unavailable : .officialAntigravity))
+                        if candidate.isArchiveOnly || !candidate.session.canOpenExistingConversation {
+                            Text(copy(candidate.canOpen ? .openApplication : .unavailable))
                                 .font(.system(size: 11))
                                 .foregroundStyle(textColor.opacity(0.65))
                                 .multilineTextAlignment(.leading)

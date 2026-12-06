@@ -2343,7 +2343,7 @@ final class AppState {
     nonisolated static func agentRoutingFeedbackStatus(for result: AgentRouterResult) -> MacActionResultStatus {
         if result.outcome == .matchedPreview || result.outcome == .selectionRequired || result.outcome == .cancelled
             || result.outcome == .handoffPrepared || result.outcome == .newTaskPrepared || result.outcome == .historyIndexUpdating
-            || result.outcome == .historyReadOnly {
+            || result.outcome == .openedProviderOnly {
             return .unsure
         }
         return result.handled ? .success : .failure

@@ -192,7 +192,7 @@ final class AgentRouterServiceTests: XCTestCase {
         XCTAssertEqual(rows.count, 2)
         XCTAssertEqual(Set(rows.map(\.application)), [.codex, .claudeCode])
         XCTAssertEqual(Set(rows.map(\.activityID)).count, 2)
-        XCTAssertTrue(rows.contains { $0.application == .claudeCode && !$0.canOpen })
+        XCTAssertTrue(rows.contains { $0.application == .claudeCode && $0.canOpen && !$0.session.canOpenExistingConversation })
         XCTAssertTrue(recorder.openedSessions().isEmpty)
         await router.cancelPendingSelection()
     }
@@ -404,7 +404,7 @@ final class AgentRouterServiceTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { $0.score < AgentFuzzyMatcher.defaultThreshold })
         XCTAssertTrue(rows.contains { $0.score > 0 })
         XCTAssertTrue(rows.contains { $0.sessionID == "unrelated" && $0.score == 0 })
-        XCTAssertTrue(rows.contains { $0.application == .claudeCode && !$0.canOpen })
+        XCTAssertTrue(rows.contains { $0.application == .claudeCode && $0.canOpen && !$0.session.canOpenExistingConversation })
         XCTAssertEqual(Set(rows.map(\.session.id)).count, rows.count)
         XCTAssertTrue(recorder.openedSessions().isEmpty)
     }
@@ -752,7 +752,7 @@ final class AgentRouterServiceTests: XCTestCase {
 
         let result = await router.handle("算法评估")
 
-        XCTAssertEqual(result.outcome, .unsupported)
+        XCTAssertEqual(result.outcome, .openedProviderOnly)
         XCTAssertTrue(recorder.openedSessions().isEmpty)
         XCTAssertFalse(result.message(language: .zh).isEmpty)
         XCTAssertFalse(result.message(language: .en).isEmpty)
@@ -841,12 +841,14 @@ final class AgentRouterServiceTests: XCTestCase {
             accessCheck: {}, accessRequester: {},
             store: store,
             catalogProvider: { await catalog.snapshot() },
-            opener: { session in
+            opener: { destination in
+                guard case .session(let session) = destination else { return .applicationOnly }
                 openingStarted.fulfill()
                 do {
                     try await Task.sleep(nanoseconds: Self.pausedOpeningNanoseconds)
                     try Task.checkCancellation()
                     recorder.recordOpen(session)
+                    return .conversation
                 } catch {
                     if error is CancellationError { openingCancelled.fulfill() }
                     throw error
@@ -902,9 +904,13 @@ final class AgentRouterServiceTests: XCTestCase {
             accessCheck: {}, accessRequester: {},
             store: store ?? makeStore(),
             catalogProvider: { await catalog.snapshot() },
-            opener: { session in
+            opener: { destination in
+                guard case .session(let session) = destination, session.canOpenExistingConversation else {
+                    return .applicationOnly
+                }
                 recorder.recordOpen(session)
                 if failOpening { throw MockError.openRejected }
+                return .conversation
             },
             chooser: { _, candidates, _, _ in
                 recorder.recordChoice(candidates)

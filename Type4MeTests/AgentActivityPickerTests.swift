@@ -230,7 +230,8 @@ final class AgentActivityPickerTests: XCTestCase {
         XCTAssertEqual(linked[0].activityID, target)
         XCTAssertEqual(linked[0].activityTitle, "周报")
         XCTAssertEqual(linked[1], renamed[1])
-        XCTAssertFalse(linked[1].canOpen)
+        XCTAssertTrue(linked[1].canOpen)
+        XCTAssertFalse(linked[1].session.canOpenExistingConversation)
     }
 
     /// Verifies a name is semantic user text rather than an empty or localized UI label.

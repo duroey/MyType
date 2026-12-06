@@ -283,13 +283,25 @@ final class AgentHistoryRoutingTests: XCTestCase {
     func testUnmappedWorkBuddyHitPreservesOwningSourceAndDoesNotOpenByTitle() async throws {
         let capture = Capture()
         let router = makeRouter(
-            sessions: [descriptor("work-recent", title: "MyType", application: .workBuddy)], capture: capture
+            sessions: [descriptor("work-recent", title: "MyType", application: .workBuddy)], capture: capture,
+            open: { destination in
+                guard case .session(let session) = destination else {
+                    XCTFail("Expected a native WorkBuddy membership check")
+                    return .applicationOnly
+                }
+                XCTAssertEqual(session.application, .workBuddy)
+                XCTAssertEqual(session.sessionID, "work-missing")
+                return .applicationOnly
+            }
         ) { _ in [.init(sessionID: "workbuddy:work-missing", agent: "workbuddy", snippet: "MyType")] }
         let result = await router.handle("WorkBuddy里的MyType")
-        XCTAssertEqual(result.outcome, .historyReadOnly)
+        XCTAssertEqual(result.outcome, .selectionRequired)
         let rows = await offeredRows(capture)
         XCTAssertEqual(rows.first?.application, .workBuddy)
-        XCTAssertEqual(rows.first?.canOpen, false)
+        XCTAssertEqual(rows.first?.canOpen, true)
+        let selection = await router.handle("第一条")
+        XCTAssertEqual(selection.outcome, .openedProviderOnly)
+        XCTAssertEqual(selection.application, .workBuddy)
         await router.cancelPendingSelection()
         XCTAssertTrue(capture.snapshot().1.isEmpty)
     }
@@ -462,17 +474,21 @@ final class AgentHistoryRoutingTests: XCTestCase {
             [AgentsViewSearchHit(sessionID: "codex:missing", agent: "codex", snippet: "MyType")]
         }
         let unmapped = await missing.handle("MyType", launch: false)
-        XCTAssertEqual(unmapped.outcome, .historyReadOnly)
+        XCTAssertEqual(unmapped.outcome, .selectionRequired)
         await missing.cancelPendingSelection()
     }
 
     func testAntigravityCLIHistoryUsesOfficialAppFallbackWithoutNativeCatalog() async throws {
         let capture = Capture()
         let identity = UUID(uuidString: "11111111-1111-4111-8111-111111111111")!
-        let router = makeRouter(sessions: [], capture: capture, unavailable: [.antigravity],
-                                antigravityArchiveOpener: { id in
-            XCTAssertEqual(id, identity)
-            return false
+        let router = makeRouter(sessions: [], capture: capture, unavailable: [.antigravity], open: { destination in
+            guard case .session(let session) = destination else {
+                XCTFail("Expected a native Antigravity membership check")
+                return .applicationOnly
+            }
+            XCTAssertEqual(session.application, .antigravity)
+            XCTAssertEqual(UUID(uuidString: session.sessionID), identity)
+            return .applicationOnly
         }) { _ in
             [.init(sessionID: "antigravity-cli:11111111-1111-4111-8111-111111111111",
                    agent: "antigravity-cli", snippet: "CLI excerpt")]
@@ -605,21 +621,40 @@ final class AgentHistoryRoutingTests: XCTestCase {
         XCTAssertTrue(capture.snapshot().1.isEmpty)
     }
 
-    /// Verifies a stale archive identifier cannot manufacture a desktop destination.
+    /// Opens only the official app for an unmapped Codex or Claude hit, even with a same-title session.
     ///
     /// Raises:
     ///   Error: Isolated router fixture creation failed.
     func testUnmappedHitDoesNotOpenOtherSession() async throws {
-        let capture = Capture()
-        let hit = AgentsViewSearchHit(sessionID: "codex:missing", agent: "codex", snippet: "目标事情")
-        let router = makeRouter(sessions: [descriptor("recent", title: "目标事情")], capture: capture) { _ in [hit] }
-        let result = await router.handle("目标事情")
-        XCTAssertEqual(result.outcome, .historyReadOnly)
-        let rows = await offeredRows(capture)
-        XCTAssertEqual(rows.first?.evidence?.snippet, "目标事情")
-        XCTAssertEqual(rows.first?.canOpen, false)
-        await router.cancelPendingSelection()
-        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        let cases: [(AgentDesktopApplication, AgentsViewSearchHit)] = [
+            (.codex, .init(sessionID: "codex:missing", agent: "codex", snippet: "目标事情")),
+            (.claudeCode, .init(sessionID: "22222222-2222-4222-8222-222222222222", agent: "claude", snippet: "目标事情")),
+        ]
+        for (application, hit) in cases {
+            let capture = Capture()
+            let router = makeRouter(sessions: [descriptor("recent", title: "目标事情", application: application)],
+                                    capture: capture, open: { destination in
+                guard case .application(let provider) = destination else {
+                    XCTFail("An unmapped history ID must not open a different conversation")
+                    return .applicationOnly
+                }
+                XCTAssertEqual(provider, application)
+                return .applicationOnly
+            }) { _ in [hit] }
+            let result = await router.handle("目标事情")
+            XCTAssertEqual(result.outcome, .selectionRequired)
+            let rows = await offeredRows(capture)
+            XCTAssertEqual(rows.first?.evidence?.snippet, "目标事情")
+            XCTAssertEqual(rows.first?.canOpen, true)
+            let selection = await router.handle("第一条")
+            XCTAssertEqual(selection.outcome, .openedProviderOnly)
+            XCTAssertEqual(selection.application, application)
+            XCTAssertFalse(selection.handled)
+            let continuation = await router.handle("继续上次")
+            XCTAssertEqual(continuation.outcome, .noPreviousActivity)
+            await router.cancelPendingSelection()
+            XCTAssertTrue(capture.snapshot().1.isEmpty)
+        }
     }
 
     /// Verifies a cancelled lookup cannot reopen the title route when history is skipped.
@@ -709,6 +744,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
     ///   absent: Providers without any local native metadata.
     ///   accessCheck: Isolated permission boundary used to reproduce access revocation.
     ///   chooser: Optional inert chooser override for explicit-selection fixtures.
+    ///   open: Optional destination assertion and navigation outcome.
     ///   now: Clock used to expire refinement context deterministically.
     ///   search: Injected history provider that never accesses real transcripts.
     ///
@@ -719,7 +755,7 @@ final class AgentHistoryRoutingTests: XCTestCase {
         unavailable: [AgentDesktopApplication] = [], absent: [AgentDesktopApplication] = [],
         accessCheck: @escaping @Sendable () throws -> Void = {},
         chooser: AgentRouterService.CandidateChooser? = nil,
-        antigravityArchiveOpener: @escaping AgentRouterService.AntigravityArchiveOpener = { _ in false },
+        open: AgentRouterService.SessionOpener? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         search: @escaping AgentRouterService.ContentSearchProvider
     ) -> AgentRouterService {
@@ -727,8 +763,13 @@ final class AgentHistoryRoutingTests: XCTestCase {
             accessCheck: accessCheck, accessRequester: {},
             store: store ?? AgentActivityStore(accessCheck: accessCheck, fileURL: root.appendingPathComponent("activities.json")),
             catalogProvider: { .init(sessions: sessions, unavailableApplications: unavailable, absentApplications: absent) },
-            opener: { capture.open($0) },
-            antigravityArchiveOpener: antigravityArchiveOpener,
+            opener: open ?? { destination in
+                guard case .session(let session) = destination, session.canOpenExistingConversation else {
+                    return .applicationOnly
+                }
+                capture.open(session)
+                return .conversation
+            },
             chooser: { query, rows, rename, link in
                 capture.offered(rows)
                 if let chooser { return await chooser(query, rows, rename, link) }

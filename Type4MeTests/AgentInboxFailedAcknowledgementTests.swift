@@ -30,7 +30,10 @@ final class AgentInboxFailedAcknowledgementTests: XCTestCase {
         for application in AgentDesktopApplication.allCases {
             let (store, selected) = try failedInbox(application: application)
             let model = AgentInboxViewModel(
-                opener: { _ in XCTFail("Local acknowledgement must not navigate") },
+                opener: { _ in
+                    XCTFail("Local acknowledgement must not navigate")
+                    return .conversation
+                },
                 markRead: { store.acknowledgeOpened($0) }
             )
             XCTAssertTrue(selected.canAcknowledge)
@@ -48,6 +51,7 @@ final class AgentInboxFailedAcknowledgementTests: XCTestCase {
             let model = AgentInboxViewModel(opener: { _ in
                 store.apply(.init(session: selected.session, status: .failed, pendingRequests: [],
                                   preview: selected.preview, nativeHasUnreadTurn: false, observedAt: self.date(3)))
+                return .conversation
             }, markRead: { store.acknowledgeOpened($0) })
             await model.open(selected)
             XCTAssertTrue(store.items.isEmpty)
@@ -101,8 +105,10 @@ final class AgentInboxFailedAcknowledgementTests: XCTestCase {
         for application in AgentDesktopApplication.allCases {
             let (store, selected) = try failedInbox(application: application)
             var openedID: String?
-            let model = AgentInboxViewModel(opener: { openedID = $0.id },
-                                           markRead: { store.acknowledgeOpened($0) })
+            let model = AgentInboxViewModel(opener: { session in
+                openedID = session.id
+                return .conversation
+            }, markRead: { store.acknowledgeOpened($0) })
             await model.open(selected)
             XCTAssertEqual(openedID, selected.id)
             XCTAssertTrue(store.items.isEmpty)

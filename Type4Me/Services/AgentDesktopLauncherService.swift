@@ -49,6 +49,22 @@ struct AgentDesktopInstallation: Equatable, Sendable {
     var isInstalled: Bool { applicationURL != nil }
 }
 
+enum AgentConversationDestination: Sendable {
+    case session(AgentSessionDescriptor)
+    case application(AgentDesktopApplication)
+}
+
+enum AgentConversationOpenResult: Equatable, Sendable {
+    case conversation
+    case applicationOnly
+
+    static func applicationOnlyMessage(_ application: AgentDesktopApplication? = nil, language: AppLanguage) -> String {
+        let name = application?.displayName ?? (language == .zh ? "应用" : "the app")
+        return language == .zh ? "已打开 \(name)，未能定位原会话。"
+            : "Opened \(name). The original conversation could not be located."
+    }
+}
+
 enum AgentDesktopLauncherError: LocalizedError, Equatable {
     case applicationNotInstalled(AgentDesktopApplication)
     case applicationRemoved(AgentDesktopApplication)
@@ -278,23 +294,35 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///   session: Exact native conversation selected from outside the inbox.
     ///   inbox: Memory-only store, replaceable for isolated navigation tests.
     ///   sessionAccessAllowed: Current consent, checked before and after opening.
+    ///   allowApplicationFallback: Whether an application-only launch is useful to the caller.
     /// Raises:
     ///   AgentDesktopLauncherError: The native route could not be opened.
+    @discardableResult
     @MainActor
     func openExistingConversation(
         _ session: AgentSessionDescriptor,
         inbox: AgentInboxStore? = nil,
-        sessionAccessAllowed: () -> Bool = { AgentSessionPrivacy.isAllowed }
-    ) async throws {
+        sessionAccessAllowed: () -> Bool = { AgentSessionPrivacy.isAllowed },
+        allowApplicationFallback: Bool = false
+    ) async throws -> AgentConversationOpenResult {
         // WorkBuddy's native observer consumes the completion on its read transition.
         let store = session.application != .workBuddy && sessionAccessAllowed() ? (inbox ?? .shared) : nil
         let completion = store?.items.first {
             $0.id == session.id && $0.status == .completed && $0.pendingRequests.isEmpty
         }
-        try await open(session, waitForReadReceipt: completion != nil)
+        let result: AgentConversationOpenResult
+        if allowApplicationFallback {
+            result = try await openConversation(.session(session), waitForReadReceipt: completion != nil,
+                                                sessionAccessAllowed: sessionAccessAllowed)
+        } else {
+            try await open(session, waitForReadReceipt: completion != nil)
+            result = .conversation
+        }
         try Task.checkCancellation()
-        guard let completion, sessionAccessAllowed() else { return }
-        store?.acknowledgeOpened(completion)
+        if result == .conversation, let completion, sessionAccessAllowed() {
+            store?.acknowledgeOpened(completion)
+        }
+        return result
     }
 
     /// Opens the selected conversation through the route that owns its identity.
@@ -316,27 +344,54 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                        waitForReadReceipt: waitForReadReceipt)
     }
 
-    /// Routes a CLI archive hit to the official app. Returns true only for verified exact navigation.
+    /// Attempts the native session route, then opens the official app if the session cannot be located.
     @MainActor
-    func openAntigravityArchive(_ identity: UUID) async throws -> Bool {
-        try AgentSessionPrivacy.requireAccess()
+    func openConversation(
+        _ destination: AgentConversationDestination,
+        waitForReadReceipt: Bool,
+        sessionAccessAllowed: () -> Bool = { AgentSessionPrivacy.isAllowed }
+    ) async throws -> AgentConversationOpenResult {
         try Task.checkCancellation()
-        guard let applicationURL = detectInstallation(for: .antigravity).applicationURL else {
-            throw AgentDesktopLauncherError.applicationNotInstalled(.antigravity)
+        guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+        let application: AgentDesktopApplication
+        switch destination {
+        case .session(let session):
+            application = session.application
+            if session.isChatGPTConversation {
+                try await open(session, waitForReadReceipt: waitForReadReceipt)
+                try Task.checkCancellation()
+                guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+                return .conversation
+            }
+            if session.canOpenExistingConversation {
+                do {
+                    try await open(session, waitForReadReceipt: waitForReadReceipt || application == .antigravity)
+                    try Task.checkCancellation()
+                    guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+                    return .conversation
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let error as AgentSessionPrivacyError {
+                    throw error
+                } catch let notice as WorkBuddyNavigationNotice {
+                    // WorkBuddy accepted the specific route and can still report the read asynchronously.
+                    throw notice
+                } catch {
+                    DebugFileLogger.log("agent navigation provider=\(application.rawValue) session_open_error=\((error as NSError).code)")
+                }
+            }
+        case .application(let provider):
+            application = provider
         }
-        try validateApplication(applicationURL, application: .antigravity)
-        do {
-            try await AntigravityDesktopNavigator.open(sessionID: identity.uuidString, applicationURL: applicationURL,
-                                                       waitForReadReceipt: true)
-            return true
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            try Task.checkCancellation()
-            try AgentSessionPrivacy.requireAccess()
-            try await openApplication(applicationURL, destinationURL: nil, application: .antigravity)
-            return false
+        try Task.checkCancellation()
+        guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+        guard let applicationURL = detectInstallation(for: application).applicationURL else {
+            throw AgentDesktopLauncherError.applicationNotInstalled(application)
         }
+        try await openApplication(applicationURL, destinationURL: nil, application: application)
+        try Task.checkCancellation()
+        guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+        return .applicationOnly
     }
 
     /// Opens the chosen desktop agent, project, or supported existing chat.

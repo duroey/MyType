@@ -605,6 +605,44 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         XCTAssertEqual(url?.absoluteString, "codex://threads/thread-abc_123")
     }
 
+    @MainActor
+    func testApplicationFallbackUsesOnlyTheOfficialBundleForEveryProvider() async throws {
+        for application in AgentDesktopApplication.allCases {
+            let app = try makeApplication(named: try XCTUnwrap(application.applicationNames.first), application: application)
+            let recorder = Recorder()
+            let result = try await makeService(recorder: recorder).openConversation(
+                .application(application), waitForReadReceipt: true, sessionAccessAllowed: { true }
+            )
+            XCTAssertEqual(result, .applicationOnly)
+            XCTAssertEqual(recorder.opens.map { $0.0 }, [app])
+            XCTAssertNil(recorder.opens.first?.1)
+            XCTAssertTrue(recorder.commands.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testRejectedExactRouteFallsBackAndKeepsUnreadCompletion() async throws {
+        let app = try makeApplication(named: "Codex.app", application: .codex)
+        let recorder = Recorder()
+        let service = makeService(applicationOpener: { appURL, destination in
+            recorder.recordOpen(appURL, destinationURL: destination)
+            if destination != nil { throw StubError.rejected }
+        })
+        let inbox = AgentInboxStore()
+        let session = inboxSession()
+        inbox.apply(.init(session: session, status: .completed, completionID: "turn"))
+        defer { inbox.cancelCompletionAlerts() }
+
+        let result = try await service.openExistingConversation(session, inbox: inbox, sessionAccessAllowed: { true },
+                                                                allowApplicationFallback: true)
+
+        XCTAssertEqual(result, .applicationOnly)
+        XCTAssertEqual(recorder.opens.map { $0.0 }, [app, app])
+        XCTAssertEqual(recorder.opens.map { $0.1?.absoluteString }, ["codex://threads/inbox-chat", nil])
+        XCTAssertEqual(inbox.items.first?.id, session.id)
+        XCTAssertEqual(inbox.items.first?.isUnread, true)
+    }
+
     /// Opening from search or handoff consumes the completed update for the exact native session.
     @MainActor
     func testExistingConversationOpenConsumesItsExactCompletion() async throws {
@@ -619,8 +657,10 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
             inbox.apply(.init(session: session, status: .completed, completionID: "turn"))
         }
 
-        try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true })
+        let result = try await service.openExistingConversation(selected, inbox: inbox, sessionAccessAllowed: { true },
+                                                                allowApplicationFallback: true)
 
+        XCTAssertEqual(result, .conversation)
         XCTAssertEqual(recorder.opens.map { $0.1?.absoluteString }, ["codex://threads/inbox-chat"])
         XCTAssertEqual(Set(inbox.items.map(\.id)), Set([sameTitle.id, sameID.id]))
         inbox.cancelCompletionAlerts()

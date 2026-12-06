@@ -181,7 +181,8 @@ private struct AgentInboxRow: View {
                 }
             }
             if let failure {
-                Text(copy(failure)).font(.system(size: 12)).foregroundStyle(TF.settingsAccentRed)
+                Text(copy(failure)).font(.system(size: 12))
+                    .foregroundStyle(failure == .openedApplicationOnly ? TF.settingsTextSecondary : TF.settingsAccentRed)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -238,16 +239,23 @@ private struct AgentInboxRow: View {
                 if isOpening {
                     Text(copy(.opening)).font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
                 } else if !item.session.canOpenExistingConversation {
-                    Text(copy(.cannotOpen)).font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
+                    Text(copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication))
+                        .font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).disabled(isBusy || !item.session.canOpenExistingConversation)
-        .help(copy(.open))
+        .buttonStyle(.plain)
+        .disabled(isBusy || (item.session.isChatGPTConversation && !item.session.canOpenExistingConversation))
+        .help(navigationHint)
         .accessibilityLabel(AgentInboxCopy.accessibilityLabel(for: item, language: language))
-        .accessibilityHint(copy(.open))
+        .accessibilityHint(navigationHint)
+    }
+
+    private var navigationHint: String {
+        if item.session.canOpenExistingConversation { return copy(.open) }
+        return copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication)
     }
 
     /// Translates interface copy while preserving the native message body.
@@ -258,7 +266,7 @@ private struct AgentInboxRow: View {
     /// Returns:
     ///   Localized copy.
     private func copy(_ label: AgentInboxCopy.Label) -> String {
-        AgentInboxCopy.text(label, language: language)
+        AgentInboxCopy.text(label, language: language, application: item.session.application)
     }
 
     /// Selects restrained status accents from the existing settings palette.

@@ -67,6 +67,14 @@ final class AgentRoutingFeedbackTests: XCTestCase {
         XCTAssertEqual(state.barPhase, .error)
         XCTAssertEqual(state.feedbackMessage(for: .zh), "暂不能从外部定位 Claude Code 的这个原会话。")
         XCTAssertEqual(state.feedbackMessage(for: .en), "This existing Claude Code conversation cannot be located externally yet.")
+        let appOnly = AgentRouterResult(outcome: .openedProviderOnly, application: .workBuddy)
+        state.showAgentRoutingResult(appOnly)
+        XCTAssertEqual(state.feedbackKind, .macActionUnsure)
+        XCTAssertFalse(appOnly.handled)
+        XCTAssertEqual(appOnly.historyStatus, "agent_app_opened")
+        XCTAssertEqual(state.feedbackMessage(for: .zh), "已打开 WorkBuddy，未能定位原会话。")
+        XCTAssertEqual(state.feedbackMessage(for: .en), "Opened WorkBuddy. The original conversation could not be located.")
+        XCTAssertEqual(state.feedbackMessage(for: .zh), "已打开 WorkBuddy，未能定位原会话。")
         state.cancel()
     }
 

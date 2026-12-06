@@ -601,6 +601,29 @@ actor AgentsViewSearchService {
         }
     }
 
+    /// Only the adapters that verify membership in the native app can try an unmapped archive ID.
+    nonisolated static func archiveSession(for hit: AgentsViewSearchHit) -> AgentSessionDescriptor? {
+        let prefix = hit.agent + ":"
+        guard !hit.subordinate, hit.sessionID.hasPrefix(prefix) else { return nil }
+        let id = String(hit.sessionID.dropFirst(prefix.count))
+        let application: AgentDesktopApplication
+        let capability: AgentSessionOpenCapability
+        switch hit.agent {
+        case "workbuddy":
+            guard WorkBuddyNativeSession.isValidID(id) else { return nil }
+            application = .workBuddy
+            capability = .workBuddyNativeNavigation
+        case "antigravity", "antigravity-cli":
+            guard UUID(uuidString: id) != nil else { return nil }
+            application = .antigravity
+            capability = .antigravityLocalNavigation
+        default:
+            return nil
+        }
+        return .init(sessionID: id, application: application, title: "", workspacePath: nil,
+                     updatedAt: hit.timestamp?.timeIntervalSince1970 ?? 0, matchTexts: [], openCapability: capability)
+    }
+
     /// Joins a search identity to one exact native conversation without guessing from paths.
     ///
     /// Args:
@@ -618,7 +641,7 @@ actor AgentsViewSearchService {
             guard hit.sessionID.hasPrefix(prefix) else { return nil }
             let nativeID = String(hit.sessionID.dropFirst(prefix.count))
             guard AgentSessionMetadataValidation.isValidIdentifier(nativeID) else { return nil }
-            let matches = sessions.filter { $0.application == .codex && $0.sessionID == nativeID }
+            let matches = sessions.filter { $0.application == .codex && !$0.isChatGPTConversation && $0.sessionID == nativeID }
             return matches.count == 1 ? matches.first : nil
         case "claude":
             guard let engineID = UUID(uuidString: hit.sessionID) else { return nil }
@@ -628,16 +651,11 @@ actor AgentsViewSearchService {
             }
             return matches.count == 1 ? matches.first : nil
         case "workbuddy":
-            let prefix = "workbuddy:"
-            guard !hit.subordinate, hit.sessionID.hasPrefix(prefix) else { return nil }
-            let nativeID = String(hit.sessionID.dropFirst(prefix.count))
-            guard WorkBuddyNativeSession.isValidID(nativeID) else { return nil }
-            let matches = sessions.filter { $0.application == .workBuddy && $0.sessionID == nativeID }
+            guard let archive = archiveSession(for: hit) else { return nil }
+            let matches = sessions.filter { $0.application == .workBuddy && $0.sessionID == archive.sessionID }
             return matches.count == 1 ? matches.first : nil
         case "antigravity":
-            let prefix = "antigravity:"
-            guard !hit.subordinate, hit.sessionID.hasPrefix(prefix),
-                  let nativeID = UUID(uuidString: String(hit.sessionID.dropFirst(prefix.count))) else { return nil }
+            guard let archive = archiveSession(for: hit), let nativeID = UUID(uuidString: archive.sessionID) else { return nil }
             let matches = sessions.filter { $0.application == .antigravity && UUID(uuidString: $0.sessionID) == nativeID }
             return matches.count == 1 ? matches.first : nil
         default:

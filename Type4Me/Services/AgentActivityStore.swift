@@ -20,6 +20,7 @@ struct AgentActivityEvidence: Equatable, Sendable {
     let timestamp: Date?
     let ordinal: Int?
     var archiveSource: String? = nil
+    var archiveSession: AgentSessionDescriptor? = nil
 }
 
 struct AgentActivityCandidate: Equatable, Identifiable, Sendable {
@@ -35,13 +36,13 @@ struct AgentActivityCandidate: Equatable, Identifiable, Sendable {
     var application: AgentDesktopApplication { session.application }
     var isArchiveOnly: Bool { evidence?.archiveSource != nil }
     var sourceDisplayName: String { evidence?.archiveSource == "antigravity-cli" ? "Antigravity CLI" : session.sourceDisplayName }
-    /// The archive ID is not a native destination. The official app must verify membership before navigation.
-    var antigravityArchiveID: UUID? {
-        let prefix = "archive:antigravity-cli:antigravity-cli:"
-        guard evidence?.archiveSource == "antigravity-cli", session.sessionID.hasPrefix(prefix) else { return nil }
-        return UUID(uuidString: String(session.sessionID.dropFirst(prefix.count)))
+    var canOpen: Bool { !session.isChatGPTConversation || session.canOpenExistingConversation }
+
+    var destination: AgentConversationDestination {
+        if !isArchiveOnly { return .session(session) }
+        if let archiveSession = evidence?.archiveSession { return .session(archiveSession) }
+        return .application(application)
     }
-    var canOpen: Bool { antigravityArchiveID != nil || (!isArchiveOnly && session.canOpenExistingConversation) }
 }
 
 enum AgentActivityStoreError: LocalizedError, Equatable {

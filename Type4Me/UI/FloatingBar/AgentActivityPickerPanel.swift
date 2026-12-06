@@ -169,7 +169,7 @@ final class AgentActivityPickerPanelController {
     ///   requestID: Request that owns this selection callback.
     ///
     /// Returns:
-    ///   Nothing. Returns an updated candidate only when it can open its original conversation.
+    ///   Nothing. Returns a candidate for conversation navigation or application fallback.
     private func select(sessionID: String, requestID: UUID) {
         guard request?.id == requestID, !state.isUpdating,
               let candidate = state.candidates.first(where: { $0.session.id == sessionID }),

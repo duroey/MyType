@@ -59,7 +59,10 @@ final class AgentSessionAccessBoundaryTests: XCTestCase {
                 permission.record("catalog")
                 return .init(sessions: [], unavailableApplications: [])
             },
-            opener: { _ in permission.record("open") },
+            opener: { _ in
+                permission.record("open")
+                return .conversation
+            },
             chooser: { _, _, _, _ in permission.record("chooser"); return nil },
             resultSink: { _ in permission.record("result") })
 
@@ -85,7 +88,10 @@ final class AgentSessionAccessBoundaryTests: XCTestCase {
             catalogProvider: {
                 permission.revoke()
                 return .init(sessions: [candidate], unavailableApplications: [])
-            }, opener: { _ in permission.record("open") },
+            }, opener: { _ in
+                permission.record("open")
+                return .conversation
+            },
             chooser: { _, _, _, _ in permission.record("chooser"); return nil }, resultSink: { _ in })
 
         let result = await router.browse()
