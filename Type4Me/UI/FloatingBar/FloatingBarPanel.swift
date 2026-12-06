@@ -302,7 +302,6 @@ final class FloatingBarController {
             _ = state.barPhase
             _ = state.lookToSpeakState
             _ = state.isLookToSpeakStartPending
-            _ = state.ambientCalibrationSeconds
             _ = state.currentMode
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -339,7 +338,6 @@ final class FloatingBarController {
         let processing = state.barPhase == .processing || state.barPhase == .recovering
         let language = AppLanguage.current
         let badge = CameraCompanionBadge.resolve(
-            calibrationSeconds: state.ambientCalibrationSeconds,
             sessionCount: AgentInboxSummary(items: AgentInboxStore.shared.items).count,
             agentEngaged: PersonalAgentEngagement.resolve(
                 phase: state.barPhase, modeID: state.currentMode.id

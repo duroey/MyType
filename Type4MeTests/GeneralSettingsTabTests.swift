@@ -2,27 +2,6 @@ import XCTest
 @testable import Type4Me
 
 final class GeneralSettingsTabTests: XCTestCase {
-    /// One retained calibration result must render in the language selected at display time.
-    func testNoiseCalibrationFeedbackRendersBothLanguagesFromTheSameState() {
-        let progress = GeneralSettingsTab.NoiseCalibrationFeedback.calibrating(duration: 1.5)
-        XCTAssertEqual(progress.message(english: false), "请保持安静 1.5 秒")
-        XCTAssertEqual(progress.message(english: true), "Keep quiet for 1.5 seconds")
-
-        let result = GeneralSettingsTab.NoiseCalibrationFeedback.calibrated(noiseFloor: 12, threshold: 50)
-        XCTAssertEqual(result.message(english: false), "底噪 12，初始阈值 50")
-        XCTAssertEqual(result.message(english: true), "Noise 12, initial threshold 50")
-    }
-
-    /// The shared calibration window retains its fractional duration in both languages.
-    func testSharedNoiseCalibrationDurationRendersBothLanguages() {
-        let progress = GeneralSettingsTab.NoiseCalibrationFeedback.calibrating(
-            duration: NoiseFloorCalibrationConfiguration.duration
-        )
-        XCTAssertEqual(progress.message(english: false), "请保持安静 1.5 秒")
-        XCTAssertEqual(progress.message(english: true), "Keep quiet for 1.5 seconds")
-        XCTAssertEqual(progress.message(english: false), "请保持安静 1.5 秒")
-    }
-
     /// Half-second countdown boundaries never display zero before the final valid audio frame.
     func testNoiseCalibrationRemainingAudioUsesSharedFrameDuration() {
         for (frames, expected) in [(150, 1.5), (76, 1.5), (75, 1.5), (51, 1.5),
@@ -42,43 +21,6 @@ final class GeneralSettingsTabTests: XCTestCase {
         XCTAssertEqual(unavailable.message(english: false), "正在等待麦克风音频，收到后继续校准")
         XCTAssertEqual(unavailable.message(english: true),
                        "Waiting for microphone audio. Calibration will resume when audio arrives.")
-    }
-
-    /// Disabled, blocked, and failed feedback must not retain a previously selected UI language.
-    func testNoiseCalibrationFailureFeedbackIsSemantic() {
-        XCTAssertNil(GeneralSettingsTab.NoiseCalibrationFeedback.idle.message(english: false))
-        XCTAssertNil(GeneralSettingsTab.NoiseCalibrationFeedback.idle.message(english: true))
-        let blocked = GeneralSettingsTab.NoiseCalibrationFeedback.recordingActive
-        XCTAssertEqual(blocked.message(english: false), "正在录音，不能重新校准底噪")
-        XCTAssertEqual(blocked.message(english: true), "Recording is active; cannot recalibrate")
-        let failed = GeneralSettingsTab.NoiseCalibrationFeedback.failed
-        XCTAssertEqual(failed.message(english: false), "底噪校准失败，请检查麦克风后重试")
-        XCTAssertEqual(failed.message(english: true), "Calibration failed. Check your microphone and try again.")
-    }
-
-    /// Turning the parent off or cancelling the task must prevent a late calibration result from applying.
-    func testCancelledOrDisabledNoiseCalibrationCannotApply() {
-        let request = UUID()
-        XCTAssertTrue(GeneralSettingsTab.shouldApplyNoiseCalibrationResult(
-            requestID: request, currentRequestID: request, parentEnabled: true, isCancelled: false
-        ))
-        XCTAssertFalse(GeneralSettingsTab.shouldApplyNoiseCalibrationResult(
-            requestID: request, currentRequestID: request, parentEnabled: false, isCancelled: false
-        ))
-        XCTAssertFalse(GeneralSettingsTab.shouldApplyNoiseCalibrationResult(
-            requestID: request, currentRequestID: request, parentEnabled: true, isCancelled: true
-        ))
-    }
-
-    /// Re-enabling the parent cannot revive a cancelled or superseded request token.
-    func testReenabledParentCannotReviveAnOldNoiseCalibration() {
-        let previous = UUID()
-        XCTAssertFalse(GeneralSettingsTab.shouldApplyNoiseCalibrationResult(
-            requestID: previous, currentRequestID: nil, parentEnabled: true, isCancelled: false
-        ))
-        XCTAssertFalse(GeneralSettingsTab.shouldApplyNoiseCalibrationResult(
-            requestID: previous, currentRequestID: UUID(), parentEnabled: true, isCancelled: false
-        ))
     }
 
     /// Guards the UI boundary without opening hardware or changing real preferences.

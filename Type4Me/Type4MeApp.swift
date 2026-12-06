@@ -829,28 +829,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NoiseFloorCalibrator.waitForFocusAudioRelease = { [weak self] in
             await self?.focusWakeupController?.waitForAudioRelease() ?? true
         }
-        NotificationCenter.default.addObserver(
-            forName: .noiseFloorCalibrationWillStart,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { [weak self] in
-                self?.appState.ambientCalibrationSeconds = NoiseFloorCalibrationConfiguration.duration
-                self?.focusWakeupController?.stop()
-            }
-        }
-
-        NotificationCenter.default.addObserver(
-            forName: .noiseFloorCalibrationDidFinish,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { [weak self] in
-                self?.appState.ambientCalibrationSeconds = 0
-                self?.syncFocusWakeupState()
-            }
-        }
-
         // Suppress/resume hotkeys during hotkey recording
         NotificationCenter.default.addObserver(
             forName: .hotkeyRecordingDidStart,
@@ -884,7 +862,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.startHotkeyWithRetry()
             self.reconcileRememberedMicrophoneProfile(restartFocusWakeup: false)
-            if self.isFocusWakeupEnabled(), Self.shouldCalibrateNoiseFloorAtStartup() {
+            let inputDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
+            if Self.shouldCalibrateNoiseFloorAtStartup(deviceUID: inputDeviceUID) {
                 Task {
                     await NoiseFloorCalibrator.calibrateIfNeeded()
                     await MainActor.run {
@@ -1183,17 +1162,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.isFocusWakeupEnabledSetting()
     }
 
-    /// Returns whether startup should calibrate ambient noise.
-    ///
-    /// Args:
-    ///   defaults: User defaults store containing the Auto Focus preference.
-    ///
-    /// Returns:
-    ///   `true` when Auto Focus is enabled.
+    /// Starts ambient sampling only for a microphone still using the initial trigger threshold.
     nonisolated static func shouldCalibrateNoiseFloorAtStartup(
-        defaults: UserDefaults = .standard
+        deviceUID: String? = nil, defaults: UserDefaults = .standard
     ) -> Bool {
         isFocusWakeupEnabledSetting(defaults: defaults)
+            && FocusVoiceStandard.openingThreshold(deviceUID: deviceUID, defaults: defaults) == nil
     }
 
     /// Returns the persisted Auto Focus preference.

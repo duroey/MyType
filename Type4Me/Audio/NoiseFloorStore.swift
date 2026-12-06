@@ -18,7 +18,6 @@ struct NoiseFloorCalibrationResult: Sendable {
     let duration: TimeInterval
     let message: String?
     let error: String?
-    var run: NoiseFloorCalibrationRun?
 }
 
 enum NoiseFloorStore {
@@ -178,18 +177,6 @@ enum NoiseFloorCalibrator {
 
     /// Reports capture ownership until its cleanup has actually returned.
     static var isCalibrating: Bool { runs.withLock { $0.active != nil } }
-
-    /// Rejects a completed result after opt-out or a newer calibration request.
-    ///
-    /// Args:
-    ///   result: Metadata returned by this process's calibration service.
-    /// Returns:
-    ///   True only for the latest successful run while Auto Focus remains enabled.
-    static func canApply(_ result: NoiseFloorCalibrationResult) -> Bool {
-        guard result.success, FocusWakeupSettings.isEnabled(), let run = result.run else { return false }
-        let isLatest = runs.withLock { $0.latest === run }
-        return isLatest && run.isActive
-    }
 
     /// Waits for calibration cleanup before another feature may take the microphone.
     ///
@@ -361,8 +348,7 @@ enum NoiseFloorCalibrator {
             threshold: threshold,
             duration: duration,
             message: "底噪校准完成",
-            error: nil,
-            run: run
+            error: nil
         )
     }
 

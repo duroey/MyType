@@ -17,6 +17,17 @@ final class AppStartupPolicyTests: XCTestCase {
         XCTAssertTrue(AppDelegate.shouldCalibrateNoiseFloorAtStartup(defaults: defaults))
     }
 
+    @MainActor
+    func testStartupUsesTheSavedVoiceStandardForItsMicrophone() {
+        let suiteName = "AppStartupPolicyTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(FocusVoiceStandard.record(.init(deviceUID: "learned-mic", rms: 200), defaults: defaults))
+        XCTAssertFalse(AppDelegate.shouldCalibrateNoiseFloorAtStartup(deviceUID: "learned-mic", defaults: defaults))
+        XCTAssertTrue(AppDelegate.shouldCalibrateNoiseFloorAtStartup(deviceUID: "new-mic", defaults: defaults))
+    }
+
     /// Focus wakeup keeps the bar in `.focusWaiting` while a text field has
     /// focus; typed input must still be reachable from there.
     func testManualInputCanBeginWhileFocusWakeupIsWaiting() {

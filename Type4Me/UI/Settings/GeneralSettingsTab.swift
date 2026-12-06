@@ -63,9 +63,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @State private var isRequestingCameraPermission = false
     @State private var availableMicrophones: [AudioInputDevice] = []
     @State private var availableSpeakers: [(uid: String, name: String)] = []
-    @State private var noiseCalibrationTask: Task<Void, Never>?
-    @State private var noiseCalibrationRequestID: UUID?
-    @State private var noiseCalibrationStatus: NoiseCalibrationFeedback = .idle
     @State private var launcherModes: [ProcessingMode] = ModeStorage().load()
     @State private var launcherHotkeyRecordingTarget: RecordingTarget?
     @State private var launcherInstallations: [AgentDesktopInstallation] = []
@@ -86,53 +83,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         case focusWakeup
     }
 
-    /// Retains calibration meaning so an existing result can follow live language changes.
-    enum NoiseCalibrationFeedback: Equatable {
-        case idle
-        case calibrating(duration: TimeInterval)
-        case calibrated(noiseFloor: Int, threshold: Int)
-        case recordingActive
-        case failed
-
-        /// Renders this feedback using the language currently selected in Settings.
-        ///
-        /// Args:
-        ///   english: Whether the current interface language is English.
-        /// Returns:
-        ///   Localized progress or result, or nil when no calibration feedback is visible.
-        func message(english: Bool) -> String? {
-            switch self {
-            case .idle: return nil
-            case .calibrating(let duration):
-                let seconds = NoiseFloorCalibrationConfiguration.formattedSeconds(duration)
-                return english ? "Keep quiet for \(seconds) seconds" : "请保持安静 \(seconds) 秒"
-            case .calibrated(let noiseFloor, let threshold):
-                return english ? "Noise \(noiseFloor), initial threshold \(threshold)" : "底噪 \(noiseFloor)，初始阈值 \(threshold)"
-            case .recordingActive:
-                return english ? "Recording is active; cannot recalibrate" : "正在录音，不能重新校准底噪"
-            case .failed:
-                return english ? "Calibration failed. Check your microphone and try again." : "底噪校准失败，请检查麦克风后重试"
-            }
-        }
-    }
-
-    /// Rejects completed calibration work after cancellation, replacement, or parent shutdown.
-    ///
-    /// Args:
-    ///   requestID: Token captured when the UI started this calibration.
-    ///   currentRequestID: Token still owned by the visible settings operation.
-    ///   parentEnabled: Current Auto Focus master preference.
-    ///   isCancelled: Whether the asynchronous task has been cancelled.
-    /// Returns:
-    ///   True only when the same active request can still apply its result.
-    nonisolated static func shouldApplyNoiseCalibrationResult(
-        requestID: UUID, currentRequestID: UUID?, parentEnabled: Bool, isCancelled: Bool
-    ) -> Bool {
-        requestID == currentRequestID && parentEnabled && !isCancelled
-    }
-
     private static let focusChildIndent: CGFloat = 18
-    private var isCalibratingNoise: Bool { noiseCalibrationTask != nil }
 
     /// Resolves mutually exclusive microphone-owning feature preferences.
     ///
@@ -395,14 +346,14 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         }
         .onChange(of: focusWakeupEnabled) { _, enabled in
             if !enabled {
-                cancelSettingsCalibrations()
+                cancelLookToSpeakCalibration()
             } else if lookToSpeakEnabled {
                 requestLookToSpeakCameraPermissionIfNeeded()
             }
             NotificationCenter.default.post(name: .focusWakeupSettingDidChange, object: nil)
         }
         .onDisappear {
-            cancelSettingsCalibrations()
+            cancelLookToSpeakCalibration()
         }
         .onReceive(NotificationCenter.default.publisher(for: .modesDidChange)) { _ in
             reloadLauncherModes()
@@ -839,8 +790,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             if focusWakeupEnabled {
                 VStack(alignment: .leading, spacing: 0) {
                     SettingsDivider()
-                    noiseCalibrationRow
-                    SettingsDivider()
                     focusWakeupModeRow
                     SettingsDivider()
                     lookToSpeakRow
@@ -1042,7 +991,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         micKeepAlive = resolved.micKeepAlive
         focusWakeupEnabled = resolved.focusWakeupEnabled
         if !resolved.focusWakeupEnabled {
-            cancelSettingsCalibrations()
+            cancelLookToSpeakCalibration()
             // Explicit transitions cannot rely on a later, potentially coalesced AppStorage callback.
             NoiseFloorCalibrator.cancel()
         }
@@ -1050,47 +999,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         // The app coordinator waits for Focus teardown before enabling keep-alive,
         // including changes that leave Focus disabled throughout.
         NotificationCenter.default.post(name: .focusWakeupSettingDidChange, object: nil)
-    }
-
-    private var noiseCalibrationRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Text(L("环境底噪", "Noise Floor").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(TF.settingsTextTertiary)
-                Text("|")
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary.opacity(0.5))
-                Text(L("用于自动启动和判停", "For wake and stop thresholds"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary)
-            }
-            HStack(spacing: 8) {
-                Button {
-                    recalibrateNoiseFloor()
-                } label: {
-                    Text(isCalibratingNoise ? L("校准中...", "Calibrating...") : L("重新校准底噪", "Recalibrate"))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isCalibratingNoise ? TF.settingsTextTertiary : TF.settingsText)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(TF.settingsCardAlt)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(!focusWakeupEnabled || isCalibratingNoise)
-            }
-            if let message = noiseCalibrationStatus.message(english: language == "en") {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary)
-                    .lineLimit(2)
-            }
-        }
-        .padding(.vertical, 6)
     }
 
     private var focusWakeupModeRow: some View {
@@ -1554,74 +1462,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         }
     }
 
-    /// Runs a manual bottom-noise calibration from Settings.
-    ///
-    /// The behavior mirrors the Python MyType Web UI: reject active recordings,
-    /// ask the user to stay quiet, pause focus listening, then show either the
-    /// measured noise floor and stop threshold or the calibration error.
-    private func recalibrateNoiseFloor() {
-        guard FocusWakeupSettings.isEnabled(), !isCalibratingNoise else { return }
-        if appState.barPhase == .recording || appState.barPhase == .preparing {
-            noiseCalibrationStatus = .recordingActive
-            return
-        }
-
-        let calibrationDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
-        let duration = NoiseFloorCalibrationConfiguration.duration
-        let requestID = UUID()
-        noiseCalibrationRequestID = requestID
-        noiseCalibrationStatus = .calibrating(duration: duration)
-        NotificationCenter.default.post(name: .noiseFloorCalibrationWillStart, object: nil)
-
-        noiseCalibrationTask = Task { @MainActor in
-            defer {
-                // Every start releases the coordinator, including cancellation before capture opens.
-                NotificationCenter.default.post(name: .noiseFloorCalibrationDidFinish, object: nil)
-                noiseCalibrationTask = nil
-                if noiseCalibrationRequestID == requestID { noiseCalibrationRequestID = nil }
-            }
-            guard Self.shouldApplyNoiseCalibrationResult(
-                requestID: requestID, currentRequestID: noiseCalibrationRequestID,
-                parentEnabled: FocusWakeupSettings.isEnabled(), isCancelled: Task.isCancelled
-            ) else { return }
-            let result = await NoiseFloorCalibrator.calibrate(
-                duration: duration,
-                minSamples: NoiseFloorCalibrationConfiguration.requiredFrames,
-                source: "settings"
-            )
-            guard Self.shouldApplyNoiseCalibrationResult(
-                requestID: requestID, currentRequestID: noiseCalibrationRequestID,
-                parentEnabled: FocusWakeupSettings.isEnabled(), isCancelled: Task.isCancelled
-            ) else { return }
-            let sameDevice = calibrationDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
-            guard sameDevice else {
-                noiseCalibrationStatus = .idle
-                return
-            }
-            if result.success {
-                guard NoiseFloorCalibrator.canApply(result) else {
-                    noiseCalibrationStatus = .idle
-                    return
-                }
-                noiseCalibrationStatus = .calibrated(
-                    noiseFloor: Int((result.noiseFloor ?? 0).rounded()), threshold: Int(result.threshold.rounded())
-                )
-            } else {
-                noiseCalibrationStatus = .failed
-            }
-        }
-    }
-
-    /// Cancels only calibration work initiated by this settings page.
-    ///
-    /// The task handle remains owned until its cleanup finishes, preventing overlapping capture attempts.
-    private func cancelSettingsCalibrations() {
-        noiseCalibrationRequestID = nil
-        noiseCalibrationStatus = .idle
-        if let noiseCalibrationTask {
-            noiseCalibrationTask.cancel()
-            NoiseFloorCalibrator.cancel()
-        }
+    private func cancelLookToSpeakCalibration() {
         if appState.lookToSpeakCalibration.isRunning {
             NotificationCenter.default.post(name: .lookToSpeakCalibrationCancellationRequested, object: nil)
         }
@@ -1676,7 +1517,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             automaticFocusEnabled: focusWakeupEnabled, lookEnabled: focusWakeupEnabled && lookToSpeakEnabled,
             lookState: appState.lookToSpeakState, cameraAuthorized: cameraAuthorizationStatus == .authorized,
             monitoringStatus: automaticMonitoringStatus,
-            calibrationSeconds: appState.ambientCalibrationSeconds,
+            calibrationSeconds: NoiseFloorCalibrator.isCalibrating ? NoiseFloorCalibrationConfiguration.duration : 0,
             usesLocalCredentials: KeychainService.usesLocalCredentialStorage
         )
     }

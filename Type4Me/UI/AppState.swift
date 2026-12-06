@@ -1757,7 +1757,6 @@ final class AudioLevelMeter: @unchecked Sendable {
 @Observable
 @MainActor
 final class AppState {
-    var ambientCalibrationSeconds: TimeInterval = 0
     var lookToSpeakState: LookToSpeakState = .disabled
     var lookToSpeakCalibration: LookToSpeakCalibrationState = .notCalibrated
     var lookToSpeakOwnerProfile: OwnerFaceProfileState = .notEnrolled
@@ -2561,6 +2560,4 @@ extension Notification.Name {
     static let selectMode = Notification.Name("mytypeSelectMode")
     static let credentialsDidChange = Notification.Name("tf_credentialsDidChange")
     static let focusWakeupSettingDidChange = Notification.Name("MyTypeFocusWakeupSettingDidChange")
-    static let noiseFloorCalibrationWillStart = Notification.Name("MyTypeNoiseFloorCalibrationWillStart")
-    static let noiseFloorCalibrationDidFinish = Notification.Name("MyTypeNoiseFloorCalibrationDidFinish")
 }

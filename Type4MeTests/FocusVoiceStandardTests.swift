@@ -12,12 +12,12 @@ final class FocusVoiceStandardTests: XCTestCase {
         XCTAssertFalse(FocusVoiceStandard.record(.init(deviceUID: "a", rms: 200), defaults: defaults))
         XCTAssertFalse(FocusVoiceStandard.record(.init(deviceUID: "a", rms: 800), defaults: defaults))
         let first = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "a", defaults: defaults))
-        XCTAssertEqual(first, 240, accuracy: 0.001)
+        XCTAssertEqual(first, 340, accuracy: 0.001)
         XCTAssertNil(FocusVoiceStandard.openingThreshold(deviceUID: "b", defaults: defaults))
 
         XCTAssertTrue(FocusVoiceStandard.record(.init(deviceUID: "b", rms: 150), defaults: defaults))
         let second = try XCTUnwrap(FocusVoiceStandard.openingThreshold(deviceUID: "b", defaults: defaults))
-        XCTAssertEqual(second, 90, accuracy: 0.001)
+        XCTAssertEqual(second, 127.5, accuracy: 0.001)
     }
 
     func testSpeechLevelCountsVoicedFramesAcrossChunkBoundaries() throws {

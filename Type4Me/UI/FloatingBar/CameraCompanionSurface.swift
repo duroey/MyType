@@ -19,7 +19,7 @@ enum CameraCompanionBadge: Equatable {
     ///   calibrationPauseReason: Why an unfinished calibration is waiting for usable audio.
     /// Returns:
     ///   Calibration guidance first, then Agent mode, otherwise a positive session count or no badge.
-    static func resolve(calibrationSeconds: TimeInterval, sessionCount: Int, agentEngaged: Bool = false,
+    static func resolve(calibrationSeconds: TimeInterval = 0, sessionCount: Int, agentEngaged: Bool = false,
                         calibrationPauseReason: NoiseFloorCalibrationPauseReason? = nil) -> Self {
         if calibrationSeconds > 0 {
             if let calibrationPauseReason { return .quietCalibrationPaused(calibrationPauseReason) }
