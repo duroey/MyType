@@ -81,11 +81,12 @@ struct QuietWakeupGate: Sendable {
     /// Args:
     ///   rms: Finite, nonnegative PCM16-scale RMS for a 20 ms frame.
     ///   startedAt: Optional capture uptime, retained only for correcting late speech evidence.
+    ///   openingThreshold: A fixed voice threshold for the current input, when available.
     /// Returns:
     ///   True after enough consecutive raw and smoothed frames cross the fixed threshold.
-    mutating func consume(_ rms: Float, startedAt: TimeInterval? = nil) -> Bool {
+    mutating func consume(_ rms: Float, startedAt: TimeInterval? = nil, openingThreshold: Float? = nil) -> Bool {
         guard rms.isFinite, rms >= 0 else { return false }
-        guard let threshold else {
+        guard let threshold = openingThreshold ?? threshold else {
             let timestamp = startedAt.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
             calibration.append(CalibrationSample(rms: rms, startedAt: timestamp))
             if calibration.count == QuietWakeupConfiguration.calibrationFrames {

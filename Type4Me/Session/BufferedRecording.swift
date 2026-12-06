@@ -224,6 +224,7 @@ struct BufferedRecording: @unchecked Sendable {
     let startedAt: Date
     let endedAt: Date
     let target: ConcurrentRecordingTarget?
+    let audioDeviceUID: String?
     let chunks: [Data]
     let speechDetected: Bool
     let byteCount: Int
@@ -262,6 +263,7 @@ final class BoundedRecordingQueue: @unchecked Sendable {
         var mode: ProcessingMode
         let startedAt: Date
         let target: ConcurrentRecordingTarget?
+        let audioDeviceUID: String?
         var chunks: [Data] = []
         var tail = Data()
         var speechDetected = false
@@ -290,10 +292,13 @@ final class BoundedRecordingQueue: @unchecked Sendable {
     /// Args:
     ///   mode: Frozen processing mode for this segment.
     ///   target: Input identity captured by the caller without reading text.
+    ///   audioDeviceUID: Microphone used for this capture, independent of later ASR processing.
     ///   at: Actual capture start time.
     /// Returns:
     ///   The owner ID, or a reason no new recording can be accepted.
-    func start(mode: ProcessingMode, target: ConcurrentRecordingTarget?, at: Date = Date()) -> Result<Int, StartFailure> {
+    func start(
+        mode: ProcessingMode, target: ConcurrentRecordingTarget?, audioDeviceUID: String? = nil, at: Date = Date()
+    ) -> Result<Int, StartFailure> {
         lock.lock()
         defer { lock.unlock() }
         guard active == nil else { return .failure(.alreadyRecording) }
@@ -308,7 +313,7 @@ final class BoundedRecordingQueue: @unchecked Sendable {
         let id = Self.nextIdentifier
         Self.nextIdentifier -= 1
         Self.identifierLock.unlock()
-        active = Active(id: id, mode: mode, startedAt: at, target: target)
+        active = Active(id: id, mode: mode, startedAt: at, target: target, audioDeviceUID: audioDeviceUID)
         return .success(id)
     }
 
@@ -400,7 +405,7 @@ final class BoundedRecordingQueue: @unchecked Sendable {
         if !current.tail.isEmpty { current.chunks.append(current.tail) }
         let recording = BufferedRecording(
             id: current.id, mode: current.mode, startedAt: current.startedAt,
-            endedAt: max(current.startedAt, at), target: current.target,
+            endedAt: max(current.startedAt, at), target: current.target, audioDeviceUID: current.audioDeviceUID,
             chunks: current.chunks, speechDetected: current.speechDetected, byteCount: current.byteCount
         )
         pending.append(recording)

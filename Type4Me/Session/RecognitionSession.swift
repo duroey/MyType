@@ -677,6 +677,7 @@ actor RecognitionSession {
 
     private var isManualInput = false
     private var currentMode: ProcessingMode = .direct
+    private var recordingAudioDeviceUID: String?
     private var recordingStartTime: Date?
     private var currentConfig: (any ASRProviderConfig)?
     /// The ASR provider for the current session, captured at start time.
@@ -769,7 +770,7 @@ actor RecognitionSession {
         let bytes = recordedAudioForTesting ?? Data()
         replayingRecording = BufferedRecording(
             id: -1, mode: .direct, startedAt: Date().addingTimeInterval(-audioDuration), endedAt: Date(),
-            target: nil, chunks: [bytes], speechDetected: true, byteCount: bytes.count
+            target: nil, audioDeviceUID: nil, chunks: [bytes], speechDetected: true, byteCount: bytes.count
         )
         recordingStartTime = replayingRecording?.startedAt
         recordingEndTime = replayingRecording?.endedAt
@@ -1443,7 +1444,7 @@ actor RecognitionSession {
     private var autoStopRecordedSpeechProfile = false
     private var autoStopSpeechProfileCandidateRMS: Float = 0
     private var autoStopFalseStartTask: Task<Void, Never>?
-    private static let autoStopMinRMSThreshold: Float = 120
+    static let autoStopMinRMSThreshold: Float = 120
 
     // MARK: - Toggle
 
@@ -1745,6 +1746,8 @@ actor RecognitionSession {
         if replayingRecording == nil { visiblePresentationID = workerPresentationID }
         deliveryTarget = replayingRecording?.target
         requiresCapturedDeliveryTarget = replayingRecording != nil
+        recordingAudioDeviceUID = replayingRecording == nil
+            ? AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid : replayingRecording?.audioDeviceUID
         recordingEndTime = replayingRecording?.endedAt
         state = .starting
         hasReceivedASRText = false
@@ -2267,6 +2270,9 @@ actor RecognitionSession {
                     selectedDeviceUID = nil
                 case .unavailable:
                     throw AudioCaptureError.preferredInputDeviceUnavailable
+                }
+                if replayingRecording == nil {
+                    recordingAudioDeviceUID = selectedDeviceUID ?? AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
                 }
                 let preferenceMode = AudioInputDevicePreferenceStore.mode().rawValue
                 let priorityUIDs = AudioInputDevicePreferenceStore.priorityEntries().map(\.uid).joined(separator: ",")
@@ -3882,8 +3888,10 @@ actor RecognitionSession {
                 DebugFileLogger.log("stop: stale session blocked before injection")
                 return
             }
+            let voiceStandardSample = completionIntent == .cancelled ? nil : focusVoiceStandardSample()
             let sessionSettings: IntelliSenseSettings?
-            if intelliSenseSettings != nil || PostInjectionLearningCoordinator.supports(modeID: currentMode.id) {
+            if voiceStandardSample != nil || intelliSenseSettings != nil
+                || PostInjectionLearningCoordinator.supports(modeID: currentMode.id) {
                 sessionSettings = await latestLearningSettings()
                 guard ownsSession(myGeneration) else { return }
             } else {
@@ -3950,7 +3958,7 @@ actor RecognitionSession {
             let isReviseActive = reviseSettings.enabled && ReviseSettingsStore.isRuntimeEnabled
             let authorizeTrackedCapture: @Sendable (String?) -> Bool = { bundleIdentifier in
                 Self.trackedCaptureAuthorization(
-                    baseLearningEligible: baseLearningEligible,
+                    baseLearningEligible: baseLearningEligible || voiceStandardSample != nil,
                     intelliSenseSettings: trackingPolicy.withLock { $0 },
                     isReviseActive: isReviseActive,
                     reviseSettings: reviseSettings
@@ -4182,6 +4190,15 @@ actor RecognitionSession {
                     )
                 }()
                 let effectiveShouldTrackLearning = !isManualInput && effectiveLearningPlan.shouldTrackInjection
+                if let voiceStandardSample, receiptSettings.privacyPolicyAvailable,
+                   !receiptSettings.isBlacklisted(bundleIdentifier: actualBundleID) {
+                    await FocusVoiceSubmissionMonitor.shared.observe(voiceStandardSample, in: context)
+                    guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
+                }
+                guard Self.trackedCaptureAuthorization(
+                    baseLearningEligible: baseLearningEligible, intelliSenseSettings: receiptSettings,
+                    isReviseActive: isReviseActive, reviseSettings: reviseSettings
+                )(actualBundleID) else { return }
                 if !effectiveShouldTrackLearning {
                     DebugFileLogger.log("correction tracking skipped: record=\(recordId) reason=learningPlanUnavailable bundle=\(actualBundleID)")
                 }
@@ -5965,6 +5982,15 @@ actor RecognitionSession {
 
     // MARK: - Batch Fallback
 
+    private func focusVoiceStandardSample() -> FocusVoiceStandard.Sample? {
+        guard !isManualInput, !isAutomationTarget, FocusWakeupSettings.isEnabled(),
+              let uid = recordingAudioDeviceUID,
+              AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid == uid,
+              FocusVoiceStandard.openingThreshold(deviceUID: uid, acousticMode: .quiet) == nil,
+              let level = FocusVoiceStandard.speechLevel(in: replayingRecording?.chunks ?? [audioForReplay()]) else { return nil }
+        return .init(deviceUID: uid, rms: level)
+    }
+
     /// Returns the complete PCM retained by this recording's capture source.
     ///
     /// Returns:
@@ -6501,7 +6527,10 @@ extension RecognitionSession {
         #else
         target = ConcurrentRecordingTarget.capture()
         #endif
-        guard case .success(let id) = bufferedRecordings.start(mode: mode, target: target) else { return false }
+        let audioDeviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
+        guard case .success(let id) = bufferedRecordings.start(
+            mode: mode, target: target, audioDeviceUID: audioDeviceUID
+        ) else { return false }
         // An older result must no longer follow focus into the new segment's destination.
         requiresCapturedDeliveryTarget = true
         visiblePresentationID = id

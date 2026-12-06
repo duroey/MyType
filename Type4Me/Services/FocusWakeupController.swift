@@ -441,10 +441,11 @@ final class FocusWakeupController {
     /// Returns:
     ///   A frozen quiet threshold, or nil when calibration belongs to another device.
     func calibratedQuietThresholdForRecording() -> Float? {
+        let deviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
         guard FocusWakeupSettings.isEnabled(), acousticMode == .quiet,
               FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey)) == .quiet,
-              quietDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid else { return nil }
-        return quietGate.threshold
+              quietDeviceUID == deviceUID else { return nil }
+        return FocusVoiceStandard.openingThreshold(deviceUID: deviceUID, acousticMode: .quiet) ?? quietGate.threshold
     }
 
     /// Rebinds the monitor after any effective device change, without cutting off a sentence.
@@ -699,6 +700,7 @@ final class FocusWakeupController {
         }
         attentionMonitor.openingThreshold = { [weak self] start in
             guard let self else { return nil }
+            if let fixed = self.fixedVoiceOpeningThreshold() { return fixed }
             if self.acousticMode == .quiet {
                 return self.quietGate.confirmedSpeakerThreshold(before: start)
             }
@@ -1005,7 +1007,7 @@ final class FocusWakeupController {
     }
 
     private var quietCalibrationBlocksWakeup: Bool {
-        acousticMode == .quiet && quietGate.threshold == nil
+        acousticMode == .quiet && quietGate.threshold == nil && fixedVoiceOpeningThreshold() == nil
             && !(isAttentionMonitoringRequested && attentionMonitor.presentationState == .attentive)
     }
 
@@ -1537,7 +1539,7 @@ final class FocusWakeupController {
         let speechLow = threshold.speechLowRMS.map { String(Int($0)) } ?? "nil"
         let falseStartHigh = threshold.falseStartHighRMS.map { String(Int($0)) } ?? "nil"
         DebugFileLogger.log(
-            "focus wakeup: local RMS monitor started threshold=\(Int(threshold.finalThreshold)) noise=\(Int(threshold.noiseThreshold)) speechLow=\(speechLow) falseStartHigh=\(falseStartHigh) deviceUID=\(Self.selectedMicrophoneUIDDescription())"
+            "focus wakeup: local RMS monitor started threshold=\(Int(fixedVoiceOpeningThreshold() ?? threshold.finalThreshold)) noise=\(Int(threshold.noiseThreshold)) speechLow=\(speechLow) falseStartHigh=\(falseStartHigh) deviceUID=\(Self.selectedMicrophoneUIDDescription())"
         )
     }
 
@@ -1628,7 +1630,8 @@ final class FocusWakeupController {
     }
 
     private var speakerQuietThreshold: Float? {
-        acousticMode == .quiet ? (quietGate.threshold ?? QuietWakeupConfiguration.minimumThreshold) : nil
+        acousticMode == .quiet
+            ? (fixedVoiceOpeningThreshold() ?? quietGate.threshold ?? QuietWakeupConfiguration.minimumThreshold) : nil
     }
 
     /// Handles one audio chunk from the local monitor.
@@ -1709,7 +1712,9 @@ final class FocusWakeupController {
         timing: CapturedAudioFrameTiming? = nil,
         admission: (Bool) -> AutomaticAdmission?, confirmedSpeechStartedAt: () -> TimeInterval?
     ) {
-        if monitoringUsesWirelessPet || requiresAttention || (acousticMode == .quiet && quietGate.threshold == nil) {
+        let fixedVoiceThreshold = fixedVoiceOpeningThreshold()
+        let needsQuietCalibration = acousticMode == .quiet && quietGate.threshold == nil && fixedVoiceThreshold == nil
+        if monitoringUsesWirelessPet || requiresAttention || needsQuietCalibration {
             guard startedAt.isFinite, startedAt >= 0, now >= startedAt,
                   now - startedAt <= maximumAdmissionAudioAge,
                   !monitoringUsesWirelessPet || requiresAttention || startedAt >= focusAudioNotBefore else {
@@ -1738,10 +1743,11 @@ final class FocusWakeupController {
             }
             quietCalibrationLastFrameAt = now
             quietCalibrationSpeechPaused = false
-            if speechAdmission?.speechEvidenceStart != nil, let speakingStartedAt = confirmedSpeechStartedAt() {
+            if fixedVoiceThreshold == nil, speechAdmission?.speechEvidenceStart != nil,
+               let speakingStartedAt = confirmedSpeechStartedAt() {
                 excludeConfirmedSpeechFromAmbient(startedAt: speakingStartedAt, now: now)
             }
-            if quietGate.threshold == nil, !quietCalibrationSpeechPaused {
+            if fixedVoiceThreshold == nil, quietGate.threshold == nil, !quietCalibrationSpeechPaused {
                 _ = quietGate.consume(rms, startedAt: startedAt)
                 if let threshold = quietGate.threshold {
                     DebugFileLogger.log("quiet wakeup: calibrated threshold=\(threshold)")
@@ -1774,8 +1780,8 @@ final class FocusWakeupController {
             return
         }
         if acousticMode == .quiet {
-            let triggered = quietGate.consume(rms, startedAt: startedAt)
-            if triggered, let threshold = quietGate.threshold {
+            let triggered = quietGate.consume(rms, startedAt: startedAt, openingThreshold: fixedVoiceThreshold)
+            if triggered, let threshold = fixedVoiceThreshold ?? quietGate.threshold {
                 DebugFileLogger.log("quiet wakeup: triggered rms=\(rms) threshold=\(threshold)")
                 lastFocusTriggerRMS = rms
                 startFocusRecording(initialFrames: preRollFrames, triggerThreshold: threshold)
@@ -1796,7 +1802,7 @@ final class FocusWakeupController {
         guard rmsWindow.count >= min(config.rmsWindowFrames, 2) else { return }
 
         let avg = rmsWindow.reduce(0, +) / Float(rmsWindow.count)
-        let threshold = effectiveStartThreshold()
+        let threshold = fixedVoiceThreshold ?? resolveStartThreshold().finalThreshold
         if avg >= threshold {
             consecutiveSpeechFrames += 1
         } else {
@@ -1856,14 +1862,15 @@ final class FocusWakeupController {
               monitoringDeviceUID == AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid,
               acousticMode == FocusAcousticMode.resolve(UserDefaults.standard.string(forKey: FocusAcousticMode.storageKey)),
               let start = automaticAdmission(now: now, requiringSpeech: true)?.speechEvidenceStart else { return }
-        if acousticMode == .quiet, let onset = attentionMonitor.confirmedSpeechStartedAt {
+        if acousticMode == .quiet, fixedVoiceOpeningThreshold() == nil,
+           let onset = attentionMonitor.confirmedSpeechStartedAt {
             excludeConfirmedSpeechFromAmbient(startedAt: onset, now: now)
         }
         beginWindowRecording(evidenceStart: start, now: now)
     }
 
     private func beginWindowRecording(evidenceStart: TimeInterval, now: TimeInterval) {
-        guard acousticMode != .quiet || quietGate.threshold != nil,
+        guard acousticMode != .quiet || quietGate.threshold != nil || fixedVoiceOpeningThreshold() != nil,
               let window = attentionMonitor.winningWindow, window.start == evidenceStart else { return }
         lastFocusTriggerRMS = window.packets.map(\.rms).max()
         startFocusRecording(initialFrames: preRollFrames, triggerThreshold: window.threshold)
@@ -2101,7 +2108,11 @@ final class FocusWakeupController {
     ///   A bottom-noise-derived threshold when calibrated, otherwise the
     ///   configured fallback threshold.
     private func effectiveStartThreshold() -> Float {
-        resolveStartThreshold().finalThreshold
+        fixedVoiceOpeningThreshold() ?? resolveStartThreshold().finalThreshold
+    }
+
+    private func fixedVoiceOpeningThreshold() -> Float? {
+        FocusVoiceStandard.openingThreshold(deviceUID: monitoringDeviceUID, acousticMode: acousticMode)
     }
 
     /// Resolves the start threshold and the profile values that shaped it.
