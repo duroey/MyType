@@ -8,7 +8,7 @@ enum FocusVoiceStandard {
     }
 
     private static let storageKey = "tf_focusVoiceStandardByDevice"
-    private static let onsetRatio: Float = 0.70
+    private static let onsetRatio: Float = 0.60
     private static let minimumRMS: Float = 50
 
     static func openingThreshold(deviceUID: String?, defaults: UserDefaults = .standard) -> Float? {
