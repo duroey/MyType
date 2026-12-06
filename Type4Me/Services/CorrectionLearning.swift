@@ -1185,9 +1185,7 @@ final class PostInjectionLearningCoordinator: NSObject {
     private var correctionLedger: CorrectionLearningLedger?
     private var ledgerObservationID: UUID?
     private var dismissedCorrections: [CorrectionCandidate] = []
-    /// Keep the panel truly lazy. `cancelObservation()` runs at the start of
-    /// every recording, including when correction learning is disabled; using
-    /// a Swift `lazy` property there would still instantiate its NSHostingView.
+    /// Keep the panel unloaded until there is a learning notice to show.
     private var panelController: CorrectionLearningPanelController?
     private let learningStore = CorrectionLearningStore()
     private let historyStore: HistoryStore
@@ -1382,12 +1380,9 @@ final class PostInjectionLearningCoordinator: NSObject {
         finalizeObservation(reason: .cancelled, hidePanel: true)
     }
 
-    func finalizeBeforeNextRecording() async {
-        let observationID = active?.id
-        let beginID = pendingBeginID
-        await flushPendingCorrection()
-        guard active?.id == observationID, pendingBeginID == beginID else { return }
-        finalizeObservation(reason: .nextRecording, hidePanel: true)
+    /// Reads and settles the previous dictation before another delivery can change the field.
+    func finalizeBeforeNextInjection() {
+        finalizeObservation(reason: .nextInjection, hidePanel: true)
     }
 
     func finalizeBeforeRevise() async {
@@ -1398,8 +1393,8 @@ final class PostInjectionLearningCoordinator: NSObject {
         finalizeObservation(reason: .reviseStarted, hidePanel: true)
     }
 
-    /// Starts due analysis without making the next recording wait for a model response.
-    private func flushPendingCorrection() async {
+    /// Starts due analysis while the same field remains observable during the next recording.
+    func flushPendingCorrection() async {
         guard let observation = active,
               observation.lastVisibleChange.duration(to: .now) >= timing.stableWindow else { return }
         stableWindowTask?.cancel()
@@ -1447,7 +1442,8 @@ final class PostInjectionLearningCoordinator: NSObject {
         var didChangeFocus = confirmedFocusChange
         // A revoked policy must not cause a final input read. The bound field
         // is read again only at a normal completion boundary.
-        if [.nextRecording, .timeout, .reviseStarted].contains(reason),
+        let requiresFinalRead = [.nextInjection, .timeout, .reviseStarted].contains(reason)
+        if requiresFinalRead,
            let currentSnapshot = copyObservedContentSnapshot(
                for: observation
            ) {
@@ -1465,12 +1461,12 @@ final class PostInjectionLearningCoordinator: NSObject {
             case .unchanged:
                 break
             }
-        } else if [.nextRecording, .timeout, .reviseStarted].contains(reason) {
+        } else if requiresFinalRead {
             effectiveReason = .readFailure
             didChangeFocus = hasConfirmedFocusChange(from: observation.context)
         }
 
-        if [.nextRecording, .timeout, .reviseStarted].contains(effectiveReason) {
+        if [.nextInjection, .timeout, .reviseStarted].contains(effectiveReason) {
             _ = retractSupersededLearning(for: observation)
         }
         // Submission destroys/clears the field before a remote model can reply.
@@ -1497,6 +1493,9 @@ final class PostInjectionLearningCoordinator: NSObject {
         }
 
         settleHistoryAndExpression(observation: observation, reason: effectiveReason)
+        DebugFileLogger.log(
+            "correction observer ended: record=\(observation.context.sourceRecordID) reason=\(effectiveReason.rawValue)"
+        )
         Task {
             await UserEditObservationMetrics.shared.record(
                 .observationFinalized,
@@ -1800,7 +1799,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         observation: ActiveObservation, reason: UserEditObservationEndReason,
         confirmedFocusChange: Bool
     ) {
-        let maySettle = [.valueCleared, .nextRecording, .timeout, .elementDestroyed,
+        let maySettle = [.valueCleared, .nextInjection, .timeout, .elementDestroyed,
                          .appTerminated].contains(reason) || (reason == .readFailure && confirmedFocusChange)
         guard maySettle, observation.options.correctionEnabled,
               observation.latestResolution.confidence != .ambiguous,

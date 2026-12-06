@@ -38,7 +38,7 @@
 
 本设计将能力升级为三层：
 
-1. **可靠观察层**：每次 AX 变化立即捕获并保留最后一个可靠的非空快照，在清空、销毁、超时或新录音取消前统一结算；
+1. **可靠观察层**：每次 AX 变化立即捕获并保留最后一个可靠的非空快照，在清空、销毁、超时或下一次文本注入前结算。
 2. **纠正识别层**：从“Type4Me 注入文本 → 用户修改文本”中区分词汇纠正、表达修改、内容修改和不确定修改；
 3. **历史与推断层**：将可安全归属到本次注入片段的最后修改结果写入历史，为表达习惯重算、无需修改率和批量替换推断提供源数据。
 
@@ -60,7 +60,7 @@ user_edited_text    观察窗口内最后可靠的用户版本
 
 ### 2.1 目标
 
-1. 在聊天输入框被清空、控件销毁或下一次录音开始前保住最后一次有效编辑；
+1. 在聊天输入框被清空、控件销毁或下一次文本注入前保住最后一次有效编辑。
 2. 提高英文拼写纠正、中英文技术词和中文专有名词纠正的召回率；
 3. 不把普通内容改写、事实变化或输入法组合过程误学成全局替换；
 4. 将用户修改后的可靠结果与对应历史记录关联；
@@ -213,7 +213,7 @@ stateDiagram-v2
     Observing --> PendingAnalysis: AXValueChanged 且读取成功
     PendingAnalysis --> PendingAnalysis: 后续变化，更新最后快照
     PendingAnalysis --> Observing: 稳定窗口到期，完成一次分析
-    Observing --> Finalizing: 60 秒超时或新录音开始
+    Observing --> Finalizing: 60 秒超时或下一次文本注入
     PendingAnalysis --> Finalizing: 值清空、元素销毁、读取失败或取消
     Finalizing --> Finished: 持久化最后可靠版本并释放 AX 资源
     Finished --> Inactive
@@ -264,7 +264,7 @@ struct ActiveUserEditObservation {
 - 稳定窗口到期后重新读取一次；只有值与最后快照一致时才分析，否则更新快照并重新计时；
 - 分析通过后只暂存候选，不立即显示；
 - 只有从最后一次编辑起连续静默 4 秒，且当前可靠文本仍与候选对应时，才显示纠错卡片；
-- 新编辑、恢复原文、输入框清空、开始下一次录音或观察结束都会取消待显示候选；
+- 新编辑、恢复原文、输入框清空或观察结束都会取消待显示候选。
 - 低关联修改不显示卡片，但最终历史仍由最后可靠快照结算；
 - 分析完成不结束观察，后续仍可更新历史中的最后版本；
 - 同一 session 最多显示一次即时纠错卡片。
@@ -280,7 +280,7 @@ enum UserEditObservationEndReason: String, Codable, Sendable {
     case timeout
     case valueCleared
     case structureChanged
-    case nextRecording
+    case nextInjection
     case elementDestroyed
     case readFailure
     case appTerminated
@@ -308,7 +308,7 @@ func finalizeObservation(reason: UserEditObservationEndReason)
 8. 释放完整控件值、元素引用和内存快照；
 9. 根据现有 UI 规则隐藏或保留纠错卡片。
 
-开始下一次录音时必须先结算上一观察，再初始化新 session，不能直接丢弃。
+开始下一次录音时，上一段的观察继续运行，已经稳定的修改可以先进入分析。下一次自动注入前读取同一输入框的最新内容并结算。空录音、取消录音和仅复制结果不会因录音启动而结束这次观察。
 
 ### 6.5 清空不等于发送
 
@@ -1032,8 +1032,8 @@ Release 日志不得包含原文、修改后正文、错误词、正确词或原
 | 文件 | 修改 |
 |---|---|
 | `Type4Me/Services/CorrectionLearning.swift` | 协调器改用即时快照、统一结算和新分析器 |
-| `Type4Me/Injection/TextInjectionEngine.swift` | 提供稳定锚点和可测试注入范围元数据 |
-| `Type4Me/Session/RecognitionSession.swift` | 新录音前先结算；注入后传入历史更新依赖 |
+| `Type4Me/Injection/TextInjectionEngine.swift` | 在自动注入前结算上一段观察，提供稳定锚点和注入范围元数据 |
+| `Type4Me/Session/RecognitionSession.swift` | 新录音前处理已稳定的修改，注入后开始观察新文本 |
 | `Type4Me/Database/HistoryStore.swift` | 新字段迁移、读写和幂等更新 |
 | `Type4Me/UI/Settings/HistoryTab.swift` | 展示用户修改后文本和差异 |
 | `Type4Me/Services/ExpressionProfileStore.swift` | 消费统一分类结果，支持 reset watermark |
@@ -1059,7 +1059,7 @@ Release 日志不得包含原文、修改后正文、错误词、正确词或原
 
 - AX 变化后立即保存非空可靠快照；
 - 修改后立即清空仍保留修改结果；
-- 新录音开始前结算上一观察；
+- 空录音期间继续捕捉同一输入框的编辑，下一次文本注入前结算上一观察。
 - 元素销毁和读取失败结算最后可靠版本；
 - 超时、清空和取消竞态只结算一次；
 - 多次变化只保存最后版本；
@@ -1210,7 +1210,7 @@ CppJieba 的发布资源预算为未压缩不超过 2.5 MB、压缩不超过 1.2
 功能达到以下条件才视为完成：
 
 1. 用户改完立即发送或输入框清空时，最后可靠修改不会丢失；
-2. 开始下一次录音前会先结算上一观察；
+2. 下一次文本注入前结算上一观察，录音开始后仍可捕捉修改。
 3. 英文单词内部插入、删除、替换、转置和技术标点纠正均有测试覆盖；
 4. 中文单字变化不再完全丢失，也不会生成危险的全局单字映射；
 5. 只保存本次注入片段，不保存目标控件其他正文；

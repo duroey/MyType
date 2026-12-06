@@ -1806,7 +1806,7 @@ actor RecognitionSession {
         } else {
             offlineTarget = nil
         }
-        await CorrectionLearningCoordinator.shared.finalizeBeforeNextRecording()
+        await CorrectionLearningCoordinator.shared.flushPendingCorrection()
         guard sessionGeneration == myGeneration else { return }
 
         guard !Task.isCancelled,

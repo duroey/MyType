@@ -245,6 +245,10 @@ final class TextInjectionEngine: @unchecked Sendable {
         var target: NativeTextDeliveryTarget?
         let result = TextDeliveryCoordinator(configuration: configuration)
             .deliver(text, retainResult: !shouldRestoreClipboard) { [self] in
+                // Settle the previous edit before this delivery can change the field.
+                DispatchQueue.main.sync {
+                    PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()
+                }
                 // Keep the original focus identity, but capture content after the previous paste.
                 // The coordinator finishes this preparation before returning a dispatch result.
                 before = trackingMetadata != nil

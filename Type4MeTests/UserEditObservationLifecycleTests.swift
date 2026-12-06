@@ -47,7 +47,7 @@ final class UserEditObservationLifecycleTests: XCTestCase {
             lastReliableText: observed,
             latestResolutionConfidence: .exact,
             hasObservedExternalChanges: true,
-            endReason: .nextRecording
+            endReason: .nextInjection
         )
 
         XCTAssertNil(settlement.text)
@@ -289,7 +289,7 @@ final class UserEditObservationLifecycleTests: XCTestCase {
             lastReliableText: "第一行\n第二行",
             latestResolutionConfidence: .exact,
             hasObservedExternalChanges: true,
-            endReason: .nextRecording
+            endReason: .nextInjection
         )
 
         XCTAssertEqual(settlement.text, "第一行\n第二行")
@@ -307,6 +307,36 @@ final class UserEditObservationLifecycleTests: XCTestCase {
 
         XCTAssertEqual(settlement.text, "我今天会和 Jerry 确认测试3")
         XCTAssertEqual(settlement.status, .clearedAfterEdit)
+    }
+
+    func testNameCompletedAfterDeletionIsLearnableAtNextInjection() throws {
+        let original = "我想看看冯记的访谈"
+        let duringEdit = "我想看看的访谈"
+        let edited = "我想看看冯骥的访谈"
+        let injectionRange = NSRange(original.startIndex..<original.endIndex, in: original)
+        let decision = #"{"learn":true,"wrong":"冯记","corrected":"冯骥","category":"proper_noun"}"#
+        XCTAssertEqual(
+            SemanticCorrectionAnalyzer.validateResponse(decision, original: original, edited: duringEdit),
+            .rejected(.invalidCandidate)
+        )
+
+        let finalSnapshot = InjectedTextResolver.resolve(
+            baseline: original, injectedRange: injectionRange, current: edited
+        )
+        let settlement = UserEditObservationSettlement.resolve(
+            original: original,
+            lastReliableText: try XCTUnwrap(finalSnapshot.text),
+            latestResolutionConfidence: finalSnapshot.confidence,
+            hasObservedExternalChanges: true,
+            endReason: .nextInjection
+        )
+        XCTAssertEqual(settlement.text, edited)
+        XCTAssertEqual(
+            SemanticCorrectionAnalyzer.validateResponse(
+                decision, original: original, edited: try XCTUnwrap(settlement.text)
+            ),
+            .candidate(wrongText: "冯记", correctedText: "冯骥")
+        )
     }
 
     func testClearedAfterEditKeepsLastReliableText() {
@@ -341,7 +371,7 @@ final class UserEditObservationLifecycleTests: XCTestCase {
             lastReliableText: "Type4Me output",
             latestResolutionConfidence: .ambiguous,
             hasObservedExternalChanges: true,
-            endReason: .nextRecording
+            endReason: .nextInjection
         )
 
         XCTAssertNil(settlement.text)

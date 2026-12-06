@@ -247,7 +247,7 @@ enum UserEditObservationEndReason: String, Codable, Sendable {
     case timeout
     case valueCleared
     case structureChanged
-    case nextRecording
+    case nextInjection
     case elementDestroyed
     case readFailure
     case appTerminated
