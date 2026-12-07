@@ -77,7 +77,6 @@ final class LookToSpeakMonitor {
     private var timer: Timer?
     private var generation = 0
     private var requested = false
-    private(set) var isInStandby = false
     private var calibration = LookToSpeakCalibrationSession()
     private var publishedCalibration: LookToSpeakCalibrationState = .notCalibrated
     private var calibrationDeadlineTask: Task<Void, Never>?
@@ -102,7 +101,7 @@ final class LookToSpeakMonitor {
     var openingThreshold: ((TimeInterval) -> Float?)? {
         didSet {
             presenceMonitor.openingThreshold = { [weak self] start in
-                guard let self, self.requested, !self.isInStandby, !self.isCalibrating,
+                guard let self, self.requested, !self.isCalibrating,
                       self.gate.isAttentive(now: ProcessInfo.processInfo.systemUptime) else { return nil }
                 return self.openingThreshold?(start)
             }
@@ -114,7 +113,6 @@ final class LookToSpeakMonitor {
     private var speechNotBefore: TimeInterval = 0
     private var readinessTiming: LookToSpeakStartupTiming?
     var speakerSourceGeneration: Int { presenceMonitor.sourceGeneration }
-    var acceptsStandbyAudio: Bool { isInStandby && requested && !isCalibrating }
     var winningWindow: FocusSpeechWindow? { presenceMonitor.winningWindow }
     func admittedPackets() -> [FocusSpeechWindow.Packet]? { presenceMonitor.admittedPackets() }
     func reevaluate() { presenceMonitor.reevaluate() }
@@ -134,14 +132,12 @@ final class LookToSpeakMonitor {
     ///   isEnabled: Live effective preference probe; tests can disable capture without devices.
     ///   profileStore: Protected local template storage, injectable for hardware-free tests.
     init(isEnabled: @escaping @Sendable () -> Bool = { LookToSpeakSettings.isEnabled() },
-         profileStore: any OwnerFaceProfileStoring = OwnerFaceProfileStore(),
-         standbyAudio: FocusStandbyAudio? = nil) {
+         profileStore: any OwnerFaceProfileStoring = OwnerFaceProfileStore()) {
         self.isEnabled = isEnabled
         self.profileStore = profileStore
         let configuration = LookToSpeakSettings.Configuration.load()
         self.configuration = configuration
         gate = LookToSpeakGate(configuration: configuration)
-        presenceMonitor.standbyAudio = standbyAudio
         presenceMonitor.onOpeningWindow = { [weak self] in self?.onOpeningWindow?() }
     }
 
@@ -167,69 +163,24 @@ final class LookToSpeakMonitor {
         }
     }
 
-    /// Starts visual admission after explicit opt-in, with cancellable permission work.
-    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil, inStandby: Bool = false,
-               bufferedEvidenceFrom: TimeInterval? = nil) {
+    /// Starts visual admission for a verified text focus, with cancellable permission work.
+    func start(focusAt: TimeInterval? = nil, clickAt: TimeInterval? = nil) {
         guard isEnabled() else {
             stop()
             gate.stop(clearReference: true)
             cameraDeviceID = nil
             return
         }
-        guard !isCalibrating else { return }
-        let videoPermission = AVCaptureDevice.authorizationStatus(for: .video)
-        if inStandby {
-            guard LookToSpeakSettings.isStandbyEnabled(), videoPermission == .authorized else {
-                if requested || isInStandby { stop() }
-                return
-            }
-            guard !isInStandby else { return }
-        } else if isInStandby, requested,
-                  [.cameraUnavailable, .permissionDenied, .identityUnavailable, .speakerUnavailable].contains(state) {
-            // A failed standby session gets a fresh device/model request at the next real focus.
-            stopCapture(clearReference: false)
-        }
-        let wasInStandby = isInStandby
-        isInStandby = inStandby
-        if !requested || wasInStandby != inStandby {
-            visualVotes.removeAll(keepingCapacity: true)
-            lastVisualDiagnosticAt = ProcessInfo.processInfo.systemUptime
-        }
-        if requested {
-            guard wasInStandby != inStandby else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            speechActivity = LookToSpeakSpeechActivity()
-            updateCameraPhase(verifiedGaze: gate.hasVerifiedGaze(now: now), now: now, expedite: !inStandby)
-            if inStandby {
-                finishStartupTiming(now: now)
-                presenceMonitor.enterCameraStandby()
-                gate.prepareForNextUtterance(now: now)
-                speechNotBefore = now
-            } else {
-                readinessTiming = .init(
-                    requestedAt: now, focusAt: focusAt, clickAt: clickAt, resumedStandby: true,
-                    ownerReadyAtFocus: presenceMonitor.hasFreshOwnerFrame(now: now))
-                if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
-                if let bufferedEvidenceFrom {
-                    // Keep the current owner’s real observations, including support for speech
-                    // spanning a verified click. PCM delivery is bounded separately.
-                    gate.expire(now: now)
-                    speechNotBefore = max(speechNotBefore, min(bufferedEvidenceFrom, now))
-                    presenceMonitor.prepareForNextUtterance(notBefore: speechNotBefore)
-                    publish(gate.state)
-                } else {
-                    prepareForNextUtterance()
-                }
-            }
-            return
-        }
+        guard !requested, !isCalibrating else { return }
         guard loadOwnerProfile() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        visualVotes.removeAll(keepingCapacity: true)
+        lastVisualDiagnosticAt = now
         identityAvailable = nil
         requested = true
-        speechNotBefore = ProcessInfo.processInfo.systemUptime
-        if !inStandby { readinessTiming = .init(requestedAt: speechNotBefore, focusAt: focusAt, clickAt: clickAt) }
+        speechNotBefore = now
+        readinessTiming = .init(requestedAt: now, focusAt: focusAt, clickAt: clickAt)
         presenceMonitor.start()
-        if inStandby { presenceMonitor.enterCameraStandby() }
         generation &+= 1
         let currentGeneration = generation
         let newConfiguration = LookToSpeakSettings.Configuration.load()
@@ -239,7 +190,7 @@ final class LookToSpeakMonitor {
             cameraDeviceID = nil
         }
         gate.start(now: ProcessInfo.processInfo.systemUptime)
-        switch videoPermission {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             startCamera(generation: currentGeneration)
         case .notDetermined:
@@ -268,7 +219,7 @@ final class LookToSpeakMonitor {
     /// Requires fresh speech for the next segment while preserving live visual attention.
     func prepareForNextUtterance(notBefore: TimeInterval? = nil) {
         guard isEnabled() else { stop(); return }
-        guard requested, !isInStandby, !isCalibrating else { return }
+        guard requested, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
         speechNotBefore = notBefore ?? ProcessInfo.processInfo.systemUptime
         presenceMonitor.prepareForNextUtterance(notBefore: speechNotBefore)
@@ -312,7 +263,6 @@ final class LookToSpeakMonitor {
                 + " cameraStopRequested=true"
         }
         finishStartupTiming(now: ProcessInfo.processInfo.systemUptime)
-        isInStandby = false
         requested = false
         generation &+= 1
         calibrationDeadlineTask?.cancel()
@@ -428,12 +378,10 @@ final class LookToSpeakMonitor {
     /// Args:
     ///   data: PCM16 from the already owned focus monitor.
     ///   timing: Original source PTS and capture-time correlation, never actor delivery time.
-    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float?,
-                             precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = [], focusEventAt: TimeInterval? = nil) {
-        guard requested, !isInStandby, !isCalibrating else { return }
+    func consumeSpeakerAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float?) {
+        guard requested, !isCalibrating else { return }
         guard isEnabled() else { stop(); return }
-        presenceMonitor.consumeAudio(data, timing: timing, voiceThreshold: voiceThreshold,
-                                   precedingStandbyFrames: precedingStandbyFrames, focusEventAt: focusEventAt)
+        presenceMonitor.consumeAudio(data, timing: timing, voiceThreshold: voiceThreshold)
         if let capturedAt = timing?.capturedAt, !data.isEmpty {
             let now = ProcessInfo.processInfo.systemUptime
             guard capturedAt <= now, now - capturedAt <= ActiveSpeakerTiming.maximumCaptureAge else { return }
@@ -445,15 +393,12 @@ final class LookToSpeakMonitor {
 
     /// The waiting microphone already computed this RMS. It may speed up landmark checks only.
     func observeWaitingAudioLevel(_ rms: Float, capturedAt: TimeInterval, now: TimeInterval) {
-        guard requested, !isInStandby, !isCalibrating else { return }
+        guard requested, !isCalibrating else { return }
         speechActivity.observe(rms: rms, floor: presenceMonitor.activityFloor, capturedAt: capturedAt, now: now)
         if cameraPhase == .verifiedQuiet {
             updateCameraPhase(verifiedGaze: true, now: now)
         }
     }
-
-    /// Earliest PCM still attributable to the current visual source.
-    var speakerContextStart: TimeInterval { presenceMonitor.evidenceNotBefore }
 
     /// Freezes admission after claim while leaving warm capture owned by the caller.
     func didClaimUtterance() { presenceMonitor.didClaimUtterance() }
@@ -526,7 +471,7 @@ final class LookToSpeakMonitor {
     /// Returns:
     ///   Whether the current attention interval still authorizes a pending start.
     func isAttentive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard requested, !isInStandby, !isCalibrating else { return false }
+        guard requested, !isCalibrating else { return false }
         refresh(now: now)
         return isEnabled()
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
@@ -600,7 +545,7 @@ final class LookToSpeakMonitor {
         admissionChecks.removeAll(keepingCapacity: true)
     }
 
-    /// Reports capture cadence in standby and vote counts during focused use.
+    /// Reports capture cadence and vote counts during focused use.
     private func recordVisualVote(now: TimeInterval) {
         guard !isCalibrating else { return }
         visualVotes[gate.lastFrameVote, default: 0] += 1
@@ -608,14 +553,10 @@ final class LookToSpeakMonitor {
         guard elapsed >= ActiveSpeakerTiming.diagnosticInterval else { return }
         let count = visualVotes.values.reduce(0, +)
         let rate = String(format: "%.2f", Double(count) / elapsed)
-        if isInStandby {
-            DebugFileLogger.log("look-to-speak: standby face checks=\(count) measuredHz=\(rate)")
-        } else {
-            let summary = LookToSpeakGate.FrameVote.allCases.compactMap { vote in
-                visualVotes[vote].map { "\(vote.rawValue):\($0)" }
-            }.joined(separator: ",")
-            DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state) measuredHz=\(rate) analysis=\(cameraPhase.rawValue)")
-        }
+        let summary = LookToSpeakGate.FrameVote.allCases.compactMap { vote in
+            visualVotes[vote].map { "\(vote.rawValue):\($0)" }
+        }.joined(separator: ",")
+        DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state) measuredHz=\(rate) analysis=\(cameraPhase.rawValue)")
         lastVisualDiagnosticAt = now
         visualVotes.removeAll(keepingCapacity: true)
     }
@@ -778,7 +719,7 @@ final class LookToSpeakMonitor {
         publish(gate.state)
     }
 
-    /// Captures the audio setup cost even when visual attention was confirmed before focus.
+    /// Records when the live camera and microphone first supply synchronized input.
     private func recordSynchronizedInputIfNeeded(now: TimeInterval) {
         guard var timing = readinessTiming, timing.recordedAt(.synchronizedInput) == nil,
               presenceMonitor.hasUsableVideoInput(now: now) else { return }
@@ -789,11 +730,11 @@ final class LookToSpeakMonitor {
         } else { readinessTiming = timing }
     }
 
-    private func updateCameraPhase(verifiedGaze: Bool, now: TimeInterval, expedite: Bool = false) {
+    private func updateCameraPhase(verifiedGaze: Bool, now: TimeInterval) {
         let phase = speechActivity.phase(verifiedGaze: verifiedGaze, now: now)
-        guard phase != cameraPhase || expedite else { return }
+        guard phase != cameraPhase else { return }
         cameraPhase = phase
-        camera?.setPhase(phase, generation: generation, expedite: expedite)
+        camera?.setPhase(phase, generation: generation)
     }
 
     /// Publishes semantic state so every visible surface can localize it on demand.
@@ -873,7 +814,7 @@ final class LookToSpeakMonitor {
         publishCalibration()
     }
 
-    /// Publishes semantic results once, retaining them across ordinary standby transitions.
+    /// Publishes semantic results once, retaining them across ordinary capture stops.
     private func publishCalibration() {
         guard publishedCalibration != calibration.state else { return }
         publishedCalibration = calibration.state
@@ -998,11 +939,11 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
-    func setPhase(_ newPhase: LookToSpeakCameraPhase, generation: Int, expedite: Bool) {
+    func setPhase(_ newPhase: LookToSpeakCameraPhase, generation: Int) {
         queue.async { [self] in
             guard isCurrent(generation), activeGeneration == generation else { return }
             phase = newPhase
-            if expedite || newPhase == .responsive { analysisCadence.analyzeNextFrame() }
+            if newPhase == .responsive { analysisCadence.analyzeNextFrame() }
         }
     }
 
@@ -1091,8 +1032,7 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = false
             }
-            // Complete negotiation before releasing the configuration lock. Another
-            // app may later share this camera, so do not hold it throughout standby.
+            // Release the configuration lock after negotiation so other apps can share the camera.
             var locked = false
             defer { if locked { device.unlockForConfiguration() } }
             if let selection {

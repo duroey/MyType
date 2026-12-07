@@ -78,17 +78,12 @@ struct LookToSpeakStartupTiming {
     let requestedAt: TimeInterval
     let focusAt: TimeInterval?
     let clickAt: TimeInterval?
-    let resumedStandby: Bool
-    let ownerReadyAtFocus: Bool
     private var times: [Stage: TimeInterval] = [:]
 
-    init(requestedAt: TimeInterval, focusAt: TimeInterval?, clickAt: TimeInterval?,
-         resumedStandby: Bool = false, ownerReadyAtFocus: Bool = false) {
+    init(requestedAt: TimeInterval, focusAt: TimeInterval?, clickAt: TimeInterval?) {
         self.requestedAt = requestedAt
         self.focusAt = focusAt
         self.clickAt = clickAt
-        self.resumedStandby = resumedStandby
-        self.ownerReadyAtFocus = ownerReadyAtFocus
     }
 
     mutating func record(_ stage: Stage, at time: TimeInterval) {
@@ -102,16 +97,12 @@ struct LookToSpeakStartupTiming {
             guard let start, let end, let value = Int(exactly: ((end - start) * 1000).rounded()) else { return "na" }
             return String(value)
         }
-        // Keep the original timing fields comparable with previous builds.
-        // A warm frame captured before focus can be delivered after it. Retain its
-        // actual capture offset below while reporting only the wait that followed focus.
-        let owner = ownerReadyAtFocus ? requestedAt : times[.ownerFrame].map { max(requestedAt, $0) }
+        let owner = times[.ownerFrame].map { max(requestedAt, $0) }
         let summary = "requestToOwnerMs=\(milliseconds(from: requestedAt, to: owner))"
             + " ownerToReadyMs=\(milliseconds(from: owner, to: ready ? endedAt : nil)) totalMs=\(milliseconds(from: requestedAt, to: endedAt))"
         let origin = "clickToFocusMs=\(milliseconds(from: clickAt, to: focusAt))"
             + " focusToRequestMs=\(milliseconds(from: focusAt, to: requestedAt))"
             + " clickToReadyMs=\(milliseconds(from: clickAt, to: ready ? endedAt : nil))"
-            + " resumedStandby=\(resumedStandby) ownerReadyAtFocus=\(ownerReadyAtFocus)"
         let stages = Stage.allCases.map { "\($0.rawValue)Ms=\(milliseconds(from: requestedAt, to: times[$0]))" }
         return ([summary, origin] + stages).joined(separator: " ")
     }

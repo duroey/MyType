@@ -4,23 +4,11 @@ import Foundation
 enum LookToSpeakSettings {
     static let enabledKey = "tf_lookToSpeakEnabled"
     static let enabledDefault = false
-    static let standbyKey = "tf_lookToSpeakCameraStandby"
-    static let standbyDefault = true
 
-    static func isStandbyEnabled(userDefaults: UserDefaults = .standard) -> Bool {
-        guard isEnabled(userDefaults: userDefaults) else { return false }
-        guard userDefaults.object(forKey: standbyKey) != nil else { return standbyDefault }
-        return userDefaults.bool(forKey: standbyKey)
-    }
-
-    static func standbyTitle(english: Bool) -> String {
-        english ? "Keep the camera and microphone ready" : "提前开启摄像头和麦克风"
-    }
-
-    static func standbyHelp(english: Bool) -> String {
+    static func focusHint(english: Bool) -> String {
         english
-            ? "The camera recognizes you and the microphone buffers recent sound in memory. With a text field focused, dictation starts when you look at the screen and the sound is loud enough."
-            : "摄像头提前识别你，麦克风在内存中暂存最近的声音。聚焦输入框后，你看着屏幕、声音够响就会开始听写。"
+            ? "Focus a text field, look at the screen and speak when ✓ appears."
+            : "点进输入框，看向屏幕，等 ✓ 亮起再开口。"
     }
 
     /// Resolves visual admission under its parent without changing either preference.
@@ -267,7 +255,6 @@ enum LookToSpeakState: Equatable, Sendable {
 
 extension Notification.Name {
     static let lookToSpeakSettingDidChange = Notification.Name("MyTypeLookToSpeakSettingDidChange")
-    static let lookToSpeakStandbyDidChange = Notification.Name("MyTypeLookToSpeakStandbyDidChange")
     static let lookToSpeakRecalibrationRequested = Notification.Name("MyTypeLookToSpeakRecalibrationRequested")
     static let lookToSpeakCalibrationCancellationRequested = Notification.Name("MyTypeLookToSpeakCalibrationCancellationRequested")
 }

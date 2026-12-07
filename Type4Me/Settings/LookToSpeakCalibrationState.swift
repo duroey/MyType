@@ -83,7 +83,7 @@ enum LookToSpeakCalibrationFailure: Equatable, Sendable {
     }
 }
 
-/// Calibration results survive ordinary standby and settings-view reconstruction.
+/// Calibration results survive capture stops and settings-view reconstruction.
 enum LookToSpeakCalibrationState: Equatable, Sendable {
     case notCalibrated
     case calibrating(progress: Double, guidance: LookToSpeakCalibrationGuidance)

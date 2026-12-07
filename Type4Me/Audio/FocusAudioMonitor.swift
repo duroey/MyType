@@ -47,7 +47,6 @@ final class FocusAudioMonitor {
     private let stopCapture: @Sendable () -> Void
     private let setCaptureFailureHandler: SetCaptureFailureHandler?
     private var generation = 0
-    let standbyAudio = FocusStandbyAudio()
     private var cleanupPending = false
     private var watchdog: Task<Void, Never>?
     private var frameHandler: ((Data) -> Void)?
@@ -126,7 +125,6 @@ final class FocusAudioMonitor {
     @discardableResult
     func start(
         deviceUID: String?,
-        inStandby: Bool = false,
         onFrame: @escaping (Data) -> Void = { _ in },
         onTimestampedFrame: ((Data, CapturedAudioFrameTiming?) -> Void)? = nil,
         onReady: @escaping () -> Void,
@@ -135,8 +133,6 @@ final class FocusAudioMonitor {
         guard state == .idle else { return false }
         generation &+= 1
         let owner = generation
-        let standbyAudio = self.standbyAudio
-        standbyAudio.configure(owner: owner, standby: inStandby)
         state = .starting
         frameHandler = onFrame
         timestampedFrameHandler = onTimestampedFrame
@@ -152,10 +148,8 @@ final class FocusAudioMonitor {
             }
             let result = Result {
                 try startCapture(deviceUID) { [weak self] frame, timing in
-                    guard let route = standbyAudio.receive(frame, timing: timing, owner: owner) else { return }
                     Task { @MainActor [weak self] in
-                        guard let self, self.generation == owner, self.state == .running,
-                              standbyAudio.mayDeliver(route) else { return }
+                        guard let self, self.generation == owner, self.state == .running else { return }
                         if let timestampedFrameHandler = self.timestampedFrameHandler {
                             timestampedFrameHandler(frame, timing)
                         } else {
@@ -167,13 +161,6 @@ final class FocusAudioMonitor {
             Task { @MainActor in self.finishStart(result, owner: owner) }
         }
         return true
-    }
-
-    /// Diverts capture directly to the ring until an editable focus takes ownership again.
-    func enterStandby() {
-        if state == .running || state == .starting {
-            standbyAudio.configure(owner: generation, standby: true)
-        }
     }
 
     /// Invalidates callbacks immediately and queues teardown without blocking the UI.
@@ -245,7 +232,6 @@ final class FocusAudioMonitor {
     ///   preserveFailure: Whether cleanup must leave automatic retries suspended.
     private func enqueueStop(preserveFailure: Bool) {
         generation &+= 1
-        standbyAudio.configure(owner: nil, standby: false)
         let owner = generation
         watchdog?.cancel()
         watchdog = nil

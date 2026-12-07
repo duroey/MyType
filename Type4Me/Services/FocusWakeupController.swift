@@ -382,7 +382,7 @@ final class FocusWakeupController {
     private var wirelessMonitoringRecovery = FocusWirelessMonitoringRecovery()
     private var monitoringDeviceUID: String?
     private var monitoringUsesWirelessPet = false
-    private lazy var attentionMonitor = LookToSpeakMonitor(standbyAudio: monitorAudio.standbyAudio)
+    private let attentionMonitor = LookToSpeakMonitor()
     private var isAttentionMonitoringRequested = false
     private var maximumAdmissionAudioAge = LookToSpeakSettings.Configuration().audioMaximumAge
     private var waitingAttentionEpoch: Int?
@@ -393,10 +393,6 @@ final class FocusWakeupController {
     private var focusClickMonitor: Any?
     private var currentFocus: FocusSignature?
     private var focusAudioNotBefore: TimeInterval = 0
-    private var focusConfirmedAt: TimeInterval = 0
-    private var audioStandby = false
-    private var standbyClick: (at: TimeInterval, point: CGPoint)?
-    private var pendingAudioCoverage: TimeInterval?
     private var lastFocusProbeReason: FocusProbeReason = .resolverUnavailable
     private var retainingUnavailableFocus = false
     private let focusAccessibilityConfiguration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
@@ -485,7 +481,6 @@ final class FocusWakeupController {
         }
     }
     private var closingSilence: FocusWindowSilence?
-    private var stagingStandby = false
     private(set) var usesWindowEndpoint = false
     private var tailWatchdog: Task<Void, Never>?
     private var externalAudioHandoff = FocusExternalAudioHandoffBuffer()
@@ -620,7 +615,7 @@ final class FocusWakeupController {
         self.session = session
         monitorAudio.onStopped = { [weak self] in
             guard let self, self.timer != nil, self.currentFocus != nil,
-                  self.isAttentionMonitoringRequested, LookToSpeakSettings.isStandbyEnabled() else { return }
+                  LookToSpeakSettings.isEnabled() else { return }
             // A click can land while the previous input field's microphone is draining.
             self.checkFocusedElement()
         }
@@ -651,19 +646,11 @@ final class FocusWakeupController {
         if needsDormantOptOut { attentionMonitor.stop() }
         resetWaitingAudioState()
         startAttentionMonitoringIfNeeded()
-        if audioStandby && !LookToSpeakSettings.isStandbyEnabled() { stopAudioMonitoring(hideWaiting: true) }
-    }
-
-    func standbySettingDidChange() {
-        if attentionMonitor.isInStandby, !LookToSpeakSettings.isStandbyEnabled() {
-            stopAttentionMonitoring()
-        }
-        checkFocusedElement()
     }
 
     func systemSleepDidChange(_ sleeping: Bool) {
         systemSleeping = sleeping
-        if timer != nil, LookToSpeakSettings.isStandbyEnabled() { checkFocusedElement() }
+        if timer != nil, LookToSpeakSettings.isEnabled() { checkFocusedElement() }
     }
 
     /// Starts camera-only calibration even when Settings owns the keyboard focus.
@@ -762,7 +749,7 @@ final class FocusWakeupController {
     }
 
     /// Opens the camera once for an eligible waiting or queued automatic start.
-    private func startAttentionMonitoringIfNeeded(clickAt: TimeInterval? = nil, bufferedEvidenceFrom: TimeInterval? = nil) {
+    private func startAttentionMonitoringIfNeeded(clickAt: TimeInterval? = nil) {
         guard !attentionMonitor.isCalibrating,
               LookToSpeakSettings.isEnabled(), config.enabled, timer != nil,
               PermissionManager.hasMicrophonePermission,
@@ -770,7 +757,7 @@ final class FocusWakeupController {
               currentFocus != nil,
               !isManualRecordingPaused,
               monitorAudio.state != .failed,
-              monitorAudio.state != .stopping || attentionMonitor.isInStandby,
+              monitorAudio.state != .stopping,
               Date() >= rearmBlockedUntil,
               !isFocusRecording || externalAudioHandoff.phase == .buffering else { return }
         guard !isAttentionMonitoringRequested else { return }
@@ -778,8 +765,7 @@ final class FocusWakeupController {
         isAttentionMonitoringRequested = true
         waitingAttentionEpoch = nil
         resetWaitingAudioState()
-        attentionMonitor.start(focusAt: focusConfirmedAt, clickAt: clickAt, bufferedEvidenceFrom: bufferedEvidenceFrom)
-        // A warm camera can keep the same presentation across the focus change.
+        attentionMonitor.start(focusAt: focusAudioNotBefore, clickAt: clickAt)
         attentionPresentationDidChange(attentionMonitor.presentationState)
     }
 
@@ -787,13 +773,11 @@ final class FocusWakeupController {
     ///
     /// Args:
     ///   force: Invalidates even a dormant request after an explicit recovery action.
-    private func stopAttentionMonitoring(force: Bool = false, keepCameraReady: Bool = false) {
+    private func stopAttentionMonitoring(force: Bool = false) {
         let wasRequested = isAttentionMonitoringRequested
         isAttentionMonitoringRequested = false
         waitingAttentionEpoch = nil
-        if keepCameraReady {
-            attentionMonitor.start(inStandby: true)
-        } else if wasRequested || force || attentionMonitor.isInStandby, !attentionMonitor.isCalibrating {
+        if wasRequested || force, !attentionMonitor.isCalibrating {
             attentionMonitor.stop()
         }
         if !attentionMonitor.isCalibrating { appState?.lookToSpeakState = .disabled }
@@ -884,7 +868,7 @@ final class FocusWakeupController {
         guard isAttentionMonitoringRequested, attentionMonitor.isAttentive(now: now) else { return nil }
         let evidenceStart: TimeInterval?
         if requiringSpeech {
-            guard !stagingStandby, let start = attentionMonitor.speechEvidenceStart(
+            guard let start = attentionMonitor.speechEvidenceStart(
                 now: now, notBefore: focusAudioNotBefore
             ) else { return nil }
             evidenceStart = start
@@ -974,7 +958,7 @@ final class FocusWakeupController {
         guard config.enabled else {
             updateFocusClickMonitor()
             monitoringRecovery.cancel()
-            if audioStandby { stopAudioMonitoring(hideWaiting: true) } else { stopAttentionMonitoring() }
+            stopAudioMonitoring(hideWaiting: true)
             DebugFileLogger.log("focus wakeup disabled")
             return
         }
@@ -1084,19 +1068,16 @@ final class FocusWakeupController {
             return
         }
         guard focusClickMonitor == nil else { return }
-        let standbyBuffer = monitorAudio.standbyAudio
         focusClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
             let clickAt = event.timestamp
-            standbyBuffer.pinClick(at: clickAt)
-            let point = event.cgEvent?.location
-            Task { @MainActor in self?.checkFocusedElement(clickAt: clickAt, point: point) }
+            Task { @MainActor in self?.checkFocusedElement(clickAt: clickAt) }
         }
     }
 
     /// Checks whether the frontmost app has an editable focused element.
     ///
     /// Starts or stops the local RMS monitor according to the current focus state.
-    private func checkFocusedElement(clickAt: TimeInterval? = nil, point: CGPoint? = nil) {
+    private func checkFocusedElement(clickAt: TimeInterval? = nil) {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         if clickAt != nil, focusClickMonitor == nil || isFocusRecording { return }
         retryWirelessMonitoringIfNeeded()
@@ -1112,8 +1093,7 @@ final class FocusWakeupController {
             }
             return
         }
-        let standby = LookToSpeakSettings.isStandbyEnabled()
-        if standby, systemSleeping || !Self.isInteractiveDesktop {
+        if LookToSpeakSettings.isEnabled(), systemSleeping || !Self.isInteractiveDesktop {
             currentFocus = nil
             focusRetentionPolicy.reset()
             retainingUnavailableFocus = false
@@ -1121,15 +1101,6 @@ final class FocusWakeupController {
             return
         }
         guard Date() >= rearmBlockedUntil else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if let clickAt {
-            standbyClick = nil
-            if audioStandby, let point, (0...FocusStandbyAudio.clickLifetime).contains(now - clickAt) {
-                standbyClick = (clickAt, point)
-            }
-        } else if let click = standbyClick, now - click.at > FocusStandbyAudio.clickLifetime {
-            standbyClick = nil
-        }
         let probe = currentFocusProbe()
         if clickAt != nil {
             // Only accelerate a newly verified destination. Ordinary polling owns focus-loss grace.
@@ -1149,7 +1120,7 @@ final class FocusWakeupController {
         let decision = focusRetentionPolicy.update(probe, at: Date())
         switch decision {
         case .arm(let focus):
-            armFocusedInput(focus, clickAt: clickAt, standby: standby)
+            armFocusedInput(focus, clickAt: clickAt)
 
         case .keep(let focus):
             currentFocus = focus
@@ -1169,100 +1140,21 @@ final class FocusWakeupController {
             }
             retainingUnavailableFocus = false
             currentFocus = nil
-            waitWithoutFocus(standby: standby)
+            stopAudioMonitoring(hideWaiting: true)
         }
     }
 
-    /// Transfers the clicked interval from standby to the verified editable receiver.
-    private func armFocusedInput(_ focus: FocusSignature, clickAt: TimeInterval?, standby: Bool) {
+    /// Arms capture for a newly verified editable receiver.
+    private func armFocusedInput(_ focus: FocusSignature, clickAt: TimeInterval?) {
         currentFocus = focus
         let confirmedAt = ProcessInfo.processInfo.systemUptime
-        var matchedClick = clickAt
-        if matchedClick == nil, let click = standbyClick,
-           (0...FocusStandbyAudio.clickLifetime).contains(confirmedAt - click.at),
-           Self.click(at: click.point, hit: focus, timeout: focusAccessibilityConfiguration.accessibilityTimeoutSeconds) {
-            matchedClick = click.at
-        }
-        standbyClick = nil
-        stagingStandby = true
-        defer {
-            stagingStandby = false
-            attentionMonitor.reevaluate()
-        }
-        let wasInStandby = audioStandby
-        let warm = standby && (isMonitoringAudio || monitorAudio.state == .starting)
-        let boundary: TimeInterval
-        if warm, let matchedClick, (0...FocusStandbyAudio.clickLifetime).contains(confirmedAt - matchedClick) {
-            boundary = matchedClick
-        } else {
-            boundary = confirmedAt
-        }
-        let contextStart = attentionMonitor.speakerContextStart
-        if wasInStandby, let last = monitorAudio.standbyAudio.lastFrameAt { lastFrameAt = last }
-        // AX hit testing can run while new PCM arrives. The focus boundary stays fixed,
-        // but freshness must be evaluated when we actually take the captured packets.
-        let buffered = monitorAudio.standbyAudio.resume(clickAt: matchedClick, now: ProcessInfo.processInfo.systemUptime)
-        audioStandby = false
-        let clickAudioStart = wasInStandby && warm ? buffered.clickAudioStart : nil
-        let audioStart = clickAudioStart ?? boundary
-        beginFocusWindow(at: audioStart, confirmedAt: confirmedAt, keepPreRoll: warm && !wasInStandby)
-        pendingAudioCoverage = warm ? audioStart : nil
-        let focusOrigin = matchedClick.map { "focusSource=click clickUptime=\($0)" } ?? "focusSource=probe"
+        beginFocusWindow(at: confirmedAt)
+        let focusOrigin = clickAt.map { "focusSource=click clickUptime=\($0)" } ?? "focusSource=probe"
         DebugFileLogger.log(
             "focus wakeup: editable focus armed pid=\(focus.pid) role=\(focus.role) wasMonitoring=\(isMonitoringAudio)"
                 + " focusUptime=\(confirmedAt) \(focusOrigin)"
         )
-        // The same verified owner can supply model evidence across the click. PCM delivery
-        // starts at the first packet of the successful window on this receiver.
-        let evidenceFrom = clickAudioStart != nil ? contextStart : boundary
-        startAudioMonitoring(clickAt: matchedClick, bufferedEvidenceFrom: wasInStandby && warm ? evidenceFrom : nil)
-        if warm, !wasInStandby, isAttentionMonitoringRequested {
-            for frame in preRollFrames where pendingAudioCoverage != nil
-                && frame.speakerSourceGeneration == attentionMonitor.speakerSourceGeneration {
-                if let timing = frame.timing { recordAudioCoverage(data: frame.data, timing: timing) }
-            }
-        }
-        if wasInStandby, warm, let last = buffered.frames.last,
-           let lastTime = last.timing.capturedAt, lastTime >= contextStart {
-            let clock = last.timing.clock
-            let context = buffered.frames.drop(while: { ($0.timing.capturedAt(using: clock) ?? -.infinity) < contextStart })
-            DebugFileLogger.log("focus wakeup: standby audio promoted frames=\(context.count) clickLeadIn=\(clickAudioStart != nil)")
-            attentionMonitor.consumeSpeakerAudio(last.data, timing: last.timing, voiceThreshold: fixedVoiceOpeningThreshold(),
-                                                 precedingStandbyFrames: context.dropLast(), focusEventAt: matchedClick)
-            let now = ProcessInfo.processInfo.systemUptime
-            let freshness = min(maximumAdmissionAudioAge, ActiveSpeakerTiming.maximumCaptureAge)
-            for frame in buffered.earlierUtteranceFrames + context {
-                let timing = CapturedAudioFrameTiming(sourceStartedAt: frame.timing.sourceStartedAt, clock: clock)
-                guard let time = timing.capturedAt, time >= contextStart else { continue }
-                if now - time > freshness {
-                    if recordAudioCoverage(data: frame.data, timing: timing) {
-                        retainWaitingFrame(frame.data, startedAt: time, timing: timing, requiresAttention: true)
-                    }
-                } else {
-                    routeMonitorAudio(frame.data, timing: timing, now: now)
-                }
-            }
-        }
-    }
-
-    private func waitWithoutFocus(standby: Bool) {
-        let keepCameraReady = standby && AXIsProcessTrusted() && PermissionManager.hasMicrophonePermission
-        if keepCameraReady {
-            stopAttentionMonitoring(keepCameraReady: true)
-        }
-        if keepCameraReady && attentionMonitor.acceptsStandbyAudio {
-            if !audioStandby {
-                audioStandby = true
-                monitorAudio.enterStandby()
-                resetWaitingAudioState()
-                if appState?.barPhase == .focusWaiting { appState?.cancel() }
-                DebugFileLogger.log("focus wakeup: standby audio armed maximumMs=\(FocusStandbyAudio.frameCount * AudioCaptureEngine.frameDurationMs)")
-            }
-            if isMonitoringAudio { recoverStaleAudioMonitoringIfNeeded() }
-            else { startAudioMonitoring() }
-        } else {
-            stopAudioMonitoring(hideWaiting: true)
-        }
+        startAudioMonitoring(clickAt: clickAt)
     }
 
     private static var isInteractiveDesktop: Bool {
@@ -1271,45 +1163,20 @@ final class FocusWakeupController {
         return session["kCGSSessionOnConsoleKey"] as? Bool == true && session["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
-    /// A later focus poll may adopt a mouse-up only for the control under that click.
-    private static func click(at point: CGPoint, hit focus: FocusSignature, timeout: TimeInterval) -> Bool {
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, Float(timeout))
-        var element: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &element) == .success else {
-            return false
-        }
-        for _ in 0..<6 {
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard let hit = element, remaining > 0 else { break }
-            if CFEqual(hit, focus.controlIdentity) { return true }
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(hit, &pid) == .success, pid == focus.pid else { break }
-            AXUIElementSetMessagingTimeout(hit, Float(remaining))
-            var parent: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(hit, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-            element = (parent as! AXUIElement)
-        }
-        return false
-    }
-
-    /// Opens a receiver's PCM interval, optionally extending it to a verified standby click prefix.
-    private func beginFocusWindow(at now: TimeInterval, confirmedAt: TimeInterval? = nil, keepPreRoll: Bool = false) {
-        if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState(keepingPreRoll: keepPreRoll) }
+    /// Opens a new PCM interval at the time focus was verified.
+    private func beginFocusWindow(at now: TimeInterval) {
+        if monitoringUsesWirelessPet || LookToSpeakSettings.isEnabled() { resetWaitingAudioState() }
         focusAudioNotBefore = now
-        focusConfirmedAt = confirmedAt ?? now
-        if isAttentionMonitoringRequested, !attentionMonitor.isInStandby {
+        if isAttentionMonitoringRequested {
             attentionMonitor.prepareForNextUtterance(notBefore: now)
         }
     }
 
     /// Starts a low-cost local microphone monitor for RMS wakeup detection.
-    private func startAudioMonitoring(clickAt: TimeInterval? = nil, bufferedEvidenceFrom: TimeInterval? = nil) {
+    private func startAudioMonitoring(clickAt: TimeInterval? = nil) {
         guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
         guard !attentionMonitor.isCalibrating else { return }
-        guard currentFocus != nil || audioStandby,
+        guard currentFocus != nil,
               !isManualRecordingPaused, !isFocusRecording else { return }
         let audioMonitor = monitorAudio
         guard microphonePermissionGate.prepareForCapture(
@@ -1321,7 +1188,7 @@ final class FocusWakeupController {
         }
         // Queue microphone startup before publishing the gaze indicator. Both proceed
         // in the same focus event; audio callbacks are delivered later on the main actor.
-        defer { startAttentionMonitoringIfNeeded(clickAt: clickAt, bufferedEvidenceFrom: bufferedEvidenceFrom) }
+        defer { startAttentionMonitoringIfNeeded(clickAt: clickAt) }
         guard !isMonitoringAudio else {
             restoreFocusWaitingIfNeeded()
             DebugFileLogger.log(
@@ -1341,7 +1208,6 @@ final class FocusWakeupController {
         monitoringUsesWirelessPet = PetWirelessLink.isSelected
         monitorAudio.start(
             deviceUID: AudioInputDevicePreferenceStore.resolvedCachedDeviceUID(),
-            inStandby: audioStandby,
             onTimestampedFrame: { [weak self] data, timing in
                 self?.handleMonitorAudio(data, timing: timing)
             },
@@ -1384,14 +1250,13 @@ final class FocusWakeupController {
 
     /// Publishes microphone readiness and opens the waiting surface if gaze has not already opened it.
     private func audioMonitorDidStart() {
-        guard config.enabled, FocusWakeupSettings.isEnabled(), currentFocus != nil || audioStandby,
+        guard config.enabled, FocusWakeupSettings.isEnabled(), currentFocus != nil,
               !isManualRecordingPaused else {
             stopAttentionMonitoring()
             monitorAudio.stop()
             return
         }
         monitorStartedAt = Date()
-        if audioStandby { return }
         if let appState, appState.barPhase != .processing, appState.barPhase != .focusWaiting { appState.showFocusWaiting() }
         let threshold = resolveStartThreshold()
         let speechLow = threshold.speechLowRMS.map { String(Int($0)) } ?? "nil"
@@ -1459,9 +1324,6 @@ final class FocusWakeupController {
     private func stopAudioMonitoring(
         hideWaiting: Bool = false, resetAttention: Bool = false
     ) {
-        audioStandby = false
-        standbyClick = nil
-        pendingAudioCoverage = nil
         stopAttentionMonitoring(force: resetAttention)
         let wasActive = monitorAudio.state == .starting || isMonitoringAudio
         monitorAudio.stop()
@@ -1486,10 +1348,7 @@ final class FocusWakeupController {
     ///   timing: Source PTS and capture-time clock snapshot, frozen before main-actor delivery.
     private func handleMonitorAudio(_ data: Data, timing: CapturedAudioFrameTiming?) {
         attentionMonitor.consumeSpeakerAudio(data, timing: timing, voiceThreshold: fixedVoiceOpeningThreshold())
-        routeMonitorAudio(data, timing: timing, now: ProcessInfo.processInfo.systemUptime)
-    }
-
-    private func routeMonitorAudio(_ data: Data, timing: CapturedAudioFrameTiming?, now: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
         wirelessMonitoringRecovery.reset()
         let startedAt = timing?.capturedAt ?? .nan
         lastFrameAt = Date()
@@ -1518,7 +1377,10 @@ final class FocusWakeupController {
         guard Date() >= rearmBlockedUntil else { return }
         let requiresAttention = LookToSpeakSettings.isEnabled()
         if requiresAttention, let timing {
-            if recordAudioCoverage(data: data, timing: timing) == false { return }
+            let duration = Double(data.count / MemoryLayout<Int16>.size) / AudioCaptureEngine.sampleRate
+            guard timing.capturedAt != nil,
+                  let end = timing.clock.uptime(for: timing.sourceStartedAt + duration),
+                  end > focusAudioNotBefore else { return }
         }
 
         let deviceUID = AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid
@@ -1612,20 +1474,6 @@ final class FocusWakeupController {
             "focus wakeup: RMS triggered avg=\(Int(avg)) threshold=\(Int(threshold)) preRollFrames=\(initialFrames.count)"
         )
         startFocusRecording(initialFrames: initialFrames, triggerThreshold: threshold)
-    }
-
-    /// Pre-click packets supply model context. Log whether original PCM covers the actual eligible start.
-    @discardableResult
-    private func recordAudioCoverage(data: Data, timing: CapturedAudioFrameTiming) -> Bool {
-        let duration = Double(data.count / MemoryLayout<Int16>.size) / Double(ActiveSpeakerMFCC.sampleRate)
-        guard let start = timing.capturedAt, let end = timing.clock.uptime(for: timing.sourceStartedAt + duration),
-              end > focusAudioNotBefore else { return false }
-        if let boundary = pendingAudioCoverage {
-            pendingAudioCoverage = nil
-            let gap = Int((max(0, start - boundary) * 1000).rounded())
-            DebugFileLogger.log("focus wakeup: warm audio coverage missingMs=\(gap) covered=\(start <= boundary)")
-        }
-        return true
     }
 
     private func retainWaitingFrame(_ data: Data, startedAt: TimeInterval,
@@ -1828,7 +1676,7 @@ final class FocusWakeupController {
 
     /// Re-arms a failed wireless monitor through the existing cleanup gate after bounded backoff.
     private func retryWirelessMonitoringIfNeeded() {
-        let canRetry = monitorAudio.state == .failed && (currentFocus != nil || audioStandby) && timer != nil
+        let canRetry = monitorAudio.state == .failed && currentFocus != nil && timer != nil
             && !isFocusRecording && !isManualRecordingPaused && !attentionMonitor.isCalibrating
             && PetWirelessLink.isSelected && PetWirelessLink.shared.isConnected
         if wirelessMonitoringRecovery.takeRetry(now: ProcessInfo.processInfo.systemUptime, canRetry: canRetry) {
@@ -1840,18 +1688,17 @@ final class FocusWakeupController {
     /// Restarts only AVCapture stalls; wireless owns its bounded no-sample failure callback.
     private func recoverStaleAudioMonitoringIfNeeded() {
         let now = Date()
-        let lastInput = audioStandby ? (monitorAudio.standbyAudio.lastFrameAt ?? lastFrameAt) : lastFrameAt
         guard Self.shouldReopenAudioMonitor(
             isMonitoringAudio: isMonitoringAudio,
             noFrameReopen: config.noFrameReopen,
-            lastFrameAt: lastInput,
+            lastFrameAt: lastFrameAt,
             monitorStartedAt: monitorStartedAt,
             now: now,
             usesWirelessPet: monitoringUsesWirelessPet
         ) else {
             return
         }
-        let reference = lastInput ?? monitorStartedAt ?? now
+        let reference = lastFrameAt ?? monitorStartedAt ?? now
         let idle = now.timeIntervalSince(reference)
         let reason = lastFrameAt == nil ? "no first frame" : "stale frames"
         DebugFileLogger.log("focus wakeup: monitor \(reason) for \(String(format: "%.2f", idle))s, reopening")

@@ -4,14 +4,12 @@ import XCTest
 
 @MainActor
 final class LookToSpeakLocalizationTests: XCTestCase {
-    func testCameraStandbySettingFollowsLanguageChanges() {
+    func testFocusGuidanceFollowsLanguageChanges() {
         let languages: [AppLanguage] = [.zh, .en, .zh]
-        XCTAssertEqual(languages.map { LookToSpeakSettings.standbyTitle(english: $0 == .en) },
-                       ["提前开启摄像头和麦克风", "Keep the camera and microphone ready", "提前开启摄像头和麦克风"])
-        let help = languages.map { LookToSpeakSettings.standbyHelp(english: $0 == .en) }
-        XCTAssertTrue(help[0].contains("你看着屏幕、声音够响"))
-        XCTAssertTrue(help[1].contains("you look at the screen and the sound is loud enough"))
-        XCTAssertEqual(help[2], help[0])
+        let hints = languages.map { LookToSpeakSettings.focusHint(english: $0 == .en) }
+        XCTAssertEqual(hints[0], "点进输入框，看向屏幕，等 ✓ 亮起再开口。")
+        XCTAssertEqual(hints[1], "Focus a text field, look at the screen and speak when ✓ appears.")
+        XCTAssertEqual(hints[2], hints[0])
         for state in [LookToSpeakState.disabled, .attentive] {
             let hints = languages.map { state.help(english: $0 == .en) }
             XCTAssertTrue(hints[0].contains("声音够响"))

@@ -42,7 +42,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
     @AppStorage("tf_micKeepAlive") private var micKeepAlive = false
     @AppStorage(FocusWakeupSettings.enabledKey) private var focusWakeupEnabled = FocusWakeupSettings.enabledDefault
     @AppStorage(LookToSpeakSettings.enabledKey) private var lookToSpeakEnabled = LookToSpeakSettings.enabledDefault
-    @AppStorage(LookToSpeakSettings.standbyKey) private var lookToSpeakStandby = LookToSpeakSettings.standbyDefault
     @State private var isConfirmingForgetOwner = false
     @AppStorage(FocusWakeupController.focusWakeupModeIdKey) private var focusWakeupModeId = ""
     @AppStorage(CrossModeFinishPreference.storageKey) private var allowCrossModeFinish = CrossModeFinishPreference.defaultValue
@@ -817,10 +816,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
         VStack(alignment: .leading, spacing: 8) {
             settingsToggleRow(
                 L("注视启动（实验）", "Look to Speak (Experimental)"),
-                subtitle: L(
-                    "点进输入框，看向屏幕，等 ✓ 亮起再开口。",
-                    "Focus a text field, look at the screen and speak when ✓ appears."
-                ),
+                subtitle: LookToSpeakSettings.focusHint(english: language == "en"),
                 isOn: Binding(
                     get: { lookToSpeakEnabled },
                     set: { applyLookToSpeakSetting(enabled: $0) }
@@ -838,14 +834,6 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
 
     private var lookToSpeakDetails: some View {
         VStack(alignment: .leading, spacing: 10) {
-            settingsToggleRow(
-                LookToSpeakSettings.standbyTitle(english: language == "en"),
-                subtitle: LookToSpeakSettings.standbyHelp(english: language == "en"),
-                isOn: $lookToSpeakStandby
-            )
-            .onChange(of: lookToSpeakStandby) { _, _ in
-                NotificationCenter.default.post(name: .lookToSpeakStandbyDidChange, object: nil)
-            }
             if isRequestingCameraPermission {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)

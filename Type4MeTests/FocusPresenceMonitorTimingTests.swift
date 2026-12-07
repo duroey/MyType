@@ -28,43 +28,6 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         }
     }
 
-    /// The camera can settle the vote in standby and publish it on focus with zero new input.
-    @MainActor
-    func testConfirmedStandbyGazeIsVisibleAtFocusBeforeAnyNewCameraOrMicrophoneFrame() {
-        for timing in ActiveSpeakerInputTiming.allCases {
-            let (monitor, clock) = makeMonitor(timing)
-            monitor.enterCameraStandby()
-            var gate = LookToSpeakGate()
-            gate.start(now: clock.now)
-            for index in 0..<4 {
-                clock.now += 1.0 / 30
-                let observation = LookToSpeakObservation(timestamp: clock.now, faceCount: 1, confidence: 1,
-                    faceHeight: 0.5, yaw: 0, pitch: 0, sourceEpoch: 1, ownerMatched: true)
-                monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1))
-                gate.consume(observation, now: clock.now, hasOwnerCrop: true)
-                XCTAssertEqual(gate.hasFacingCropMajority, index == 3)
-            }
-            func visible() -> LookToSpeakState {
-                LookToSpeakReadinessPresentation.resolve(state: gate.state, monitoring: true, calibrating: false,
-                    identityAvailable: true,
-                    hasVerifiedGaze: gate.hasVerifiedGaze(now: clock.now))
-            }
-            clock.now += 0.01
-            gate.prepareForNextUtterance(now: clock.now)
-            monitor.prepareForNextUtterance()
-            XCTAssertEqual(visible(), .attentive)
-            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
-            XCTAssertNil(monitor.openWindow(now: clock.now)?.start)
-            XCTAssertNil(monitor.openWindow(now: clock.now))
-            monitor.invalidateSource(reason: .audioContinuity)
-            XCTAssertEqual(visible(), .attentive)
-            clock.now += ActiveSpeakerTiming.maximumCaptureAge + 1
-            gate.prepareForNextUtterance(now: clock.now)
-            XCTAssertNotEqual(visible(), .attentive)
-            monitor.stop()
-        }
-    }
-
     @MainActor
     func testSameCameraRateSwitchPreservesBufferedOwnerFramesAndSynchronizedInput() {
         let (monitor, clock) = makeMonitor(.standard25)
@@ -113,160 +76,33 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
-    func testStandbyKeepsTheCameraTrackButRequiresTheNewMicrophonesSamples() {
+    func testLeavingFocusDiscardsAudioAndOwnerEvidenceUntilTheNextCapture() throws {
         for timing in ActiveSpeakerInputTiming.allCases {
             let (monitor, clock) = makeMonitor(timing)
             let fps = 1 / timing.videoFrameInterval
-            feed(monitor, clock: clock, videoFPS: fps, epoch: 1, amplitude: 0)
-            XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
+            feed(monitor, clock: clock, videoFPS: fps, epoch: 1, amplitude: 300)
             let previous = monitor.sourceGeneration
-            monitor.enterCameraStandby()
-            XCTAssertFalse(monitor.isSourceCurrent(generation: previous, now: clock.now))
-            for _ in 0..<10 {
-                clock.now += timing.videoFrameInterval
-                monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1))
-                XCTAssertTrue(monitor.hasFreshOwnerFrame(now: clock.now))
-                XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
-            }
+            XCTAssertNotNil(monitor.openWindow(now: clock.now))
+            monitor.didClaimUtterance()
 
-            monitor.prepareForNextUtterance()
-            let focused = monitor.sourceGeneration
-            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
-            feed(monitor, clock: clock, videoFPS: fps, epoch: 1, ticks: 14, amplitude: 0)
-            XCTAssertEqual(monitor.sourceGeneration, focused)
-            XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now))
-            XCTAssertNil(monitor.openWindow(now: clock.now))
-            monitor.invalidateSource(reason: .videoTrack)
+            monitor.stop()
+            feed(monitor, clock: clock, videoFPS: fps, epoch: 2, amplitude: 500)
             XCTAssertFalse(monitor.hasFreshOwnerFrame(now: clock.now))
-            monitor.stop()
-        }
-    }
-
-    @MainActor
-    func testStandbyAudioAdmitsTheClickedWindowWithoutANewCaptureAfterFocus() throws {
-        let (monitor, clock) = makeMonitor(.standard25)
-        defer { monitor.stop() }
-        monitor.enterCameraStandby()
-        let buffer = FocusStandbyAudio()
-        monitor.standbyAudio = buffer
-        buffer.configure(owner: 1, standby: true)
-        let start = clock.now
-        let click = start + 0.08
-        for index in 0..<26 {
-            let t = start + Double(index) * 0.02
-            clock.now = t + 0.02
-            if index.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1))
-            }
-            XCTAssertNil(buffer.receive(pcm(Int16(200 + index)), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1))
-            if index == 3 { buffer.pinClick(at: click) }
-        }
-        XCTAssertNil(monitor.openWindow(now: clock.now))
-        monitor.prepareForNextUtterance(notBefore: start)
-        let frames = buffer.resume(clickAt: click, now: clock.now).frames
-        let tail = try XCTUnwrap(frames.last)
-        monitor.consumeAudio(tail.data, timing: tail.timing, precedingStandbyFrames: frames.dropLast())
-        let window = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: start))
-        XCTAssertLessThan(window.start, click)
-        let entire = frames.filter { $0.timing.sourceStartedAt >= window.start - 0.000_001 }
-        XCTAssertEqual(monitor.admittedPackets()?.map(\.data), entire.map(\.data))
-    }
-
-    @MainActor
-    func testWarmClickHasAFullAlignedWindowWithZeroPostclickPacketsAtBothRates() throws {
-        for timing in ActiveSpeakerInputTiming.allCases {
-            let (monitor, clock) = makeMonitor(timing)
-            var openingCallbacks = 0
-            monitor.onOpeningWindow = { openingCallbacks += 1 }
-            monitor.enterCameraStandby()
-            let sourceStart = clock.now
-            let buffer = FocusStandbyAudio()
-            monitor.standbyAudio = buffer
-            buffer.configure(owner: 1, standby: true)
-            var videoIndex = 0
-            for index in 0..<100 {
-                let t = sourceStart + Double(index) * 0.02
-                clock.now = t + 0.02
-                while sourceStart + Double(videoIndex) * timing.videoFrameInterval <= clock.now {
-                    monitor.consumeVideo(.init(timestamp: sourceStart + Double(videoIndex) * timing.videoFrameInterval, sourceEpoch: 1))
-                    videoIndex += 1
-                }
-                buffer.receive(pcm(Int16(100 + index)), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1)
-            }
-            let click = clock.now
-            buffer.pinClick(at: click)
+            XCTAssertFalse(monitor.isSourceCurrent(generation: previous, now: clock.now))
             XCTAssertNil(monitor.openWindow(now: clock.now))
-            monitor.prepareForNextUtterance(notBefore: sourceStart)
-            let promotion = buffer.resume(clickAt: click, now: clock.now)
-            let tail = try XCTUnwrap(promotion.frames.last)
-            monitor.consumeAudio(tail.data, timing: tail.timing, precedingStandbyFrames: promotion.frames.dropLast())
-            XCTAssertGreaterThanOrEqual(openingCallbacks, 1)
-            let prefix = try XCTUnwrap(promotion.clickAudioStart)
-            let win = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: prefix))
-            XCTAssertEqual(win.packets.count, FocusSpeechWindow.packetCount)
-            XCTAssertEqual(win.pictures.count, FocusSpeechWindow.pictureCount(frameInterval: timing.videoFrameInterval))
-            XCTAssertEqual(monitor.admittedPackets()?.map(\.data), promotion.frames.suffix(FocusSpeechWindow.packetCount).map(\.data))
-            XCTAssertNil(monitor.openWindow(now: clock.now, notBefore: click))
+
+            monitor.start()
+            let focusAt = clock.now
+            XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
+            XCTAssertNil(monitor.openWindow(now: clock.now))
+            feed(monitor, clock: clock, videoFPS: fps, epoch: 3, amplitude: 600)
+
+            let window = try XCTUnwrap(monitor.openWindow(now: clock.now))
+            XCTAssertGreaterThanOrEqual(window.start, focusAt)
+            let expected = pcm(600)
+            XCTAssertTrue(window.packets.allSatisfy { $0.data == expected })
             monitor.stop()
         }
-    }
-
-    @MainActor
-    func testSixLoudPacketsInStandbyCannotOpenAWholeDecisionWindow() throws {
-        let (monitor, clock) = makeMonitor(.standard25)
-        defer { monitor.stop() }
-        let start = clock.now
-        monitor.enterCameraStandby()
-        let buffer = FocusStandbyAudio()
-        monitor.standbyAudio = buffer
-        buffer.configure(owner: 1, standby: true)
-        let click = start + 1.50
-        for index in 0..<100 {
-            let time = start + Double(index) * 0.02
-            clock.now = time + 0.02
-            if index == 74 { buffer.pinClick(at: click) }
-            if index.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1))
-            }
-            let speaking = (70..<76).contains(index)
-            buffer.receive(pcm(speaking ? 300 : 0), timing: .init(sourceStartedAt: time, clock: .uptime), owner: 1)
-        }
-        monitor.prepareForNextUtterance(notBefore: start)
-        let promotion = buffer.resume(clickAt: click, now: clock.now)
-        let last = try XCTUnwrap(promotion.frames.last)
-        monitor.consumeAudio(last.data, timing: last.timing, precedingStandbyFrames: promotion.frames.dropLast())
-        XCTAssertNil(monitor.openWindow(now: clock.now))
-    }
-
-    @MainActor
-    func testDelayedFocusRechecksTheFullWindowAtTheVerifiedClick() throws {
-        let (monitor, clock) = makeMonitor(.standard25)
-        defer { monitor.stop() }
-        monitor.enterCameraStandby()
-        let buffer = FocusStandbyAudio()
-        monitor.standbyAudio = buffer
-        buffer.configure(owner: 1, standby: true)
-        let start = clock.now, click = start + 0.8
-        for i in 0..<53 {
-            let t = start + Double(i) * 0.02
-            clock.now = t + 0.02
-            if i.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1))
-            }
-            _ = buffer.receive(pcm((16..<40).contains(i) ? 300 : 0), timing: .init(sourceStartedAt: t, clock: .uptime), owner: 1)
-            if i == 39 { buffer.pinClick(at: click) }
-        }
-        let promotion = buffer.resume(clickAt: click, now: clock.now)
-        let boundary = try XCTUnwrap(promotion.clickAudioStart)
-        monitor.prepareForNextUtterance(notBefore: boundary)
-        let last = try XCTUnwrap(promotion.frames.last)
-        monitor.consumeAudio(last.data, timing: last.timing, precedingStandbyFrames: promotion.frames.dropLast(), focusEventAt: click)
-        let window = try XCTUnwrap(monitor.openWindow(now: clock.now, notBefore: boundary))
-        XCTAssertLessThanOrEqual(window.end, click + 0.000_001)
-        let replay = try XCTUnwrap(monitor.admittedPackets())
-        XCTAssertEqual(replay.first?.number, window.firstPacket)
-        XCTAssertEqual(replay.last?.timing, last.timing)
-        XCTAssertGreaterThan(replay.count, window.packets.count)
     }
 
     @MainActor

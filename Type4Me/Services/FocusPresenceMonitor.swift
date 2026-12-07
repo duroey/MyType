@@ -24,12 +24,6 @@ enum ActiveSpeakerTiming {
     static let minimumInferenceEnergyFrames = 3
     static let maximumVideoFrames = 128
     static let minimumPreRollFrames = Int(ceil(pendingUtteranceDuration / packetDuration))
-    /// Keep the decision window and bounded extra history for a delayed partner or pending click.
-    static func contextDuration(newest: TimeInterval,
-                                otherStream: TimeInterval?, click: TimeInterval? = nil) -> TimeInterval {
-        let alignedEnd = min(newest, otherStream ?? newest, click ?? newest)
-        return min(maximumContextDuration, FocusSpeechWindow.duration + (newest - alignedEnd))
-    }
     static let minimumTrackOverlap = 0.5
     static let videoSelection = ActiveSpeakerInputSelection.VideoConfiguration(
         frameCount: modelWindow.rawValue,
@@ -62,7 +56,6 @@ final class FocusPresenceMonitor {
         case cameraUnavailable, cameraSource
     }
     var onOpeningWindow: (() -> Void)?
-    weak var standbyAudio: FocusStandbyAudio?
     private(set) var sourceGeneration = 0
     private(set) var evidenceNotBefore: TimeInterval = 0
     private let uptime: () -> TimeInterval
@@ -180,6 +173,7 @@ final class FocusPresenceMonitor {
     /// Releases the current capture history.
     func stop() {
         running = false
+        closingEvidenceStart = nil
         invalidateSource(reason: .lifecycle)
     }
 
@@ -204,16 +198,6 @@ final class FocusPresenceMonitor {
         candidates.removeAll(keepingCapacity: true)
         winningWindow = nil
         lastCandidateEnd = nil
-    }
-
-    /// A new microphone lease must supply its own PCM and synchronized input.
-    /// Fresh owner observations can continue to accumulate on the same owner track.
-    func enterCameraStandby() {
-        prepareForNextUtterance()
-        evaluatingWindows = false
-        clearAudioInput()
-        audioClockEpoch = AudioCaptureClockEpochTracker()
-        videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
     }
 
     /// Re-arms after the final packet of the previous utterance.
@@ -258,8 +242,7 @@ final class FocusPresenceMonitor {
     /// Args:
     ///   data: Existing 16 kHz PCM16 bytes from the shared monitor, never another microphone.
     ///   timing: Source PTS and capture-time correlation, preserved through actor delivery.
-    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float? = nil,
-                      precedingStandbyFrames: ArraySlice<FocusStandbyAudio.Frame> = [], focusEventAt: TimeInterval? = nil) {
+    func consumeAudio(_ data: Data, timing: CapturedAudioFrameTiming?, voiceThreshold: Float? = nil) {
         guard running else { return }
         receivedAudioFrames += 1
         let now = uptime()
@@ -286,33 +269,17 @@ final class FocusPresenceMonitor {
         case .initial, .unchanged:
             break
         }
-        let firstPTS = precedingStandbyFrames.first?.timing.sourceStartedAt ?? timing.sourceStartedAt
         if let audioSourceEnd,
-           abs(firstPTS - audioSourceEnd) > ActiveSpeakerTiming.audioContinuityTolerance {
+           abs(timing.sourceStartedAt - audioSourceEnd) > ActiveSpeakerTiming.audioContinuityTolerance {
             invalidateSource(reason: .audioContinuity)
         }
-        // The standby ring verified the clock and continuity of these packets. Evaluate the promoted batch once.
-        for frame in precedingStandbyFrames { appendPCM(frame.data, timing: frame.timing) }
-        appendPCM(data, timing: timing)
-        let sampleCount = data.count / MemoryLayout<Int16>.size
-        self.audioSourceEnd = timing.sourceStartedAt + Double(sampleCount) / AudioCaptureEngine.sampleRate
-        audioClockSnapshot = timing.clock
-        if let click = focusEventAt, let videoEnd = pictures.last?.time, !precedingStandbyFrames.isEmpty {
-            // AX can report focus after several capture events. Recover the eligible windows at the original click.
-            let tick = pictureInterval
-            for frame in packets {
-                guard let end = timing.clock.uptime(for: frame.timing.sourceStartedAt + ActiveSpeakerTiming.packetDuration),
-                      end >= max(click - tick, now - ActiveSpeakerTiming.maximumCaptureAge) else { continue }
-                registerWindow(clock: timing.clock, through: min(videoEnd, end - tick))
-            }
-        }
-        evaluateWindow(now: now)
-    }
-
-    private func appendPCM(_ data: Data, timing: CapturedAudioFrameTiming) {
         packetNumber += 1
         packets.append(.init(number: packetNumber, data: data, timing: timing,
                              rms: AudioCaptureEngine.pcm16FrameStats(from: data).rms))
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        self.audioSourceEnd = timing.sourceStartedAt + Double(sampleCount) / AudioCaptureEngine.sampleRate
+        audioClockSnapshot = timing.clock
+        evaluateWindow(now: now)
     }
 
     /// Records a verified owner exposure and revokes old audio if its track changes.
@@ -339,9 +306,9 @@ final class FocusPresenceMonitor {
         }
         video.append(frame)
         recordPicture(owner: true, at: frame.timestamp)
-        let standbyDuration = evaluatingWindows ? nil : standbyAudio?.observeVideo(at: frame.timestamp, inputTiming: inputTiming)
-        let duration = standbyDuration ?? ActiveSpeakerTiming.maximumContextDuration
-        while let first = video.first, frame.timestamp - first.timestamp > duration { video.discardFirst() }
+        while let first = video.first, frame.timestamp - first.timestamp > ActiveSpeakerTiming.maximumContextDuration {
+            video.discardFirst()
+        }
         evaluateWindow(now: now)
     }
 

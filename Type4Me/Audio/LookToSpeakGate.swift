@@ -245,7 +245,7 @@ struct LookToSpeakGate: Sendable {
     private mutating func updateAttention(_ observation: LookToSpeakObservation, reference: Reference,
                                           usable: Bool, hasOwnerCrop: Bool) {
         lastFrameVote = usable ? direction(of: observation, relativeTo: reference) : .poseUnavailable
-        // Standby can establish its reference while the owner is reading the edge of
+        // A passive reference can be established while the owner is reading the edge of
         // the screen. Returning to a centered head and eyes must still count as facing.
         if usable, reference.passive, !lastFrameVote.isFacing,
            direction(of: observation, relativeTo: .cameraForward) == .facing {

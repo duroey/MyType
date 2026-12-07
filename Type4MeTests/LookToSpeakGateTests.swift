@@ -184,7 +184,7 @@ final class LookToSpeakGateTests: XCTestCase {
         }
     }
 
-    func testCenteredSpeakingOwnerAfterOffCenterStandbyCalibration() {
+    func testCenteredSpeakingOwnerAfterAnOffCenterPassiveReference() {
         var gate = LookToSpeakGate()
         gate.start(now: 10)
         for i in 0..<4 {
@@ -271,31 +271,25 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertTrue(timing.logFields(endedAt: 11.10, ready: false).contains("ownerToReadyMs=na"))
     }
 
-    func testWarmStartupReportsExistingAttentionAndActualClickLatency() {
-        let warm = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: 9.98,
-                                            resumedStandby: true, ownerReadyAtFocus: true)
-        let fields = warm.logFields(endedAt: 10.12)
-        XCTAssertTrue(fields.contains("requestToOwnerMs=0 ownerToReadyMs=120"))
-        XCTAssertTrue(fields.contains("clickToReadyMs=140 resumedStandby=true ownerReadyAtFocus=true"))
-        XCTAssertTrue(fields.contains("streamRequestMs=na"))
-        var pending = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: 9.98, resumedStandby: true)
-        let stopped = pending.logFields(endedAt: 10.12, ready: false)
+    func testStartupReportsClickLatencyAndDistinguishesAnUnfinishedRequest() {
+        var timing = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 9.99, clickAt: 9.98)
+        let stopped = timing.logFields(endedAt: 10.12, ready: false)
         XCTAssertTrue(stopped.contains("requestToOwnerMs=na"))
         XCTAssertTrue(stopped.contains("clickToReadyMs=na"))
-        pending.record(.ownerFrame, at: 9.98)
-        XCTAssertTrue(pending.logFields(endedAt: 10.12).contains("requestToOwnerMs=0"))
-        XCTAssertTrue(pending.logFields(endedAt: 10.12).contains("ownerFrameMs=-20"))
+        timing.record(.ownerFrame, at: 10.04)
+        let ready = timing.logFields(endedAt: 10.12)
+        XCTAssertTrue(ready.contains("requestToOwnerMs=40 ownerToReadyMs=80"))
+        XCTAssertTrue(ready.contains("clickToReadyMs=140"))
     }
 
-    func testImmediateGazeAndLaterMicrophoneCaptureHaveSeparateMilestones() {
-        var timing = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 10, clickAt: 9.99,
-                                              resumedStandby: true, ownerReadyAtFocus: true)
-        timing.record(.visualReady, at: 10)
+    func testGazeAndLaterMicrophoneCaptureHaveSeparateMilestones() {
+        var timing = LookToSpeakStartupTiming(requestedAt: 10, focusAt: 10, clickAt: 9.99)
+        timing.record(.visualReady, at: 10.04)
         timing.record(.microphoneCapture, at: 10.06)
         timing.record(.microphone, at: 10.09)
         timing.record(.synchronizedInput, at: 10.24)
         let fields = timing.logFields(endedAt: timing.recordedAt(.visualReady)!)
-        XCTAssertTrue(fields.contains("clickToReadyMs=10 "))
+        XCTAssertTrue(fields.contains("clickToReadyMs=50 "))
         XCTAssertTrue(fields.contains("microphoneCaptureMs=60"))
         XCTAssertTrue(fields.contains("microphoneMs=90 "))
         XCTAssertTrue(fields.contains("synchronizedInputMs=240 "))

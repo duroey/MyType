@@ -83,7 +83,7 @@ final class LookToSpeakCalibrationTests: XCTestCase {
     }
 
     /// Completed calibration survives ordinary monitor stops and nonrunning updates.
-    func testOrdinaryStandbyDoesNotClearTheCalibrationResult() {
+    func testOrdinaryCaptureStopDoesNotClearTheCalibrationResult() {
         var session = LookToSpeakCalibrationSession()
         session.begin(now: 100, timeout: 12)
         session.update(progress: 0.8, guidance: .holdStill, hasReference: true, now: 101)
@@ -212,7 +212,7 @@ final class LookToSpeakCalibrationTests: XCTestCase {
     }
 
     /// Settings reconstruction retains the app-owned result; a fresh app owner starts uncalibrated.
-    func testAppStateRetainsResultAcrossStandbyAndChineseEnglishChineseRendering() {
+    func testAppStateRetainsResultAfterCaptureStopsAndLanguageChanges() {
         let makeState = makeAppStateFactory()
         let appState = makeState()
         appState.lookToSpeakCalibration = .calibrated
