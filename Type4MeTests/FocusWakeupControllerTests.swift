@@ -3,6 +3,36 @@ import os
 @testable import Type4Me
 
 final class FocusWakeupControllerTests: XCTestCase {
+    func testObservedControlsSkipTimerProbesUntilReconciliationIsDue() {
+        XCTAssertFalse(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: true, foregroundPID: 42, focusedPID: 42,
+            needsFastRecheck: false, uptime: 10.35, nextRecheck: 11.5
+        ))
+        XCTAssertFalse(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: true, foregroundPID: 42, focusedPID: nil,
+            needsFastRecheck: false, uptime: 10.7, nextRecheck: 11.5
+        ))
+        XCTAssertTrue(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: true, foregroundPID: 42, focusedPID: 42,
+            needsFastRecheck: false, uptime: 11.5, nextRecheck: 11.5
+        ))
+    }
+
+    func testTimerKeepsItsShortCadenceWithoutCoverageOrDuringRecovery() {
+        XCTAssertTrue(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: false, foregroundPID: 42, focusedPID: 42,
+            needsFastRecheck: false, uptime: 10.35, nextRecheck: 11.5
+        ))
+        XCTAssertTrue(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: true, foregroundPID: 42, focusedPID: 43,
+            needsFastRecheck: false, uptime: 10.35, nextRecheck: 11.5
+        ))
+        XCTAssertTrue(FocusWakeupController.shouldProbeFocusOnTimer(
+            receivesFocusChanges: true, foregroundPID: 42, focusedPID: 42,
+            needsFastRecheck: true, uptime: 10.35, nextRecheck: 11.5
+        ))
+    }
+
     /// Unknown focus may retain a warm monitor but cannot start a new utterance without Look enabled.
     @MainActor
     func testUnknownFocusCannotStartWithoutLookToSpeak() {

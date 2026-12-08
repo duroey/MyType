@@ -388,12 +388,17 @@ final class FocusWakeupController {
     private var waitingAttentionEpoch: Int?
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
+    private static let weChatBundleIdentifier = "com.tencent.xinWeChat"
+    private static let observedFocusRecheckInterval: TimeInterval = 1.5
+    private let focusChanges = FocusedInputChangeObserver()
     private var timer: Timer?
+    private var nextFocusRecheckUptime: TimeInterval = 0
     private var systemSleeping = false
     private var focusClickMonitor: Any?
     private var currentFocus: FocusSignature?
     private var focusAudioNotBefore: TimeInterval = 0
     private var lastFocusProbeReason: FocusProbeReason = .resolverUnavailable
+    private var lastWeChatFocusMiss: String?
     private var retainingUnavailableFocus = false
     private let focusAccessibilityConfiguration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
     private var isMonitoringAudio: Bool { monitorAudio.state == .running }
@@ -671,6 +676,7 @@ final class FocusWakeupController {
         focusRetentionPolicy.reset()
         retainingUnavailableFocus = false
         resetWaitingAudioState()
+        nextFocusRecheckUptime = 0
         attentionMonitor.recalibrate()
     }
 
@@ -891,6 +897,7 @@ final class FocusWakeupController {
         resetExternalAudioHandoff()
         resetWaitingAudioState()
         stopAttentionMonitoring()
+        nextFocusRecheckUptime = 0
         rearmBlockedUntil = Date().addingTimeInterval(config.rearmDelay)
         DebugFileLogger.log("focus wakeup: queued automatic start cancelled reason=\(reason)")
         onRecordingCancellationRequested?()
@@ -956,6 +963,7 @@ final class FocusWakeupController {
         }
         focusRetentionPolicy.updateConfig(config.focusRetentionConfig)
         guard config.enabled else {
+            focusChanges.stop()
             updateFocusClickMonitor()
             monitoringRecovery.cancel()
             stopAudioMonitoring(hideWaiting: true)
@@ -963,10 +971,9 @@ final class FocusWakeupController {
             return
         }
         timer = Timer.scheduledTimer(withTimeInterval: config.pollInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.checkFocusedElement()
-            }
+            MainActor.assumeIsolated { self?.checkFocusedElement(fromTimer: true) }
         }
+        focusChanges.start { [weak self] in self?.checkFocusedElement() }
         updateFocusClickMonitor()
         checkFocusedElement()
         DebugFileLogger.log("focus wakeup started")
@@ -985,6 +992,8 @@ final class FocusWakeupController {
         let shouldCancelRecording = isFocusRecording && cancelActiveRecording
         timer?.invalidate()
         timer = nil
+        focusChanges.stop()
+        lastWeChatFocusMiss = nil
         updateFocusClickMonitor()
         stopAudioMonitoring(hideWaiting: true)
         currentFocus = nil
@@ -1018,6 +1027,7 @@ final class FocusWakeupController {
         // reset an already rearmed gate or keep extending its cooldown.
         guard isFocusRecording || isManualRecordingPaused else { return }
         let wasAutomaticRecording = isFocusRecording
+        nextFocusRecheckUptime = 0
         isFocusRecording = false
         isManualRecordingPaused = false
         lastFocusTriggerRMS = nil
@@ -1044,6 +1054,7 @@ final class FocusWakeupController {
 
     /// Marks an RMS-triggered recording as a false start and briefly delays re-arming.
     func sessionDidFalseStart() {
+        nextFocusRecheckUptime = 0
         isFocusRecording = false
         isManualRecordingPaused = false
         stopAttentionMonitoring()
@@ -1060,7 +1071,7 @@ final class FocusWakeupController {
         )
     }
 
-    /// Probe focus as soon as a click has landed in another app. Polling also covers keyboard navigation.
+    /// Verify a click's new focus early enough to align the gaze and audio windows.
     private func updateFocusClickMonitor() {
         guard timer != nil, LookToSpeakSettings.isEnabled() else {
             if let focusClickMonitor { NSEvent.removeMonitor(focusClickMonitor) }
@@ -1077,9 +1088,10 @@ final class FocusWakeupController {
     /// Checks whether the frontmost app has an editable focused element.
     ///
     /// Starts or stops the local RMS monitor according to the current focus state.
-    private func checkFocusedElement(clickAt: TimeInterval? = nil) {
-        guard config.enabled, FocusWakeupSettings.isEnabled() else { return }
+    private func checkFocusedElement(clickAt: TimeInterval? = nil, fromTimer: Bool = false) {
+        guard timer != nil, config.enabled, FocusWakeupSettings.isEnabled() else { return }
         if clickAt != nil, focusClickMonitor == nil || isFocusRecording { return }
+        if !fromTimer { nextFocusRecheckUptime = 0 }
         retryWirelessMonitoringIfNeeded()
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
@@ -1094,18 +1106,38 @@ final class FocusWakeupController {
             return
         }
         if LookToSpeakSettings.isEnabled(), systemSleeping || !Self.isInteractiveDesktop {
+            nextFocusRecheckUptime = 0
             currentFocus = nil
             focusRetentionPolicy.reset()
             retainingUnavailableFocus = false
             stopAudioMonitoring(hideWaiting: true)
             return
         }
-        guard Date() >= rearmBlockedUntil else { return }
+        let now = Date()
+        guard now >= rearmBlockedUntil else { return }
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if fromTimer {
+            let needsFastRecheck = retainingUnavailableFocus
+                || (currentFocus != nil && (!isMonitoringAudio || audioMonitorNeedsReopen(at: now)))
+            guard Self.shouldProbeFocusOnTimer(
+                receivesFocusChanges: focusChanges.notificationState(for: foreground) == .received,
+                foregroundPID: foreground?.processIdentifier, focusedPID: currentFocus?.pid,
+                needsFastRecheck: needsFastRecheck, uptime: uptime, nextRecheck: nextFocusRecheckUptime
+            ) else {
+                restoreFocusWaitingIfNeeded(now: now)
+                return
+            }
+        }
+        focusChanges.follow(
+            foreground, messagingTimeout: Float(focusAccessibilityConfiguration.accessibilityTimeoutSeconds)
+        )
         let probe = currentFocusProbe()
         if clickAt != nil {
-            // Only accelerate a newly verified destination. Ordinary polling owns focus-loss grace.
+            // Only accelerate a newly verified destination. The next ordinary check handles focus loss.
             guard case .editable(let focus, _) = probe, focus != currentFocus else { return }
         }
+        nextFocusRecheckUptime = ProcessInfo.processInfo.systemUptime + Self.observedFocusRecheckInterval
         if case .unknown = probe {
             if !retainingUnavailableFocus, currentFocus != nil {
                 DebugFileLogger.log("focus wakeup: lookup temporarily unavailable reason=\(lastFocusProbeReason.rawValue)")
@@ -1142,6 +1174,15 @@ final class FocusWakeupController {
             currentFocus = nil
             stopAudioMonitoring(hideWaiting: true)
         }
+    }
+
+    /// Keeps the short fallback cadence when the observer cannot cover the actual keyboard owner.
+    nonisolated static func shouldProbeFocusOnTimer(
+        receivesFocusChanges: Bool, foregroundPID: pid_t?, focusedPID: pid_t?,
+        needsFastRecheck: Bool, uptime: TimeInterval, nextRecheck: TimeInterval
+    ) -> Bool {
+        guard receivesFocusChanges, let foregroundPID else { return true }
+        return needsFastRecheck || uptime >= nextRecheck || (focusedPID != nil && focusedPID != foregroundPID)
     }
 
     /// Arms capture for a newly verified editable receiver.
@@ -1685,19 +1726,21 @@ final class FocusWakeupController {
         }
     }
 
-    /// Restarts only AVCapture stalls; wireless owns its bounded no-sample failure callback.
-    private func recoverStaleAudioMonitoringIfNeeded() {
-        let now = Date()
-        guard Self.shouldReopenAudioMonitor(
+    private func audioMonitorNeedsReopen(at now: Date) -> Bool {
+        Self.shouldReopenAudioMonitor(
             isMonitoringAudio: isMonitoringAudio,
             noFrameReopen: config.noFrameReopen,
             lastFrameAt: lastFrameAt,
             monitorStartedAt: monitorStartedAt,
             now: now,
             usesWirelessPet: monitoringUsesWirelessPet
-        ) else {
-            return
-        }
+        )
+    }
+
+    /// Restarts only AVCapture stalls; wireless owns its bounded no-sample failure callback.
+    private func recoverStaleAudioMonitoringIfNeeded() {
+        let now = Date()
+        guard audioMonitorNeedsReopen(at: now) else { return }
         let reference = lastFrameAt ?? monitorStartedAt ?? now
         let idle = now.timeIntervalSince(reference)
         let reason = lastFrameAt == nil ? "no first frame" : "stale frames"
@@ -1879,25 +1922,28 @@ final class FocusWakeupController {
     /// Returns:
     ///   Editable, unknown, or confirmed non-editable state for retention policy.
     private func currentFocusProbe() -> FocusProbe {
+        let foreground = NSWorkspace.shared.frontmostApplication
         guard AXIsProcessTrusted() else {
             lastFocusProbeReason = .permissionUnavailable
+            logWeChatFocusIfNeeded(foreground)
             return .confirmedNoEditableFocus
         }
         guard let snapshot = FocusedInputResolver.resolve() else {
-            return unavailableFocusProbe(reason: .resolverUnavailable, resolvedOwnerPID: nil)
+            return unavailableFocusProbe(reason: .resolverUnavailable, foreground: foreground, snapshot: nil)
         }
         let frontmost = snapshot.application
         guard frontmost.bundleIdentifier != Bundle.main.bundleIdentifier else {
             lastFocusProbeReason = .ownApplication
+            logWeChatFocusIfNeeded(foreground, lookup: snapshot.lookupDiagnostics)
             return .confirmedNoEditableFocus
         }
 
         guard let element = snapshot.element else {
             return unavailableFocusProbe(
-                reason: .focusedElementUnavailable, resolvedOwnerPID: frontmost.processIdentifier
+                reason: .focusedElementUnavailable, foreground: foreground, snapshot: snapshot
             )
         }
-        return resolvedFocusProbe(for: element, snapshot: snapshot)
+        return resolvedFocusProbe(for: element, snapshot: snapshot, foreground: foreground)
     }
 
     /// Classifies a proven element separately from an unavailable role query.
@@ -1905,13 +1951,16 @@ final class FocusWakeupController {
     /// Args:
     ///   element: Focused control supplied by the existing destination resolver.
     ///   snapshot: Existing focus proof and owner, including inactive floating panels.
+    ///   foreground: Application the user sees, which can differ from the resolved owner.
     /// Returns:
     ///   An editable proof, confirmed non-editable focus, or a bounded unknown.
-    private func resolvedFocusProbe(for element: AXUIElement, snapshot: FocusedInputResolver.Snapshot) -> FocusProbe {
+    private func resolvedFocusProbe(
+        for element: AXUIElement, snapshot: FocusedInputResolver.Snapshot, foreground: NSRunningApplication?
+    ) -> FocusProbe {
         let pid = snapshot.application.processIdentifier
         AXUIElementSetMessagingTimeout(element, Float(focusAccessibilityConfiguration.accessibilityTimeoutSeconds))
         guard let role = stringAttribute(element, kAXRoleAttribute) else {
-            return unavailableFocusProbe(reason: .roleUnavailable, resolvedOwnerPID: pid)
+            return unavailableFocusProbe(reason: .roleUnavailable, foreground: foreground, snapshot: snapshot)
         }
         var subroleValue: CFTypeRef?
         let subroleResult = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleValue)
@@ -1934,10 +1983,12 @@ final class FocusWakeupController {
         )
         guard access != .blocked else {
             lastFocusProbeReason = .knownNonEditable
+            logWeChatFocusIfNeeded(foreground, lookup: snapshot.lookupDiagnostics, role: .init(whitelisting: role))
             return .confirmedNoEditableFocus
         }
         let focus = focusSignature(for: element, pid: pid, role: role, subrole: subrole)
         lastFocusProbeReason = .editable
+        lastWeChatFocusMiss = nil
         return .editable(focus, pid: pid)
     }
 
@@ -1945,16 +1996,40 @@ final class FocusWakeupController {
     ///
     /// Args:
     ///   reason: Fixed diagnostic category without control contents or identifiers.
-    ///   resolvedOwnerPID: Existing snapshot owner, or nil when resolution failed.
+    ///   foreground: Application the user sees, which may be absent during a transition.
+    ///   snapshot: Resolver evidence for this probe, if available.
     /// Returns:
     ///   Unknown only for the same existing foreground owner; otherwise clears focus.
-    private func unavailableFocusProbe(reason: FocusProbeReason, resolvedOwnerPID: pid_t?) -> FocusProbe {
+    private func unavailableFocusProbe(
+        reason: FocusProbeReason, foreground: NSRunningApplication?, snapshot: FocusedInputResolver.Snapshot?
+    ) -> FocusProbe {
         lastFocusProbeReason = reason
+        logWeChatFocusIfNeeded(foreground, lookup: snapshot?.lookupDiagnostics)
         let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard Self.shouldRetainUnavailableFocus(
-            foregroundPID: foregroundPID, retainedPID: currentFocus?.pid, resolvedOwnerPID: resolvedOwnerPID
+            foregroundPID: foregroundPID, retainedPID: currentFocus?.pid,
+            resolvedOwnerPID: snapshot?.application.processIdentifier
         ) else { return .confirmedNoEditableFocus }
         return .unknown(pid: foregroundPID)
+    }
+
+    /// Records changes in the reported WeChat lookup failure using only fixed diagnostic values.
+    private func logWeChatFocusIfNeeded(
+        _ foreground: NSRunningApplication?, lookup: InputDeliveryDiagnostics.FocusLookupSnapshot? = nil,
+        role: InputDeliveryDiagnostics.ControlRole = .unknown
+    ) {
+        guard let foreground, foreground.bundleIdentifier == Self.weChatBundleIdentifier else {
+            lastWeChatFocusMiss = nil
+            return
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == foreground.processIdentifier else { return }
+        let details = "reason=\(lastFocusProbeReason.rawValue) source=\(lookup?.source.rawValue ?? "none")"
+            + " lookup=\(lookup?.failure.rawValue ?? "unavailable") role=\(role.rawValue)"
+            + " activation=\(lookup?.activation.rawValue ?? "unavailable")"
+            + " notifications=\(focusChanges.notificationState(for: foreground).rawValue)"
+        guard details != lastWeChatFocusMiss else { return }
+        lastWeChatFocusMiss = details
+        DebugFileLogger.log("focus wakeup: WeChat editor unavailable \(details)")
     }
 
     /// Checks whether temporary lookup failure can preserve the existing owner.
