@@ -242,6 +242,18 @@ final class ClipboardDeliveryTransaction {
 /// Serializes final input and temporary clipboard cleanup without delaying dispatch feedback.
 final class TextDeliveryCoordinator {
     private static let sharedQueue = DispatchQueue(label: "com.mytype.text-delivery", qos: .userInitiated)
+    private static let preferredPasteBundleIdentifiers = Set([
+        "com.sublimetext.4",
+        "com.tencent.xinWeChat",
+        "com.alibaba.DingTalkMac",
+        "com.microsoft.Excel",
+        "com.kingsoft.wpsoffice.mac",
+        "dev.zed.Zed",
+        "com.meta.endo",
+        "dev.herdr.app",
+        "com.madda.ghostex.host",
+    ].map { $0.lowercased() })
+
     private let queue: DispatchQueue
     private let clipboard: TextDeliveryClipboard
     private let configuration: TextDeliveryConfiguration
@@ -265,14 +277,18 @@ final class TextDeliveryCoordinator {
         self.wait = wait
     }
 
-    /// Selects paste for line breaks; text length does not select a different input route.
+    /// Selects paste for preferred applications and text containing line breaks.
     ///
     /// Args:
     ///   text: Final dictated text.
+    ///   bundleIdentifier: Bundle identifier of the resolved delivery application.
     /// Returns:
-    ///   Whether the text contains a line separator.
-    static func requiresPaste(_ text: String) -> Bool {
-        text.rangeOfCharacter(from: .newlines) != nil
+    ///   Whether to send a paste command instead of Unicode keyboard events.
+    static func requiresPaste(_ text: String, bundleIdentifier: String? = nil) -> Bool {
+        if let bundleIdentifier, preferredPasteBundleIdentifiers.contains(bundleIdentifier.lowercased()) {
+            return true
+        }
+        return text.rangeOfCharacter(from: .newlines) != nil
     }
 
     /// Keeps a failed result after any earlier temporary clipboard has been restored.
@@ -329,11 +345,12 @@ final class TextDeliveryCoordinator {
     /// Args:
     ///   text: Text to deliver once.
     ///   retainResult: Explicit user preference to keep a normal result on the clipboard.
+    ///   bundleIdentifier: Bundle identifier of the resolved delivery application.
     ///   prepareTarget: Captures the original destination's current value after prior delivery cleanup.
     /// Returns:
     ///   Dispatch completion or a verified manual-paste fallback. Call from the recognition worker.
     func deliver(
-        _ text: String, retainResult: Bool,
+        _ text: String, retainResult: Bool, bundleIdentifier: String? = nil,
         prepareTarget: @escaping () -> (TextDeliveryTarget & ClipboardFreeTextDeliveryTarget)
     ) -> TextDeliveryResult {
         // Focus resolution may synchronously consult AppKit on the main thread.
@@ -350,7 +367,7 @@ final class TextDeliveryCoordinator {
         }
         queue.async { [self] in
             let target = prepareTarget()
-            if Self.requiresPaste(text) {
+            if Self.requiresPaste(text, bundleIdentifier: bundleIdentifier) {
                 let transaction = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
                 let outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult) { dispatch in
                     if dispatch == .inputDispatched { publish(dispatch) }

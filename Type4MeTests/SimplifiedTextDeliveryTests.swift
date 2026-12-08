@@ -263,12 +263,31 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         let queue = DispatchQueue(label: "MyType.tests.single-line")
         let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
         let result = await Task.detached {
-            delivery.deliver(String(repeating: "长文本😀", count: 2_000), retainResult: false) { target }
+            delivery.deliver(
+                String(repeating: "长文本😀", count: 2_000), retainResult: false, bundleIdentifier: "com.google.Chrome"
+            ) { target }
         }.value
         queue.sync {}
         XCTAssertEqual(result, .inputDispatched)
         XCTAssertEqual(target.unicodeCalls, 1)
         XCTAssertEqual(target.shortcutCalls + target.directCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    func testPreferredAppPastesSingleLineOnceWithoutReadback() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.observe = { .unavailable }
+        let queue = DispatchQueue(label: "MyType.tests.preferred-paste-app")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver("单行文字", retainResult: false, bundleIdentifier: "COM.MICROSOFT.EXCEL") { target }
+        }.value
+        queue.sync {}
+
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(target.shortcutCalls, 1)
+        XCTAssertEqual(target.unicodeCalls, 0)
         XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 

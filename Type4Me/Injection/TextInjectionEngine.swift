@@ -266,7 +266,9 @@ final class TextInjectionEngine: @unchecked Sendable {
         }
         var before: FocusedElementSnapshot?
         var target: NativeTextDeliveryTarget?
-        let result = coordinator.deliver(text, retainResult: !shouldRestoreClipboard) { [self] in
+        let result = coordinator.deliver(
+            text, retainResult: !shouldRestoreClipboard, bundleIdentifier: application.bundleIdentifier
+        ) { [self] in
                 // Settle the previous edit before this delivery can change the field.
                 DispatchQueue.main.sync {
                     PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()

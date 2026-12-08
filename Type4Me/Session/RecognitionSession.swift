@@ -4001,7 +4001,6 @@ actor RecognitionSession {
 
             let targetApp = targetApplication
             let manualInputHasNoTarget = isManualInput && targetApp == nil
-            let injectLog = "stop: injecting method=\(TextDeliveryCoordinator.requiresPaste(finalText) ? "clipboard" : "text-events") len=\(finalText.count) +\(ContinuousClock.now - stopT0)"
             let injectionResult: TrackedInjectionResult
             if wasCancelled, retainsClipboardResult {
                 let copied = engine.copyToClipboard(finalText)
@@ -4040,7 +4039,7 @@ actor RecognitionSession {
                 let expectedContextTarget = intelliSenseRequestContext?.generation == myGeneration
                     ? intelliSenseTarget : nil
                 if contextStillCurrent {
-                    DebugFileLogger.log(injectLog)
+                    DebugFileLogger.log("stop: injecting len=\(finalText.count) +\(ContinuousClock.now - stopT0)")
                     if shouldTrackInjection {
                         injectionResult = engine.injectTracked(
                             finalText,
