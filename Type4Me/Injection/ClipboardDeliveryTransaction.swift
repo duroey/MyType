@@ -253,6 +253,10 @@ final class TextDeliveryCoordinator {
         "dev.herdr.app",
         "com.madda.ghostex.host",
     ].map { $0.lowercased() })
+    private static let preferredPastePagePaths = [
+        "docs.google.com": ["/document/d/"],
+        "docs.qq.com": ["/doc/", "/sheet/"],
+    ]
 
     private let queue: DispatchQueue
     private let clipboard: TextDeliveryClipboard
@@ -277,18 +281,28 @@ final class TextDeliveryCoordinator {
         self.wait = wait
     }
 
-    /// Selects paste for preferred applications and text containing line breaks.
+    /// Selects paste for preferred applications, web editors, and text containing line breaks.
     ///
     /// Args:
     ///   text: Final dictated text.
     ///   bundleIdentifier: Bundle identifier of the resolved delivery application.
+    ///   pageURL: URL of the web area containing the focused control.
     /// Returns:
     ///   Whether to send a paste command instead of Unicode keyboard events.
-    static func requiresPaste(_ text: String, bundleIdentifier: String? = nil) -> Bool {
+    static func requiresPaste(_ text: String, bundleIdentifier: String? = nil, pageURL: URL? = nil) -> Bool {
         if let bundleIdentifier, preferredPasteBundleIdentifiers.contains(bundleIdentifier.lowercased()) {
             return true
         }
-        return text.rangeOfCharacter(from: .newlines) != nil
+        return text.rangeOfCharacter(from: .newlines) != nil || prefersPaste(on: pageURL)
+    }
+
+    static func prefersPaste(on pageURL: URL?) -> Bool {
+        guard let pageURL, let components = URLComponents(url: pageURL, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https", components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              let host = components.host?.lowercased(), let paths = preferredPastePagePaths[host]
+        else { return false }
+        return paths.contains { components.percentEncodedPath.hasPrefix($0) }
     }
 
     /// Keeps a failed result after any earlier temporary clipboard has been restored.
@@ -346,11 +360,12 @@ final class TextDeliveryCoordinator {
     ///   text: Text to deliver once.
     ///   retainResult: Explicit user preference to keep a normal result on the clipboard.
     ///   bundleIdentifier: Bundle identifier of the resolved delivery application.
+    ///   pageURL: URL of the web area containing the focused control.
     ///   prepareTarget: Captures the original destination's current value after prior delivery cleanup.
     /// Returns:
     ///   Dispatch completion or a verified manual-paste fallback. Call from the recognition worker.
     func deliver(
-        _ text: String, retainResult: Bool, bundleIdentifier: String? = nil,
+        _ text: String, retainResult: Bool, bundleIdentifier: String? = nil, pageURL: URL? = nil,
         prepareTarget: @escaping () -> (TextDeliveryTarget & ClipboardFreeTextDeliveryTarget)
     ) -> TextDeliveryResult {
         // Focus resolution may synchronously consult AppKit on the main thread.
@@ -367,7 +382,7 @@ final class TextDeliveryCoordinator {
         }
         queue.async { [self] in
             let target = prepareTarget()
-            if Self.requiresPaste(text, bundleIdentifier: bundleIdentifier) {
+            if Self.requiresPaste(text, bundleIdentifier: bundleIdentifier, pageURL: pageURL) {
                 let transaction = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
                 let outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult) { dispatch in
                     if dispatch == .inputDispatched { publish(dispatch) }

@@ -34,6 +34,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     private let application: NSRunningApplication
     private let text: String
     private let configuration: TextDeliveryConfiguration
+    private let preferredWebPage: FocusedInputResolver.WebPage?
     private var focusedElement: AXUIElement?
     private var beforeValue: String?
     private var beforeRange: NSRange?
@@ -53,17 +54,20 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     ///   configuration: Limits on accessibility work and temporary text snapshots.
     ///   focus: The original input identity, if already resolved by the caller.
     ///   contextBinding: Context revision that must still match before the first write.
+    ///   preferredWebPage: The original page when its URL selects paste.
     init(
         application: NSRunningApplication,
         text: String,
         configuration: TextDeliveryConfiguration,
         focus: FocusedInputResolver.Snapshot? = nil,
-        contextBinding: InputContextBinding? = nil
+        contextBinding: InputContextBinding? = nil,
+        preferredWebPage: FocusedInputResolver.WebPage? = nil
     ) {
         self.application = application
         self.text = text
         self.configuration = configuration
         self.contextBinding = contextBinding
+        self.preferredWebPage = preferredWebPage
         defer { logTargetDiagnostics() }
         focusSnapshot = contextBinding?.focus ?? focus ?? FocusedInputResolver.resolve(configuration: configuration)
         diagnosticState.withLock { $0.focusLookup = focusSnapshot?.lookupDiagnostics }
@@ -112,7 +116,13 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
 
     /// Returns whether the original application and, when available, control still own focus.
     func isCurrent() -> Bool {
-        focusEvidence().permitsSystemPaste
+        guard focusEvidence().permitsSystemPaste else { return false }
+        guard hasDispatched || preferredWebPage?.isCurrent(configuration: configuration) != false else {
+            blocked = true
+            noteFailure(.targetChanged)
+            return false
+        }
+        return true
     }
 
     /// Distinguishes absent focus metadata from evidence that the user selected another destination.
@@ -464,7 +474,8 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
             role: role, subrole: subrole, isEnabled: isEnabled, isEditable: isEditable,
             metadataReadable: role != nil && (
                 (result == .success && subroleValue is String) || result == .attributeUnsupported || result == .noValue
-            )
+            ),
+            allowsOpaqueWebArea: preferredWebPage?.isSameElement(as: element) == true && !IsSecureEventInputEnabled()
         )
         let isSecure = [role, subrole].compactMap { $0 }.contains {
             $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
@@ -538,7 +549,7 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
         }
     }
 
-    /// Requires an input role or explicit editing evidence without reading the control's text.
+    /// Classifies the focused control from its metadata and any verified web page.
     ///
     /// Args:
     ///   role: Accessibility role, if exposed.
@@ -546,12 +557,18 @@ final class NativeTextDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextDeliv
     ///   isEnabled: Explicit enabled state; missing metadata does not establish a prohibition.
     ///   isEditable: False blocks all controls; true is required for a custom input role.
     ///   metadataReadable: Whether role and security metadata could be read reliably.
+    ///   allowsOpaqueWebArea: Whether the exact focused web area is a preferred paste destination.
     /// Returns:
     ///   Blocked, an opaque editor, or eligible for temporary text verification.
     static func controlAccess(
-        role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?, metadataReadable: Bool = true
+        role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?,
+        metadataReadable: Bool = true, allowsOpaqueWebArea: Bool = false
     ) -> ControlAccess {
-        TextInputControlEligibility.classify(
+        if allowsOpaqueWebArea, role == "AXWebArea", metadataReadable,
+           isEnabled != false, isEditable == nil, !TextInputControlEligibility.isProtectedRole(subrole) {
+            return .opaque
+        }
+        return TextInputControlEligibility.classify(
             role: role, subrole: subrole, isEnabled: isEnabled, isEditable: isEditable,
             metadataReadable: metadataReadable
         )

@@ -256,6 +256,45 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         }
     }
 
+    func testOnlyMatchingEditorURLsRequirePasteForSingleLine() throws {
+        let editorPages = [
+            "https://docs.google.com/document/d/document-id/edit",
+            "https://docs.qq.com/doc/document-id",
+            "https://docs.qq.com/sheet/sheet-id?tab=1",
+        ]
+        let otherPages = [
+            "http://docs.qq.com/doc/document-id",
+            "https://docs.qq.com.example.org/doc/document-id",
+            "https://docs.google.com/document/",
+            "https://docs.google.com/document/download",
+            "https://docs.google.com/spreadsheets/d/sheet-id/edit",
+            "https://docs.qq.com/home?url=https://docs.qq.com/doc/document-id",
+        ]
+        for page in editorPages {
+            let url = try XCTUnwrap(URL(string: page))
+            XCTAssertTrue(TextDeliveryCoordinator.requiresPaste("single line", pageURL: url), page)
+        }
+        for page in otherPages {
+            let url = try XCTUnwrap(URL(string: page))
+            XCTAssertFalse(TextDeliveryCoordinator.requiresPaste("single line", pageURL: url), page)
+        }
+    }
+
+    func testPreferredWebAreaAllowsPasteWhenEditabilityIsUnknown() {
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: "AXWebArea", subrole: nil, isEnabled: true, isEditable: nil, allowsOpaqueWebArea: true
+        ), .opaque)
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: "AXWebArea", subrole: "AXSecureTextField", isEnabled: true, isEditable: nil, allowsOpaqueWebArea: true
+        ), .blocked)
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: "AXWebArea", subrole: nil, isEnabled: true, isEditable: false, allowsOpaqueWebArea: true
+        ), .blocked)
+        XCTAssertEqual(NativeTextDeliveryTarget.controlAccess(
+            role: "AXButton", subrole: nil, isEnabled: true, isEditable: nil, allowsOpaqueWebArea: true
+        ), .blocked)
+    }
+
     /// The integrated single-line path neither pastes nor changes the user's clipboard.
     func testSingleLineUsesKeyboardAndPreservesClipboard() async {
         let board = isolatedClipboard()
@@ -264,7 +303,8 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
         let result = await Task.detached {
             delivery.deliver(
-                String(repeating: "长文本😀", count: 2_000), retainResult: false, bundleIdentifier: "com.google.Chrome"
+                String(repeating: "长文本😀", count: 2_000), retainResult: false, bundleIdentifier: "com.google.Chrome",
+                pageURL: URL(string: "https://docs.google.com/document/")
             ) { target }
         }.value
         queue.sync {}
@@ -282,6 +322,28 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
         let result = await Task.detached {
             delivery.deliver("单行文字", retainResult: false, bundleIdentifier: "COM.MICROSOFT.EXCEL") { target }
+        }.value
+        queue.sync {}
+
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(target.shortcutCalls, 1)
+        XCTAssertEqual(target.unicodeCalls, 0)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+    }
+
+    func testPreferredWebPagePastesSingleLineInChrome() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        let text = "一行口述"
+        target.observe = { .unavailable }
+        target.shortcut = { board.pasteboard.string(forType: .string) == text }
+        let queue = DispatchQueue(label: "MyType.tests.preferred-paste-page")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let result = await Task.detached {
+            delivery.deliver(
+                text, retainResult: false, bundleIdentifier: "com.google.Chrome",
+                pageURL: URL(string: "https://docs.google.com/document/d/document-id/edit")
+            ) { target }
         }.value
         queue.sync {}
 

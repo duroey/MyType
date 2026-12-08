@@ -20,6 +20,19 @@ enum FocusedInputResolver {
         var lookupDiagnostics: InputDeliveryDiagnostics.FocusLookupSnapshot?
     }
 
+    struct WebPage {
+        fileprivate let element: AXUIElement
+        let url: URL
+
+        func isSameElement(as control: AXUIElement) -> Bool {
+            CFEqual(element, control)
+        }
+
+        func isCurrent(configuration: TextDeliveryConfiguration) -> Bool {
+            Reader(configuration: configuration).url(of: element) == url
+        }
+    }
+
     struct RevalidationEvidence {
         let proof: Proof
         let ownerMatches: Bool
@@ -156,6 +169,29 @@ enum FocusedInputResolver {
     /// Returns the app owning current keyboard focus, rather than the menu bar alone.
     static func currentApplication() -> NSRunningApplication? {
         resolve()?.application
+    }
+
+    /// Reads the outermost web area that contains the focused control.
+    static func webPage(for focus: Snapshot, configuration: TextDeliveryConfiguration) -> WebPage? {
+        guard AXIsProcessTrusted(), var current = focus.element else { return nil }
+        let reader = Reader(configuration: configuration)
+        var webArea: AXUIElement?
+        for _ in 0...configuration.maximumFocusSearchDepth {
+            switch reader.attribute(kAXRoleAttribute, from: current) as? String {
+            case kAXWindowRole, kAXApplicationRole:
+                guard let webArea, let url = reader.url(of: webArea) else { return nil }
+                return WebPage(element: webArea, url: url)
+            case "AXWebArea":
+                webArea = current
+            case nil:
+                return nil
+            default:
+                break
+            }
+            guard let parent = reader.element(kAXParentAttribute, from: current) else { return nil }
+            current = parent
+        }
+        return nil
     }
 
     /// Revalidates the original destination before reading or sending to its control.
@@ -553,6 +589,11 @@ enum FocusedInputResolver {
         /// Reads an attribute only while the common deadline remains open.
         func attribute(_ name: String, from element: AXUIElement) -> CFTypeRef? {
             try? read(name, from: element).get()
+        }
+
+        func url(of element: AXUIElement) -> URL? {
+            let value = attribute(kAXURLAttribute, from: element)
+            return (value as? URL) ?? (value as? String).flatMap { URL(string: $0) }
         }
 
         /// Preserves fixed AX errors while respecting the shared deadline.

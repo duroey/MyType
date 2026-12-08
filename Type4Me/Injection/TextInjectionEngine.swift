@@ -264,27 +264,31 @@ final class TextInjectionEngine: @unchecked Sendable {
                 observationContext: nil
             )
         }
+        let preferredWebPage = focus
+            .flatMap { FocusedInputResolver.webPage(for: $0, configuration: configuration) }
+            .flatMap { TextDeliveryCoordinator.prefersPaste(on: $0.url) ? $0 : nil }
         var before: FocusedElementSnapshot?
         var target: NativeTextDeliveryTarget?
         let result = coordinator.deliver(
-            text, retainResult: !shouldRestoreClipboard, bundleIdentifier: application.bundleIdentifier
+            text, retainResult: !shouldRestoreClipboard, bundleIdentifier: application.bundleIdentifier,
+            pageURL: preferredWebPage?.url
         ) { [self] in
-                // Settle the previous edit before this delivery can change the field.
-                DispatchQueue.main.sync {
-                    PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()
-                }
-                // Keep the original focus identity, but capture content after the previous paste.
-                // The coordinator finishes this preparation before returning a dispatch result.
-                before = trackingMetadata != nil
-                    ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus)
-                    : nil
-                let preparedTarget = NativeTextDeliveryTarget(
-                    application: application, text: text, configuration: configuration,
-                    focus: focus, contextBinding: contextBinding
-                )
-                target = preparedTarget
-                return preparedTarget
+            // Settle the previous edit before this delivery can change the field.
+            DispatchQueue.main.sync {
+                PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()
             }
+            // Keep the original focus identity, but capture content after the previous paste.
+            // The coordinator finishes this preparation before returning a dispatch result.
+            before = trackingMetadata != nil
+                ? captureFocusedElementSnapshot(isPrePaste: true, authorize: authorizeCapture, expectedFocus: focus)
+                : nil
+            let preparedTarget = NativeTextDeliveryTarget(
+                application: application, text: text, configuration: configuration,
+                focus: focus, contextBinding: contextBinding, preferredWebPage: preferredWebPage
+            )
+            target = preparedTarget
+            return preparedTarget
+        }
         let outcome = Self.deliveryOutcome(
             result, hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission
         )
