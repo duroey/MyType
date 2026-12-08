@@ -1817,10 +1817,12 @@ final class AppState {
         didSet {
             agentRoutingResult = nil
             processingFailureFeedback = nil
+            deliveryFeedbackOutcome = nil
             if previousDeliveryNotice == .visible { previousDeliveryNotice = .none }
         }
     }
     private(set) var processingFailureFeedback: ProcessingFailureFeedback?
+    private var deliveryFeedbackOutcome: InjectionOutcome?
     /// Keeps navigation feedback semantic while the done/error surface is visible.
     private(set) var agentRoutingResult: AgentRouterResult?
     var feedbackKind: FeedbackKind = .standard
@@ -2133,6 +2135,7 @@ final class AppState {
             } else {
                 showDone(message: outcome.completionMessage, companionOutcome: companionOutcome)
             }
+            deliveryFeedbackOutcome = outcome
         }
     }
 
@@ -2347,17 +2350,19 @@ final class AppState {
         return result.handled ? .success : .failure
     }
 
-    /// Renders visible routing feedback from semantic state in the requested language.
+    /// Renders the current result in the language observed by the floating bar.
     ///
     /// Args:
     ///   language: Interface language observed by the persistent floating bar.
     ///
     /// Returns:
-    ///   Localized routing feedback, or the existing message for other feedback.
+    ///   Localized result feedback, or the original message for custom notices.
     func feedbackMessage(for language: AppLanguage) -> String {
         if previousDeliveryNotice == .visible { return Self.previousDeliveryMessage(for: language) }
         return processingFailureFeedback?.message(english: language == .en)
-            ?? agentRoutingResult?.message(language: language) ?? feedbackMessage
+            ?? agentRoutingResult?.message(language: language)
+            ?? deliveryFeedbackOutcome?.completionMessage(for: language)
+            ?? feedbackMessage
     }
 
     /// Preserve a failed earlier delivery while a newer recording owns the floating bar.

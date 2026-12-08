@@ -112,28 +112,28 @@ enum InjectionOutcome: Sendable, Equatable {
     case notInserted
     case discarded
 
-    /// Provides normal completion feedback for a finished send without upgrading its evidence.
-    ///
-    /// Returns:
-    ///   Completion of the input flow, or a short fallback or error requiring attention.
-    var completionMessage: String {
+    var completionMessage: String { completionMessage(for: .current) }
+
+    /// Renders the dispatch or recovery result in the language the surface is displaying.
+    func completionMessage(for language: AppLanguage) -> String {
+        let english = language == .en
         switch self {
         case .inserted, .inputDispatched:
-            return L("已完成", "Done")
+            return english ? "Done" : "已完成"
         case .inputAttempted:
-            return L("输入未确认", "Input unconfirmed")
+            return english ? "Input unconfirmed" : "输入未确认"
         case .pasteAttemptedClipboardRetained:
-            return L("已复制到剪贴板", "Copied to clipboard")
+            return english ? "Paste sent" : "已发出粘贴"
         case .copiedToClipboard:
-            return L("已复制", "Copied")
+            return english ? "Copied" : "已复制"
         case .copiedToClipboardNeedsAccessibility:
-            return L("已复制，核对后按 ⌘V；请开启辅助功能", "Copied. Check text, then ⌘V; enable Accessibility")
+            return english ? "Copied. Check text, then ⌘V; enable Accessibility" : "已复制，核对后按 ⌘V；请开启辅助功能"
         case .actionFailed(let message):
             return message
         case .notInserted:
-            return L("未找到可输入的位置", "No editable field found")
+            return english ? "No editable field found" : "未找到可输入的位置"
         case .discarded:
-            return L("已取消", "Cancelled")
+            return english ? "Cancelled" : "已取消"
         }
     }
 

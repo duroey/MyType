@@ -645,6 +645,27 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.transcriptionText, "测试文本")
     }
 
+    func testDispatchedPasteAndClipboardFallbackRemainDistinctWhenLanguageChanges() {
+        let appState = AppState()
+        appState.barPhase = .processing
+        appState.finalize(text: "fixture", outcome: .pasteAttemptedClipboardRetained)
+
+        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.feedbackKind, .standard)
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已发出粘贴")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "Paste sent")
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已发出粘贴")
+
+        appState.barPhase = .processing
+        appState.finalize(text: "fixture", outcome: .copiedToClipboard)
+        XCTAssertEqual(appState.feedbackKind, .warning)
+        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已复制")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "Copied")
+
+        appState.showError("Fixture error")
+        XCTAssertEqual(appState.feedbackMessage(for: .en), "Fixture error")
+    }
+
     /// Missing Accessibility retains the result and shows manual recovery without claiming insertion.
     func testFinalizeExplainsMissingAccessibilityForCopiedResult() {
         let appState = AppState()

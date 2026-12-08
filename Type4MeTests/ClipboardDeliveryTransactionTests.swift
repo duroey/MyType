@@ -333,13 +333,13 @@ final class NativeTextDeliveryPolicyTests: XCTestCase {
         XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.clipboardBackupUnavailable).completionMessage,
             "剪贴板已保留，口述可从历史记录找回")
         XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.pasteAttempted), .pasteAttemptedClipboardRetained)
+        XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.pasteAttempted).completionMessage, "已发出粘贴")
         UserDefaults.standard.set("en", forKey: "tf_language")
         XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.clipboardWriteFailed).completionMessage,
             "Could not write to clipboard; recover the text from history")
         XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.clipboardBackupUnavailable).completionMessage,
             "Clipboard preserved. Recover your dictation from History.")
-        XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.pasteAttempted).completionMessage,
-            "Copied to clipboard")
+        XCTAssertEqual(TextInjectionEngine.deliveryOutcome(.pasteAttempted).completionMessage, "Paste sent")
     }
 }
 
