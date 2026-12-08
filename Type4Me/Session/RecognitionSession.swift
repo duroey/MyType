@@ -92,6 +92,7 @@ actor RecognitionSession {
     private var bufferedRecognizers: [Int: BufferedSpeechRecognition] = [:]
     private var bufferedAwaitingRecognitionID: Int?
     private var deliveryTarget: ConcurrentRecordingTarget?
+    private var weChatHotkeyPasteTarget: WeChatHotkeyPasteTarget?
     private var requiresCapturedDeliveryTarget = false
     private enum CapturedTargetValidation: String {
         case notRequired, matched, missing, changed
@@ -1536,6 +1537,7 @@ actor RecognitionSession {
         externalAudioInput: Bool = false,
         focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
+        allowsWeChatHotkeyPaste: Bool = false,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
         await startRecording(
@@ -1549,6 +1551,7 @@ actor RecognitionSession {
             externalAudioInput: externalAudioInput,
             focusWindowEndpoint: focusWindowEndpoint,
             selectionAskRequestContext: selectionAskRequestContext,
+            allowsWeChatHotkeyPaste: allowsWeChatHotkeyPaste,
             onClaimed: onClaimed
         )
     }
@@ -1696,6 +1699,7 @@ actor RecognitionSession {
         externalAudioInput: Bool = false,
         focusWindowEndpoint: Bool = false,
         selectionAskRequestContext: SelectionAskRequestContext? = nil,
+        allowsWeChatHotkeyPaste: Bool = false,
         onClaimed: (@Sendable (Int) -> Void)? = nil
     ) async {
         guard !Task.isCancelled else {
@@ -1740,6 +1744,7 @@ actor RecognitionSession {
         workerPresentationID = replayingRecording?.id ?? myGeneration
         if replayingRecording == nil { visiblePresentationID = workerPresentationID }
         deliveryTarget = replayingRecording?.target
+        weChatHotkeyPasteTarget = nil
         requiresCapturedDeliveryTarget = replayingRecording != nil
         recordingAudioDeviceUID = replayingRecording == nil
             ? AudioInputDevicePreferenceStore.activeCachedInputDevice()?.uid : replayingRecording?.audioDeviceUID
@@ -1829,6 +1834,9 @@ actor RecognitionSession {
         // receives the text, guarded by the frontmost confirmation below.
         let frontmostApplication = replayingRecording?.target?.application
             ?? asrContextTarget?.application ?? FocusedInputResolver.currentApplication()
+        if allowsWeChatHotkeyPaste, !requiresCapturedDeliveryTarget {
+            weChatHotkeyPasteTarget = WeChatHotkeyPasteTarget.capture(in: frontmostApplication)
+        }
         let isSelf = frontmostApplication?.bundleIdentifier == Bundle.main.bundleIdentifier
         if isSelf {
             targetApplication = nil
@@ -3119,6 +3127,8 @@ actor RecognitionSession {
             deliveryTarget = ConcurrentRecordingTarget.capture()
             #endif
         }
+        let weChatPasteAtStop = weChatHotkeyPasteTarget?.bindAtStop()
+        weChatHotkeyPasteTarget = nil
         if replayingRecording == nil, Self.supportsBufferedRecording(currentMode),
            case .input = recordingPurpose {
             onCaptureReleased?(workerPresentationID)
@@ -3442,8 +3452,11 @@ actor RecognitionSession {
             }
         }
 
-        await finishTextOutput(effectiveText, generation: myGeneration, stopStartedAt: stopT0,
-                               needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback)
+        await finishTextOutput(
+            effectiveText, generation: myGeneration, stopStartedAt: stopT0,
+            needsLLM: needsLLM, finalLLMTask: finalLLMTask, needsBatchFallback: needsBatchFallback,
+            weChatPasteTarget: weChatPasteAtStop
+        )
     }
 
     /// Shared by finalized speech and typed input: prompt expansion, LLM, guarded output and history.
@@ -3453,7 +3466,8 @@ actor RecognitionSession {
         stopStartedAt stopT0: ContinuousClock.Instant,
         needsLLM initialNeedsLLM: Bool,
         finalLLMTask initialFinalLLMTask: Task<TimedLLMResult, Never>? = nil,
-        needsBatchFallback: Bool = false
+        needsBatchFallback: Bool = false,
+        weChatPasteTarget: WeChatHotkeyPasteTarget? = nil
     ) async {
         var needsLLM = initialNeedsLLM
         var finalLLMTask = initialFinalLLMTask
@@ -4035,12 +4049,14 @@ actor RecognitionSession {
                             modeID: modeID,
                             shouldCaptureApp: authorizeTrackedCapture,
                             contextBinding: intelliSenseInputBinding,
-                            expectedTarget: expectedContextTarget
+                            expectedTarget: expectedContextTarget,
+                            weChatPasteTarget: weChatPasteTarget
                         )
                     } else {
                         injectionResult = TrackedInjectionResult(
                             outcome: engine.inject(
-                                finalText, contextBinding: intelliSenseInputBinding, expectedTarget: expectedContextTarget
+                                finalText, contextBinding: intelliSenseInputBinding,
+                                expectedTarget: expectedContextTarget, weChatPasteTarget: weChatPasteTarget
                             ),
                             observationContext: nil
                         )
@@ -6196,6 +6212,7 @@ actor RecognitionSession {
         audioEngine.onAudioLevel = nil
         clearExternalAudioInputState()
         isManualInput = false
+        weChatHotkeyPasteTarget = nil
 
         let client = asrClient
         asrClient = nil

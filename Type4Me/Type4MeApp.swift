@@ -1829,6 +1829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 autoStopThresholdOverride: recordingThreshold,
                 externalAudioInput: externalAudioInput,
                 focusWindowEndpoint: focusWindowEndpoint,
+                allowsWeChatHotkeyPaste: source == .hotkey && effectiveMode.supportsOutputFormatting,
                 onClaimed: onClaimed
             )
             self.finishRecordingStartAttempt(token: startToken)

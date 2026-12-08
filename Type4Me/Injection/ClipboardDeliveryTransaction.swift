@@ -165,12 +165,13 @@ final class ClipboardDeliveryTransaction {
     ///   text: Final dictated text to publish.
     ///   target: Original application and focused input control.
     ///   restoreOriginal: Whether every exit should restore this operation's clipboard write.
+    ///   canVerifyInsertion: Whether the editor can supply a receipt for the dispatched paste.
     ///   onDispatch: Reports dispatch immediately; clipboard cleanup continues on the delivery lane.
     /// Returns:
     ///   An observed result; posting an event alone never counts as inserted.
     func deliver(
         _ text: String, to target: TextDeliveryTarget, restoreOriginal: Bool,
-        onDispatch: ((TextDeliveryResult) -> Void)? = nil
+        canVerifyInsertion: Bool = true, onDispatch: ((TextDeliveryResult) -> Void)? = nil
     ) -> TextDeliveryResult {
         guard target.isCurrent() else { return .notDelivered }
         let snapshot = restoreOriginal ? clipboard.capture() : nil
@@ -219,6 +220,7 @@ final class ClipboardDeliveryTransaction {
         default: .inputAttempted
         }
         onDispatch?(dispatchResult)
+        if !restoreOriginal, !canVerifyInsertion { return .pasteAttempted }
 
         let deadline = ProcessInfo.processInfo.systemUptime + configuration.verificationTimeoutSeconds
         let maximumPolls = Int(ceil(configuration.verificationTimeoutSeconds / configuration.verificationPollIntervalSeconds))
@@ -308,6 +310,17 @@ final class TextDeliveryCoordinator {
             return outcome
         default:
             return retainForManualPaste(text)
+        }
+    }
+
+    /// Tries one paste after an explicit recording and retains the text when no receipt can be read.
+    func pasteIntoUnverifiableEditor(_ text: String, prepareTarget: () -> TextDeliveryTarget) -> TextDeliveryResult {
+        guard !Thread.isMainThread, !text.isEmpty else { return .notDelivered }
+        return queue.sync {
+            let target = prepareTarget()
+            let transaction = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
+            let outcome = transaction.deliver(text, to: target, restoreOriginal: false, canVerifyInsertion: false)
+            return recoverFailure(outcome, text: text)
         }
     }
 

@@ -3,6 +3,56 @@ import XCTest
 @testable import Type4Me
 
 final class SimplifiedTextDeliveryTests: XCTestCase {
+    func testWeChatFallbackRequiresMissingFocusAfterWindowSearch() {
+        let noEditor = InputDeliveryDiagnostics.FocusLookupSnapshot(source: .descendant, failure: .noValue)
+        XCTAssertTrue(WeChatHotkeyPasteTarget.permitsFallback(
+            attemptedInWeChat: true, isForegroundFallback: true, hasExactControl: false, lookup: noEditor
+        ))
+        XCTAssertFalse(WeChatHotkeyPasteTarget.permitsFallback(
+            attemptedInWeChat: false, isForegroundFallback: true, hasExactControl: false, lookup: noEditor
+        ))
+        XCTAssertFalse(WeChatHotkeyPasteTarget.permitsFallback(
+            attemptedInWeChat: true, isForegroundFallback: true, hasExactControl: true, lookup: noEditor
+        ))
+        for failure in [InputDeliveryDiagnostics.FocusLookupFailure.ambiguous, .unsupported, .deadlineExceeded, .targetChanged] {
+            XCTAssertFalse(WeChatHotkeyPasteTarget.permitsFallback(
+                attemptedInWeChat: true, isForegroundFallback: true, hasExactControl: false,
+                lookup: .init(source: .descendant, failure: failure)
+            ))
+        }
+    }
+
+    func testOpaqueEditorPasteSendsOnceAndRetainsAnUnverifiedResult() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.observe = { .unavailable }
+        let queue = DispatchQueue(label: "MyType.tests.opaque-editor")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        let text = "单行输入也使用粘贴"
+
+        let result = await Task.detached { delivery.pasteIntoUnverifiableEditor(text) { target } }.value
+
+        XCTAssertEqual(result, .pasteAttempted)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), text)
+        XCTAssertEqual(target.shortcutCalls, 1)
+        XCTAssertEqual(target.unicodeCalls + target.directCalls, 0)
+    }
+
+    func testOpaqueEditorPasteKeepsTheResultWhenTheWindowChangesBeforeDispatch() async {
+        let board = isolatedClipboard()
+        let target = SimpleDeliveryTarget()
+        target.observe = { .unavailable }
+        let queue = DispatchQueue(label: "MyType.tests.opaque-editor-window-change")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in target.current = false })
+        let text = "保留给用户粘贴"
+
+        let result = await Task.detached { delivery.pasteIntoUnverifiableEditor(text) { target } }.value
+
+        XCTAssertEqual(result, .clipboardOnly)
+        XCTAssertEqual(board.pasteboard.string(forType: .string), text)
+        XCTAssertEqual(target.shortcutCalls + target.unicodeCalls + target.directCalls, 0)
+    }
+
     /// Failed or incomplete keyboard delivery retains the full result for manual paste.
     func testKeyboardFailureCopiesResultForManualPaste() async {
         for attempt in [TextDeliveryAttempt.unavailable, .rejected, .uncertain, .partiallyDispatched] {

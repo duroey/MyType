@@ -118,11 +118,12 @@ final class TextInjectionEngine: @unchecked Sendable {
     ///   A verified, explicitly unconfirmed, or rejected delivery outcome.
     func inject(
         _ text: String, contextBinding: InputContextBinding? = nil,
-        expectedTarget: TargetApplicationContext? = nil
+        expectedTarget: TargetApplicationContext? = nil, weChatPasteTarget: WeChatHotkeyPasteTarget? = nil
     ) -> InjectionOutcome {
         guard !text.isEmpty else { return .inserted }
         return deliverText(
-            text, trackingMetadata: nil, contextBinding: contextBinding, expectedTarget: expectedTarget
+            text, trackingMetadata: nil, contextBinding: contextBinding,
+            expectedTarget: expectedTarget, weChatPasteTarget: weChatPasteTarget
         ).outcome
     }
 
@@ -135,7 +136,8 @@ final class TextInjectionEngine: @unchecked Sendable {
         modeID: UUID,
         shouldCaptureApp: @escaping @Sendable (String?) -> Bool,
         contextBinding: InputContextBinding? = nil,
-        expectedTarget: TargetApplicationContext? = nil
+        expectedTarget: TargetApplicationContext? = nil,
+        weChatPasteTarget: WeChatHotkeyPasteTarget? = nil
     ) -> TrackedInjectionResult {
         guard !text.isEmpty else {
             return TrackedInjectionResult(outcome: .inserted, observationContext: nil)
@@ -149,7 +151,8 @@ final class TextInjectionEngine: @unchecked Sendable {
             ),
             authorizeCapture: shouldCaptureApp,
             contextBinding: contextBinding,
-            expectedTarget: expectedTarget
+            expectedTarget: expectedTarget,
+            weChatPasteTarget: weChatPasteTarget
         )
     }
 
@@ -191,7 +194,8 @@ final class TextInjectionEngine: @unchecked Sendable {
         trackingMetadata: (sourceText: String, sourceRecordID: String, modeID: UUID)?,
         authorizeCapture: @escaping (String?) -> Bool = { _ in false },
         contextBinding: InputContextBinding? = nil,
-        expectedTarget: TargetApplicationContext? = nil
+        expectedTarget: TargetApplicationContext? = nil,
+        weChatPasteTarget: WeChatHotkeyPasteTarget? = nil
     ) -> TrackedInjectionResult {
         let shouldRestoreClipboard = Self.shouldRestoreClipboard(retention: clipboardRetention)
         // Reject a stale generated result before input or learning reads.
@@ -241,10 +245,28 @@ final class TextInjectionEngine: @unchecked Sendable {
                 outcome: copyForManualPaste(text, reason: .configurationInvalid), observationContext: nil
             )
         }
+        let coordinator = TextDeliveryCoordinator(configuration: configuration)
+        if contextBinding == nil, let weChatPasteTarget, let focus, weChatPasteTarget.acceptsMissingEditor(focus) {
+            let result = coordinator.pasteIntoUnverifiableEditor(text) {
+                DispatchQueue.main.sync {
+                    PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()
+                }
+                return weChatPasteTarget
+            }
+            let reason: InputDeliveryDiagnostics.DeliveryReason = result == .pasteAttempted ? .uncertainDispatch : .noFocus
+            InputDeliveryDiagnostics.shared.recordDelivery(
+                reason: NativeTextDeliveryTarget.diagnosticReason(for: result, failureReason: reason),
+                focusLookup: focus.lookupDiagnostics
+            )
+            DebugFileLogger.log("injection: WeChat hotkey paste result=\(result)")
+            return TrackedInjectionResult(
+                outcome: Self.deliveryOutcome(result, hasAccessibilityPermission: PermissionManager.hasAccessibilityPermission),
+                observationContext: nil
+            )
+        }
         var before: FocusedElementSnapshot?
         var target: NativeTextDeliveryTarget?
-        let result = TextDeliveryCoordinator(configuration: configuration)
-            .deliver(text, retainResult: !shouldRestoreClipboard) { [self] in
+        let result = coordinator.deliver(text, retainResult: !shouldRestoreClipboard) { [self] in
                 // Settle the previous edit before this delivery can change the field.
                 DispatchQueue.main.sync {
                     PostInjectionLearningCoordinator.shared.finalizeBeforeNextInjection()
