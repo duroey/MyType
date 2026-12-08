@@ -4,6 +4,35 @@ import XCTest
 @testable import Type4MeIntelliSenseCore
 
 final class ProperNounPromptReferencesTests: XCTestCase {
+    func testBlankInputReusesKnownASRWordsOnlyInTheirOriginalApplication() {
+        let app = "com.example.editor"
+        let word = LearnedCorrectionReference(
+            wrongText: "冯记", correctedText: "冯骥", bundleIdentifier: app,
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        let polishOnly = LearnedCorrectionReference(
+            wrongText: "Sean", correctedText: "Shawn", bundleIdentifier: app,
+            contextualUse: .init(scopesHotword: true, observedInASR: false)
+        )
+        let oldQuestion = LearnedCorrectionReference(
+            wrongText: "模型是啥", correctedText: "模型是什么", bundleIdentifier: app,
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        let snapshot = ProperNounPromptReferences.Snapshot(
+            references: [word, polishOnly, oldQuestion], hotwords: ["Manual", "冯骥", "Shawn", "模型是什么"]
+        )
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "\n", global: snapshot.globalHotwords, bundleIdentifier: app
+        ), ["冯骥", "Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "", global: snapshot.globalHotwords, bundleIdentifier: "com.example.browser"
+        ), ["Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "制作人冯记", global: snapshot.globalHotwords, bundleIdentifier: app
+        ), ["Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.offlineASRReferences(in: snapshot, bundleIdentifier: app), [word])
+    }
+
     func testAutomaticallyLearnedWordsAreScopedToRelevantRecognitionAndPolishingRequests() throws {
         let asrReference = LearnedCorrectionReference(
             wrongText: "冯记", correctedText: "冯骥", bundleIdentifier: "com.example.editor",

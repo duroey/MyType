@@ -70,7 +70,8 @@ struct DoubaoOfflineContext: Equatable, Sendable {
             ) : ""
             result.hotwords = ProperNounPromptReferences.asrHotwords(
                 in: dictionary, nearbyText: nearbyText,
-                global: includeNativeContext ? dictionary.globalHotwords : options.hotwords
+                global: includeNativeContext ? dictionary.globalHotwords : options.hotwords,
+                bundleIdentifier: snapshot.bundleIdentifier
             )
         }
         if includeNativeContext { result.doubaoOfflineContext = Self(snapshot: snapshot, vocabulary: dictionary) }

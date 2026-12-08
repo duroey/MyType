@@ -126,8 +126,8 @@ struct DictationCorrectionEvidence: Encodable, Equatable, Sendable {
     ) -> Pair? {
         let wrong = String(old[oldRange])
         let corrected = String(new[newRange])
-        guard wrong != corrected, SemanticCorrectionAnalyzer.isShortTerm(wrong),
-              SemanticCorrectionAnalyzer.isShortTerm(corrected) else { return nil }
+        guard wrong != corrected, SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(wrong),
+              SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(corrected) else { return nil }
         return Pair(wrong: wrong, corrected: corrected, originalRange: oldRange, editedRange: newRange)
     }
 

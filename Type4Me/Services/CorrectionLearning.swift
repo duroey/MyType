@@ -907,12 +907,17 @@ struct CorrectionLearningStore {
     ///
     /// Args:
     ///   candidate: A verified replacement from the current dictated span.
+    ///   onlyNewVocabulary: Whether this automatic correction may only teach a new word.
     /// Returns:
     ///   Ownership of newly added entries, or nil when they already exist.
     /// Throws:
     ///   A persistence error, including any failure to restore the previous word list.
     @discardableResult
-    func learn(_ candidate: CorrectionCandidate) throws -> CorrectionLearningReceipt? {
+    func learn(_ candidate: CorrectionCandidate, onlyNewVocabulary: Bool = false) throws -> CorrectionLearningReceipt? {
+        if onlyNewVocabulary {
+            guard SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(candidate.wrongText),
+                  SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(candidate.correctedText) else { return nil }
+        }
         CorrectionVocabularyMutation.lock.lock()
         var changedHotwords = false
         var scopedHotwordChanged = false
@@ -923,6 +928,10 @@ struct CorrectionLearningStore {
             if scopedHotwordChanged { persistence.publishScopedHotwordChange() }
         }
         let oldHotwords = try persistence.loadHotwords()
+        let wordExists = oldHotwords.contains {
+            $0.caseInsensitiveCompare(candidate.correctedText) == .orderedSame
+        }
+        if onlyNewVocabulary, wordExists { return nil }
         let oldMappings = try persistence.loadMappings()
         let oldReferences = try persistence.loadReferences()
         let appMappings = try persistence.loadAppMappings(bundleIdentifier: candidate.bundleIdentifier)
@@ -936,7 +945,7 @@ struct CorrectionLearningStore {
               }) else { throw CorrectionLearningStoreError.conflictsWithExistingRule }
         var newHotwords = oldHotwords
         var addedHotword: String?
-        if !newHotwords.contains(where: { $0.caseInsensitiveCompare(candidate.correctedText) == .orderedSame }) {
+        if !wordExists {
             addedHotword = candidate.correctedText
             newHotwords.insert(candidate.correctedText, at: 0)
         }
@@ -1798,7 +1807,7 @@ final class PostInjectionLearningCoordinator: NSObject {
                 observedInASR: asrUsedWrongSpelling
             )
             do {
-                if let receipt = try learningStore.learn(candidate) { receipts.append(receipt) }
+                if let receipt = try learningStore.learn(candidate, onlyNewVocabulary: true) { receipts.append(receipt) }
             } catch {
                 DebugFileLogger.log("correction settled save failed: record=\(context.sourceRecordID) error=\(error.localizedDescription)")
             }

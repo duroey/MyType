@@ -435,6 +435,44 @@ private extension Optional where Wrapped == [ChineseTokenSpan] {
 }
 
 final class CorrectionLearningStoreTests: XCTestCase {
+    func testAutomaticLearningWritesAKnownWordOnlyOnceAcrossAppsAndSpellings() throws {
+        let persistence = FakeCorrectionPersistence(hotwords: ["Existing"])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let known = CorrectionCandidate(
+            wrongText: "existin", correctedText: "EXISTING", sourceRecordID: "first",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference, observedInASR: true
+        )
+        let new = CorrectionCandidate(
+            wrongText: "ghosty", correctedText: "Ghostty", sourceRecordID: "second",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference, observedInASR: true
+        )
+        let repeated = CorrectionCandidate(
+            wrongText: "ghostie", correctedText: "ghostty", sourceRecordID: "third",
+            bundleIdentifier: "com.example.browser", learningScope: .contextualReference, observedInASR: true
+        )
+
+        XCTAssertNil(try store.learn(known, onlyNewVocabulary: true))
+        XCTAssertNotNil(try store.learn(new, onlyNewVocabulary: true))
+        XCTAssertNil(try store.learn(repeated, onlyNewVocabulary: true))
+        XCTAssertEqual(persistence.hotwords, ["Ghostty", "Existing"])
+        XCTAssertEqual(persistence.references.map(\.wrongText), ["ghosty"])
+        XCTAssertEqual(persistence.hotwordSaveCount, 1)
+        XCTAssertEqual(persistence.referenceSaveCount, 1)
+    }
+
+    func testAutomaticLearningRejectsAQuestionBeforeWriting() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        let candidate = CorrectionCandidate(
+            wrongText: "模型是啥", correctedText: "模型是什么", sourceRecordID: "question",
+            bundleIdentifier: "com.example.editor", learningScope: .contextualReference, observedInASR: true
+        )
+
+        XCTAssertNil(try store.learn(candidate, onlyNewVocabulary: true))
+        XCTAssertTrue(persistence.hotwords.isEmpty)
+        XCTAssertTrue(persistence.references.isEmpty)
+    }
+
     func testAConfirmedASREditCanExtendAnEarlierPolishingReference() throws {
         let persistence = FakeCorrectionPersistence()
         let store = CorrectionLearningStore(persistence: persistence)

@@ -2,6 +2,19 @@ import XCTest
 @testable import Type4Me
 
 final class DictationCorrectionEvidenceTests: XCTestCase {
+    func testAQuestionIsNotLearnedAsVocabularyEvenWithoutPunctuation() async {
+        let evidence = await DictationCorrectionEvidence.collect(original: "模型是啥", edited: "模型是什么")
+        XCTAssertTrue(evidence.isEmpty)
+        XCTAssertFalse(SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm("模型是什麼"))
+        XCTAssertFalse(SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm("What is this"))
+        XCTAssertTrue(SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm("什么值得买"))
+
+        let nameInQuestion = await DictationCorrectionEvidence.collect(
+            original: "冯记是什么人", edited: "冯骥是什么人"
+        )
+        XCTAssertTrue(nameInQuestion.flatMap(\.pairs).contains { $0.wrong == "冯记" && $0.corrected == "冯骥" })
+    }
+
     func testSettledEditCanLearnChinesePronunciationAndEnglishSpellingIndependently() async throws {
         let evidence = await DictationCorrectionEvidence.collect(
             original: "周三请冯记演示 Antigravty。", edited: "周四请冯骥再演示 Antigravity。"

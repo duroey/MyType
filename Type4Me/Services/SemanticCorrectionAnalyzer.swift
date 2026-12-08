@@ -22,6 +22,13 @@ struct SemanticCorrectionConfiguration: Sendable {
 }
 
 enum SemanticCorrectionAnalyzer {
+    private static let questionPatterns = [
+        #"^(?:什[么麼麽]|哪[里裡儿兒个個]|怎[么麼麽]|如何|是否|能否)(?:呢|呀|啊)?$"#,
+        #"(?:是|叫|有|用|说|說)(?:[什甚][么麼麽]|啥)|[为為](?:什[么麼麽]|何)"#,
+        #"是不是|有[没沒]有|能不能|可不可以|要不要|怎[么麼麽](?:做|用|[办辦]|[样樣])"#,
+        #"^(?:what|who|where|when|why|how)\s+(?:is|are|was|were|do|does|did|can|could|should|will|would)(?:\s|$)"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: .caseInsensitive) }
+
     private struct Observation: Encodable {
         let original: String
         let edited: String
@@ -432,6 +439,13 @@ enum SemanticCorrectionAnalyzer {
               !text.hasPrefix("."), !text.hasSuffix(".") else { return false }
         let hanCount = text.unicodeScalars.filter { (0x3400...0x9FFF).contains($0.value) }.count
         return hanCount <= configuration.maximumHanTermLength
+    }
+
+    /// Excludes question phrases even when dictation did not retain a question mark.
+    static func isAutomaticVocabularyTerm(_ text: String) -> Bool {
+        guard isShortTerm(text) else { return false }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return !questionPatterns.contains { $0.firstMatch(in: text, range: range) != nil }
     }
 
     /// Requires exactly one whole-word occurrence whose replacement reproduces the complete edit.

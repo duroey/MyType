@@ -181,8 +181,8 @@ enum ProperNounPromptReferences {
         guard configuration.isValid, !bundleIdentifier.isEmpty,
               snapshot.references.count <= configuration.maximumStoredReferences else { return [] }
         let local = activeReferences(in: snapshot).filter {
-            if let use = $0.contextualUse {
-                return use.observedInASR && supportsContext($0, in: nearbyText)
+            if $0.contextualUse != nil {
+                return supportsRecognitionContext($0, bundleIdentifier: bundleIdentifier, nearbyText: nearbyText)
             }
             return $0.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
         }
@@ -192,13 +192,12 @@ enum ProperNounPromptReferences {
     }
 
     static func asrHotwords(
-        in snapshot: Snapshot, nearbyText: String, global: [String],
+        in snapshot: Snapshot, nearbyText: String, global: [String], bundleIdentifier: String? = nil,
         configuration: ProperNounReferenceConfiguration = .production
     ) -> [String] {
-        guard configuration.isValid, !nearbyText.isEmpty,
-              snapshot.references.count <= configuration.maximumStoredReferences else { return global }
+        guard configuration.isValid, snapshot.references.count <= configuration.maximumStoredReferences else { return global }
         let scoped = activeReferences(in: snapshot).filter {
-            $0.contextualUse?.observedInASR == true && supportsContext($0, in: nearbyText)
+            supportsRecognitionContext($0, bundleIdentifier: bundleIdentifier, nearbyText: nearbyText)
         }
         var seen = Set<String>()
         let suggested = unambiguousReferences(scoped, configuration: configuration)
@@ -220,9 +219,23 @@ enum ProperNounPromptReferences {
             && !containsTerm(reference.wrongText, in: nearbyText, caseSensitive: caseOnly)
     }
 
+    private static func supportsRecognitionContext(
+        _ reference: LearnedCorrectionReference, bundleIdentifier: String?, nearbyText: String
+    ) -> Bool {
+        guard reference.contextualUse?.observedInASR == true else { return false }
+        if nearbyText.allSatisfy(\.isWhitespace) {
+            guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return false }
+            return reference.bundleIdentifier.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+        }
+        return supportsContext(reference, in: nearbyText)
+    }
+
     private static func activeReferences(in snapshot: Snapshot) -> [LearnedCorrectionReference] {
         let activeWords = Set(snapshot.hotwords.map(normalized))
-        return snapshot.references.filter { activeWords.contains(normalized($0.correctedText)) }
+        return snapshot.references.filter {
+            activeWords.contains(normalized($0.correctedText))
+                && ($0.contextualUse == nil || SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm($0.correctedText))
+        }
     }
 
     private static func unambiguousReferences(
