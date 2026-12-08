@@ -120,6 +120,34 @@ final class FocusedInputResolverTests: XCTestCase {
         ))
     }
 
+    func testSameOwnerSystemContainerCanRevalidateTheRecoveredEditor() {
+        let system = FocusedInputResolver.RevalidationEvidence(
+            proof: .system, ownerMatches: true, elementsMatch: false, representsContainer: true
+        )
+        for elementsMatch in [true, false] {
+            XCTAssertEqual(FocusedInputResolver.revalidateDestination(
+                originalProof: .frontmostFallback, originalHasElement: true,
+                readSystemEvidence: { system },
+                resolveFallbackEvidence: {
+                    .init(proof: .frontmostFallback, ownerMatches: true, elementsMatch: elementsMatch)
+                }
+            ), elementsMatch)
+        }
+    }
+
+    func testSystemContainerFromAnotherAppCannotRevalidateAnEditor() {
+        XCTAssertFalse(FocusedInputResolver.revalidateDestination(
+            originalProof: .frontmostFallback, originalHasElement: true,
+            readSystemEvidence: {
+                .init(proof: .system, ownerMatches: false, elementsMatch: false, representsContainer: true)
+            },
+            resolveFallbackEvidence: {
+                XCTFail("Another app owns system focus")
+                return .init(proof: .frontmostFallback, ownerMatches: true, elementsMatch: true)
+            }
+        ))
+    }
+
     /// Re-resolution requires both the original process and the exact original control.
     func testFallbackRejectsAChangedOwnerOrControl() {
         for (ownerMatches, elementsMatch) in [(false, true), (true, false), (false, false)] {

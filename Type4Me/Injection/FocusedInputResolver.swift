@@ -24,6 +24,7 @@ enum FocusedInputResolver {
         let proof: Proof
         let ownerMatches: Bool
         let elementsMatch: Bool
+        var representsContainer = false
     }
 
     /// Metadata required before an inactive application's control can own input.
@@ -44,6 +45,11 @@ enum FocusedInputResolver {
         case found(Snapshot)
         case absent
         case unconfirmed
+    }
+
+    private struct FocusContainer {
+        let element: AXUIElement
+        let kind: FocusedInputRecovery.ContainerKind
     }
 
     private static let defaultConfiguration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
@@ -74,6 +80,22 @@ enum FocusedInputResolver {
         let system = AXUIElementCreateSystemWide()
         if let focused = reader.element("AXFocusedUIElement", from: system),
            let application = application(owning: focused) {
+            if application.processIdentifier == frontmost?.processIdentifier,
+               application.bundleIdentifier != Bundle.main.bundleIdentifier,
+               let container = reader.focusContainer(of: focused) {
+                let app = AXUIElementCreateApplication(application.processIdentifier)
+                let recovery = recoverFocusedWindow(
+                    application: application, app: app, reader: reader, container: container,
+                    applicationFocus: reader.element("AXFocusedUIElement", from: app)
+                )
+                guard frontmostApplication()?.processIdentifier == application.processIdentifier,
+                      !application.isTerminated else { return nil }
+                return Snapshot(
+                    application: application, element: recovery.element ?? focused,
+                    proof: recovery.element == nil ? .system : .frontmostFallback,
+                    lookupDiagnostics: recovery.diagnostics
+                )
+            }
             return Snapshot(application: application, element: focused, proof: .system,
                             lookupDiagnostics: .init(source: .system, hasElement: true))
         }
@@ -115,7 +137,11 @@ enum FocusedInputResolver {
                         timeout: min(configuration.accessibilityTimeoutSeconds, reader.remaining)
                     )
                 },
-                recoverWindow: { recoverFocusedWindow(application: frontmost, app: app, reader: reader) }
+                recoverWindow: { recoverFocusedWindow(application: frontmost, app: app, reader: reader) },
+                recoverContainer: { element in
+                    guard let container = reader.focusContainer(of: element) else { return nil }
+                    return recoverFocusedWindow(application: frontmost, app: app, reader: reader, container: container)
+                }
             )
             if activation != .notRequested { recovery.diagnostics.activation = activation }
             guard frontmostApplication()?.processIdentifier == frontmost.processIdentifier,
@@ -153,10 +179,14 @@ enum FocusedInputResolver {
             originalProof: snapshot.proof, originalHasElement: snapshot.element != nil,
             readSystemEvidence: {
                 guard let current = reader.element("AXFocusedUIElement", from: system) else { return nil }
+                let ownerMatches = application(owning: current)?.processIdentifier == snapshot.application.processIdentifier
+                let elementsMatch = snapshot.element.map { CFEqual($0, current) } ?? false
+                let representsContainer = snapshot.element != nil && ownerMatches && !elementsMatch
+                    && frontmostApplication()?.processIdentifier == snapshot.application.processIdentifier
+                    && reader.focusContainer(of: current) != nil
                 return RevalidationEvidence(
-                    proof: .system,
-                    ownerMatches: application(owning: current)?.processIdentifier == snapshot.application.processIdentifier,
-                    elementsMatch: snapshot.element.map { CFEqual($0, current) } ?? false
+                    proof: .system, ownerMatches: ownerMatches, elementsMatch: elementsMatch,
+                    representsContainer: representsContainer
                 )
             },
             resolveFallbackEvidence: {
@@ -175,7 +205,7 @@ enum FocusedInputResolver {
         )
     }
 
-    /// Uses fallback proof only when system-wide focus is unavailable, never when it changed.
+    /// Uses fallback proof when the system query gives no exact control for the same owner.
     ///
     /// Args:
     ///   originalProof: Original keyboard destination's evidence.
@@ -190,7 +220,8 @@ enum FocusedInputResolver {
         readSystemEvidence: () -> RevalidationEvidence?,
         resolveFallbackEvidence: () -> RevalidationEvidence?
     ) -> Bool {
-        if let evidence = readSystemEvidence() {
+        if let evidence = readSystemEvidence(),
+           !evidence.representsContainer || !evidence.ownerMatches || evidence.elementsMatch || !originalHasElement {
             return retainsDestination(
                 originalProof: originalProof, currentProof: evidence.proof,
                 ownerMatches: evidence.ownerMatches, originalHasElement: originalHasElement,
@@ -250,10 +281,13 @@ enum FocusedInputResolver {
     ///   application: Live foreground process captured for this resolution pass.
     ///   app: Accessibility application object for that same process.
     ///   reader: Shared deadline and per-call bounds.
+    ///   container: Structural object to which the existing focus report is scoped.
+    ///   applicationFocus: Fresh application-level focus reported after observing a container.
     /// Returns:
     ///   One positively focused editor, or the category that prevented confirmation.
     private static func recoverFocusedWindow(
-        application: NSRunningApplication, app: AXUIElement, reader: Reader
+        application: NSRunningApplication, app: AXUIElement, reader: Reader,
+        container: FocusContainer? = nil, applicationFocus: AXUIElement? = nil
     ) -> FocusedInputRecovery.Resolution<AXUIElement> {
         typealias Failure = InputDeliveryDiagnostics.FocusLookupFailure
         let window: AXUIElement
@@ -266,6 +300,22 @@ enum FocusedInputResolver {
         guard self.application(owning: window)?.processIdentifier == pid else {
             return .init(element: nil, diagnostics: .init(source: .window, failure: .targetChanged))
         }
+        let root: AXUIElement
+        if let container, container.kind != .application {
+            if container.kind == .window {
+                guard CFEqual(container.element, window) else {
+                    return .init(element: nil, diagnostics: .init(source: .window, failure: .targetChanged))
+                }
+            } else {
+                guard reader.element("AXWindow", from: container.element).map({ CFEqual($0, window) }) == true else {
+                    return .init(element: nil, diagnostics: .init(source: .window, failure: .targetChanged))
+                }
+            }
+            root = container.element
+        } else {
+            root = window
+        }
+        let rootIsWindow = CFEqual(root, window)
         let revalidate: (AXUIElement) -> Result<Bool, Failure> = { element in
             guard !application.isTerminated, frontmostApplication()?.processIdentifier == pid else {
                 return .failure(.targetChanged)
@@ -275,10 +325,27 @@ enum FocusedInputResolver {
             case .success(let current) where !CFEqual(current, window): return .failure(.targetChanged)
             case .success: break
             }
-            return reader.focusState(of: element, within: window, owner: pid).map { $0 == .eligible }
+            return reader.focusState(of: element, within: window, owner: pid).flatMap { state in
+                if state == .blocked { return .failure(.unsupported) }
+                guard state == .eligible else { return .success(false) }
+                guard rootIsWindow || reader.isDescendant(element, of: root) else { return .failure(.targetChanged) }
+                return .success(true)
+            }
+        }
+        let isContainer = { (element: AXUIElement) in
+            CFEqual(element, window) || container.map { CFEqual(element, $0.element) } == true
+        }
+        if let element = applicationFocus, !isContainer(element) {
+            switch revalidate(element) {
+            case .success(true):
+                return .init(element: element, diagnostics: .init(source: .application, hasElement: true))
+            case .failure(let failure):
+                return .init(element: nil, diagnostics: .init(source: .application, failure: failure))
+            case .success(false): break
+            }
         }
         switch reader.elementResult("AXFocusedUIElement", from: window) {
-        case .success(let element):
+        case .success(let element) where !isContainer(element):
             switch revalidate(element) {
             case .success(true):
                 return .init(element: element, diagnostics: .init(source: .window, hasElement: true))
@@ -286,17 +353,18 @@ enum FocusedInputResolver {
                 return .init(element: nil, diagnostics: .init(source: .window, failure: failure))
             case .success(false): break
             }
+        case .success: break
         case .failure(let failure) where !failure.isAbsent:
             return .init(element: nil, diagnostics: .init(source: .window, failure: failure))
         case .failure: break
         }
         let search = FocusedInputRecovery.search(
-            root: ElementIdentity(window),
+            root: ElementIdentity(root),
             maximumNodes: reader.configuration.maximumFocusSearchNodes,
             maximumDepth: reader.configuration.maximumFocusSearchDepth,
             isExpired: { reader.expired },
             inspect: { node in
-                if CFEqual(node.element, window) { return .success(.unfocused) }
+                if CFEqual(node.element, root) { return .success(.unfocused) }
                 return reader.focusState(of: node.element, within: window, owner: pid)
             },
             children: { node, limit in reader.children(of: node.element, maximumCount: limit).map { $0.map(ElementIdentity.init) } },
@@ -518,6 +586,33 @@ enum FocusedInputResolver {
             }
         }
 
+        /// Recognizes a structural focus report without inspecting input text.
+        func focusContainer(of element: AXUIElement) -> FocusContainer? {
+            let role = attribute("AXRole", from: element) as? String
+            guard let kind = FocusedInputRecovery.ContainerKind(role: role) else { return nil }
+            do {
+                let subrole = try optional("AXSubrole", from: element, as: String.self).get()
+                let enabled = try optional("AXEnabled", from: element, as: Bool.self).get()
+                let editable = try optional("AXEditable", from: element, as: Bool.self).get()
+                guard FocusedInputRecovery.acceptsContainerFallback(
+                    subrole: subrole, isEnabled: enabled, isEditable: editable
+                ) else { return nil }
+                return FocusContainer(element: element, kind: kind)
+            } catch { return nil }
+        }
+
+        /// Rechecks the selected editor's ancestry within the original focus container.
+        func isDescendant(_ element: AXUIElement, of root: AXUIElement) -> Bool {
+            guard configuration.maximumFocusSearchDepth > 0 else { return false }
+            var current = element
+            for _ in 0..<configuration.maximumFocusSearchDepth {
+                guard let parent = self.element("AXParent", from: current) else { return false }
+                if CFEqual(parent, root) { return true }
+                current = parent
+            }
+            return false
+        }
+
         /// Reads a bounded child array and rejects truncation before claiming uniqueness.
         func children(of element: AXUIElement, maximumCount: Int) -> Result<[AXUIElement], Failure> {
             guard !expired else { return .failure(.deadlineExceeded) }
@@ -545,21 +640,17 @@ enum FocusedInputResolver {
             guard owner == pid else { return .failure(.targetChanged) }
             do {
                 guard try optional("AXFocused", from: element, as: Bool.self).get() == true else { return .success(.unfocused) }
-                let actualWindow = try elementResult("AXWindow", from: element).get()
-                guard CFEqual(actualWindow, window) else { return .failure(.targetChanged) }
                 let role = try optional("AXRole", from: element, as: String.self).get()
                 let subrole = try optional("AXSubrole", from: element, as: String.self).get()
                 let enabled = try optional("AXEnabled", from: element, as: Bool.self).get()
                 let editable = try optional("AXEditable", from: element, as: Bool.self).get()
-                let secure = [role, subrole].compactMap { $0 }.contains {
-                    $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
-                }
-                if secure || enabled == false || editable == false { return .success(.blocked) }
-                let access = TextInputControlEligibility.classify(
-                    role: role, subrole: subrole, isEnabled: enabled, isEditable: editable,
-                    metadataReadable: role != nil
+                let state = FocusedInputRecovery.focusedState(
+                    role: role, subrole: subrole, isEnabled: enabled, isEditable: editable
                 )
-                return .success(enabled == true && access != .blocked ? .eligible : .unfocused)
+                guard state == .eligible else { return .success(state) }
+                let actualWindow = try elementResult("AXWindow", from: element).get()
+                guard CFEqual(actualWindow, window) else { return .failure(.targetChanged) }
+                return .success(.eligible)
             } catch { return .failure(error) }
         }
 

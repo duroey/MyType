@@ -8,6 +8,11 @@ enum TextInputControlEligibility {
         case verifiableText
     }
 
+    static func isProtectedRole(_ role: String?) -> Bool {
+        role?.localizedCaseInsensitiveContains("secure") == true
+            || role?.localizedCaseInsensitiveContains("password") == true
+    }
+
     /// Requires a text role or explicit editing evidence before a control can accept dictation.
     ///
     /// Args:
@@ -21,9 +26,8 @@ enum TextInputControlEligibility {
     static func classify(
         role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?, metadataReadable: Bool = true
     ) -> Access {
-        guard ![role, subrole].compactMap({ $0 }).contains(where: {
-            $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password")
-        }), isEnabled != false, isEditable != false else { return .blocked }
+        guard !isProtectedRole(role), !isProtectedRole(subrole),
+              isEnabled != false, isEditable != false else { return .blocked }
         guard let role, ![
             "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuBarItem",
             "AXLink", "AXStaticText", "AXImage", "AXWindow"

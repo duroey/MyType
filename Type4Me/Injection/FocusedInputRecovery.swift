@@ -7,6 +7,38 @@ enum FocusedInputRecovery {
 
     enum FocusState: Equatable { case unfocused, eligible, blocked }
 
+    enum ContainerKind: Equatable {
+        case application, window, subtree
+
+        init?(role: String?) {
+            switch role {
+            case "AXApplication": self = .application
+            case "AXWindow": self = .window
+            case "AXGroup", "AXScrollArea", "AXSplitGroup", "AXWebArea": self = .subtree
+            default: return nil
+            }
+        }
+    }
+
+    /// A structural object can stand in for a focused editor inside it.
+    static func acceptsContainerFallback(subrole: String?, isEnabled: Bool?, isEditable: Bool?) -> Bool {
+        guard isEnabled != false, isEditable != true else { return false }
+        return !TextInputControlEligibility.isProtectedRole(subrole)
+    }
+
+    /// Classifies an already focused control using the same metadata as ordinary focus.
+    static func focusedState(role: String?, subrole: String?, isEnabled: Bool?, isEditable: Bool?) -> FocusState {
+        let access = TextInputControlEligibility.classify(
+            role: role, subrole: subrole, isEnabled: isEnabled, isEditable: isEditable
+        )
+        if access != .blocked { return .eligible }
+        if ContainerKind(role: role) != nil,
+           acceptsContainerFallback(subrole: subrole, isEnabled: isEnabled, isEditable: isEditable) {
+            return .unfocused
+        }
+        return .blocked
+    }
+
     struct Resolution<Node> {
         let element: Node?
         var diagnostics: Diagnostics
@@ -18,16 +50,19 @@ enum FocusedInputRecovery {
     ///   readApplication: Fresh application-level focused-element query.
     ///   activate: Bounded application accessibility request, never a focus-changing action.
     ///   recoverWindow: Bounded exact-focus recovery within the still-current window.
+    ///   recoverContainer: Resolves a structural focus report inside its current window.
     /// Returns:
     ///   A concrete focused element or a content-free reason that recovery stopped.
     static func recover<Node>(
         readApplication: () -> Result<Node, Failure>,
         activate: () -> FocusAccessibilityActivation.Outcome,
-        recoverWindow: () -> Resolution<Node>
+        recoverWindow: () -> Resolution<Node>,
+        recoverContainer: (Node) -> Resolution<Node>? = { _ in nil }
     ) -> Resolution<Node> {
         switch readApplication() {
         case .success(let element):
-            return .init(element: element, diagnostics: .init(source: .application, hasElement: true))
+            return recoverContainer(element)
+                ?? .init(element: element, diagnostics: .init(source: .application, hasElement: true))
         case .failure(let failure) where !failure.isAbsent:
             return .init(element: nil, diagnostics: .init(source: .application, failure: failure))
         case .failure: break
@@ -35,7 +70,10 @@ enum FocusedInputRecovery {
         let activation = activate()
         switch readApplication() {
         case .success(let element):
-            return .init(element: element, diagnostics: .init(source: .application, activation: activation, hasElement: true))
+            var resolution = recoverContainer(element)
+                ?? .init(element: element, diagnostics: .init(source: .application, hasElement: true))
+            resolution.diagnostics.activation = activation
+            return resolution
         case .failure(let failure) where !failure.isAbsent:
             return .init(element: nil, diagnostics: .init(source: .application, failure: failure, activation: activation))
         case .failure: break

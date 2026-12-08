@@ -78,6 +78,60 @@ final class FocusedInputRecoveryTests: XCTestCase {
         XCTAssertEqual(resolution.diagnostics.activation, .notRequested)
     }
 
+    func testApplicationFocusContainerUsesItsBoundedRecovery() {
+        let editors: [Int?] = [8, nil]
+        for editor in editors {
+            let resolution = FocusedInputRecovery.recover(
+                readApplication: { .success(7) },
+                activate: {
+                    XCTFail("A container already supplies the recovery boundary")
+                    return .enabled
+                },
+                recoverWindow: {
+                    XCTFail("Recovery must stay inside the reported container")
+                    return .init(element: nil, diagnostics: .init())
+                },
+                recoverContainer: { container in
+                    XCTAssertEqual(container, 7)
+                    return .init(element: editor, diagnostics: .init(source: .descendant, hasElement: editor != nil))
+                }
+            )
+            XCTAssertEqual(resolution.element, editor)
+            XCTAssertEqual(resolution.diagnostics.source, .descendant)
+            XCTAssertEqual(resolution.diagnostics.activation, .notRequested)
+        }
+    }
+
+    func testStructuralFocusDoesNotSubstituteForAnEditor() {
+        XCTAssertEqual(FocusedInputRecovery.ContainerKind(role: "AXWindow"), .window)
+        XCTAssertEqual(FocusedInputRecovery.ContainerKind(role: "AXGroup"), .subtree)
+        XCTAssertNil(FocusedInputRecovery.ContainerKind(role: "AXTextArea"))
+        XCTAssertNil(FocusedInputRecovery.ContainerKind(role: "AXButton"))
+        XCTAssertTrue(FocusedInputRecovery.acceptsContainerFallback(subrole: nil, isEnabled: nil, isEditable: false))
+        XCTAssertFalse(FocusedInputRecovery.acceptsContainerFallback(subrole: nil, isEnabled: true, isEditable: true))
+        XCTAssertFalse(FocusedInputRecovery.acceptsContainerFallback(
+            subrole: "AXSecureTextField", isEnabled: true, isEditable: nil
+        ))
+    }
+
+    func testFocusedEditorWithOptionalMetadataStillRequiresAnEligibleRole() {
+        XCTAssertEqual(FocusedInputRecovery.focusedState(
+            role: "AXTextArea", subrole: nil, isEnabled: nil, isEditable: nil
+        ), .eligible)
+        XCTAssertEqual(FocusedInputRecovery.focusedState(
+            role: "AXTextArea", subrole: nil, isEnabled: false, isEditable: nil
+        ), .blocked)
+        XCTAssertEqual(FocusedInputRecovery.focusedState(
+            role: "AXTextField", subrole: "AXSecureTextField", isEnabled: true, isEditable: nil
+        ), .blocked)
+        XCTAssertEqual(FocusedInputRecovery.focusedState(
+            role: "AXGroup", subrole: nil, isEnabled: true, isEditable: false
+        ), .unfocused)
+        XCTAssertEqual(FocusedInputRecovery.focusedState(
+            role: "AXButton", subrole: nil, isEnabled: true, isEditable: nil
+        ), .blocked)
+    }
+
     /// The same production recovery path re-reads focus after the official app flag.
     func testActivationRequiresAFreshConcreteFocusRead() {
         var reads = 0
