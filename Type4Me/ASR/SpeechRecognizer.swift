@@ -145,6 +145,15 @@ enum InjectionOutcome: Sendable, Equatable {
         case .inserted, .inputDispatched, .pasteAttemptedClipboardRetained, .discarded: return false
         }
     }
+
+    /// Automatic delivery can end the recording surface without a receipt banner.
+    var hidesFloatingBarOnCompletion: Bool {
+        switch self {
+        case .inserted, .inputDispatched, .pasteAttemptedClipboardRetained: return true
+        case .inputAttempted, .copiedToClipboard, .copiedToClipboardNeedsAccessibility,
+             .actionFailed, .notInserted, .discarded: return false
+        }
+    }
 }
 
 enum RecognitionEvent: Sendable {

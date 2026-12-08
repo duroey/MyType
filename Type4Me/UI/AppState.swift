@@ -1797,7 +1797,10 @@ final class AppState {
         case .hidden, .focusWaiting: next = .neutral
         }
         companionTerminalOutcome = nil
-        let occurrence = barPhase == .done || barPhase == .error
+        setCompanionLifecycle(next, occurrence: barPhase == .done || barPhase == .error)
+    }
+
+    private func setCompanionLifecycle(_ next: CompanionActivity.Lifecycle, occurrence: Bool) {
         let changed = companionLifecycle != next
         companionLifecycle = next
         if changed || occurrence { onCompanionLifecycleChange?(next, occurrence) }
@@ -2130,6 +2133,12 @@ final class AppState {
             showDone(message: message, delay: .seconds(2.0), companionOutcome: companionOutcome)
         } else {
             feedbackKind = outcome.requiresAttention ? .warning : .standard
+            if outcome.hidesFloatingBarOnCompletion {
+                feedbackMessage = ""
+                setCompanionLifecycle(companionOutcome, occurrence: true)
+                hideCompletedBar()
+                return
+            }
             if outcome.requiresAttention {
                 showDone(message: outcome.completionMessage, delay: .seconds(2.0), companionOutcome: companionOutcome)
             } else {
@@ -2480,11 +2489,16 @@ final class AppState {
         Task { @MainActor in
             try? await Task.sleep(for: delay)
             guard barPhase == phase, hideGeneration == myGeneration else { return }
-            DebugFileLogger.log("autoHide: barPhase → .hidden (was \(phase))")
-            barPhase = .hidden
-            pinsTranscriptPopup = false
-            finishHidingPanel()
+            hideCompletedBar()
         }
+    }
+
+    private func hideCompletedBar() {
+        hideGeneration += 1
+        DebugFileLogger.log("autoHide: barPhase → .hidden (was \(barPhase))")
+        barPhase = .hidden
+        pinsTranscriptPopup = false
+        finishHidingPanel()
     }
 }
 

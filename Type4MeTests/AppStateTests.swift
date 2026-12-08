@@ -645,19 +645,32 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(appState.transcriptionText, "测试文本")
     }
 
-    func testDispatchedPasteAndClipboardFallbackRemainDistinctWhenLanguageChanges() {
+    func testAutomaticDeliveryHidesTheBarWithoutAnAnnouncement() {
+        for outcome in [InjectionOutcome.inserted, .inputDispatched, .pasteAttemptedClipboardRetained] {
+            let appState = AppState()
+            appState.barPhase = .processing
+            var hidden = false
+            var terminal: [CompanionActivity.Lifecycle] = []
+            appState.onHidePanel = { hidden = true }
+            appState.onCompanionLifecycleChange = { phase, occurrence in
+                if occurrence { terminal.append(phase) }
+            }
+            appState.finalize(text: "fixture", outcome: outcome)
+
+            XCTAssertTrue(hidden)
+            XCTAssertEqual(appState.barPhase, .hidden)
+            XCTAssertEqual(appState.transcriptionText, "fixture")
+            XCTAssertEqual(appState.feedbackMessage(for: .zh), "")
+            XCTAssertEqual(appState.feedbackMessage(for: .en), "")
+            XCTAssertEqual(terminal, [.delivery(outcome, llmFailed: false)])
+        }
+    }
+
+    func testClipboardFallbackRemainsVisibleWhenLanguageChanges() {
         let appState = AppState()
         appState.barPhase = .processing
-        appState.finalize(text: "fixture", outcome: .pasteAttemptedClipboardRetained)
-
-        XCTAssertEqual(appState.barPhase, .done)
-        XCTAssertEqual(appState.feedbackKind, .standard)
-        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已发出粘贴")
-        XCTAssertEqual(appState.feedbackMessage(for: .en), "Paste sent")
-        XCTAssertEqual(appState.feedbackMessage(for: .zh), "已发出粘贴")
-
-        appState.barPhase = .processing
         appState.finalize(text: "fixture", outcome: .copiedToClipboard)
+        XCTAssertEqual(appState.barPhase, .done)
         XCTAssertEqual(appState.feedbackKind, .warning)
         XCTAssertEqual(appState.feedbackMessage(for: .zh), "已复制")
         XCTAssertEqual(appState.feedbackMessage(for: .en), "Copied")
@@ -1006,9 +1019,9 @@ final class AppStateTests: XCTestCase {
 
         appState.finalize(text: "处理后的文本", outcome: .inserted, llmFailed: false)
 
-        XCTAssertEqual(appState.barPhase, .done)
+        XCTAssertEqual(appState.barPhase, .hidden)
         XCTAssertEqual(appState.feedbackKind, .standard)
-        XCTAssertEqual(appState.feedbackMessage, InjectionOutcome.inserted.completionMessage)
+        XCTAssertEqual(appState.feedbackMessage, "")
     }
 
     func testLocalASREngineSelectionNeverDisablesBothEngines() {
