@@ -61,7 +61,7 @@ final class InputDeliveryDiagnostics: @unchecked Sendable {
     }
 
     enum FocusLookupSource: String, Codable, Equatable, Sendable {
-        case system, application, window, descendant, floatingPanel, none
+        case system, application, window, descendant, floatingPanel, notification, click, none
     }
 
     enum FocusLookupFailure: String, Error, Codable, Equatable, Sendable {

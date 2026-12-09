@@ -388,7 +388,6 @@ final class FocusWakeupController {
     private var waitingAttentionEpoch: Int?
     private var pendingAutomaticStart: PendingAutomaticStart?
     private var automaticStartClaim: FocusAutomaticStartClaim?
-    private static let weChatBundleIdentifier = "com.tencent.xinWeChat"
     private static let observedFocusRecheckInterval: TimeInterval = 1.5
     private let focusChanges = FocusedInputChangeObserver()
     private var timer: Timer?
@@ -1073,7 +1072,9 @@ final class FocusWakeupController {
 
     /// Verify a click's new focus early enough to align the gaze and audio windows.
     private func updateFocusClickMonitor() {
-        guard timer != nil, LookToSpeakSettings.isEnabled() else {
+        guard timer != nil,
+              LookToSpeakSettings.isEnabled()
+                || NSWorkspace.shared.frontmostApplication?.bundleIdentifier == WeChatHotkeyPasteTarget.bundleIdentifier else {
             if let focusClickMonitor { NSEvent.removeMonitor(focusClickMonitor) }
             focusClickMonitor = nil
             return
@@ -1081,7 +1082,13 @@ final class FocusWakeupController {
         guard focusClickMonitor == nil else { return }
         focusClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
             let clickAt = event.timestamp
-            Task { @MainActor in self?.checkFocusedElement(clickAt: clickAt) }
+            let point = event.cgEvent?.location
+            Task { @MainActor in
+                guard let self, self.focusClickMonitor != nil, self.timer != nil,
+                      self.config.enabled, FocusWakeupSettings.isEnabled() else { return }
+                if let point { FocusedInputResolver.rememberWeChatClick(at: point) }
+                self.checkFocusedElement(clickAt: clickAt)
+            }
         }
     }
 
@@ -1091,7 +1098,10 @@ final class FocusWakeupController {
     private func checkFocusedElement(clickAt: TimeInterval? = nil, fromTimer: Bool = false) {
         guard timer != nil, config.enabled, FocusWakeupSettings.isEnabled() else { return }
         if clickAt != nil, focusClickMonitor == nil || isFocusRecording { return }
-        if !fromTimer { nextFocusRecheckUptime = 0 }
+        if !fromTimer {
+            nextFocusRecheckUptime = 0
+            updateFocusClickMonitor()
+        }
         retryWirelessMonitoringIfNeeded()
         performPendingMonitoringRecovery()
         guard !monitoringRecovery.isPending else { return }
@@ -2018,7 +2028,7 @@ final class FocusWakeupController {
         _ foreground: NSRunningApplication?, lookup: InputDeliveryDiagnostics.FocusLookupSnapshot? = nil,
         role: InputDeliveryDiagnostics.ControlRole = .unknown
     ) {
-        guard let foreground, foreground.bundleIdentifier == Self.weChatBundleIdentifier else {
+        guard let foreground, foreground.bundleIdentifier == WeChatHotkeyPasteTarget.bundleIdentifier else {
             lastWeChatFocusMiss = nil
             return
         }

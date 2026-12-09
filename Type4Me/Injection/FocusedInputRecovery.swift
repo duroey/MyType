@@ -44,6 +44,27 @@ enum FocusedInputRecovery {
         var diagnostics: Diagnostics
     }
 
+    /// Finds a focused editor on the pointed element's path, without searching siblings.
+    static func focusedAncestor<Node>(
+        from element: Node, maximumDepth: Int,
+        inspect: (Node) -> Result<FocusState, Failure>, parent: (Node) -> Node?
+    ) -> Node? {
+        guard maximumDepth >= 0 else { return nil }
+        var current = element
+        for depth in 0...maximumDepth {
+            switch inspect(current) {
+            case .success(.eligible):
+                return current
+            case .success(.unfocused):
+                guard depth < maximumDepth, let next = parent(current) else { return nil }
+                current = next
+            case .success(.blocked), .failure:
+                return nil
+            }
+        }
+        return nil
+    }
+
     /// Requests application accessibility only after a missing exact focus read.
     ///
     /// Args:

@@ -4,7 +4,7 @@ import Carbon.HIToolbox
 
 /// Binds an explicit recording to the same WeChat window when the editor is absent from AX.
 struct WeChatHotkeyPasteTarget: TextDeliveryTarget, @unchecked Sendable {
-    private static let bundleIdentifier = "com.tencent.xinWeChat"
+    static let bundleIdentifier = "com.tencent.xinWeChat"
 
     private let application: NSRunningApplication
     private let window: AXUIElement

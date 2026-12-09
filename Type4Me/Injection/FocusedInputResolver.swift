@@ -1,5 +1,7 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
+import os
 
 /// Resolves the keyboard destination, including panels that do not activate their app.
 enum FocusedInputResolver {
@@ -65,7 +67,122 @@ enum FocusedInputResolver {
         let kind: FocusedInputRecovery.ContainerKind
     }
 
+    private struct WeChatFocusHint: @unchecked Sendable {
+        let id = UUID()
+        let pid: pid_t
+        let window: AXUIElement
+        var element: AXUIElement
+        let source: InputDeliveryDiagnostics.FocusLookupSource
+        var lastSeenAt = ProcessInfo.processInfo.systemUptime
+    }
+
+    private static let weChatFocusHint = OSAllocatedUnfairLock<WeChatFocusHint?>(initialState: nil)
     private static let defaultConfiguration = (try? TextDeliveryConfiguration.bundled()) ?? .init()
+
+    static func clearWeChatFocusHint() {
+        weChatFocusHint.withLock { $0 = nil }
+    }
+
+    static func rememberWeChatFocusNotification(_ element: AXUIElement) {
+        guard let application = foregroundWeChat() else { return }
+        rememberWeChatFocusHint(
+            element, from: application, source: .notification, reader: Reader(configuration: defaultConfiguration)
+        )
+    }
+
+    /// Uses the topmost accessibility object under a normal user click, without moving the cursor.
+    static func rememberWeChatClick(at point: CGPoint) {
+        guard let application = foregroundWeChat() else { return }
+        clearWeChatFocusHint()
+        let reader = Reader(configuration: defaultConfiguration)
+        let system = AXUIElementCreateSystemWide()
+        reader.setTimeout(on: system)
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &element) == .success,
+              let element, !reader.expired else { return }
+        rememberWeChatFocusHint(element, from: application, source: .click, reader: reader)
+    }
+
+    private static func foregroundWeChat() -> NSRunningApplication? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              let application = frontmostApplication(), !application.isTerminated,
+              application.bundleIdentifier == WeChatHotkeyPasteTarget.bundleIdentifier else { return nil }
+        return application
+    }
+
+    private static func rememberWeChatFocusHint(
+        _ element: AXUIElement, from application: NSRunningApplication,
+        source: InputDeliveryDiagnostics.FocusLookupSource, reader: Reader
+    ) {
+        let pid = application.processIdentifier
+        guard self.application(owning: element)?.processIdentifier == pid,
+              let window = reader.element(kAXFocusedWindowAttribute, from: AXUIElementCreateApplication(pid)),
+              self.application(owning: window)?.processIdentifier == pid,
+              foregroundWeChat()?.processIdentifier == pid else { return }
+        if source == .notification, (try? reader.focusState(of: element, within: window, owner: pid).get()) != .eligible {
+            // Generic app or window notifications should not replace a clicked control.
+            return
+        }
+        guard foregroundWeChat()?.processIdentifier == pid else { return }
+        let hint = WeChatFocusHint(pid: pid, window: window, element: element, source: source)
+        weChatFocusHint.withLock { $0 = hint }
+    }
+
+    /// A click or notification seeds the search. Only live keyboard focus on its editor grants access.
+    private static func recoverWeChatFocusHint(
+        in application: NSRunningApplication, app: AXUIElement,
+        configuration: TextDeliveryConfiguration, container: FocusContainer? = nil
+    ) -> Snapshot? {
+        guard application.bundleIdentifier == WeChatHotkeyPasteTarget.bundleIdentifier,
+              let hint = weChatFocusHint.withLock({ $0 }), hint.pid == application.processIdentifier,
+              !IsSecureEventInputEnabled() else { return nil }
+        var confirmed = false
+        defer {
+            // Keep a just-captured hint through the next ordinary focus probe.
+            if !confirmed {
+                weChatFocusHint.withLock {
+                    if let current = $0, current.id == hint.id,
+                       ProcessInfo.processInfo.systemUptime - current.lastSeenAt > 1 {
+                        $0 = nil
+                    }
+                }
+            }
+        }
+        var hintConfiguration = configuration
+        hintConfiguration.maximumFocusResolutionSeconds = min(
+            configuration.maximumFocusResolutionSeconds, configuration.accessibilityTimeoutSeconds * 2
+        )
+        let reader = Reader(configuration: hintConfiguration)
+        guard reader.element(kAXFocusedWindowAttribute, from: app).map({ CFEqual($0, hint.window) }) == true else { return nil }
+        let editor = FocusedInputRecovery.focusedAncestor(
+            from: hint.element, maximumDepth: reader.configuration.maximumFocusSearchDepth,
+            inspect: { reader.focusHintState(of: $0, within: hint.window, owner: hint.pid) },
+            parent: { reader.element(kAXParentAttribute, from: $0) }
+        )
+        guard let editor else { return nil }
+        if let container {
+            switch container.kind {
+            case .application: break
+            case .window:
+                guard CFEqual(container.element, hint.window) else { return nil }
+            case .subtree:
+                guard CFEqual(container.element, editor) || reader.isDescendant(editor, of: container.element) else { return nil }
+            }
+        }
+        guard reader.attribute(kAXFocusedAttribute, from: editor) as? Bool == true,
+              reader.element(kAXFocusedWindowAttribute, from: app).map({ CFEqual($0, hint.window) }) == true,
+              foregroundWeChat()?.processIdentifier == hint.pid
+        else { return nil }
+        confirmed = weChatFocusHint.withLock {
+            guard $0?.id == hint.id else { return false }
+            $0?.element = editor
+            $0?.lastSeenAt = ProcessInfo.processInfo.systemUptime
+            return true
+        }
+        guard confirmed else { return nil }
+        return Snapshot(application: application, element: editor, proof: .frontmostFallback,
+                        lookupDiagnostics: .init(source: hint.source, hasElement: true))
+    }
 
     /// Resolves the current destination using the bundled bounds.
     ///
@@ -103,6 +220,10 @@ enum FocusedInputResolver {
                 )
                 guard frontmostApplication()?.processIdentifier == application.processIdentifier,
                       !application.isTerminated else { return nil }
+                if recovery.element == nil,
+                   let hinted = recoverWeChatFocusHint(in: application, app: app, configuration: configuration, container: container) {
+                    return hinted
+                }
                 return Snapshot(
                     application: application, element: recovery.element ?? focused,
                     proof: recovery.element == nil ? .system : .frontmostFallback,
@@ -159,6 +280,8 @@ enum FocusedInputResolver {
             if activation != .notRequested { recovery.diagnostics.activation = activation }
             guard frontmostApplication()?.processIdentifier == frontmost.processIdentifier,
                   !frontmost.isTerminated else { return nil }
+            if recovery.element == nil,
+               let hinted = recoverWeChatFocusHint(in: frontmost, app: app, configuration: configuration) { return hinted }
             return Snapshot(
                 application: frontmost, element: recovery.element, proof: .frontmostFallback,
                 lookupDiagnostics: recovery.diagnostics
@@ -693,6 +816,24 @@ enum FocusedInputResolver {
                 guard CFEqual(actualWindow, window) else { return .failure(.targetChanged) }
                 return .success(.eligible)
             } catch { return .failure(error) }
+        }
+
+        /// Stops at a protected control or at the edge of the captured window.
+        func focusHintState(of element: AXUIElement, within window: AXUIElement, owner pid: pid_t)
+            -> Result<FocusedInputRecovery.FocusState, Failure> {
+            guard !CFEqual(element, window) else { return .success(.blocked) }
+            switch focusState(of: element, within: window, owner: pid) {
+            case .success(.unfocused):
+                do {
+                    let role = try optional(kAXRoleAttribute, from: element, as: String.self).get()
+                    let subrole = try optional(kAXSubroleAttribute, from: element, as: String.self).get()
+                    let protected = TextInputControlEligibility.isProtectedRole(role)
+                        || TextInputControlEligibility.isProtectedRole(subrole)
+                    return .success(protected ? .blocked : .unfocused)
+                } catch { return .failure(error) }
+            case let result:
+                return result
+            }
         }
 
         /// Maps AX status codes to bounded diagnostic values instead of arbitrary messages.

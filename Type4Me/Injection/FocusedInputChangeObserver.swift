@@ -44,7 +44,10 @@ final class FocusedInputChangeObserver {
         self.onChange = onChange
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             workspaceTokens.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.signalChange() }
+                MainActor.assumeIsolated {
+                    FocusedInputResolver.clearWeChatFocusHint()
+                    self?.signalChange()
+                }
             })
         }
     }
@@ -59,6 +62,7 @@ final class FocusedInputChangeObserver {
         registration = nil
         application = nil
         receivedFocusedElementChange = false
+        FocusedInputResolver.clearWeChatFocusHint()
     }
 
     deinit {
@@ -114,7 +118,7 @@ final class FocusedInputChangeObserver {
         }
     }
 
-    private static let accessibilityCallback: AXObserverCallback = { observer, _, notification, context in
+    private static let accessibilityCallback: AXObserverCallback = { observer, element, notification, context in
         guard let context else { return }
         // The observer's run-loop source is installed exclusively on the main run loop.
         MainActor.assumeIsolated {
@@ -122,6 +126,9 @@ final class FocusedInputChangeObserver {
             guard let registration = monitor.registration, CFEqual(observer, registration.observer) else { return }
             if notification as String == kAXFocusedUIElementChangedNotification {
                 monitor.receivedFocusedElementChange = true
+                FocusedInputResolver.rememberWeChatFocusNotification(element)
+            } else {
+                FocusedInputResolver.clearWeChatFocusHint()
             }
             monitor.signalChange()
         }

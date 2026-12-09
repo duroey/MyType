@@ -66,6 +66,40 @@ final class FocusedInputRecoveryTests: XCTestCase {
         XCTAssertEqual(result.failure, .targetChanged)
     }
 
+    func testClickedChildCanIdentifyItsFocusedEditor() {
+        let editor = FocusedInputRecovery.focusedAncestor(
+            from: 0, maximumDepth: 2,
+            inspect: { .success($0 == 1 ? .eligible : .unfocused) },
+            parent: { $0 == 0 ? 1 : nil }
+        )
+        XCTAssertEqual(editor, 1)
+    }
+
+    func testClickWithoutKeyboardFocusCannotIdentifyAnEditor() {
+        let editor = FocusedInputRecovery.focusedAncestor(
+            from: 0, maximumDepth: 2, inspect: { _ in .success(.unfocused) },
+            parent: { $0 == 0 ? 1 : nil }
+        )
+        XCTAssertNil(editor)
+    }
+
+    func testClickRecoveryCannotClimbPastUnsafeOrUnreadableControl() {
+        let states: [Result<FocusedInputRecovery.FocusState, Failure>] = [.success(.blocked), .failure(.targetChanged)]
+        for state in states {
+            XCTAssertNil(FocusedInputRecovery.focusedAncestor(
+                from: 0, maximumDepth: 2, inspect: { _ in state },
+                parent: { _ in XCTFail("Unsafe evidence must stop traversal"); return 1 }
+            ))
+        }
+    }
+
+    func testClickRecoveryStopsAtItsDepthLimit() {
+        XCTAssertNil(FocusedInputRecovery.focusedAncestor(
+            from: 0, maximumDepth: 1, inspect: { .success($0 == 2 ? .eligible : .unfocused) },
+            parent: { $0 + 1 }
+        ))
+    }
+
     /// Existing application focus requires no accessibility flag or tree search.
     func testDirectFocusDoesNotActivateOrScan() {
         let resolution = FocusedInputRecovery.recover(
