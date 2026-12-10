@@ -164,8 +164,8 @@ struct DoubaoOfflineTranscriptAccumulator: Sendable {
     ///   Final segments in timestamp order followed by the latest interim snapshot.
     ///   Callers must reject completion while interim results remain unfinalized.
     func transcript(completed: Bool) -> RecognitionTranscript {
-        let finalText = confirmed.keys.sorted().compactMap { confirmed[$0] }.map(Self.spokenText)
-        let partialText = partials.map(Self.spokenText)
+        let finalText = confirmed.keys.sorted().compactMap { confirmed[$0]?.text }
+        let partialText = partials.map(\.text)
         let text = finalText.joined() + partialText.joined()
         return RecognitionTranscript(
             confirmedSegments: completed ? finalText + partialText : finalText,
@@ -173,17 +173,5 @@ struct DoubaoOfflineTranscriptAccumulator: Sendable {
             authoritativeText: text,
             isFinal: completed
         )
-    }
-
-    /// Drops the model's leaked [CLS] prompt suffix while preserving the preceding speech.
-    private static func spokenText(_ result: DoubaoOfflineProtocol.Result) -> String {
-        let text = result.text
-        // An R attached to a Latin word can be part of the utterance. A standalone R
-        // next to the leaked marker belongs to the suffix seen in native output.
-        guard text.contains("[CLS]"),
-              let suffix = text.range(
-                of: #"\s*(?:(?<![A-Za-z0-9_])R[ \t]*)?\[CLS\]\s*\z"#, options: .regularExpression
-              ) else { return text }
-        return String(text[..<suffix.lowerBound])
     }
 }

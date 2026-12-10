@@ -221,39 +221,6 @@ final class DoubaoOfflineProtocolTests: XCTestCase {
         XCTAssertEqual(accumulator.transcript(completed: true).displayText, "你好。")
     }
 
-    func testLeakedPromptSuffixIsExcludedFromBothInterimAndFinalText() throws {
-        var accumulator = DoubaoOfflineTranscriptAccumulator()
-        let interim = try XCTUnwrap(accumulator.update(payload(
-            #"{"results":[{"index":0,"is_interim":true,"text":"这两个位置都有R[CLS]","start_time":0,"end_time":1}]}"#
-        )))
-        XCTAssertEqual(interim.partialText, "这两个位置都有")
-        XCTAssertEqual(interim.displayText, "这两个位置都有")
-
-        _ = try accumulator.update(payload(
-            #"{"results":[{"index":0,"is_interim":false,"text":"这两个位置都有 R [CLS]","start_time":0,"end_time":2}]}"#
-        ))
-        let final = accumulator.transcript(completed: true)
-        XCTAssertEqual(final.confirmedSegments, ["这两个位置都有"])
-        XCTAssertEqual(final.displayText, "这两个位置都有")
-    }
-
-    func testPromptSuffixRemovalKeepsSpokenLettersAndInlineTokenNames() throws {
-        var accumulator = DoubaoOfflineTranscriptAccumulator()
-        let snapshot = try XCTUnwrap(accumulator.update(payload(
-            #"{"results":[{"index":0,"is_interim":false,"text":"比较 [CLS] 和 OpenXR[CLS]","start_time":0,"end_time":2},{"index":0,"is_interim":true,"text":" R","start_time":2,"end_time":3}]}"#
-        )))
-        XCTAssertEqual(snapshot.confirmedSegments, ["比较 [CLS] 和 OpenXR"])
-        XCTAssertEqual(snapshot.partialText, " R")
-    }
-
-    func testPromptMarkerByItselfDoesNotCreateSpeech() throws {
-        var accumulator = DoubaoOfflineTranscriptAccumulator()
-        _ = try accumulator.update(payload(
-            #"{"results":[{"index":0,"is_interim":false,"text":"R[CLS]","start_time":0,"end_time":1}]}"#
-        ))
-        XCTAssertTrue(accumulator.transcript(completed: true).displayText.isEmpty)
-    }
-
     /// The ten-minute regression keeps all 69 finalized segments with repeated indices.
     func testRepeatedNativeIndexRetainsLongRecording() throws {
         var accumulator = DoubaoOfflineTranscriptAccumulator()
