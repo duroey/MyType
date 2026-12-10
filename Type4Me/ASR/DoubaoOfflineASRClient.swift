@@ -8,6 +8,8 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
     private var continuation: AsyncStream<RecognitionEvent>.Continuation?
     private var connected = false
     private var ending = false
+    private var cohere: CohereOfflineFinalizer?
+    private var coherePCM = Data()
 
     deinit {
         let owner = owner
@@ -64,6 +66,8 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         _ = makeEventStream()
         guard let continuation else { throw DoubaoOfflineASRError.notReady }
         ending = false
+        cohere = CohereOfflineFinalizer.configured()
+        coherePCM.removeAll(keepingCapacity: false)
         connected = true
         let owner = owner
         do {
@@ -91,6 +95,14 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         guard data.count.isMultiple(of: DoubaoOfflineLimits.bytesPerSample) else {
             throw DoubaoOfflineASRError.invalidAudio
         }
+        if cohere != nil {
+            if data.count <= CohereOfflineFinalizer.maximumAudioBytes - coherePCM.count {
+                coherePCM.append(data)
+            } else {
+                cohere = nil
+                coherePCM.removeAll(keepingCapacity: false)
+            }
+        }
         let owner = owner
         try await withTaskCancellationHandler {
             for chunk in DoubaoOfflineProtocol.audioChunks(data) {
@@ -109,10 +121,17 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
         guard connected else { throw DoubaoOfflineASRError.notReady }
         guard !ending else { return }
         ending = true
+        let pcm = coherePCM
+        coherePCM.removeAll(keepingCapacity: false)
+        let trial: Task<String?, Never>? = cohere.flatMap { endpoint in
+            guard !pcm.isEmpty else { return nil }
+            return Task { await endpoint.transcribe(pcm) }
+        }
+        defer { trial?.cancel() }
         let owner = owner
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            try await DoubaoOfflineWorker.shared.end(owner: owner)
+            try await DoubaoOfflineWorker.shared.end(owner: owner, trial: trial)
         } onCancel: {
             Task { await DoubaoOfflineWorker.shared.release(owner: owner) }
         }
@@ -122,6 +141,8 @@ actor DoubaoOfflineASRClient: SpeechRecognizer {
     func disconnect() async {
         connected = false
         ending = false
+        cohere = nil
+        coherePCM.removeAll(keepingCapacity: false)
         await DoubaoOfflineWorker.shared.release(owner: owner)
         continuation?.finish()
     }
@@ -231,6 +252,7 @@ private actor DoubaoOfflineWorker {
     private var pendingWrites: [PendingWrite] = []
     private var queuedBytes = 0
     private var lastFailure: Error?
+    private var cohereTrial: Task<String?, Never>?
 
     /// Retain one installation and share its initialization with all waiting callers.
     ///
@@ -347,7 +369,7 @@ private actor DoubaoOfflineWorker {
     }
 
     /// End input after every queued audio frame, then wait for final callbacks to drain.
-    func end(owner: UUID) async throws {
+    func end(owner: UUID, trial: Task<String?, Never>?) async throws {
         try checkOwner(owner)
         guard phase == .recording else {
             if phase == .completed { return }
@@ -356,6 +378,7 @@ private actor DoubaoOfflineWorker {
         guard let generation else { throw DoubaoOfflineASRError.notReady }
         let completion = Milestone(generation: generation)
         completionMilestone = completion
+        cohereTrial = trial
         phase = .ending
         completionTimer = milestoneTimer(.completed, owner: owner, generation: generation,
                                          duration: DoubaoOfflineLimits.completionTimeout)
@@ -662,24 +685,43 @@ private actor DoubaoOfflineWorker {
             guard phase == .recording || phase == .ending, let payload = message.payload else {
                 throw DoubaoOfflineASRError.invalidOutput
             }
-            if let snapshot = try transcript.update(payload) { sessionEvents?.yield(.transcript(snapshot)) }
+            if let snapshot = try transcript.update(payload), !(message.final == true && cohereTrial != nil) {
+                sessionEvents?.yield(.transcript(snapshot))
+            }
         case "completed":
             guard phase == .ending, transcript.partials.isEmpty else {
                 throw DoubaoOfflineASRError.invalidOutput
             }
-            phase = .completed
-            completionTimer?.cancel()
-            completionTimer = nil
-            sessionEvents?.yield(.transcript(transcript.transcript(completed: true).completingSession()))
-            sessionEvents?.yield(.completed)
-            sessionEvents?.finish()
-            sessionEvents = nil
-            resolve(completionMilestone, with: .success(()))
+            if let trial = cohereTrial, let owner, let generation {
+                Task { [weak self] in
+                    let text = await trial.value
+                    await self?.finishTranscript(text, owner: owner, generation: generation)
+                }
+            } else if let owner, let generation {
+                finishTranscript(nil, owner: owner, generation: generation)
+            }
         case "error":
             throw DoubaoOfflineASRError.workerFailed(String((message.message ?? L("未知错误", "Unknown error")).prefix(1000)))
         default:
             throw DoubaoOfflineASRError.invalidOutput
         }
+    }
+
+    private func finishTranscript(_ replacement: String?, owner: UUID, generation: UUID) {
+        guard self.owner == owner, self.generation == generation, phase == .ending else { return }
+        cohereTrial = nil
+        phase = .completed
+        completionTimer?.cancel()
+        completionTimer = nil
+        let final = replacement.map {
+            RecognitionTranscript(confirmedSegments: [$0], partialText: "",
+                                  authoritativeText: $0, isFinal: true, isSessionFinal: true)
+        } ?? transcript.transcript(completed: true).completingSession()
+        sessionEvents?.yield(.transcript(final))
+        sessionEvents?.yield(.completed)
+        sessionEvents?.finish()
+        sessionEvents = nil
+        resolve(completionMilestone, with: .success(()))
     }
 
     /// Keep only a bounded diagnostic tail without recording recognized text in app logs.
@@ -730,6 +772,8 @@ private actor DoubaoOfflineWorker {
 
     /// Cancel every continuation and close every pipe before reaping the child off the actor.
     private func stopProcess(error: Error?, cancel: Bool) {
+        cohereTrial?.cancel()
+        cohereTrial = nil
         let registryID = generation
         generation = nil
         initialized = false
