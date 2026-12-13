@@ -8,6 +8,60 @@ final class ChatGPTDesktopActivityLogTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let statusEvent = "chatgpt_conversation_refetch_completed"
 
+    func testLocalWorkWaitsForBindingAndIgnoresOrdinaryBrowserRoutes() throws {
+        try withFixture { root, day in
+            let file = day.appendingPathComponent(fileName())
+            let local = "local-chatgpt:" + firstID
+            func route(_ phase: String, _ id: String, _ offset: Double) -> String {
+                let stamp = now.addingTimeInterval(offset).formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+                return "\(stamp) info [browser-session-registry] IAB_LIFECYCLE \(phase) session route conversationId=\(id) ownerWebContentsId=1 windowId=1"
+            }
+            let prepared = route("prepared local Work", local, -3)
+            try write([
+                route("captured", "local-chatgpt:" + secondID, -4),
+                route("prepared local Work", secondID, -4),
+                route("prepared local Work", "local-chatgpt:" + secondID, -401),
+                route("prepared local Work", "local-chatgpt:" + secondID, -4)
+                    .replacingOccurrences(of: "windowId=1", with: "windowId=bad"),
+                prepared.replacingOccurrences(of: "[browser-session-registry]", with: "[tool-output]"),
+                prepared
+            ], to: file)
+            var reader = ChatGPTDesktopActivityLog(logRoot: root, monitoringStartedAt: now)
+            XCTAssertTrue(try reader.poll(now: now).isEmpty)
+            XCTAssertEqual(reader.pendingWorkIDs, [local])
+            XCTAssertTrue(reader.resolveWork(.init(owner: "one", bindings: [:])).isEmpty)
+            XCTAssertTrue(try reader.poll(now: now).isEmpty)
+            let renderer = ChatGPTDesktopActivityCatalog.Renderer(owner: "one", bindings: [local: secondID])
+            let first = reader.resolveWork(renderer)
+            XCTAssertEqual(first, [.init(conversationID: secondID, timestamp: now.addingTimeInterval(-3),
+                                         activity: .running, workOwner: "one")])
+            XCTAssertTrue(reader.resolveWork(renderer).isEmpty)
+            try append(route("canceled local Work", local, -1) + "\n" + route("prepared local Work", local, 0) + "\n", to: file)
+            _ = try reader.poll(now: now)
+            XCTAssertEqual(reader.resolveWork(renderer).map(\.activity), [.idle, .running])
+            XCTAssertTrue(reader.pendingWorkIDs.isEmpty)
+        }
+    }
+
+    func testExpiredAndDiscardedRoutesCannotStartALaterTurn() throws {
+        try withFixture { root, day in
+            let file = day.appendingPathComponent(fileName())
+            let stamp = now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+            let record = "\(stamp) info [browser-session-registry] IAB_LIFECYCLE prepared local Work session route conversationId=local-chatgpt:\(firstID) ownerWebContentsId=1 windowId=1"
+            try write([record], to: file)
+            var reader = ChatGPTDesktopActivityLog(logRoot: root, monitoringStartedAt: now)
+            _ = try reader.poll(now: now)
+            XCTAssertEqual(reader.pendingWorkIDs.count, 1)
+            reader.discardWorkRoutes()
+            XCTAssertTrue(reader.pendingWorkIDs.isEmpty)
+            try append(record + "\n", to: file)
+            _ = try reader.poll(now: now)
+            XCTAssertEqual(reader.pendingWorkIDs.count, 1)
+            _ = try reader.poll(now: now.addingTimeInterval(301))
+            XCTAssertTrue(reader.pendingWorkIDs.isEmpty)
+        }
+    }
+
     /// Exercises a locally executed Work conversation whose catalog has no numeric async status.
     func testTPPAndStreamingUseTheRendererStatusAndExplicitConversationID() throws {
         try withFixture { root, day in

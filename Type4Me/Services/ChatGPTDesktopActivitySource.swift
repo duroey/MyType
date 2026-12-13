@@ -36,6 +36,14 @@ struct ChatGPTInboxActivity {
 
     var trackedIDs: Set<String> { Set(displayed.keys).union(suppressedNative) }
 
+    /// Only live, recently observed routes from this renderer may precede a catalog row.
+    func pendingCatalogIDs(owner: String?) -> Set<String> {
+        guard let owner else { return [] }
+        return Set(observations.values.compactMap {
+            $0.activity == .running && $0.workOwner == owner ? $0.conversationID : nil
+        })
+    }
+
     /// Provides exact IDs from recent native events or from the same previously bound sidebar row.
     func sidebarEvidenceIDs(for samples: [ChatGPTDesktopSidebarActivity.TitleObservation], now: Date) -> Set<String> {
         guard !samples.isEmpty else { return [] }
@@ -89,7 +97,13 @@ struct ChatGPTInboxActivity {
                previous.activity != .running, previous.timestamp < event.timestamp, displayed[event.conversationID] != nil {
                 restarted.insert(event.conversationID)
             }
-            observations[event.conversationID] = event
+            var next = event
+            if next.activity == .running, next.workOwner == nil,
+               let previous = observations[next.conversationID], previous.activity == .running {
+                // A renderer heartbeat may also beat the first catalog row.
+                next.workOwner = previous.workOwner
+            }
+            observations[event.conversationID] = next
         }
         if observations.count > maximumSessions {
             let oldest = observations.values.sorted { $0.timestamp < $1.timestamp }.prefix(observations.count - maximumSessions)
@@ -206,12 +220,15 @@ struct ChatGPTDesktopActivitySource: Sendable {
                                                evidenceLifetime: configuration.chatGPTActivityEvidenceSeconds)
             let catalog = ChatGPTDesktopActivityCatalog(database: home.appendingPathComponent(".codex/sqlite/codex.db"),
                 profile: home.appendingPathComponent("Library/Application Support/Codex").path,
-                maximumSessions: configuration.maximumSessions)
+                maximumSessions: configuration.maximumSessions,
+                rendererDatabase: home.appendingPathComponent(".codex/.codex-global-state.sqlite"))
             let logRoot = home.appendingPathComponent("Library/Logs/com.openai.codex")
             var logConfiguration = ChatGPTDesktopActivityLog.Configuration()
             logConfiguration.maximumObservationAge = configuration.chatGPTActivityEvidenceSeconds
+            logConfiguration.maximumWorkRoutes = configuration.maximumSessions * 2
             var runtime: AgentIndexProcessIdentity?
             var log: ChatGPTDesktopActivityLog?
+            var rendererOwner: String?
             var sidebar = ChatGPTDesktopSidebarActivity()
             var failureSince: Date?
             while allowed(), !Task.isCancelled {
@@ -221,6 +238,7 @@ struct ChatGPTDesktopActivitySource: Sendable {
                     updates = activity.reset(now: now)
                     runtime = nil
                     log = nil
+                    rendererOwner = nil
                     sidebar = ChatGPTDesktopSidebarActivity()
                 }
                 if runtime == nil, let found = findDesktop() {
@@ -234,6 +252,16 @@ struct ChatGPTDesktopActivitySource: Sendable {
                         var events = try log?.poll(now: now) ?? []
                         try Task.checkCancellation()
                         guard allowed() else { return }
+                        let localIDs = log?.pendingWorkIDs ?? []
+                        let renderer = log?.launchID == nil ? nil : try catalog.renderer(localIDs: localIDs)
+                        if rendererOwner != nil && rendererOwner != renderer?.owner {
+                            updates += activity.reset(now: now)
+                            sidebar = ChatGPTDesktopSidebarActivity()
+                            log?.discardWorkRoutes()
+                            events.removeAll()
+                        }
+                        rendererOwner = renderer?.owner
+                        if let renderer { events += log?.resolveWork(renderer) ?? [] }
                         events += sidebar.snapshot(pid: current.pid, now: now)
                         try Task.checkCancellation()
                         guard allowed() else { return }
@@ -244,11 +272,20 @@ struct ChatGPTDesktopActivitySource: Sendable {
                         if log?.launchID != nil || !ids.isEmpty || !activity.trackedIDs.isEmpty || !sidebarEvidence.isEmpty {
                             let snapshot = try catalog.snapshot(launchID: log?.launchID, eventIDs: ids,
                                 trackedIDs: activity.trackedIDs, previousHost: activity.previousHost(at: now),
-                                sidebarTitles: sidebarTitles.map(\.title), sidebarEvidenceIDs: sidebarEvidence)
+                                sidebarTitles: sidebarTitles.map(\.title), sidebarEvidenceIDs: sidebarEvidence,
+                                rendererOwner: rendererOwner, workIDs: activity.pendingCatalogIDs(owner: rendererOwner))
                             try Task.checkCancellation()
                             guard allowed() else { return }
                             if AgentIndexProcessIdentity.read(pid: current.pid) == current {
-                                updates += activity.reconcile(snapshot, sidebarTitles: sidebarTitles, now: now)
+                                // Owner settings and catalog live in separate databases. A switch between
+                                // the two reads must never publish the old account's titles.
+                                if let renderer, try catalog.renderer(localIDs: localIDs)?.owner != renderer.owner {
+                                    updates += activity.reset(now: now)
+                                    log?.discardWorkRoutes()
+                                    sidebar = ChatGPTDesktopSidebarActivity()
+                                } else {
+                                    updates += activity.reconcile(snapshot, sidebarTitles: sidebarTitles, now: now)
+                                }
                                 failureSince = nil
                             }
                         }

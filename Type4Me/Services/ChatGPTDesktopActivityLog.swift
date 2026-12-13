@@ -21,6 +21,13 @@ struct ChatGPTDesktopActivityLog {
         let conversationID: String
         let timestamp: Date
         let activity: Activity
+        var workOwner: String?
+    }
+
+    private struct WorkRoute {
+        let localID: String
+        let timestamp: Date
+        let activity: Activity
     }
 
     struct Configuration: Sendable {
@@ -31,6 +38,7 @@ struct ChatGPTDesktopActivityLog {
         var maximumLineBytes = 8 * 1_024
         var maximumObservationAge: TimeInterval = 5 * 60
         var maximumClockSkew: TimeInterval = 2
+        var maximumWorkRoutes = 512
     }
 
     private struct FileID: Hashable { let device: dev_t; let inode: ino_t }
@@ -59,6 +67,8 @@ struct ChatGPTDesktopActivityLog {
     }
 
     private static let header = Data(" info [electron-message-handler] chatgpt_".utf8)
+    private static let prepared = Data(" info [browser-session-registry] IAB_LIFECYCLE prepared local Work session route ".utf8)
+    private static let canceled = Data(" info [browser-session-registry] IAB_LIFECYCLE canceled local Work session route ".utf8)
     private let logRoot: URL
     private let monitoringStartedAt: Date
     private let configuration: Configuration
@@ -66,7 +76,25 @@ struct ChatGPTDesktopActivityLog {
     private let desktopLaunchDate: Date?
     private let checksLiveProcess: Bool
     private var cursors: [FileID: Cursor] = [:]
+    private var pendingWork: [WorkRoute] = []
     private(set) var launchID: String?
+
+    var pendingWorkIDs: Set<String> { Set(pendingWork.map(\.localID)) }
+
+    /// A Work route can precede its binding by several polls. Only a binding in the active
+    /// renderer scope can turn a temporary route into a navigable ChatGPT conversation.
+    mutating func resolveWork(_ renderer: ChatGPTDesktopActivityCatalog.Renderer) -> [Observation] {
+        var events: [Observation] = []
+        pendingWork.removeAll { route in
+            guard let id = renderer.bindings[route.localID] else { return false }
+            events.append(.init(conversationID: id, timestamp: route.timestamp,
+                                activity: route.activity, workOwner: renderer.owner))
+            return true
+        }
+        return events
+    }
+
+    mutating func discardWorkRoutes() { pendingWork.removeAll() }
 
     /// Creates a passive reader for recent, owned desktop diagnostics.
     ///
@@ -101,6 +129,7 @@ struct ChatGPTDesktopActivityLog {
         if let pid = desktopPID, desktopLaunchDate == nil || (checksLiveProcess && Self.processStart(pid) != desktopLaunchDate) {
             launchID = nil
             cursors.removeAll()
+            discardWorkRoutes()
             return []
         }
         var files = try candidates(now: now)
@@ -128,13 +157,19 @@ struct ChatGPTDesktopActivityLog {
         }
         var remaining = configuration.maximumBytesPerPoll
         var reports: [Observation] = []
+        var routes: [WorkRoute] = []
         let oldest = max(monitoringStartedAt, now).addingTimeInterval(-configuration.maximumObservationAge)
         let newest = now.addingTimeInterval(configuration.maximumClockSkew)
         for (index, file) in changed.enumerated() {
             try Task.checkCancellation()
             let budget = min(configuration.maximumBytesPerFile, remaining / (changed.count - index))
             guard budget > 0 else { break }
-            remaining -= try read(file, budget: budget, oldest: oldest, newest: newest, into: &reports)
+            remaining -= try read(file, budget: budget, oldest: oldest, newest: newest, into: &reports, routes: &routes)
+        }
+        pendingWork.removeAll { $0.timestamp < oldest }
+        pendingWork.append(contentsOf: routes)
+        if pendingWork.count > configuration.maximumWorkRoutes {
+            pendingWork = Array(pendingWork.sorted { $0.timestamp < $1.timestamp }.suffix(configuration.maximumWorkRoutes))
         }
         return reports.enumerated().sorted {
             $0.element.timestamp == $1.element.timestamp ? $0.offset < $1.offset : $0.element.timestamp < $1.element.timestamp
@@ -198,7 +233,8 @@ struct ChatGPTDesktopActivityLog {
     }
 
     /// Advances a size-bounded cursor without retaining log content between polls.
-    private mutating func read(_ file: File, budget: Int, oldest: Date, newest: Date, into reports: inout [Observation]) throws -> Int {
+    private mutating func read(_ file: File, budget: Int, oldest: Date, newest: Date,
+                               into reports: inout [Observation], routes: inout [WorkRoute]) throws -> Int {
         let fd = openat(file.day.fileDescriptor, file.name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return 0 }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -215,9 +251,14 @@ struct ChatGPTDesktopActivityLog {
         var partial = skip
         while let newline = bytes[start...].firstIndex(of: 10) {
             try Task.checkCancellation()
-            if !partial, newline - start <= configuration.maximumLineBytes,
-               let observation = Self.parse(bytes[start..<newline]), observation.timestamp >= oldest, observation.timestamp <= newest {
-                reports.append(observation)
+            if !partial, newline - start <= configuration.maximumLineBytes {
+                let line = bytes[start..<newline]
+                if let observation = Self.parse(line), observation.timestamp >= oldest, observation.timestamp <= newest {
+                    reports.append(observation)
+                } else if file.isMainThread, let route = Self.workRoute(line),
+                          route.timestamp >= oldest, route.timestamp <= newest {
+                    routes.append(route)
+                }
             }
             partial = false
             start = newline + 1
@@ -226,6 +267,37 @@ struct ChatGPTDesktopActivityLog {
         let next = from + (partial ? bytes.endIndex : start)
         cursors[file.id] = Cursor(size: from + bytes.count, modified: file.modified, offset: next, discardPartial: partial)
         return bytes.count
+    }
+
+    /// Opening a tab also captures a browser route. Only the Work-specific pair marks turn boundaries.
+    private static func workRoute(_ line: Data.SubSequence) -> WorkRoute? {
+        guard let space = line.firstIndex(of: 32) else { return nil }
+        let message = line[space...]
+        let phase: Activity
+        let fields: Data.SubSequence
+        if message.starts(with: prepared) {
+            phase = .running
+            fields = message.dropFirst(prepared.count)
+        } else if message.starts(with: canceled) {
+            phase = .idle
+            fields = message.dropFirst(canceled.count)
+        } else { return nil }
+        let tokens = String(decoding: fields, as: UTF8.self).split(separator: " ")
+        let prefix = "conversationId=local-chatgpt:"
+        func positiveID(_ token: Substring, _ name: String) -> Bool {
+            token.hasPrefix(name) && (UInt(token.dropFirst(name.count)) ?? 0) > 0
+        }
+        guard tokens.count == 3, tokens[0].hasPrefix(prefix), tokens[0].utf8.count == prefix.utf8.count + 36,
+              let id = UUID(uuidString: String(tokens[0].dropFirst(prefix.count))),
+              positiveID(tokens[1], "ownerWebContentsId="), positiveID(tokens[2], "windowId="),
+              let time = timestamp(line[..<space]) else { return nil }
+        return WorkRoute(localID: "local-chatgpt:" + id.uuidString.lowercased(), timestamp: time, activity: phase)
+    }
+
+    private static func timestamp(_ bytes: Data.SubSequence) -> Date? {
+        let stamp = String(decoding: bytes, as: UTF8.self)
+        return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
+            ?? (try? Date.ISO8601FormatStyle().parse(stamp))
     }
 
     /// Decodes only the conversation identifier and state fields from known renderer events.
@@ -265,9 +337,7 @@ struct ChatGPTDesktopActivityLog {
                   String(flag) == value, ChatGPTAsyncActivity.isRunning(flag) else { return nil }
             activity = .running
         }
-        let stamp = String(decoding: line[..<space], as: UTF8.self)
-        guard let time = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
-            ?? (try? Date.ISO8601FormatStyle().parse(stamp)) else { return nil }
+        guard let time = timestamp(line[..<space]) else { return nil }
         return Observation(conversationID: id.uuidString.lowercased(), timestamp: time, activity: activity)
     }
 

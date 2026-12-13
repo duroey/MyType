@@ -14,6 +14,9 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
     private let three = "44444444-4444-4444-8444-444444444444"
     private let host = "chatgpt:a:user-x"
     private let other = "chatgpt:b:user-y"
+    // Desktop owner digests for ["user-x","a"] and ["user-y","b"].
+    private let owner = "fc4b048d8fc396ba332fd310470583165f5551b18dc791ea252160c4b5521c82"
+    private let otherOwner = "f925f3d406384100286ca712a28e66f61f064a8bfbb1d1d7495885bc48058a20"
 
     override func setUpWithError() throws {
         directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
@@ -41,6 +44,118 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
         guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
             throw NSError(domain: "ChatGPTFixture", code: Int(sqlite3_errcode(db)))
         }
+    }
+
+    func testWorkBindingsReadOnlyTheCurrentRendererAndOnlyRequestedLocalIDs() throws {
+        let state = directory.appendingPathComponent("renderer.sqlite")
+        let reader = ChatGPTDesktopActivityCatalog(database: file, profile: "/fixture", rendererDatabase: state)
+        let local = "local-chatgpt:" + launch
+        XCTAssertNil(try reader.renderer(localIDs: [local]))
+        try sql("""
+            ATTACH DATABASE '\(state.path)' AS renderer;
+            CREATE TABLE renderer.settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));
+            INSERT INTO renderer.settings VALUES
+                ('global','electron-renderer-content-owner','"\(owner)"'),
+                ('electron-owner-atoms:\(owner)','client-thread-bindings-v1',
+                 '{"\(local)":"\(one)","local-chatgpt:\(two)":"\(three)","client-new-thread:\(three)":"\(two)"}'),
+                ('electron-owner-atoms:\(otherOwner)','client-thread-bindings-v1','{"\(local)":"\(two)"}');
+            DETACH DATABASE renderer;
+            """)
+        let before = try Data(contentsOf: state)
+        let render = try XCTUnwrap(reader.renderer(localIDs: [local, "client-new-thread:" + three]))
+        XCTAssertEqual(render.owner, owner)
+        XCTAssertEqual(render.bindings, [local: one])
+        XCTAssertEqual(try reader.renderer(localIDs: [])?.bindings, [:])
+        XCTAssertEqual(try Data(contentsOf: state), before)
+        try sql("""
+            ATTACH DATABASE '\(state.path)' AS renderer;
+            UPDATE renderer.settings SET value='"\(otherOwner)"' WHERE scope='global';
+            DETACH DATABASE renderer;
+            """)
+        XCTAssertEqual(try reader.renderer(localIDs: [local])?.bindings, [local: two])
+        let link = directory.appendingPathComponent("linked.sqlite")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: state)
+        let unsafe = ChatGPTDesktopActivityCatalog(database: file, profile: "/fixture", rendererDatabase: link)
+        XCTAssertThrowsError(try unsafe.renderer(localIDs: [local]))
+    }
+
+    func testRendererFindsRunningChatWithoutLocalCodexTurnAndRejectsConflicts() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Same title','chatgpt',0,NULL,3,1),
+                ('\(other)','\(two)','Same title','chatgpt',0,NULL,3,2),
+                ('\(host)','\(three)','Old','chatgpt',0,NULL,NULL,3)
+            """)
+        let reader = catalog
+        func active(_ digest: String, _ boot: String? = nil) throws -> Set<String> {
+            let snap = try reader.snapshot(launchID: boot, eventIDs: [], trackedIDs: [], previousHost: host,
+                                           rendererOwner: digest)
+            return Set(snap.rows.keys)
+        }
+        XCTAssertEqual(try active(owner, launch), [one])
+        XCTAssertEqual(try active(otherOwner, launch), [two])
+        XCTAssertTrue(try active(owner).isEmpty)
+        XCTAssertTrue(try active("signed-out", launch).isEmpty)
+        // The row stays live even after the last diagnostic event and remembered host have expired.
+        var activity = ChatGPTInboxActivity(evidenceLifetime: 300)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func tick(_ now: Date) throws -> [AgentInboxUpdate] {
+            let snap = try reader.snapshot(launchID: launch, eventIDs: activity.eventIDs, trackedIDs: activity.trackedIDs,
+                                           previousHost: activity.previousHost(at: now), rendererOwner: owner)
+            return activity.reconcile(snap, now: now)
+        }
+        XCTAssertEqual(try tick(start).map(\.status), [.running])
+        XCTAssertNil(activity.previousHost(at: start.addingTimeInterval(301)))
+        XCTAssertTrue(try tick(start.addingTimeInterval(301)).isEmpty)
+        XCTAssertEqual(activity.trackedIDs, [one])
+        try sql("UPDATE local_thread_catalog SET chatgpt_async_status=NULL WHERE host_id='\(host)'")
+        XCTAssertEqual(try tick(start.addingTimeInterval(302)).map(\.status), [.idle])
+        try sql("UPDATE local_thread_catalog SET chatgpt_async_status=3 WHERE thread_id='\(one)'")
+        try sql("INSERT INTO active_chat_turns VALUES ('/fixture','b','user-y','local-work','\(launch)')")
+        XCTAssertTrue(try active(owner, launch).isEmpty)
+    }
+
+    func testBoundTurnAppearsBeforeCatalogThenGetsItsOwnTitleAndWithdraws() throws {
+        let reader = catalog
+        var activity = ChatGPTInboxActivity(evidenceLifetime: 30)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        func poll(_ offset: Double) throws -> [AgentInboxUpdate] {
+            let now = start.addingTimeInterval(offset)
+            activity.observe([], now: now)
+            let snap = try reader.snapshot(launchID: launch, eventIDs: activity.eventIDs, trackedIDs: activity.trackedIDs,
+                previousHost: activity.previousHost(at: now), rendererOwner: owner, workIDs: activity.pendingCatalogIDs(owner: owner))
+            return activity.reconcile(snap, now: now)
+        }
+        XCTAssertTrue(try poll(0).isEmpty)
+        activity.observe([.init(conversationID: one, timestamp: start, activity: .running, workOwner: owner)], now: start)
+        XCTAssertTrue(activity.pendingCatalogIDs(owner: otherOwner).isEmpty)
+        let initial = try XCTUnwrap(poll(1).first)
+        XCTAssertEqual(initial.session.id, "chatgpt:" + one)
+        XCTAssertEqual(initial.session.title, "")
+        XCTAssertEqual(initial.status, .running)
+        XCTAssertEqual(initial.session.chatGPTConversationURL?.lastPathComponent, one)
+        XCTAssertTrue(try poll(2).isEmpty)
+        try sql("INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Ready','chatgpt',0,NULL,3,10)")
+        let named = try XCTUnwrap(poll(3).first)
+        XCTAssertEqual(named.session.id, initial.session.id)
+        XCTAssertEqual(named.session.title, "Ready")
+        XCTAssertEqual(named.session.updatedAt, initial.session.updatedAt)
+        let end = start.addingTimeInterval(4)
+        activity.observe([.init(conversationID: one, timestamp: end, activity: .idle, workOwner: owner)], now: end)
+        XCTAssertEqual(try poll(4).map(\.status), [.idle])
+        XCTAssertTrue(try poll(40).isEmpty)
+    }
+
+    func testBoundPlaceholderCannotOverrideFilteredOrOtherAccountRows() throws {
+        try sql("""
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Removed','chatgpt',1,NULL,3,1),
+                ('\(other)','\(two)','Private','chatgpt',0,NULL,3,2),
+                ('\(host)','\(three)','Child','chatgpt',0,'subagent',3,3)
+            """)
+        let snapshot = try catalog.snapshot(launchID: launch, eventIDs: [], trackedIDs: [], previousHost: nil,
+                                            rendererOwner: owner, workIDs: [one, two, three])
+        XCTAssertTrue(snapshot.rows.isEmpty)
     }
 
     /// Scopes activity to the exact launch and profile, returning requested end states without inferring a completion.

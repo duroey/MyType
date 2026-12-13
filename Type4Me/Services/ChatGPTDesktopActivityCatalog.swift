@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -18,6 +19,11 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         var resolvedSidebarTitles: [String: String] = [:]
     }
 
+    struct Renderer: Equatable, Sendable {
+        let owner: String
+        let bindings: [String: String]
+    }
+
     private struct Request: Equatable {
         let launchID: String?
         let eventIDs: Set<String>
@@ -25,6 +31,8 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         let previousHost: String?
         let sidebarTitles: Set<Data>
         let sidebarEvidenceIDs: Set<String>
+        let rendererOwner: String?
+        let workIDs: Set<String>
     }
 
     private struct ClosedSnapshot {
@@ -33,11 +41,19 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         let fingerprint: stat
     }
 
+    private struct ClosedRenderer {
+        let localIDs: Set<String>
+        let renderer: Renderer?
+        let fingerprint: stat
+    }
+
     private let database: URL
+    private let rendererDatabase: URL?
     private let profile: String
     private let maximumSessions: Int
     private let reader: CodexMetadataSessionCatalog
     private let closedSnapshot = OSAllocatedUnfairLock<ClosedSnapshot?>(initialState: nil)
+    private let closedRenderer = OSAllocatedUnfairLock<ClosedRenderer?>(initialState: nil)
     private static let maximumTitle = CodexMetadataSessionCatalog.Configuration().maximumTitleCharacters
     private static let maximumHostBytes = 2 * AgentSessionMetadataValidation.maximumIdentifierCharacters + "chatgpt::".utf8.count
     private static let rowScope = """
@@ -53,12 +69,80 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
     ///   database: Exact location of the desktop catalog.
     ///   profile: Desktop profile path recorded by the application's launch.
     ///   maximumSessions: Maximum size of each input identity set and the resulting projection.
-    init(database: URL, profile: String, maximumSessions: Int = 256) {
+    ///   rendererDatabase: Optional owner and thread-binding metadata from the same desktop.
+    init(database: URL, profile: String, maximumSessions: Int = 256, rendererDatabase: URL? = nil) {
         self.database = database
+        self.rendererDatabase = rendererDatabase
         self.profile = profile
         let configuration = CodexMetadataSessionCatalog.Configuration()
         self.maximumSessions = min(max(maximumSessions, 1), configuration.maximumDatabaseRows)
         reader = CodexMetadataSessionCatalog(metadataDirectory: database.deletingLastPathComponent(), configuration: configuration)
+    }
+
+    /// Resolve only the temporary IDs observed in the signed desktop's current launch.
+    /// Other profiles and unrelated settings (including drafts and resume tokens) stay out of the projection.
+    func renderer(localIDs: Set<String>) throws -> Renderer? {
+        guard let url = rendererDatabase else { return nil }
+        var info = stat()
+        if lstat(url.path, &info) != 0, errno == ENOENT { return nil }
+        let identity = try databaseIdentity(at: url)
+        let prior = closedRenderer.withLock { $0?.localIDs == localIDs ? $0 : nil }
+        let result = try reader.readActivitySnapshot(at: url, cachedClosed: prior.map { ($0.renderer, $0.fingerprint) }) {
+            try rendererProjection($0, localIDs: localIDs)
+        }
+        guard try databaseIdentity(at: url) == identity else { throw AgentSessionCatalogError.databaseReadFailed }
+        closedRenderer.withLock {
+            $0 = result.closedSource.map { ClosedRenderer(localIDs: localIDs, renderer: result.value, fingerprint: $0) }
+        }
+        return result.value
+    }
+
+    private func rendererProjection(_ db: OpaquePointer, localIDs: Set<String>) throws -> Renderer? {
+        var owner: String?
+        try rows(db, sql: """
+            SELECT value FROM settings WHERE scope='global' AND key='electron-renderer-content-owner' LIMIT 2
+            """, values: []) { row in
+            guard owner == nil else { throw AgentSessionCatalogError.incompatibleSchema }
+            guard let encoded = Self.text(row, 0, 66),
+                  let digest = try? JSONDecoder().decode(String.self, from: Data(encoded.utf8)),
+                  digest.utf8.count == 64, digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { owner = "signed-out"; return }
+            owner = digest
+        }
+        guard let owner else { return nil }
+        guard owner != "signed-out", !localIDs.isEmpty else { return Renderer(owner: owner, bindings: [:]) }
+        guard localIDs.count <= maximumSessions * 2 else { throw AgentSessionCatalogError.metadataReadFailed }
+        var bindings: [String: String] = [:]
+        try rows(db, sql: """
+            SELECT j.key, j.value FROM settings AS s, json_each(
+                CASE WHEN length(CAST(s.value AS BLOB)) <= 1048576 AND json_valid(s.value) THEN s.value ELSE '{}' END
+            ) AS j
+            WHERE s.scope=?1 AND s.key='client-thread-bindings-v1'
+              AND j.key IN (SELECT value FROM json_each(?2)) AND j.type='text'
+            LIMIT \(localIDs.count + 1)
+            """, values: ["electron-owner-atoms:" + owner, try Self.stringsJSON(localIDs)]) { row in
+            guard let key = Self.text(row, 0, "local-chatgpt:".utf8.count + 36), key.hasPrefix("local-chatgpt:"),
+                  Self.uuid(String(key.dropFirst("local-chatgpt:".count))) != nil,
+                  let raw = Self.text(row, 1, 36), let id = Self.uuid(raw) else { return }
+            guard bindings[key] == nil else { throw AgentSessionCatalogError.incompatibleSchema }
+            bindings[key] = id
+        }
+        return Renderer(owner: owner, bindings: bindings)
+    }
+
+    /// The desktop keys its renderer by SHA-256 of the JSON pair [user ID, account ID].
+    /// Both fields are validated ASCII identifiers, so the encoded pair needs no escaping.
+    private func rendererHost(_ db: OpaquePointer, owner: String) throws -> String? {
+        var result: String?
+        try rows(db, sql: "SELECT host_id FROM local_thread_catalog_hosts WHERE host_kind='chatgpt' LIMIT 64",
+                 values: []) { row in
+            guard let host = Self.text(row, 0, Self.maximumHostBytes), Self.validHost(host) else { return }
+            let parts = host.split(separator: ":")
+            let pair = Data("[\"\(parts[2])\",\"\(parts[1])\"]".utf8)
+            let digest = SHA256.hash(data: pair).map { String(format: "%02x", $0) }.joined()
+            if digest == owner { result = host }
+        }
+        return result
     }
 
     /// Selects an account from live evidence, then reads active and specifically requested conversations within it.
@@ -70,27 +154,32 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
     ///   previousHost: An account previously confirmed for this same launch.
     ///   sidebarTitles: Exact product titles on visible rows with an explicit activity indicator.
     ///   sidebarEvidenceIDs: Exact IDs corroborated by this desktop's events or a previously bound visible row.
+    ///   rendererOwner: Current desktop owner, including when no local Codex turn is active.
+    ///   workIDs: Live Work turns resolved through this owner's explicit temporary-to-server bindings.
     /// Returns:
     ///   A scoped snapshot, or no account or titles when the available evidence conflicts.
     func snapshot(launchID: String?, eventIDs: [String], trackedIDs: Set<String>, previousHost: String?,
-                  sidebarTitles: [String] = [], sidebarEvidenceIDs: Set<String> = []) throws -> Snapshot {
+                  sidebarTitles: [String] = [], sidebarEvidenceIDs: Set<String> = [],
+                  rendererOwner: String? = nil, workIDs: Set<String> = []) throws -> Snapshot {
         try Task.checkCancellation()
         let launch = launchID.flatMap(Self.uuid)
         guard launchID == nil || launch != nil, profile.hasPrefix("/"), !profile.contains("\0"),
               eventIDs.count <= maximumSessions, trackedIDs.count <= maximumSessions,
-              sidebarTitles.count <= maximumSessions, sidebarEvidenceIDs.count <= maximumSessions else {
+              sidebarTitles.count <= maximumSessions, sidebarEvidenceIDs.count <= maximumSessions,
+              workIDs.count <= maximumSessions else {
             throw AgentSessionCatalogError.metadataReadFailed
         }
         let request = Request(launchID: launch, eventIDs: Set(eventIDs.compactMap(Self.uuid)),
                               trackedIDs: Set(trackedIDs.compactMap(Self.uuid)), previousHost: previousHost,
                               sidebarTitles: Set(sidebarTitles.filter(Self.validSidebarTitle).map { Data($0.utf8) }),
-                              sidebarEvidenceIDs: Set(sidebarEvidenceIDs.compactMap(Self.uuid)))
-        let identity = try databaseIdentity()
+                              sidebarEvidenceIDs: Set(sidebarEvidenceIDs.compactMap(Self.uuid)),
+                              rendererOwner: rendererOwner, workIDs: Set(workIDs.compactMap(Self.uuid)))
+        let identity = try databaseIdentity(at: database)
         let prior = closedSnapshot.withLock { $0?.request == request ? $0 : nil }
         let result = try reader.readActivitySnapshot(at: database, cachedClosed: prior.map { ($0.snapshot, $0.fingerprint) }) {
             try projection($0, request: request)
         }
-        let current = try databaseIdentity()
+        let current = try databaseIdentity(at: database)
         guard current == identity else { throw AgentSessionCatalogError.databaseReadFailed }
         closedSnapshot.withLock { $0 = result.closedSource.map { ClosedSnapshot(request: request, snapshot: result.value, fingerprint: $0) } }
         return result.value
@@ -111,7 +200,12 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
             }
         }
         guard launchHosts.count <= 1 else { return Snapshot(host: nil, rows: [:]) }
-        let launchHost = launchHosts.first
+        var launchHost = launchHosts.first
+        if let owner = request.rendererOwner {
+            guard request.launchID != nil, let current = try rendererHost(db, owner: owner),
+                  launchHost == nil || launchHost == current else { return Snapshot(host: nil, rows: [:]) }
+            launchHost = current
+        }
         var eventHosts: Set<String> = []
         var conflictsWithLaunch = false
         if !request.eventIDs.isEmpty {
@@ -132,7 +226,7 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         guard !conflictsWithLaunch, launchHost != nil || eventHosts.count <= 1 else { return Snapshot(host: nil, rows: [:]) }
         let confirmedHost = launchHost ?? eventHosts.first
         let sidebarMatches = try resolveSidebarTitles(request.sidebarTitles,
-            launchID: launchHost == nil ? nil : request.launchID, host: confirmedHost,
+            launchID: launchHosts.isEmpty ? nil : request.launchID, host: confirmedHost,
             evidenceIDs: request.sidebarEvidenceIDs, db: db)
         let sidebarHosts = Set(sidebarMatches.values.map { $0.host })
         guard sidebarHosts.count <= 1, let host = confirmedHost ?? sidebarHosts.first ?? request.previousHost,
@@ -148,7 +242,8 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
         var matches: [String: Row] = [:]
         // Sidebar evidence covers its exact conversations. Only independent account evidence permits discovery.
         let exactIDs = confirmedHost == nil ? request.trackedIDs : request.eventIDs.union(request.trackedIDs)
-        let targets = try Self.stringsJSON(exactIDs.union(sidebarIDs.values))
+        let workIDs = request.rendererOwner == nil ? [] : request.workIDs
+        let targets = try Self.stringsJSON(exactIDs.union(sidebarIDs.values).union(workIDs))
         let additionalActiveRows = confirmedHost == nil ? "" : " OR c.chatgpt_async_status IN (\(ChatGPTAsyncActivity.sqlRunningCodes))"
         try rows(db, sql: """
             WITH wanted(id) AS (SELECT value FROM json_each(?1))
@@ -165,6 +260,19 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
             let title = AgentSessionMetadataValidation.title(value, maximumCharacters: Self.maximumTitle) ?? ""
             let status = sqlite3_column_type(row, 2) == SQLITE_NULL ? nil : Int(sqlite3_column_int64(row, 2))
             matches[id] = Row(id: id, title: title, asyncStatus: status, revision: sqlite3_column_int64(row, 3))
+        }
+        // The first Work turn may finish before its catalog row arrives. Never bypass a
+        // hidden, malformed, non-user or other-account row by substituting a temporary title.
+        let missing = workIDs.subtracting(matches.keys)
+        if !missing.isEmpty, matches.count < maximumSessions {
+            try rows(db, sql: """
+                SELECT value FROM json_each(?1) AS pending WHERE NOT EXISTS (
+                    SELECT 1 FROM local_thread_catalog AS c WHERE c.thread_id=pending.value
+                ) ORDER BY value LIMIT \(maximumSessions - matches.count)
+                """, values: [try Self.stringsJSON(missing)]) { row in
+                guard let id = Self.text(row, 0, 36) else { return }
+                matches[id] = Row(id: id, title: "", asyncStatus: nil, revision: 0)
+            }
         }
         return Snapshot(host: host, rows: matches,
                         resolvedSidebarTitles: sidebarIDs.filter { matches[$0.value]?.title == $0.key })
@@ -239,7 +347,7 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
     }
 
     /// Verifies the expected owner, regular database, and sidecars before and after SQLite opens the snapshot.
-    private func databaseIdentity() throws -> [UInt64] {
+    private func databaseIdentity(at database: URL) throws -> [UInt64] {
         let parent = database.deletingLastPathComponent()
         var identity: [UInt64] = []
         var paths: [(URL, mode_t)] = [(parent, S_IFDIR), (database, S_IFREG)]
