@@ -127,7 +127,7 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
             return activity.reconcile(snap, now: now)
         }
         XCTAssertTrue(try poll(0).isEmpty)
-        activity.observe([.init(conversationID: one, timestamp: start, activity: .running, workOwner: owner)], now: start)
+        activity.observe([.init(conversationID: one, timestamp: start, activity: .running, work: .binding(owner: owner))], now: start)
         XCTAssertTrue(activity.pendingCatalogIDs(owner: otherOwner).isEmpty)
         let initial = try XCTUnwrap(poll(1).first)
         XCTAssertEqual(initial.session.id, "chatgpt:" + one)
@@ -141,9 +141,57 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
         XCTAssertEqual(named.session.title, "Ready")
         XCTAssertEqual(named.session.updatedAt, initial.session.updatedAt)
         let end = start.addingTimeInterval(4)
-        activity.observe([.init(conversationID: one, timestamp: end, activity: .idle, workOwner: owner)], now: end)
+        activity.observe([.init(conversationID: one, timestamp: end, activity: .idle, work: .binding(owner: owner))], now: end)
         XCTAssertEqual(try poll(4).map(\.status), [.idle])
         XCTAssertTrue(try poll(40).isEmpty)
+    }
+
+    func testFollowUpWorkWaitsForVisibleRowAndSurvivesLongSilentTurn() throws {
+        let reader = catalog
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        var activity = ChatGPTInboxActivity()
+        func poll(_ t: Double) throws -> [AgentInboxUpdate] {
+            let now = start.addingTimeInterval(t)
+            activity.observe([], now: now)
+            XCTAssertTrue(activity.pendingCatalogIDs(owner: owner).isEmpty)
+            let data = try reader.snapshot(launchID: launch, eventIDs: activity.eventIDs, trackedIDs: activity.trackedIDs,
+                previousHost: activity.previousHost(at: now), rendererOwner: owner, workIDs: activity.pendingCatalogIDs(owner: owner))
+            return activity.reconcile(data, now: now)
+        }
+        activity.observe([.init(conversationID: one, timestamp: start, activity: .running, work: .catalog)], now: start)
+        XCTAssertTrue(try poll(0).isEmpty)
+        try sql("INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Follow-up','chatgpt',0,NULL,NULL,1)")
+        let run = try XCTUnwrap(poll(2).first)
+        XCTAssertEqual(run.status, .running)
+        XCTAssertEqual(run.session.chatGPTConversationURL?.lastPathComponent, one)
+        XCTAssertEqual(run.session.title, "Follow-up")
+        XCTAssertTrue(try poll(1_600).isEmpty)
+        XCTAssertEqual(activity.trackedIDs, [one])
+        let end = start.addingTimeInterval(1_601)
+        activity.observe([.init(conversationID: one, timestamp: end, activity: .idle, work: .catalog)], now: end)
+        XCTAssertEqual(try poll(1_601).map(\.status), [.idle])
+        XCTAssertTrue(try poll(1_602).isEmpty)
+    }
+
+    func testBootstrapKeepsOnlyUnfinishedCatalogedWorkAndExpiresLostEnds() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = now.addingTimeInterval(-1_200)
+        var activity = ChatGPTInboxActivity()
+        activity.observe([
+            .init(conversationID: one, timestamp: start, activity: .running, work: .binding(owner: owner)),
+            .init(conversationID: two, timestamp: start, activity: .running, work: .catalog),
+            .init(conversationID: three, timestamp: start, activity: .running),
+            .init(conversationID: two, timestamp: start.addingTimeInterval(10), activity: .idle)
+        ], now: now)
+        XCTAssertTrue(activity.pendingCatalogIDs(owner: owner).isEmpty)
+        XCTAssertEqual(activity.eventIDs, [one])
+        try sql("INSERT INTO local_thread_catalog VALUES ('\(host)','\(one)','Long turn','chatgpt',0,NULL,NULL,1)")
+        let snap = try catalog.snapshot(launchID: launch, eventIDs: activity.eventIDs, trackedIDs: [], previousHost: nil,
+                                        rendererOwner: owner)
+        XCTAssertEqual(activity.reconcile(snap, now: now).map(\.status), [.running])
+        let expired = start.addingTimeInterval(ChatGPTInboxActivity.workRouteLifetime + 1)
+        XCTAssertEqual(activity.reconcile(snap, now: expired).map(\.status), [.idle])
+        XCTAssertTrue(activity.reconcile(snap, now: expired).isEmpty)
     }
 
     func testBoundPlaceholderCannotOverrideFilteredOrOtherAccountRows() throws {

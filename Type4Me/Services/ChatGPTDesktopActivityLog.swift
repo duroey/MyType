@@ -17,17 +17,24 @@ enum ChatGPTAsyncActivity {
 struct ChatGPTDesktopActivityLog {
     enum Activity: Equatable, Sendable { case running, idle, failed }
 
+    enum WorkOrigin: Equatable, Sendable {
+        case binding(owner: String)
+        case catalog
+    }
+
     struct Observation: Equatable, Sendable {
         let conversationID: String
         let timestamp: Date
         let activity: Activity
-        var workOwner: String?
+        var work: WorkOrigin?
     }
 
     private struct WorkRoute {
-        let localID: String
+        let id: String
         let timestamp: Date
         let activity: Activity
+
+        var isTemporary: Bool { id.hasPrefix("local-chatgpt:") }
     }
 
     struct Configuration: Sendable {
@@ -37,6 +44,7 @@ struct ChatGPTDesktopActivityLog {
         var maximumBytesPerPoll = 1_024 * 1_024
         var maximumLineBytes = 8 * 1_024
         var maximumObservationAge: TimeInterval = 5 * 60
+        var maximumBindingWait: TimeInterval = 5 * 60
         var maximumClockSkew: TimeInterval = 2
         var maximumWorkRoutes = 512
     }
@@ -79,16 +87,29 @@ struct ChatGPTDesktopActivityLog {
     private var pendingWork: [WorkRoute] = []
     private(set) var launchID: String?
 
-    var pendingWorkIDs: Set<String> { Set(pendingWork.map(\.localID)) }
+    var pendingWorkIDs: Set<String> { Set(pendingWork.filter(\.isTemporary).map(\.id)) }
 
-    /// A Work route can precede its binding by several polls. Only a binding in the active
-    /// renderer scope can turn a temporary route into a navigable ChatGPT conversation.
+    /// A first turn needs the current renderer's temporary ID binding. Follow-up turns already
+    /// carry the conversation ID, but only a visible row in this account may supply their metadata.
     mutating func resolveWork(_ renderer: ChatGPTDesktopActivityCatalog.Renderer) -> [Observation] {
+        guard renderer.owner != "signed-out" else {
+            discardWorkRoutes()
+            return []
+        }
         var events: [Observation] = []
         pendingWork.removeAll { route in
-            guard let id = renderer.bindings[route.localID] else { return false }
+            let id: String
+            let origin: WorkOrigin
+            if route.isTemporary {
+                guard let bound = renderer.bindings[route.id] else { return false }
+                id = bound
+                origin = .binding(owner: renderer.owner)
+            } else {
+                id = route.id
+                origin = .catalog
+            }
             events.append(.init(conversationID: id, timestamp: route.timestamp,
-                                activity: route.activity, workOwner: renderer.owner))
+                                activity: route.activity, work: origin))
             return true
         }
         return events
@@ -166,7 +187,9 @@ struct ChatGPTDesktopActivityLog {
             guard budget > 0 else { break }
             remaining -= try read(file, budget: budget, oldest: oldest, newest: newest, into: &reports, routes: &routes)
         }
-        pendingWork.removeAll { $0.timestamp < oldest }
+        // A longer bootstrap window for paired events must not extend the wait for a missing binding.
+        let pendingCutoff = max(oldest, now.addingTimeInterval(-configuration.maximumBindingWait))
+        pendingWork.removeAll { $0.timestamp < pendingCutoff }
         pendingWork.append(contentsOf: routes)
         if pendingWork.count > configuration.maximumWorkRoutes {
             pendingWork = Array(pendingWork.sorted { $0.timestamp < $1.timestamp }.suffix(configuration.maximumWorkRoutes))
@@ -283,15 +306,19 @@ struct ChatGPTDesktopActivityLog {
             fields = message.dropFirst(canceled.count)
         } else { return nil }
         let tokens = String(decoding: fields, as: UTF8.self).split(separator: " ")
-        let prefix = "conversationId=local-chatgpt:"
+        let prefix = "conversationId="
+        let local = "local-chatgpt:"
         func positiveID(_ token: Substring, _ name: String) -> Bool {
             token.hasPrefix(name) && (UInt(token.dropFirst(name.count)) ?? 0) > 0
         }
-        guard tokens.count == 3, tokens[0].hasPrefix(prefix), tokens[0].utf8.count == prefix.utf8.count + 36,
-              let id = UUID(uuidString: String(tokens[0].dropFirst(prefix.count))),
+        guard tokens.count == 3, tokens[0].hasPrefix(prefix) else { return nil }
+        let raw = tokens[0].dropFirst(prefix.count)
+        let namespace = raw.hasPrefix(local) ? local : ""
+        let uuid = raw.dropFirst(namespace.count)
+        guard uuid.utf8.count == 36, let id = UUID(uuidString: String(uuid)),
               positiveID(tokens[1], "ownerWebContentsId="), positiveID(tokens[2], "windowId="),
               let time = timestamp(line[..<space]) else { return nil }
-        return WorkRoute(localID: "local-chatgpt:" + id.uuidString.lowercased(), timestamp: time, activity: phase)
+        return WorkRoute(id: namespace + id.uuidString.lowercased(), timestamp: time, activity: phase)
     }
 
     private static func timestamp(_ bytes: Data.SubSequence) -> Date? {

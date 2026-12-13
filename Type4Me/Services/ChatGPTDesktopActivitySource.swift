@@ -6,6 +6,9 @@ struct ChatGPTInboxActivity {
     private typealias Observation = ChatGPTDesktopActivityLog.Observation
     private typealias Row = ChatGPTDesktopActivityCatalog.Row
     private typealias TitleObservation = ChatGPTDesktopSidebarActivity.TitleObservation
+    // Local Work can have no async status or heartbeat between prepare and cancel. Bound
+    // recovery to the current launch and an hour in case the final record was lost.
+    static let workRouteLifetime: TimeInterval = 60 * 60
     private let maximumSessions: Int
     private let evidenceLifetime: TimeInterval
     private var observations: [String: Observation] = [:]
@@ -36,11 +39,13 @@ struct ChatGPTInboxActivity {
 
     var trackedIDs: Set<String> { Set(displayed.keys).union(suppressedNative) }
 
-    /// Only live, recently observed routes from this renderer may precede a catalog row.
+    /// Only recent native evidence plus a temporary binding may precede the first catalog row.
+    /// A long-lived Work route on its own always needs an account-scoped row.
     func pendingCatalogIDs(owner: String?) -> Set<String> {
         guard let owner else { return [] }
         return Set(observations.values.compactMap {
-            $0.activity == .running && $0.workOwner == owner ? $0.conversationID : nil
+            $0.activity == .running && $0.work == .binding(owner: owner) && nativeEvidence[$0.conversationID] != nil
+                ? $0.conversationID : nil
         })
     }
 
@@ -87,8 +92,13 @@ struct ChatGPTInboxActivity {
 
     private mutating func record(_ events: [Observation], now: Date) {
         let cutoff = now.addingTimeInterval(-evidenceLifetime)
-        observations = observations.filter { $0.value.timestamp >= cutoff }
-        for event in events where event.timestamp >= cutoff {
+        let workCutoff = now.addingTimeInterval(-Self.workRouteLifetime)
+        for event in events where event.timestamp >= min(cutoff, workCutoff) {
+            // During startup, replay older stops too, including a settled native refetch
+            // after a prepare. Ordinary activity alone still has the short freshness limit.
+            if event.timestamp < cutoff, event.work == nil, observations[event.conversationID]?.work == nil {
+                continue
+            }
             if let previous = observations[event.conversationID],
                previous.timestamp > event.timestamp || (previous.timestamp == event.timestamp && previous.activity != .running) {
                 continue
@@ -98,12 +108,14 @@ struct ChatGPTInboxActivity {
                 restarted.insert(event.conversationID)
             }
             var next = event
-            if next.activity == .running, next.workOwner == nil,
+            if next.activity == .running, next.work == nil,
                let previous = observations[next.conversationID], previous.activity == .running {
-                // A renderer heartbeat may also beat the first catalog row.
-                next.workOwner = previous.workOwner
+                next.work = previous.work
             }
             observations[event.conversationID] = next
+        }
+        observations = observations.filter { _, event in
+            event.timestamp >= cutoff || (event.work != nil && event.activity == .running && event.timestamp >= workCutoff)
         }
         if observations.count > maximumSessions {
             let oldest = observations.values.sorted { $0.timestamp < $1.timestamp }.prefix(observations.count - maximumSessions)
@@ -224,7 +236,11 @@ struct ChatGPTDesktopActivitySource: Sendable {
                 rendererDatabase: home.appendingPathComponent(".codex/.codex-global-state.sqlite"))
             let logRoot = home.appendingPathComponent("Library/Logs/com.openai.codex")
             var logConfiguration = ChatGPTDesktopActivityLog.Configuration()
-            logConfiguration.maximumObservationAge = configuration.chatGPTActivityEvidenceSeconds
+            // The main log can hold the whole turn. Keep the total poll budget unchanged.
+            logConfiguration.maximumBytesPerFile = logConfiguration.maximumBytesPerPoll
+            logConfiguration.maximumObservationAge = max(configuration.chatGPTActivityEvidenceSeconds,
+                                                          ChatGPTInboxActivity.workRouteLifetime)
+            logConfiguration.maximumBindingWait = configuration.chatGPTActivityEvidenceSeconds
             logConfiguration.maximumWorkRoutes = configuration.maximumSessions * 2
             var runtime: AgentIndexProcessIdentity?
             var log: ChatGPTDesktopActivityLog?

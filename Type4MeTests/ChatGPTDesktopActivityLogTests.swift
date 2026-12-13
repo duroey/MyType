@@ -19,7 +19,7 @@ final class ChatGPTDesktopActivityLogTests: XCTestCase {
             let prepared = route("prepared local Work", local, -3)
             try write([
                 route("captured", "local-chatgpt:" + secondID, -4),
-                route("prepared local Work", secondID, -4),
+                route("captured", secondID, -4),
                 route("prepared local Work", "local-chatgpt:" + secondID, -401),
                 route("prepared local Work", "local-chatgpt:" + secondID, -4)
                     .replacingOccurrences(of: "windowId=1", with: "windowId=bad"),
@@ -34,12 +34,45 @@ final class ChatGPTDesktopActivityLogTests: XCTestCase {
             let renderer = ChatGPTDesktopActivityCatalog.Renderer(owner: "one", bindings: [local: secondID])
             let first = reader.resolveWork(renderer)
             XCTAssertEqual(first, [.init(conversationID: secondID, timestamp: now.addingTimeInterval(-3),
-                                         activity: .running, workOwner: "one")])
+                                         activity: .running, work: .binding(owner: "one"))])
             XCTAssertTrue(reader.resolveWork(renderer).isEmpty)
             try append(route("canceled local Work", local, -1) + "\n" + route("prepared local Work", local, 0) + "\n", to: file)
             _ = try reader.poll(now: now)
             XCTAssertEqual(reader.resolveWork(renderer).map(\.activity), [.idle, .running])
             XCTAssertTrue(reader.pendingWorkIDs.isEmpty)
+        }
+    }
+
+    func testFollowUpWorkUsesItsOwnConversationIDWithoutATemporaryBinding() throws {
+        try withFixture { root, day in
+            let file = day.appendingPathComponent(fileName())
+            let other = day.appendingPathComponent(fileName().replacingOccurrences(of: "-t0-", with: "-t1-"))
+            func route(_ phase: String, _ id: String, _ offset: Double) -> String {
+                let stamp = now.addingTimeInterval(offset).formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+                return "\(stamp) info [browser-session-registry] IAB_LIFECYCLE \(phase) local Work session route conversationId=\(id) ownerWebContentsId=1 windowId=1"
+            }
+            let first = route("prepared", firstID.uppercased(), -2)
+            try write([route("prepared", secondID, -3)], to: other)
+            try write([
+                route("prepared", "other:" + secondID, -4),
+                route("prepared", secondID + "x", -3),
+                route("prepared", secondID, -3).replacingOccurrences(of: "windowId=1", with: "windowId=0"),
+                route("prepared", secondID, -3).replacingOccurrences(of: "ownerWebContentsId=1", with: "ownerWebContentsId=0"),
+                route("prepared", secondID, -3).replacingOccurrences(of: "[browser-session-registry]", with: "[tool-output]"),
+                first, route("canceled", firstID, -1), route("prepared", firstID, 0)
+            ], to: file)
+            var reader = ChatGPTDesktopActivityLog(logRoot: root, monitoringStartedAt: now)
+            XCTAssertTrue(try reader.poll(now: now).isEmpty)
+            XCTAssertTrue(reader.pendingWorkIDs.isEmpty)
+            let renderer = ChatGPTDesktopActivityCatalog.Renderer(owner: "one", bindings: [firstID: secondID])
+            let events = reader.resolveWork(renderer)
+            XCTAssertEqual(events.map(\.activity), [.running, .idle, .running])
+            XCTAssertTrue(events.allSatisfy { $0.conversationID == firstID && $0.work == .catalog })
+            XCTAssertTrue(reader.resolveWork(renderer).isEmpty)
+            try append(first + "\n", to: file)
+            _ = try reader.poll(now: now)
+            XCTAssertTrue(reader.resolveWork(.init(owner: "signed-out", bindings: [:])).isEmpty)
+            XCTAssertTrue(reader.resolveWork(renderer).isEmpty)
         }
     }
 
