@@ -35,7 +35,10 @@ struct AgentActivityCandidate: Equatable, Identifiable, Sendable {
     var sessionTitle: String { session.title }
     var application: AgentDesktopApplication { session.application }
     var isArchiveOnly: Bool { evidence?.archiveSource != nil }
-    var sourceDisplayName: String { evidence?.archiveSource == "antigravity-cli" ? "Antigravity CLI" : session.sourceDisplayName }
+    var sourceDisplayName: String {
+        if session.isChatGPTConversation { return "ChatGPT Work" }
+        return evidence?.archiveSource == "antigravity-cli" ? "Antigravity CLI" : session.sourceDisplayName
+    }
     var canOpen: Bool { !session.isChatGPTConversation || session.canOpenExistingConversation }
 
     var destination: AgentConversationDestination {

@@ -157,7 +157,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     typealias ApplicationValidator = @Sendable (URL, String) -> Bool
     typealias ExecutableValidator = @Sendable (URL) -> Bool
     typealias ApplicationOpener = @Sendable (URL, URL?) async throws -> Void
-    typealias HTTPSOpener = @MainActor @Sendable (URL) -> Bool
     typealias NativeNoFolderOpener = @Sendable (URL, String) async throws -> Void
     typealias CommandRunner = @Sendable (URL, [String], URL?, TimeInterval) async throws -> CommandResult
 
@@ -170,7 +169,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     private let applicationValidator: ApplicationValidator
     private let executableValidator: ExecutableValidator
     private let applicationOpener: ApplicationOpener
-    private let httpsOpener: HTTPSOpener
     private let nativeNoFolderOpener: NativeNoFolderOpener
     private let commandRunner: CommandRunner
     private let fileManager: FileManager
@@ -186,7 +184,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///   applicationValidator: Validator for existing apps and their bundle identity.
     ///   executableValidator: Validator for optional command executables.
     ///   applicationOpener: Opener that targets the detected app explicitly.
-    ///   httpsOpener: System handler for a verified ChatGPT conversation URL.
     ///   nativeNoFolderOpener: Verified native Codex folderless draft route.
     ///   commandRunner: Optional bounded command runner injected by tests.
     init(
@@ -213,7 +210,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 destinationURL: destinationURL
             )
         },
-        httpsOpener: @escaping HTTPSOpener = { NSWorkspace.shared.open($0) },
         nativeNoFolderOpener: @escaping NativeNoFolderOpener = {
             try await CodexNativeNoFolderService.shared.open(applicationURL: $0, prompt: $1)
         },
@@ -230,7 +226,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         self.applicationValidator = applicationValidator
         self.executableValidator = executableValidator
         self.applicationOpener = applicationOpener
-        self.httpsOpener = httpsOpener
         self.nativeNoFolderOpener = nativeNoFolderOpener
         self.commandRunner = commandRunner ?? { executable, arguments, projectURL, timeout in
             await AgentDesktopLauncherService.runCommand(
@@ -337,7 +332,12 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         try Task.checkCancellation()
         if session.openCapability == .chatGPTConversation {
             guard let url = session.chatGPTConversationURL else { throw AgentDesktopLauncherError.invalidSessionIdentifier }
-            guard httpsOpener(url) else { throw AgentDesktopLauncherError.launchFailed(session.application) }
+            // The same desktop handles /c/<id> and codex://threads/<id> as distinct routes.
+            // Dispatch the HTTPS route to the app explicitly, never to the default browser.
+            guard let app = detectInstallation(for: .codex).applicationURL else {
+                throw AgentDesktopLauncherError.applicationNotInstalled(.codex)
+            }
+            try await openApplication(app, destinationURL: url, application: .codex)
             return
         }
         try await open(application: session.application, sessionID: session.sessionID,

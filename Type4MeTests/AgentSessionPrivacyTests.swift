@@ -56,6 +56,13 @@ final class AgentSessionPrivacyTests: XCTestCase {
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .zh).contains("原生记录缺失或不完整"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .en).contains("Untitled conversation"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .en).contains("titles and running status"))
+        for key in [AgentSessionPrivacyCopy.Key.purpose, .sources] {
+            for language in [AppLanguage.zh, .en, .zh] {
+                let copy = AgentSessionPrivacyCopy.text(key, language: language)
+                XCTAssertTrue(copy.contains("ChatGPT Work"))
+                XCTAssertTrue(copy.contains(language == .zh ? "仅按标题搜索" : "by title only"))
+            }
+        }
     }
 
     /// Creates a disposable preferences domain without touching the installed app's choice.

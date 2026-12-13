@@ -46,6 +46,42 @@ final class ChatGPTDesktopActivityCatalogTests: XCTestCase {
         }
     }
 
+    func testWorkHistoryOnlyReadsConfirmedUserTitlesForTheCurrentAccount() throws {
+        let state = directory.appendingPathComponent("renderer.sqlite")
+        let reader = ChatGPTDesktopActivityCatalog(database: file, profile: "/fixture", rendererDatabase: state)
+        XCTAssertTrue(try reader.workHistory().isEmpty)
+        try sql("""
+            ATTACH DATABASE '\(state.path)' AS renderer;
+            CREATE TABLE renderer.settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key));
+            INSERT INTO renderer.settings VALUES ('global','electron-renderer-content-owner','"\(owner)"');
+            ALTER TABLE local_thread_catalog ADD COLUMN conversation_origin TEXT;
+            ALTER TABLE local_thread_catalog ADD COLUMN pending_observed_title INTEGER DEFAULT 0;
+            ALTER TABLE local_thread_catalog ADD COLUMN source_updated_at REAL;
+            INSERT INTO local_thread_catalog VALUES
+                ('\(host)','\(one)','Same title','chatgpt',0,'user',NULL,1,'tpp',0,42.5),
+                ('\(host)','\(two)','Same title','chatgpt',0,NULL,NULL,2,'tpp',0,50),
+                ('\(host)','\(three)','Normal chat','chatgpt',0,NULL,NULL,3,NULL,0,99),
+                ('\(other)','\(three)','Other account','chatgpt',0,NULL,NULL,4,'tpp',0,100),
+                ('\(host)','\(launch)','\(launch)','chatgpt',0,NULL,NULL,5,'tpp',0,111),
+                ('\(host)','malformed','Invalid ID','chatgpt',0,NULL,NULL,6,'tpp',0,112);
+            """)
+        let history = try reader.workHistory()
+        XCTAssertEqual(history.map(\.id), ["chatgpt:" + two, "chatgpt:" + one])
+        XCTAssertEqual(history.map(\.updatedAt), [50, 42.5])
+        XCTAssertTrue(history.allSatisfy { $0.title == "Same title" && $0.transcriptPath == nil && $0.canOpenExistingConversation })
+        try sql("""
+            UPDATE local_thread_catalog SET missing_candidate=1 WHERE thread_id='\(one)';
+            UPDATE local_thread_catalog SET pending_observed_title=1 WHERE thread_id='\(two)';
+            UPDATE local_thread_catalog SET conversation_origin='tpp',thread_source='subagent'
+              WHERE thread_id='\(three)' AND host_id='\(host)';
+            """)
+        XCTAssertTrue(try reader.workHistory().isEmpty)
+        try sql("UPDATE renderer.settings SET value='\"\(otherOwner)\"'")
+        XCTAssertEqual(try reader.workHistory().map(\.title), ["Other account"])
+        try sql("UPDATE renderer.settings SET value='null'")
+        XCTAssertTrue(try reader.workHistory().isEmpty)
+    }
+
     func testWorkBindingsReadOnlyTheCurrentRendererAndOnlyRequestedLocalIDs() throws {
         let state = directory.appendingPathComponent("renderer.sqlite")
         let reader = ChatGPTDesktopActivityCatalog(database: file, profile: "/fixture", rendererDatabase: state)

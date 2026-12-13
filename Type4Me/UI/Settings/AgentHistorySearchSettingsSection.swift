@@ -182,7 +182,7 @@ struct AgentHistorySearchSettingsSection: View, SettingsCardHelpers {
         DisclosureGroup(isExpanded: $showsAdvancedDetails) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(AgentSessionPrivacyCopy.text(.sources, language: currentLanguage))
-                Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log\n~/.workbuddy/workbuddy.db · ~/.workbuddy/projects/\n~/.gemini/antigravity/brain/<UUID>/.system_generated/logs/\n~/.gemini/antigravity-cli/conversations/")
+                Text("~/.codex/session_index.jsonl\n~/.codex/state_*.sqlite\n~/.codex/sessions/ · ~/.codex/archived_sessions/\n~/.codex/sqlite/codex.db · ~/.codex/.codex-global-state.sqlite\n~/.claude/sessions/ · ~/.claude/projects/\n~/Library/Application Support/Claude/claude-code-sessions/\n~/Library/Logs/Claude/main.log\n~/.workbuddy/workbuddy.db · ~/.workbuddy/projects/\n~/.gemini/antigravity/brain/<UUID>/.system_generated/logs/\n~/.gemini/antigravity-cli/conversations/")
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
                 Text(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: currentLanguage))

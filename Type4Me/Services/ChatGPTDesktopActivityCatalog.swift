@@ -63,6 +63,14 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
           AND (c.thread_source IS NULL OR c.thread_source='user')
         """
 
+    static func desktop(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                        maximumSessions: Int = CodexMetadataSessionCatalog.Configuration().maximumSessions) -> Self {
+        Self(database: home.appendingPathComponent(".codex/sqlite/codex.db"),
+             profile: home.appendingPathComponent("Library/Application Support/Codex").path,
+             maximumSessions: maximumSessions,
+             rendererDatabase: home.appendingPathComponent(".codex/.codex-global-state.sqlite"))
+    }
+
     /// Configures the read-only, bounded projection for one desktop profile.
     ///
     /// Args:
@@ -143,6 +151,39 @@ struct ChatGPTDesktopActivityCatalog: Sendable {
             if digest == owner { result = host }
         }
         return result
+    }
+
+    /// The desktop stores Work in its own history scope (conversation_origin = 'tpp').
+    /// A verified renderer owner is required even if only one account is present on disk.
+    func workHistory() throws -> [AgentSessionDescriptor] {
+        try Task.checkCancellation()
+        guard let owner = try renderer(localIDs: [])?.owner, owner != "signed-out" else { return [] }
+        let identity = try databaseIdentity(at: database)
+        let result = try reader.readActivitySnapshot(at: database, cachedClosed: nil) { db -> [AgentSessionDescriptor] in
+            guard let host = try rendererHost(db, owner: owner) else { return [] }
+            var sessions: [AgentSessionDescriptor] = []
+            try rows(db, sql: """
+                SELECT c.thread_id, c.display_title, c.source_updated_at \(Self.rowScope)
+                  AND c.host_id=? AND c.conversation_origin='tpp' AND c.pending_observed_title=0
+                  AND typeof(c.thread_id)='text' AND length(CAST(c.thread_id AS BLOB))=36
+                  AND typeof(c.display_title)='text' AND length(CAST(c.display_title AS BLOB)) BETWEEN 1 AND \(Self.maximumTitle * 4)
+                  AND typeof(c.source_updated_at) IN ('integer','real') AND c.source_updated_at>0
+                ORDER BY c.source_updated_at DESC, c.thread_id LIMIT \(maximumSessions)
+                """, values: [host]) { row in
+                guard let raw = Self.text(row, 0, 36), let id = Self.uuid(raw),
+                      let title = AgentSessionMetadataValidation.title(Self.text(row, 1, Self.maximumTitle * 4),
+                                                                      maximumCharacters: Self.maximumTitle),
+                      Self.validSidebarTitle(title) else { return }
+                let updatedAt = sqlite3_column_double(row, 2)
+                guard updatedAt.isFinite else { return }
+                sessions.append(AgentSessionDescriptor(sessionID: id, application: .codex, title: title,
+                    workspacePath: nil, updatedAt: updatedAt, matchTexts: [title], openCapability: .chatGPTConversation))
+            }
+            return sessions
+        }
+        guard try databaseIdentity(at: database) == identity,
+              try renderer(localIDs: [])?.owner == owner else { return [] }
+        return result.value
     }
 
     /// Selects an account from live evidence, then reads active and specifically requested conversations within it.

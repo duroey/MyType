@@ -230,10 +230,7 @@ struct ChatGPTDesktopActivitySource: Sendable {
         let worker = Task.detached(priority: .utility) {
             var activity = ChatGPTInboxActivity(maximumSessions: configuration.maximumSessions,
                                                evidenceLifetime: configuration.chatGPTActivityEvidenceSeconds)
-            let catalog = ChatGPTDesktopActivityCatalog(database: home.appendingPathComponent(".codex/sqlite/codex.db"),
-                profile: home.appendingPathComponent("Library/Application Support/Codex").path,
-                maximumSessions: configuration.maximumSessions,
-                rendererDatabase: home.appendingPathComponent(".codex/.codex-global-state.sqlite"))
+            let catalog = ChatGPTDesktopActivityCatalog.desktop(home: home, maximumSessions: configuration.maximumSessions)
             let logRoot = home.appendingPathComponent("Library/Logs/com.openai.codex")
             var logConfiguration = ChatGPTDesktopActivityLog.Configuration()
             // The main log can hold the whole turn. Keep the total poll budget unchanged.

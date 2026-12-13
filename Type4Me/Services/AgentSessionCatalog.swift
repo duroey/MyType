@@ -123,6 +123,7 @@ final class AgentSessionCatalog: @unchecked Sendable {
 
     private let accessCheck: @Sendable () throws -> Void
     private let codexLoader: SessionLoader
+    private let workHistoryLoader: SessionLoader
     private let claudeLoader: SessionLoader
     private let workBuddyLoader: SessionLoader
     private let antigravityLoader: SessionLoader
@@ -135,11 +136,14 @@ final class AgentSessionCatalog: @unchecked Sendable {
     ///   claudeLoader: Optional native Desktop metadata reader for isolated fixtures.
     ///   workBuddyLoader: Optional current-account WorkBuddy metadata reader for isolated fixtures.
     ///   antigravityLoader: Optional owned native-log candidate reader for isolated fixtures.
+    ///   workHistoryLoader: Account-scoped Work title reader used only for activity navigation.
     init(accessCheck: @escaping @Sendable () throws -> Void = { try AgentSessionPrivacy.requireAccess() },
          codexLoader: SessionLoader? = nil, claudeLoader: SessionLoader? = nil,
-         workBuddyLoader: SessionLoader? = nil, antigravityLoader: SessionLoader? = nil) {
+         workBuddyLoader: SessionLoader? = nil, antigravityLoader: SessionLoader? = nil,
+         workHistoryLoader: @escaping SessionLoader = { try ChatGPTDesktopActivityCatalog.desktop().workHistory() }) {
         self.accessCheck = accessCheck
         self.codexLoader = codexLoader ?? { try CodexMetadataSessionCatalog().loadSessions() }
+        self.workHistoryLoader = workHistoryLoader
         self.claudeLoader = claudeLoader ?? { try ClaudeCodeSessionCatalog().loadSessions() }
         self.workBuddyLoader = workBuddyLoader ?? {
             try WorkBuddySessionCatalog(configuration: AgentNotificationConfiguration.bundled()).loadSessions()
@@ -148,6 +152,7 @@ final class AgentSessionCatalog: @unchecked Sendable {
     }
 
     /// Collects native conversations independently of whether they have a display title.
+    /// Work titles are navigation-only. Handoff and new-task catalogs must not treat them as Codex transcripts.
     ///
     /// Returns:
     ///   Metadata candidates and applications lacking a reliable existing-chat opening route.
@@ -155,7 +160,7 @@ final class AgentSessionCatalog: @unchecked Sendable {
     /// Raises:
     ///   AgentSessionPrivacyError: Local session access is absent or was withdrawn during discovery.
     ///   CancellationError: The containing routing task was cancelled.
-    func loadSessions() throws -> AgentSessionCatalogSnapshot {
+    func loadSessions(includingChatGPTWork: Bool = false) throws -> AgentSessionCatalogSnapshot {
         try accessCheck()
         try Task.checkCancellation()
         var sessions: [AgentSessionDescriptor] = []
@@ -224,6 +229,18 @@ final class AgentSessionCatalog: @unchecked Sendable {
         }
         try accessCheck()
         try Task.checkCancellation()
+        if includingChatGPTWork {
+            do {
+                sessions += try workHistoryLoader().filter { $0.isChatGPTConversation && $0.canOpenExistingConversation }
+            } catch is CancellationError { throw CancellationError() }
+            catch let error as AgentSessionPrivacyError { throw error }
+            catch AgentSessionCatalogError.metadataUnavailable { /* Optional desktop catalog. */ }
+            catch {
+                DebugFileLogger.log("agent catalog provider=chatgpt available=false error_code=\((error as NSError).code)")
+            }
+            try accessCheck()
+            try Task.checkCancellation()
+        }
         var unique: [String: AgentSessionDescriptor] = [:]
         for session in sessions {
             if let previous = unique[session.id], previous.updatedAt >= session.updatedAt { continue }

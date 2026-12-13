@@ -75,13 +75,27 @@ final class AgentInboxChatGPTNavigationTests: XCTestCase {
         XCTAssertEqual(completions, 0)
     }
 
-    /// The launcher dispatches a validated canonical HTTPS URL without opening a Codex thread.
-    func testLauncherUsesThePublicChatGPTURLAndRejectsMalformedIDs() async throws {
-        var urls: [URL] = []
-        let launcher = AgentDesktopLauncherService(httpsOpener: { urls.append($0); return true })
+    private actor OpenRecorder {
+        private(set) var opens: [(URL, URL?)] = []
+        func record(_ app: URL, _ url: URL?) { opens.append((app, url)) }
+    }
+
+    func testInboxAndHistorySendTheConversationURLDirectlyToChatGPT() async throws {
+        let app = URL(fileURLWithPath: "/fixture/ChatGPT.app", isDirectory: true)
+        let recorder = OpenRecorder()
+        let launcher = AgentDesktopLauncherService(applicationDirectories: [],
+            applicationLookup: { _ in app },
+            applicationValidator: { $0 == app && $1 == "com.openai.codex" },
+            applicationOpener: { await recorder.record($0, $1) })
         let chat = session(.chatGPTConversation, id: uuid.uppercased())
-        try await launcher.openExistingConversation(chat, inbox: AgentInboxStore(), sessionAccessAllowed: { true })
-        XCTAssertEqual(urls.map(\.absoluteString), ["https://chatgpt.com/c/" + uuid])
+        let result = try await launcher.openConversation(.session(chat), waitForReadReceipt: true,
+                                                         sessionAccessAllowed: { true })
+        XCTAssertEqual(result, .conversation)
+        try await launcher.openExistingConversation(chat, inbox: AgentInboxStore(), sessionAccessAllowed: { true },
+                                                    allowApplicationFallback: true)
+        let opens = await recorder.opens
+        XCTAssertEqual(opens.map { $0.0 }, [app, app])
+        XCTAssertEqual(opens.map { $0.1?.absoluteString }, Array(repeating: "https://chatgpt.com/c/" + uuid, count: 2))
         for id in ["", "chat", uuid + "?next=x", "../" + uuid, uuid + "\u{0}", "https://example.org/"] {
             let invalid = session(.chatGPTConversation, id: id)
             XCTAssertFalse(invalid.canOpenExistingConversation)
@@ -92,6 +106,19 @@ final class AgentInboxChatGPTNavigationTests: XCTestCase {
                 XCTAssertEqual(error as? AgentDesktopLauncherError, .invalidSessionIdentifier)
             }
         }
-        XCTAssertEqual(urls.count, 1)
+        let count = await recorder.opens.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testMissingDesktopCannotFallBackToTheBrowser() async throws {
+        let launcher = AgentDesktopLauncherService(applicationDirectories: [], applicationLookup: { _ in nil },
+            applicationOpener: { _, _ in XCTFail("No application should be opened") })
+        do {
+            _ = try await launcher.openConversation(.session(session(.chatGPTConversation)),
+                                                    waitForReadReceipt: false, sessionAccessAllowed: { true })
+            XCTFail("A missing desktop was reported as a successful navigation")
+        } catch {
+            XCTAssertEqual(error as? AgentDesktopLauncherError, .applicationNotInstalled(.codex))
+        }
     }
 }
