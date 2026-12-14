@@ -1,7 +1,8 @@
 import Foundation
 import Darwin
 
-/// A user-confirmed spelling example for contextual polishing, never a replacement rule.
+/// A scoped vocabulary entry or a legacy spelling example. Word-only entries
+/// intentionally have no source spelling and cannot generate replacement hints.
 struct LearnedCorrectionReference: Codable, Equatable, Sendable {
     struct ContextualUse: Codable, Equatable, Sendable {
         let scopesHotword: Bool
@@ -15,7 +16,11 @@ struct LearnedCorrectionReference: Codable, Equatable, Sendable {
     let createdAt: Date
     let contextualUse: ContextualUse?
 
-    /// Creates an independently undoable example from a proper-name correction.
+    var isVocabularyOnly: Bool {
+        wrongText.isEmpty && contextualUse?.scopesHotword == true
+    }
+
+    /// Creates an independently undoable dictionary entry.
     ///
     /// Args:
     ///   wrongText: The observed spelling before the user's correction.

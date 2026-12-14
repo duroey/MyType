@@ -200,8 +200,11 @@ enum ProperNounPromptReferences {
             supportsRecognitionContext($0, bundleIdentifier: bundleIdentifier, nearbyText: nearbyText)
         }
         var seen = Set<String>()
-        let suggested = unambiguousReferences(scoped, configuration: configuration)
-            .sorted(by: newestFirst).map(\.correctedText)
+        let words = scoped.filter {
+            $0.isVocabularyOnly && validTerm($0.correctedText, configuration: configuration)
+        }
+        let pairs = unambiguousReferences(scoped, configuration: configuration)
+        let suggested = (words + pairs).sorted(by: newestFirst).map(\.correctedText)
             .filter { seen.insert(normalized($0)).inserted }
         guard !suggested.isEmpty else { return global }
         seen.removeAll()
@@ -242,7 +245,7 @@ enum ProperNounPromptReferences {
         _ references: [LearnedCorrectionReference], configuration: ProperNounReferenceConfiguration
     ) -> [LearnedCorrectionReference] {
         let valid = references.filter {
-            validTerm($0.wrongText, configuration: configuration)
+            !$0.isVocabularyOnly && validTerm($0.wrongText, configuration: configuration)
                 && validTerm($0.correctedText, configuration: configuration)
                 && $0.wrongText != $0.correctedText
         }

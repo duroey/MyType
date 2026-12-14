@@ -258,6 +258,37 @@ enum UserEditObservationEndReason: String, Codable, Sendable {
     case reviseApplied
 }
 
+/// A key or click alone does not establish that the user sent a draft.
+/// Limit the association to one observation and allow a poll plus an AX retry.
+struct DictationSubmission: Sendable {
+    enum Action: Sendable {
+        case enter
+        case click
+    }
+
+    let action: Action
+    let timestamp: TimeInterval
+
+    func confirms(
+        _ reason: UserEditObservationEndReason, now: TimeInterval,
+        sameApplication: Bool, confirmedFocusChange: Bool
+    ) -> Bool {
+        guard sameApplication, (0...1.5).contains(now - timestamp) else { return false }
+        switch reason {
+        case .valueCleared:
+            return true
+        case .elementDestroyed:
+            return action == .enter
+        case .readFailure:
+            // Some editors replace the input on Return. A click that merely
+            // moves focus to another control must never count as submission.
+            return action == .enter && confirmedFocusChange
+        default:
+            return false
+        }
+    }
+}
+
 enum UserEditObservationStatus: String, Codable, Sendable {
     case unchanged
     case edited

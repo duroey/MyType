@@ -2,6 +2,24 @@ import XCTest
 @testable import Type4Me
 
 final class UserEditObservationLifecycleTests: XCTestCase {
+    func testVocabularyRequiresRecentSubmissionInTheBoundApp() {
+        for action in [DictationSubmission.Action.enter, .click] {
+            let signal = DictationSubmission(action: action, timestamp: 10)
+            XCTAssertTrue(signal.confirms(.valueCleared, now: 11, sameApplication: true, confirmedFocusChange: false))
+            XCTAssertFalse(signal.confirms(.valueCleared, now: 12, sameApplication: true, confirmedFocusChange: false))
+            XCTAssertFalse(signal.confirms(.valueCleared, now: 11, sameApplication: false, confirmedFocusChange: true))
+            XCTAssertFalse(signal.confirms(.readFailure, now: 11, sameApplication: true, confirmedFocusChange: false))
+            XCTAssertEqual(signal.confirms(.readFailure, now: 11, sameApplication: true, confirmedFocusChange: true),
+                           action == .enter)
+            XCTAssertEqual(signal.confirms(.elementDestroyed, now: 11, sameApplication: true, confirmedFocusChange: true),
+                           action == .enter)
+            for reason in [UserEditObservationEndReason.nextInjection, .timeout, .cancelled, .reviseStarted,
+                           .structureChanged, .appTerminated, .appBlacklisted, .settingsDisabled] {
+                XCTAssertFalse(signal.confirms(reason, now: 11, sameApplication: true, confirmedFocusChange: true))
+            }
+        }
+    }
+
     func testAccessibilityValueEqualToPlaceholderIsTreatedAsCleared() {
         let result = UserEditObservedValueSanitizer.contentValue(
             "发送给 Quentin Chen（陈坤）的智能伙伴",

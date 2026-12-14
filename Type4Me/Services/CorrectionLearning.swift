@@ -915,7 +915,8 @@ struct CorrectionLearningStore {
     @discardableResult
     func learn(_ candidate: CorrectionCandidate, onlyNewVocabulary: Bool = false) throws -> CorrectionLearningReceipt? {
         if onlyNewVocabulary {
-            guard SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(candidate.wrongText),
+            guard candidate.observedInASR == true, candidate.learningScope != .replacementRule,
+                  SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(candidate.wrongText),
                   SemanticCorrectionAnalyzer.isAutomaticVocabularyTerm(candidate.correctedText) else { return nil }
         }
         CorrectionVocabularyMutation.lock.lock()
@@ -940,9 +941,11 @@ struct CorrectionLearningStore {
               !candidate.correctedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CorrectionLearningStoreError.invalidCandidate
         }
-        guard candidate.learningScope == .vocabularyOnly || !(oldMappings + appMappings).contains(where: {
-                  Self.triggerKey($0.trigger) == key && $0.replacement != candidate.correctedText
-              }) else { throw CorrectionLearningStoreError.conflictsWithExistingRule }
+        if onlyNewVocabulary || candidate.learningScope != .vocabularyOnly {
+            guard !(oldMappings + appMappings).contains(where: {
+                Self.triggerKey($0.trigger) == key && $0.replacement != candidate.correctedText
+            }) else { throw CorrectionLearningStoreError.conflictsWithExistingRule }
+        }
         var newHotwords = oldHotwords
         var addedHotword: String?
         if !wordExists {
@@ -960,9 +963,12 @@ struct CorrectionLearningStore {
         }
         var newReferences = oldReferences
         var addedReference: LearnedCorrectionReference?
-        if candidate.learningScope == .contextualReference,
+        // A submitted edit teaches the target word only. Keep the source term
+        // transient for conflict checks and never feed it back as a correction.
+        let referenceSource = onlyNewVocabulary ? "" : candidate.wrongText
+        if onlyNewVocabulary || candidate.learningScope == .contextualReference,
            !oldReferences.contains(where: {
-               $0.wrongText == candidate.wrongText && $0.correctedText == candidate.correctedText
+               $0.wrongText == referenceSource && $0.correctedText == candidate.correctedText
                    && $0.bundleIdentifier == candidate.bundleIdentifier
                    && (candidate.observedInASR != true || $0.contextualUse?.observedInASR == true)
                    && (candidate.observedInASR == nil || addedHotword == nil || $0.contextualUse != nil)
@@ -980,7 +986,7 @@ struct CorrectionLearningStore {
                 )
             }
             let reference = LearnedCorrectionReference(
-                wrongText: candidate.wrongText, correctedText: candidate.correctedText,
+                wrongText: referenceSource, correctedText: candidate.correctedText,
                 bundleIdentifier: candidate.bundleIdentifier, contextualUse: contextualUse
             )
             newReferences.append(reference)
@@ -1197,6 +1203,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         var latestResolution: InjectedTextResolution
         var hasObservedVisibleChanges: Bool
         var lastSelectedRange: NSRange?
+        var submission: DictationSubmission?
     }
 
     private struct PreparedEvidence {
@@ -1377,12 +1384,25 @@ final class PostInjectionLearningCoordinator: NSObject {
                 self.captureCurrentValue(isRetry: false)
             }
         }
-        // Observe only that typing occurred. Key content is neither retained nor sent.
-        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let isSubmissionKey = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+        // Retain neither typed characters nor click coordinates. A send gesture
+        // must be followed by evidence from the original input control.
+        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+            let action: DictationSubmission.Action?
+            if event.type == .leftMouseDown {
+                action = .click
+            } else {
+                let enter = event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter)
+                action = enter && !event.isARepeat && event.modifierFlags.intersection([.shift, .option]).isEmpty
+                    ? .enter : nil
+            }
+            let submission = action.map { DictationSubmission(action: $0, timestamp: event.timestamp) }
             Task { @MainActor [weak self] in
-                guard let self, self.active?.id == observationID else { return }
-                self.scheduleInputRead(observationID: observationID, readImmediately: isSubmissionKey)
+                guard let self, let observation = self.active, observation.id == observationID else { return }
+                let owner = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                self.scheduleInputRead(
+                    observationID: observation.id,
+                    submission: owner == observation.context.processIdentifier ? submission : nil
+                )
             }
         }
 
@@ -1528,9 +1548,12 @@ final class PostInjectionLearningCoordinator: NSObject {
     ///
     /// Args:
     ///   observationID: The observation that owned the key event; stale events are ignored.
-    ///   readImmediately: Attempts to retain the latest snapshot when a submission key arrives.
-    private func scheduleInputRead(observationID: UUID?, readImmediately: Bool) {
-        if readImmediately || inputReadTask == nil { captureCurrentValue(isRetry: false) }
+    ///   submission: A possible send gesture. An ordinary keystroke invalidates it.
+    private func scheduleInputRead(observationID: UUID, submission: DictationSubmission?) {
+        active?.submission = submission
+        if submission != nil || inputReadTask == nil {
+            captureCurrentValue(isRetry: false, atSubmission: submission != nil)
+        }
         guard active?.id == observationID else { return }
         inputReadTask?.cancel()
         inputReadTask = Task { [weak self] in
@@ -1552,7 +1575,7 @@ final class PostInjectionLearningCoordinator: NSObject {
             guard let self else { return }
             let settings = await IntelliSenseSettingsStore.shared.load()
             for (id, pending) in self.settledAnalyses {
-                if !settings.privacyPolicyAvailable
+                if !settings.privacyPolicyAvailable || !settings.correctionDetectionEnabled
                     || settings.isBlacklisted(bundleIdentifier: pending.bundleIdentifier) {
                     pending.task.cancel()
                     self.settledAnalyses.removeValue(forKey: id)
@@ -1587,7 +1610,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         finalizeObservation(reason: .appTerminated, hidePanel: true)
     }
 
-    private func captureCurrentValue(isRetry: Bool) {
+    private func captureCurrentValue(isRetry: Bool, atSubmission: Bool = false) {
         guard var observation = active else { return }
         guard ContinuousClock.now < observation.context.confirmedAt.advanced(by: timing.observationTimeout) else {
             finalizeObservation(reason: .timeout, hidePanel: true)
@@ -1632,6 +1655,9 @@ final class PostInjectionLearningCoordinator: NSObject {
             break
         }
 
+        // A submit-time read can be the first snapshot containing the final
+        // keystroke. Any later edit invalidates this submission.
+        if !atSubmission { observation.submission = nil }
         observation.lastRawFullValue = currentSnapshot.rawValue
         observation.lastSelectedRange = currentSnapshot.selectedRange
         applyResolution(
@@ -1741,17 +1767,24 @@ final class PostInjectionLearningCoordinator: NSObject {
             || current.element.map { !CFEqual($0, context.element) } == true
     }
 
-    /// Judges only the last attributable draft after the original input stops being observed.
+    /// An observation can end without a submission. History and expression
+    /// learning still settle, but only a submitted replacement can teach words.
     private func retainSettledAnalysis(
         observation: ActiveObservation, reason: UserEditObservationEndReason,
         confirmedFocusChange: Bool, prepared: PreparedEvidence?, expressionText: String?
     ) -> Bool {
-        let maySettle = [.valueCleared, .nextInjection, .timeout, .elementDestroyed, .appTerminated,
-                         .reviseStarted].contains(reason) || (reason == .readFailure && confirmedFocusChange)
         let original = observation.visibleInjectedText
         let edited = observation.lastReliableVisibleInjectedText
-        guard maySettle, observation.options.correctionEnabled,
-              observation.latestResolution.confidence != .ambiguous, original != edited else { return false }
+        guard observation.options.correctionEnabled, original != edited,
+              observation.latestResolution.confidence != .ambiguous,
+              observation.latestResolution.changedInsideInjection,
+              SemanticCorrectionAnalyzer.inputRejection(original: observation.context.sourceText, edited: edited) == nil,
+              observation.submission?.confirms(
+                  reason, now: ProcessInfo.processInfo.systemUptime,
+                  sameApplication: NSWorkspace.shared.frontmostApplication?.processIdentifier
+                      == observation.context.processIdentifier,
+                  confirmedFocusChange: confirmedFocusChange
+              ) == true else { return false }
         if settledAnalyses.count >= timing.maximumPendingAnalyses,
            let oldest = settledAnalyses.min(by: { $0.value.startedAt < $1.value.startedAt }) {
             oldest.value.task.cancel()
@@ -1762,7 +1795,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         let task = Task { [weak self] in
             defer { self?.settledAnalyses.removeValue(forKey: observation.id) }
             let settings = await IntelliSenseSettingsStore.shared.load()
-            guard !Task.isCancelled, settings.correctionDetectionEnabled,
+            guard !Task.isCancelled, settings.privacyPolicyAvailable, settings.correctionDetectionEnabled,
                   !settings.isBlacklisted(bundleIdentifier: context.bundleIdentifier) else { return }
             let edits: [DictationCorrectionEvidence]
             if let prepared, prepared.revision == observation.revision {
@@ -1770,10 +1803,12 @@ final class PostInjectionLearningCoordinator: NSObject {
             } else {
                 edits = await DictationCorrectionEvidence.collect(original: original, edited: edited)
             }
-            let accepted = await SemanticCorrectionAnalyzer.analyze(evidence: edits, sourceRecordID: context.sourceRecordID)
+            let accepted = await SemanticCorrectionAnalyzer.analyze(
+                evidence: edits, sourceRecordID: context.sourceRecordID
+            ).filter { $0.replacesRecognition(in: context.sourceText) }
             let currentSettings = await IntelliSenseSettingsStore.shared.load()
             guard let self, !Task.isCancelled, self.settledAnalyses[observation.id] != nil,
-                  currentSettings.correctionDetectionEnabled,
+                  currentSettings.privacyPolicyAvailable, currentSettings.correctionDetectionEnabled,
                   !currentSettings.isBlacklisted(bundleIdentifier: context.bundleIdentifier) else { return }
             self.saveConfirmedEdits(accepted, context: context)
             if let expressionText {
@@ -1797,14 +1832,10 @@ final class PostInjectionLearningCoordinator: NSObject {
     private func saveConfirmedEdits(_ pairs: [DictationCorrectionEvidence.Pair], context: CorrectionObservationContext) {
         var receipts: [CorrectionLearningReceipt] = []
         for pair in pairs {
-            let caseOnly = pair.wrong.caseInsensitiveCompare(pair.corrected) == .orderedSame
-            let asrUsedWrongSpelling = ProperNounPromptReferences.containsTerm(
-                pair.wrong, in: context.sourceText, caseSensitive: caseOnly
-            ) && !ProperNounPromptReferences.containsTerm(pair.corrected, in: context.sourceText, caseSensitive: caseOnly)
             let candidate = CorrectionCandidate(
                 wrongText: pair.wrong, correctedText: pair.corrected, sourceRecordID: context.sourceRecordID,
-                bundleIdentifier: context.bundleIdentifier, learningScope: .contextualReference,
-                observedInASR: asrUsedWrongSpelling
+                bundleIdentifier: context.bundleIdentifier, learningScope: .vocabularyOnly,
+                observedInASR: true
             )
             do {
                 if let receipt = try learningStore.learn(candidate, onlyNewVocabulary: true) { receipts.append(receipt) }
@@ -1817,7 +1848,7 @@ final class PostInjectionLearningCoordinator: NSObject {
         let notice = CorrectionCandidate(
             wrongText: first.candidate.wrongText, correctedText: words.joined(separator: " · "),
             sourceRecordID: context.sourceRecordID, bundleIdentifier: context.bundleIdentifier,
-            learningScope: .contextualReference
+            learningScope: .vocabularyOnly
         )
         let panel = panelController ?? CorrectionLearningPanelController()
         panelController = panel

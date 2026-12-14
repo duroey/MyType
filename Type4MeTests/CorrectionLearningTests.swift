@@ -455,9 +455,55 @@ final class CorrectionLearningStoreTests: XCTestCase {
         XCTAssertNotNil(try store.learn(new, onlyNewVocabulary: true))
         XCTAssertNil(try store.learn(repeated, onlyNewVocabulary: true))
         XCTAssertEqual(persistence.hotwords, ["Ghostty", "Existing"])
-        XCTAssertEqual(persistence.references.map(\.wrongText), ["ghosty"])
+        XCTAssertEqual(persistence.references.map(\.wrongText), [""])
+        XCTAssertTrue(persistence.references.first?.isVocabularyOnly == true)
         XCTAssertEqual(persistence.hotwordSaveCount, 1)
         XCTAssertEqual(persistence.referenceSaveCount, 1)
+    }
+
+    func testSubmittedReplacementTeachesOnlyAContextualWordAndCanBeUndone() throws {
+        let persistence = FakeCorrectionPersistence(hotwords: ["Manual"])
+        let store = CorrectionLearningStore(persistence: persistence)
+        let candidate = CorrectionCandidate(
+            wrongText: "清洗", correctedText: "钝化", sourceRecordID: "id",
+            bundleIdentifier: "editor", learningScope: .vocabularyOnly, observedInASR: true
+        )
+        let receipt = try XCTUnwrap(store.learn(candidate, onlyNewVocabulary: true))
+        let snapshot = ProperNounPromptReferences.Snapshot(
+            references: persistence.references, hotwords: persistence.hotwords
+        )
+        XCTAssertTrue(persistence.mappings.isEmpty)
+        XCTAssertEqual(persistence.references.map(\.wrongText), [""])
+        XCTAssertEqual(snapshot.globalHotwords, ["Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "", global: snapshot.globalHotwords, bundleIdentifier: "editor"
+        ), ["钝化", "Manual"])
+        for (app, context) in [("editor", "清洗零件"), ("browser", "")] {
+            XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+                in: snapshot, nearbyText: context, global: snapshot.globalHotwords, bundleIdentifier: app
+            ), ["Manual"])
+        }
+        XCTAssertTrue(ProperNounPromptReferences.offlineASRReferences(in: snapshot, bundleIdentifier: "editor").isEmpty)
+        XCTAssertNil(ProperNounPromptReferences.data(text: "清洗零件", snapshot: snapshot, nearbyText: "钝化"))
+        try store.undo(receipt)
+        XCTAssertEqual(persistence.hotwords, ["Manual"])
+        XCTAssertTrue(persistence.references.isEmpty)
+    }
+
+    func testAutomaticVocabularyRequiresASREvidenceAndRespectsManualCorrections() throws {
+        let persistence = FakeCorrectionPersistence()
+        let store = CorrectionLearningStore(persistence: persistence)
+        func candidate(_ observed: Bool) -> CorrectionCandidate {
+            CorrectionCandidate(
+                wrongText: "复合", correctedText: "复核", sourceRecordID: "id",
+                bundleIdentifier: "editor", learningScope: .vocabularyOnly, observedInASR: observed
+            )
+        }
+        XCTAssertNil(try store.learn(candidate(false), onlyNewVocabulary: true))
+        persistence.appMappings = [.init(trigger: "复合", replacement: "符合")]
+        XCTAssertThrowsError(try store.learn(candidate(true), onlyNewVocabulary: true))
+        XCTAssertTrue(persistence.hotwords.isEmpty)
+        XCTAssertTrue(persistence.references.isEmpty)
     }
 
     func testAutomaticLearningRejectsAQuestionBeforeWriting() throws {

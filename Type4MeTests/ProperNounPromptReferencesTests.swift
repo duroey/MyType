@@ -4,6 +4,20 @@ import XCTest
 @testable import Type4MeIntelliSenseCore
 
 final class ProperNounPromptReferencesTests: XCTestCase {
+    func testSavedAutomaticPhraseIsNotReusedOrPromotedToAGlobalWord() {
+        let fragment = LearnedCorrectionReference(
+            wrongText: "都是负因", correctedText: "都是主因", bundleIdentifier: "editor",
+            contextualUse: .init(scopesHotword: true, observedInASR: true)
+        )
+        let snapshot = ProperNounPromptReferences.Snapshot(references: [fragment], hotwords: ["都是主因", "Manual"])
+        XCTAssertEqual(snapshot.globalHotwords, ["Manual"])
+        XCTAssertEqual(ProperNounPromptReferences.asrHotwords(
+            in: snapshot, nearbyText: "", global: snapshot.globalHotwords, bundleIdentifier: "editor"
+        ), ["Manual"])
+        XCTAssertTrue(ProperNounPromptReferences.offlineASRReferences(in: snapshot, bundleIdentifier: "editor").isEmpty)
+        XCTAssertNil(ProperNounPromptReferences.data(text: "都是负因子", snapshot: snapshot, nearbyText: "都是主因子"))
+    }
+
     func testBlankInputReusesKnownASRWordsOnlyInTheirOriginalApplication() {
         let app = "com.example.editor"
         let word = LearnedCorrectionReference(
