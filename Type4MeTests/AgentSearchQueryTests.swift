@@ -15,13 +15,9 @@ final class AgentSearchQueryTests: XCTestCase {
             ("iCloud里的文件", nil, "iCloud里的文件"),
             ("CodexKit里的文件", nil, "CodexKit里的文件"),
             ("the one in Codex", "codex", ""),
-            ("在 ChatGPT Work 里找项目进度", "chatgpt", "项目进度"),
-            ("ChatGPT里的那个", "chatgpt", ""),
-            ("Chat GPT Work 的项目进度", "chatgpt", "项目进度"),
-            ("project status from ChatGPT Work", "chatgpt", "project status"),
-            ("讨论ChatGPT Work接口", nil, "讨论ChatGPT Work接口"),
-            ("Codex 和 ChatGPT Work 里的会话", nil, "Codex 和 ChatGPT Work 里的会话"),
-            ("不在ChatGPT Work里的项目", nil, "不在ChatGPT Work里的项目"),
+            ("在 Codex 里讨论 ChatGPT 接口", "codex", "ChatGPT 接口"),
+            ("ChatGPT Work 里的项目进度", nil, "ChatGPT Work 里的项目进度"),
+            ("project status from ChatGPT", nil, "project status from ChatGPT"),
         ]
         for (input, agent, topic) in cases {
             let result = try parse(input)

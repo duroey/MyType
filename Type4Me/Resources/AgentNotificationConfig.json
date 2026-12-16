@@ -21,7 +21,6 @@
   "workBuddyNavigationTimeoutSeconds": 15,
   "workBuddySigningTeamIdentifier": "FN2V63AD2J",
   "codexReadReconcileIntervalSeconds": 2,
-  "chatGPTActivityEvidenceSeconds": 300,
   "maximumCodexReadRefreshes": 4,
   "maximumFrameBytes": 33554432,
   "maximumCodexStateBytes": 67108864,

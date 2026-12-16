@@ -21,6 +21,8 @@ final class AgentIndexBootstrapTests: XCTestCase {
             XCTAssertTrue(text.contains("run_after_sync = false"))
             XCTAssertTrue(text.contains("archive_content = \"dialogue\""))
             XCTAssertTrue(text.contains("reconcile_agents = [\"claude\", \"codex\", \"workbuddy\", \"antigravity\", \"antigravity-cli\"]"))
+            XCTAssertTrue(text.contains("[agents.codex]\ndirs = [\"\(root.path)/home/.codex/sessions\", \"\(root.path)/home/.codex/archived_sessions\"]"))
+            XCTAssertFalse(text.contains("[agents.chatgpt]"))
             XCTAssertTrue(text.contains("[agents.workbuddy]\ndirs = [\"\(root.path)/home/.workbuddy/projects\"]\ncurrent_account_only = true"))
             XCTAssertFalse(try policy().disabledAgents.contains("workbuddy"))
             XCTAssertFalse(try policy().disabledAgents.contains("antigravity"))

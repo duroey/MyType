@@ -33,8 +33,7 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
 
     /// Turns eligible for a native Codex read receipt belong to unread, completed work without requests.
     var unreadCodexCompletionTurnID: String? {
-        guard session.application == .codex, !session.isChatGPTConversation,
-              status == .completed, pendingRequests.isEmpty, isUnread,
+        guard session.application == .codex, status == .completed, pendingRequests.isEmpty, isUnread,
               let codexCompletion, !codexCompletion.acknowledged else { return nil }
         return codexCompletion.turnID
     }
@@ -120,7 +119,6 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
     var workBuddyNavigationTimeoutSeconds: Double = 15
     var workBuddySigningTeamIdentifier = "FN2V63AD2J"
     var codexReadReconcileIntervalSeconds: Double = 2
-    var chatGPTActivityEvidenceSeconds: Double = 300
     var maximumCodexReadRefreshes = 4
     var completionAlertDelaySeconds: Double = 2.5
     var viewingPollSeconds: Double = 0.25
@@ -193,7 +191,6 @@ struct AgentNotificationConfiguration: Codable, Equatable, Sendable {
               discoveryIntervalSeconds >= 5, reconnectDelaySeconds >= 1,
               socketPollSeconds >= 0.05, claudeReconcileIntervalSeconds >= 0.5,
               codexReadReconcileIntervalSeconds.isFinite, (0.5...30).contains(codexReadReconcileIntervalSeconds),
-              chatGPTActivityEvidenceSeconds.isFinite, (codexReadReconcileIntervalSeconds...1_800).contains(chatGPTActivityEvidenceSeconds),
               (1...16).contains(maximumCodexReadRefreshes),
               completionAlertDelaySeconds.isFinite, (0...10).contains(completionAlertDelaySeconds),
               (0.1...2).contains(viewingPollSeconds), (0.5...5).contains(viewingStableSeconds),

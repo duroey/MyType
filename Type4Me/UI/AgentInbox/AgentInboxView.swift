@@ -218,7 +218,7 @@ private struct AgentInboxRow: View {
                         .accessibilityHidden(true)
                 }
                 HStack(spacing: TF.spacingSM) {
-                    Text(item.session.sourceDisplayName)
+                    Text(item.session.application.displayName)
                         .foregroundStyle(TF.settingsTextSecondary)
                     Spacer(minLength: 0)
                     Text(item.updatedAt, style: .relative).foregroundStyle(TF.settingsTextTertiary)
@@ -240,7 +240,7 @@ private struct AgentInboxRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if !item.session.canOpenExistingConversation {
-                    Text(copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication))
+                    Text(copy(.openApplication))
                         .font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
                 }
             }
@@ -248,7 +248,6 @@ private struct AgentInboxRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(item.session.isChatGPTConversation && !item.session.canOpenExistingConversation)
         .help(navigationHint)
         .accessibilityLabel(AgentInboxCopy.accessibilityLabel(for: item, language: language))
         .accessibilityHint(navigationHint)
@@ -257,7 +256,7 @@ private struct AgentInboxRow: View {
     private var navigationHint: String {
         if isOpening { return copy(.opening) }
         if item.session.canOpenExistingConversation { return copy(.open) }
-        return copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication)
+        return copy(.openApplication)
     }
 
     /// Translates interface copy while preserving the native message body.

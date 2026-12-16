@@ -32,6 +32,7 @@ final class AgentInboxUITests: XCTestCase {
                            language == .zh ? "查看 Agent 进度、完成消息和待办请求" : "View agent progress, results, and requests")
             let emptyDetail = AgentInboxCopy.text(.emptyDetail, language: language)
             for provider in ["Codex", "Claude", "Antigravity", "WorkBuddy"] { XCTAssertTrue(emptyDetail.contains(provider)) }
+            XCTAssertFalse(emptyDetail.contains("ChatGPT"))
             XCTAssertTrue(emptyDetail.contains(language == .zh ? "开启本地会话后" : "With local conversations enabled"))
             XCTAssertFalse(emptyDetail.contains(language == .zh ? "另行开启" : "separately enabled"))
             let label = AgentInboxCopy.accessibilityLabel(for: item, language: language)

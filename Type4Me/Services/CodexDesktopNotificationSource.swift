@@ -1137,12 +1137,12 @@ final class CodexInboxSocket {
     /// Verifies the live signed executable against the installed desktop bundle's designated requirement.
     ///
     /// Args:
-    ///   pid: Kernel-reported socket peer or running application's system process identifier.
+    ///   pid: PID obtained from the connected Unix socket rather than supplied metadata.
     ///   signingTeam: Packaged OpenAI developer identity pinned to the validated desktop publisher.
     ///
     /// Returns:
     ///   Whether this is the registered original desktop's valid running executable.
-    static func trustedDesktop(_ pid: Int32, signingTeam: String) -> Bool {
+    private static func trustedDesktop(_ pid: Int32, signingTeam: String) -> Bool {
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
         let executable = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath()

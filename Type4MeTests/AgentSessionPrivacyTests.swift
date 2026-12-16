@@ -51,18 +51,15 @@ final class AgentSessionPrivacyTests: XCTestCase {
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.control, language: .zh).contains("记录仍会保留在本机"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.purpose, language: .en).contains("Antigravity"))
         XCTAssertTrue(AgentSessionPrivacyCopy.text(.purpose, language: .en).contains("WorkBuddy"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .zh).contains("ChatGPT"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .en).contains("ChatGPT"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .zh).contains("原生记录缺失或不完整"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .en).contains("Untitled conversation"))
-        XCTAssertTrue(AgentSessionPrivacyCopy.text(.sources, language: .en).contains("titles and running status"))
-        for key in [AgentSessionPrivacyCopy.Key.purpose, .sources] {
-            for language in [AppLanguage.zh, .en, .zh] {
+        for language in [AppLanguage.zh, .en, .zh] {
+            for key in [AgentSessionPrivacyCopy.Key.purpose, .sources] {
                 let copy = AgentSessionPrivacyCopy.text(key, language: language)
-                XCTAssertTrue(copy.contains("ChatGPT Work"))
-                XCTAssertTrue(copy.contains(language == .zh ? "仅按标题搜索" : "by title only"))
+                for name in ["Codex", "Claude", "Antigravity", "WorkBuddy"] { XCTAssertTrue(copy.contains(name)) }
+                XCTAssertFalse(copy.contains("ChatGPT"))
             }
         }
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .zh).contains("原生记录缺失或不完整"))
+        XCTAssertTrue(AgentSessionPrivacyCopy.text(.searchSourcesDetail, language: .en).contains("Untitled conversation"))
     }
 
     /// Creates a disposable preferences domain without touching the installed app's choice.

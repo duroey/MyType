@@ -155,83 +155,34 @@ final class AgentHistoryRoutingTests: XCTestCase {
     ///   Error: The temporary directory could not be removed.
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }
 
-    private var work: AgentSessionDescriptor {
-        .init(sessionID: "22222222-2222-4222-8222-222222222222", application: .codex,
-              title: "MyType 项目进度", workspacePath: nil, updatedAt: 10, matchTexts: [],
-              openCapability: .chatGPTConversation)
-    }
-
-    func testWorkTitleAndCodexMessageRemainIndependentEvenWithTheSameUUID() async throws {
-        let target = work
-        let local = descriptor(target.sessionID, title: target.title)
+    /// A ChatGPT mention is a topic. Only an exact Codex index hit can select the local thread.
+    func testCodexSearchOpensOnlyTheIndexedThreadWhenIDsOverlap() async {
+        let target = descriptor("22222222-2222-4222-8222-222222222222", title: "项目进度")
         let capture = Capture()
         let chooser = ChoiceGate()
-        let router = makeRouter(sessions: [local, target], capture: capture,
-            chooser: { _, _, _, _ in await chooser.choose() }) { _ in
-            [.init(sessionID: local.id, agent: "codex", snippet: "项目进度")]
-        }
-        let result = await router.handle("项目进度")
-        XCTAssertEqual(result.outcome, .selectionRequired)
-        let rows = await offeredRows(capture)
-        XCTAssertEqual(rows.map(\.session.id), [target.id, local.id])
-        XCTAssertEqual(rows.map(\.sourceDisplayName), ["ChatGPT Work", "Codex"])
-        XCTAssertEqual(AgentActivityPickerCopy.notices(query: "项目进度", candidates: rows), [.workTitles])
-        XCTAssertNil(rows.first?.evidence)
-        XCTAssertEqual(rows.last?.evidence?.snippet, "项目进度")
-        XCTAssertTrue(capture.snapshot().1.isEmpty)
-        let opened = await router.handle("第一条")
-        await chooser.release()
-        XCTAssertEqual(opened.outcome, .requestedOpen)
-        XCTAssertEqual(capture.snapshot().1, [target])
-        for language in [AppLanguage.zh, .en, .zh] {
-            XCTAssertTrue(opened.message(language: language).contains("ChatGPT Work"))
-            let notice = AgentActivityPickerCopy.text(.workTitles, language: language)
-            XCTAssertTrue(notice.contains(language == .zh ? "仅按标题" : "titles only"))
-        }
-    }
-
-    func testWorkScopeSkipsTranscriptSearchAndExcludesOtherProvidersAndMessageDates() async {
-        let capture = Capture()
-        let router = makeRouter(sessions: [work, descriptor("other", title: work.title)], capture: capture) { query in
+        let router = makeRouter(sessions: [target], capture: capture,
+                                chooser: { _, _, _, _ in await chooser.choose() }) { query in
             capture.searched(query)
-            return []
+            return [
+                .init(sessionID: "chatgpt:" + target.sessionID, agent: "chatgpt", snippet: "无关记录"),
+                .init(sessionID: target.id, agent: "codex", snippet: "ChatGPT 接口"),
+            ]
         }
-        let result = await router.handle("搜索 ChatGPT Work 里的 my type")
+        let result = await router.handle("搜索 Codex 里的 ChatGPT 接口")
         XCTAssertEqual(result.outcome, .selectionRequired)
         let rows = await offeredRows(capture)
-        XCTAssertEqual(rows.map(\.session), [work])
-        let missing = await router.handle("ChatGPT Work 里不存在的标题")
-        XCTAssertEqual(missing.outcome, .noMatch)
-        let dated = await router.handle("ChatGPT Work 里昨天讨论的项目进度")
-        XCTAssertEqual(dated.outcome, .historyTimeUnavailable)
-        XCTAssertTrue(capture.searchTopics().isEmpty)
-        let codex = await router.handle("Codex 里的项目进度")
-        XCTAssertEqual(codex.outcome, .noMatch)
-        XCTAssertEqual(capture.searchTopics(), ["项目进度"])
-    }
-
-    func testWorkTitleIsAvailableWhenMessageIndexIsEmptyOrUpdating() async {
-        for updating in [false, true] {
-            let capture = Capture()
-            let router = makeRouter(sessions: [work], capture: capture) { _ in
-                if updating { throw AgentsViewSearchError.indexUpdating }
-                return []
-            }
-            let result = await router.handle("进度")
-            XCTAssertEqual(result.outcome, .selectionRequired)
-            let rows = await offeredRows(capture)
-            XCTAssertEqual(rows.map(\.session), [work])
-            XCTAssertTrue(capture.snapshot().1.isEmpty)
-        }
-    }
-
-    func testWorkCatalogIsNavigationOnlyAndSurvivesAnUnavailableCodexDatabase() throws {
-        let target = work
-        let catalog = AgentSessionCatalog(accessCheck: {},
-            codexLoader: { throw AgentSessionCatalogError.metadataUnavailable }, claudeLoader: { [] },
-            workBuddyLoader: { [] }, antigravityLoader: { [] }, workHistoryLoader: { [target] })
-        XCTAssertTrue(try catalog.loadSessions().sessions.isEmpty)
-        XCTAssertEqual(try catalog.loadSessions(includingChatGPTWork: true).sessions, [target])
+        XCTAssertEqual(capture.searchQueries().first?.agent, "codex")
+        XCTAssertEqual(capture.searchTopics(), ["ChatGPT 接口"])
+        XCTAssertEqual(rows.map(\.session), [target])
+        XCTAssertEqual(rows.first?.evidence?.snippet, "ChatGPT 接口")
+        XCTAssertEqual(AgentActivityPickerCopy.notices(query: "ChatGPT 接口", candidates: rows),
+                       [.historyReview, .rememberName])
+        XCTAssertTrue(capture.snapshot().1.isEmpty)
+        let chosen = await router.handle("第一条")
+        await chooser.release()
+        XCTAssertEqual(chosen.outcome, .requestedOpen)
+        XCTAssertEqual(capture.snapshot().1, [target])
+        XCTAssertEqual(capture.snapshot().1.first?.openCapability, .codexDeepLink)
     }
 
     /// Keeps the previous topic when a second utterance only narrows the owning agent.

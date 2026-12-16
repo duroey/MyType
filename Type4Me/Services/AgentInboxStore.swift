@@ -61,15 +61,6 @@ final class AgentInboxStore: ObservableObject {
         sourceIssues.removeAll()
     }
 
-    /// Ends visible and manually hidden ChatGPT running baselines when local observation stops.
-    ///
-    /// Args:
-    ///   now: Time at which this observer lost ownership of those running states.
-    func withdrawChatGPTRuns(at now: Date = Date()) {
-        let running = (items + Array(dismissed.values)).filter { $0.session.isChatGPTConversation && $0.status == .running }
-        for item in running { apply(.init(session: item.session, status: .idle, observedAt: now)) }
-    }
-
     /// Merges native activity, removes inactive rows and alerts for newly verified successful completions.
     ///
     /// Args:
@@ -111,10 +102,6 @@ final class AgentInboxStore: ObservableObject {
                 inactive.isUnread = false
                 dismissed[inactive.id] = inactive
                 items.removeAll { $0.id == inactive.id }
-            } else if update.session.isChatGPTConversation {
-                // A ChatGPT turn can end after the user hid it. Its next turn may have the same title.
-                dismissed[update.session.id]?.status = update.status
-                dismissed[update.session.id]?.isUnread = false
             }
             lastObserved[update.session.id] = update.observedAt
             trimBookkeeping()
@@ -177,9 +164,7 @@ final class AgentInboxStore: ObservableObject {
             lastObserved[next.id] = update.observedAt
             return
         }
-        let hiddenChatGPTRun = next.session.isChatGPTConversation && hidden?.status == .running
-            && next.status == .running && pending.isEmpty
-        if hidden != nil, !newCompletion, !semanticChange || hiddenChatGPTRun {
+        if hidden != nil, !semanticChange, !newCompletion {
             lastObserved[update.session.id] = update.observedAt
             return
         }
@@ -345,7 +330,7 @@ final class AgentInboxStore: ObservableObject {
     ///   The completion and its read state when the incoming turn corroborates the binding.
     private func codexCompletion(for update: AgentInboxUpdate, previous: AgentInboxItem?,
                                  newReceipt: Bool) -> AgentInboxItem.CodexCompletion? {
-        guard update.session.application == .codex, !update.session.isChatGPTConversation else { return nil }
+        guard update.session.application == .codex else { return nil }
         if let completionID = update.completionID, let turn = update.codexTurn, turn.id != completionID { return nil }
         if newReceipt, let id = update.completionID, AgentSessionMetadataValidation.isValidIdentifier(id) {
             return .init(turnID: id)

@@ -22,7 +22,7 @@ enum AgentActivityPickerCopy {
         case title, cancel, rename, namePlaceholder, save, saving, shortcuts, updated
         case unavailable, openApplication, emptyTitle, emptyDetail, renameFailed, linkFailed, missingName, invalidName, staleActivity, link
         case weakMatch, rememberName
-        case historyEvidence, evidenceTime, historyReview, workTitles
+        case historyEvidence, evidenceTime, historyReview
     }
 
     /// Renders interface copy without translating user-supplied activity or session names.
@@ -59,8 +59,6 @@ enum AgentActivityPickerCopy {
         case .historyEvidence: copy = ("历史内容", "History excerpt")
         case .evidenceTime: copy = ("消息时间", "Message time")
         case .historyReview: copy = ("请核对历史内容并选择一条打开。", "Review the history excerpts and choose a result to open.")
-        case .workTitles: copy = ("ChatGPT Work 仅按标题匹配，点击结果在 ChatGPT 客户端中打开。",
-                                  "ChatGPT Work matches titles only. Select a result to open it in the ChatGPT app.")
         }
         return language == .zh ? copy.0 : copy.1
     }
@@ -95,7 +93,6 @@ enum AgentActivityPickerCopy {
     nonisolated static func notices(query: String, candidates: [AgentActivityCandidate]) -> [Label] {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let first = candidates.first else { return [] }
-        if candidates.contains(where: { $0.session.isChatGPTConversation }) { return [.workTitles] }
         if candidates.contains(where: { $0.evidence != nil }) {
             return candidates.contains(where: { $0.session.canOpenExistingConversation && !$0.isArchiveOnly })
                 ? [.historyReview, .rememberName] : [.historyReview]

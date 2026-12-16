@@ -641,7 +641,7 @@ actor AgentsViewSearchService {
             guard hit.sessionID.hasPrefix(prefix) else { return nil }
             let nativeID = String(hit.sessionID.dropFirst(prefix.count))
             guard AgentSessionMetadataValidation.isValidIdentifier(nativeID) else { return nil }
-            let matches = sessions.filter { $0.application == .codex && !$0.isChatGPTConversation && $0.sessionID == nativeID }
+            let matches = sessions.filter { $0.application == .codex && $0.sessionID == nativeID }
             return matches.count == 1 ? matches.first : nil
         case "claude":
             guard let engineID = UUID(uuidString: hit.sessionID) else { return nil }

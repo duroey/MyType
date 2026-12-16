@@ -30,7 +30,6 @@ struct AgentRouterResult: Equatable, Sendable {
     let outcome: Outcome
     let activityTitle: String?
     let application: AgentDesktopApplication?
-    let isChatGPTWork: Bool
     let unavailableApplications: [AgentDesktopApplication]
 
     /// Creates semantic feedback that can be rendered after a language change.
@@ -43,12 +42,11 @@ struct AgentRouterResult: Equatable, Sendable {
     init(
         outcome: Outcome, activityTitle: String? = nil,
         application: AgentDesktopApplication? = nil,
-        unavailableApplications: [AgentDesktopApplication] = [], isChatGPTWork: Bool = false
+        unavailableApplications: [AgentDesktopApplication] = []
     ) {
         self.outcome = outcome
         self.activityTitle = activityTitle
         self.application = application
-        self.isChatGPTWork = isChatGPTWork
         self.unavailableApplications = unavailableApplications
     }
 
@@ -84,7 +82,7 @@ struct AgentRouterResult: Equatable, Sendable {
         let zh = language == .zh
         let title = activityTitle.map { AgentSessionDescriptor.displayTitle($0, language: language) }
             ?? (zh ? "这件事" : "this activity")
-        let app = isChatGPTWork ? "ChatGPT Work" : application?.displayName ?? "Agent"
+        let app = application?.displayName ?? "Agent"
         switch outcome {
         case .requestedOpen:
             return zh ? "已请求打开「\(title)」的 \(app) 会话。" : "Requested the \(app) conversation for “\(title)”."
@@ -317,9 +315,7 @@ actor AgentRouterService {
         accessRequester: @escaping @MainActor @Sendable () -> Void = { _ = AgentSessionPrivacy.requestAccess() },
         store: AgentActivityStore = .shared,
         catalogProvider: @escaping CatalogProvider = {
-            let worker = Task.detached(priority: .utility) {
-                try AgentSessionCatalog.shared.loadSessions(includingChatGPTWork: true)
-            }
+            let worker = Task.detached(priority: .utility) { try AgentSessionCatalog.shared.loadSessions() }
             let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             return try await AntigravitySessionCatalog().enrich(snapshot)
         },
@@ -433,15 +429,11 @@ actor AgentRouterService {
             case .search(let query, let continuing):
                 guard !query.isEmpty else { return AgentRouterResult(outcome: .noMatch) }
                 let search = try resolveSearch(query)
-                let scoped = candidates.filter {
-                    $0.session.isChatGPTConversation
-                        ? search.agent == nil || search.agent == "chatgpt"
-                        : matchesSource($0.application, agent: search.agent)
-                }
+                let scoped = candidates.filter { matchesSource($0.application, agent: search.agent) }
                 let unavailable = catalog.unavailableApplications.filter { application in
                     matchesSource(application, agent: search.agent)
                         && !(search.agent == nil && catalog.absentApplications.contains(application))
-                        && !catalog.sessions.contains { $0.application == application && !$0.isChatGPTConversation }
+                        && !catalog.sessions.contains { $0.application == application }
                 }
                 let traceID = UUID().uuidString
                 let started = ContinuousClock.now
@@ -451,29 +443,18 @@ actor AgentRouterService {
                     if !unavailable.isEmpty {
                         return AgentRouterResult(outcome: .catalogUnavailable, unavailableApplications: unavailable)
                     }
-                    let limit = search.agent == "chatgpt" ? configuration.maximumCandidates : configuration.maximumSuggestedCandidates
-                    return presentSelection(query: query, candidates: Array(scoped.prefix(limit)),
+                    return presentSelection(query: query,
+                                            candidates: Array(scoped.prefix(configuration.maximumSuggestedCandidates)),
                                             launch: launch, rememberQuery: false)
-                }
-                // Work has account-scoped titles but no local message index. Never send a
-                // Work-only query to AgentsView or infer a message date from a title update.
-                let titles = workTitleMatches(search, in: scoped)
-                if search.agent == "chatgpt" {
-                    guard search.messageInterval == nil else { return AgentRouterResult(outcome: .historyTimeUnavailable) }
-                    guard !titles.isEmpty else { return AgentRouterResult(outcome: .noMatch) }
-                    return presentSelection(query: query, candidates: titles, launch: launch, rememberQuery: false)
                 }
                 if let contentSearchProvider {
                     let remembered = rememberQuery
                         ? rememberedCandidates(query: search.text, candidates: scoped, snapshot: snapshot) : []
-                    if remembered.count == 1, let candidate = remembered.first,
-                       titles.allSatisfy({ $0.session.id == candidate.session.id }) {
+                    if remembered.count == 1, let candidate = remembered.first {
                         return await open(candidate, launch: launch, owner: owner)
                     }
                     if !remembered.isEmpty {
-                        let known = Set(remembered.map(\.session.id))
-                        return presentSelection(query: query, candidates: remembered + titles.filter { !known.contains($0.session.id) },
-                                                launch: launch)
+                        return presentSelection(query: query, candidates: remembered, launch: launch)
                     }
                     do {
                         let hits = try await contentSearchProvider(search)
@@ -487,45 +468,37 @@ actor AgentRouterService {
                             }
                             let matched = historyCandidates(hits: eligible, candidates: scoped, sessions: catalog.sessions)
                             let unmapped = eligible.filter { AgentsViewSearchService.nativeSession(for: $0, in: catalog.sessions) == nil }.count
-                            DebugFileLogger.log("agent search trace=\(traceID) hits_codex=\(hits.filter { $0.agent == "codex" }.count) hits_claude=\(hits.filter { $0.agent == "claude" }.count) hits_workbuddy=\(hits.filter { $0.agent == "workbuddy" }.count) hits_antigravity=\(hits.filter { $0.agent == "antigravity" }.count) eligible=\(eligible.count) unmapped=\(unmapped) shown_chatgpt=\(titles.count) shown_codex=\(matched.filter { $0.application == .codex }.count) shown_claude=\(matched.filter { $0.application == .claudeCode }.count) shown_workbuddy=\(matched.filter { $0.application == .workBuddy }.count) shown_antigravity=\(matched.filter { $0.application == .antigravity }.count) elapsed=\(started.duration(to: .now))")
-                            let results = titles + matched
-                            guard !results.isEmpty else {
-                                return AgentRouterResult(outcome: eligible.isEmpty ? .noMatch : .historyMappingUnavailable)
+                            DebugFileLogger.log("agent search trace=\(traceID) hits_codex=\(hits.filter { $0.agent == "codex" }.count) hits_claude=\(hits.filter { $0.agent == "claude" }.count) hits_workbuddy=\(hits.filter { $0.agent == "workbuddy" }.count) hits_antigravity=\(hits.filter { $0.agent == "antigravity" }.count) eligible=\(eligible.count) unmapped=\(unmapped) shown_codex=\(matched.filter { $0.application == .codex }.count) shown_claude=\(matched.filter { $0.application == .claudeCode }.count) shown_workbuddy=\(matched.filter { $0.application == .workBuddy }.count) shown_antigravity=\(matched.filter { $0.application == .antigravity }.count) elapsed=\(started.duration(to: .now))")
+                            guard !eligible.isEmpty else { return AgentRouterResult(outcome: .noMatch) }
+                            guard !matched.isEmpty else {
+                                return AgentRouterResult(outcome: .historyMappingUnavailable)
                             }
                             // Fusion ranks are not confidence: every content match requires a choice.
-                            return presentSelection(query: query, candidates: results, launch: launch, rememberQuery: rememberQuery)
+                            return presentSelection(query: query, candidates: matched, launch: launch, rememberQuery: rememberQuery)
                         }
                     } catch is CancellationError {
                         return AgentRouterResult(outcome: .cancelled)
                     } catch is AgentSessionPrivacyError {
                         return AgentRouterResult(outcome: owns(owner) ? .sessionAccessRequired : .cancelled)
+                    } catch AgentsViewSearchError.indexUpdating {
+                        return AgentRouterResult(outcome: owns(owner) ? .historyIndexUpdating : .cancelled)
+                    } catch AgentsViewSearchError.messageTimeFilterUnavailable {
+                        return AgentRouterResult(outcome: owns(owner) ? .historyTimeUnavailable : .cancelled)
                     } catch {
-                        guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
-                        if !titles.isEmpty {
-                            return presentSelection(query: query, candidates: titles, launch: launch, rememberQuery: rememberQuery)
-                        }
-                        switch error as? AgentsViewSearchError {
-                        case .indexUpdating: return AgentRouterResult(outcome: .historyIndexUpdating)
-                        case .messageTimeFilterUnavailable: return AgentRouterResult(outcome: .historyTimeUnavailable)
-                        default: return AgentRouterResult(outcome: .historySearchUnavailable)
-                        }
+                        return AgentRouterResult(outcome: owns(owner) ? .historySearchUnavailable : .cancelled)
                     }
-                }
-                if !titles.isEmpty {
-                    return presentSelection(query: query, candidates: titles, launch: launch, rememberQuery: rememberQuery)
                 }
                 if !unavailable.isEmpty {
                     return AgentRouterResult(outcome: .catalogUnavailable, unavailableApplications: unavailable)
                 }
                 // Session activity time cannot stand in for an eligible conversation message.
                 guard search.messageInterval == nil else { return AgentRouterResult(outcome: .historyTimeUnavailable) }
-                let metadata = scoped.filter { !$0.session.isChatGPTConversation }
-                let ranked = rank(query: search.text, candidates: metadata, snapshot: snapshot)
+                let ranked = rank(query: search.text, candidates: scoped, snapshot: snapshot)
                 guard let best = ranked.first else {
                     return AgentRouterResult(outcome: .noMatch, unavailableApplications: catalog.unavailableApplications)
                 }
                 if best.score < matcher.threshold {
-                    let suggestions = suggestedCandidates(ranked: ranked, recent: metadata)
+                    let suggestions = suggestedCandidates(ranked: ranked, recent: scoped)
                     return presentSelection(query: query, candidates: suggestions, launch: launch, rememberQuery: rememberQuery)
                 }
                 let secondActivity = ranked.first { $0.activityID != best.activityID }
@@ -576,22 +549,6 @@ actor AgentRouterService {
         return resolved
     }
 
-    /// Keep title matches separate from transcript evidence. Ties retain the catalog's recency order.
-    private func workTitleMatches(_ search: AgentSearchQuery, in candidates: [AgentActivityCandidate]) -> [AgentActivityCandidate] {
-        guard search.messageInterval == nil else { return [] }
-        let needle = matcher.normalize(search.text).filter { !$0.isWhitespace }
-        guard !needle.isEmpty else { return [] }
-        let matches = candidates.compactMap { candidate -> AgentActivityCandidate? in
-            guard candidate.session.isChatGPTConversation else { return nil }
-            let title = matcher.normalize(candidate.session.title).filter { !$0.isWhitespace }
-            guard title.contains(needle) else { return nil }
-            return AgentActivityCandidate(activityID: candidate.activityID, activityTitle: candidate.activityTitle,
-                session: candidate.session, score: matcher.score(query: needle, candidate: title))
-        }.sorted { $0.score > $1.score }
-        let limit = search.agent == "chatgpt" ? configuration.maximumCandidates : configuration.maximumSuggestedCandidates
-        return Array(matches.prefix(limit))
-    }
-
     /// Compares native application identity with an optional archive provider constraint.
     ///
     /// Args:
@@ -619,7 +576,7 @@ actor AgentRouterService {
         let interval = search.messageInterval.map {
             "\(ISO8601DateFormatter().string(from: $0.start))/\(ISO8601DateFormatter().string(from: $0.end))"
         } ?? "none"
-        DebugFileLogger.log("agent search trace=\(traceID) source=\(search.agent ?? "all") message_interval=\(interval) timezone=\(search.timezoneIdentifier) refinement=\(search.isRefinement) catalog_codex=\(catalog.sessions.filter { $0.application == .codex && !$0.isChatGPTConversation }.count) catalog_chatgpt=\(catalog.sessions.filter { $0.isChatGPTConversation }.count) catalog_claude=\(catalog.sessions.filter { $0.application == .claudeCode }.count) catalog_workbuddy=\(catalog.sessions.filter { $0.application == .workBuddy }.count) catalog_antigravity=\(catalog.sessions.filter { $0.application == .antigravity }.count) unavailable_count=\(catalog.unavailableApplications.count) absent_count=\(catalog.absentApplications.count)")
+        DebugFileLogger.log("agent search trace=\(traceID) source=\(search.agent ?? "all") message_interval=\(interval) timezone=\(search.timezoneIdentifier) refinement=\(search.isRefinement) catalog_codex=\(catalog.sessions.filter { $0.application == .codex }.count) catalog_claude=\(catalog.sessions.filter { $0.application == .claudeCode }.count) catalog_workbuddy=\(catalog.sessions.filter { $0.application == .workBuddy }.count) catalog_antigravity=\(catalog.sessions.filter { $0.application == .antigravity }.count) unavailable_count=\(catalog.unavailableApplications.count) absent_count=\(catalog.absentApplications.count)")
     }
 
     /// Reuses only exact names the user has explicitly assigned or confirmed by choosing.
@@ -948,8 +905,7 @@ actor AgentRouterService {
                 }
             }
             guard launch else {
-                return AgentRouterResult(outcome: .matchedPreview, activityTitle: candidate.activityTitle,
-                                         application: candidate.application, isChatGPTWork: candidate.session.isChatGPTConversation)
+                return AgentRouterResult(outcome: .matchedPreview, activityTitle: candidate.activityTitle, application: candidate.application)
             }
             let opener = opener
             let store = store
@@ -978,8 +934,7 @@ actor AgentRouterService {
                 try await task.value
             } onCancel: { task.cancel() }
             guard owns(owner) else { return AgentRouterResult(outcome: .cancelled) }
-            return AgentRouterResult(outcome: outcome, activityTitle: candidate.activityTitle,
-                                     application: candidate.application, isChatGPTWork: candidate.session.isChatGPTConversation)
+            return AgentRouterResult(outcome: outcome, activityTitle: candidate.activityTitle, application: candidate.application)
         } catch is CancellationError {
             return AgentRouterResult(outcome: .cancelled)
         } catch {

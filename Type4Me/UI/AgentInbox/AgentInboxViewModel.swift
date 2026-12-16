@@ -4,7 +4,7 @@ import Combine
 enum AgentInboxCopy {
     enum Label: CaseIterable {
         case title, close, emptyTitle, emptyDetail, unread, open, opening
-        case openFailed, cannotOpen, openApplication, openedApplicationOnly, monitoringUnavailable, dismiss, dismissHint, showInbox, entryDetail
+        case openFailed, openApplication, openedApplicationOnly, monitoringUnavailable, dismiss, dismissHint, showInbox, entryDetail
         case acknowledge, acknowledgeHint
         case running, waiting, idle, completed, interrupted, failed, unknown, input, approval
     }
@@ -25,12 +25,11 @@ enum AgentInboxCopy {
         case .entryDetail: values = ("查看 Agent 进度、完成消息和待办请求", "View agent progress, results, and requests")
         case .close: values = ("收起消息队列", "Hide inbox")
         case .emptyTitle: values = ("消息会出现在这里", "Your agents’ updates appear here")
-        case .emptyDetail: values = ("开启本地会话后，这里会显示 ChatGPT、Codex、Claude、Antigravity 和 WorkBuddy 的工作进度，以及需要你处理的消息。", "With local conversations enabled, see progress from ChatGPT, Codex, Claude, Antigravity, and WorkBuddy, along with updates that need your attention.")
+        case .emptyDetail: values = ("开启本地会话后，这里会显示 Codex、Claude、Antigravity 和 WorkBuddy 的工作进度，以及需要你处理的消息。", "With local conversations enabled, see progress from Codex, Claude, Antigravity, and WorkBuddy, along with updates that need your attention.")
         case .unread: values = ("未读", "Unread")
         case .open: values = ("打开会话继续回复", "Open conversation to reply")
         case .opening: values = ("正在打开会话…", "Opening conversation…")
         case .openFailed: values = ("会话未能打开，请检查对应应用后重试。", "Could not open this conversation. Check its app and try again.")
-        case .cannotOpen: values = ("暂时无法定位原会话，请到对应应用查看。", "This conversation cannot be opened directly yet. Check its app.")
         case .openApplication: values = ("在官方客户端中打开", "Open in the official app")
         case .openedApplicationOnly:
             return AgentConversationOpenResult.applicationOnlyMessage(application, language: language)
@@ -104,7 +103,7 @@ enum AgentInboxCopy {
     /// Returns:
     ///   Provider, title, statuses and unread information.
     static func accessibilityLabel(for item: AgentInboxItem, language: AppLanguage) -> String {
-        var parts = [item.session.sourceDisplayName,
+        var parts = [item.session.application.displayName,
                      AgentSessionDescriptor.displayTitle(item.session.title, language: language)]
         parts += statusLabels(for: item).map { text($0, language: language) }
         if item.isUnread { parts.append(text(.unread, language: language)) }
@@ -162,11 +161,6 @@ final class AgentInboxViewModel: ObservableObject {
         guard !isBusy else { return }
         failure = nil
         failedID = nil
-        guard !item.session.isChatGPTConversation || item.session.canOpenExistingConversation else {
-            failedID = item.id
-            failure = .cannotOpen
-            return
-        }
         openingID = item.id
         let token = generation
         let opener = opener

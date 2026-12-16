@@ -330,16 +330,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     @MainActor
     func open(_ session: AgentSessionDescriptor, waitForReadReceipt: Bool) async throws {
         try Task.checkCancellation()
-        if session.openCapability == .chatGPTConversation {
-            guard let url = session.chatGPTConversationURL else { throw AgentDesktopLauncherError.invalidSessionIdentifier }
-            // The same desktop handles /c/<id> and codex://threads/<id> as distinct routes.
-            // Dispatch the HTTPS route to the app explicitly, never to the default browser.
-            guard let app = detectInstallation(for: .codex).applicationURL else {
-                throw AgentDesktopLauncherError.applicationNotInstalled(.codex)
-            }
-            try await openApplication(app, destinationURL: url, application: .codex)
-            return
-        }
         try await open(application: session.application, sessionID: session.sessionID,
                        waitForReadReceipt: waitForReadReceipt)
     }
@@ -357,12 +347,6 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         switch destination {
         case .session(let session):
             application = session.application
-            if session.isChatGPTConversation {
-                try await open(session, waitForReadReceipt: waitForReadReceipt)
-                try Task.checkCancellation()
-                guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
-                return .conversation
-            }
             if session.canOpenExistingConversation {
                 do {
                     try await open(session, waitForReadReceipt: waitForReadReceipt || application == .antigravity)
