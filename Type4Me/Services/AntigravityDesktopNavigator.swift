@@ -24,8 +24,14 @@ enum AntigravityDesktopNavigator {
         guard let identifier = UUID(uuidString: sessionID)?.uuidString.lowercased() else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
-        try AntigravityLocalRuntime.validateApplication(applicationURL, configuration: configuration)
-        var discovered = try AntigravityLocalRuntime.discover(configuration: configuration, applicationURL: applicationURL)
+        // A live inbox already verified both signatures. Recheck the selected bundle, process
+        // generations and listeners here. Always fetch a fresh catalog before navigating.
+        var discovered = await AgentNotificationService.shared.currentAntigravityEndpoint
+        if discovered?.applicationURL != applicationURL.resolvingSymlinksInPath().standardizedFileURL
+            || discovered?.isCurrent() != true {
+            try AntigravityLocalRuntime.validateApplication(applicationURL, configuration: configuration)
+            discovered = try AntigravityLocalRuntime.discover(configuration: configuration, applicationURL: applicationURL)
+        }
         var startupDeadline: TimeInterval?
         if discovered == nil {
             let deadline = ProcessInfo.processInfo.systemUptime

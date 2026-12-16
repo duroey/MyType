@@ -26,6 +26,8 @@ final class AgentInboxUITests: XCTestCase {
                            language == .zh ? "Agent 消息" : "Agent inbox")
             XCTAssertEqual(AgentInboxCopy.text(.showInbox, language: language),
                            language == .zh ? "打开消息队列" : "Open agent inbox")
+            XCTAssertEqual(AgentInboxCopy.text(.opening, language: language),
+                           language == .zh ? "正在打开会话…" : "Opening conversation…")
             XCTAssertEqual(AgentInboxCopy.text(.entryDetail, language: language),
                            language == .zh ? "查看 Agent 进度、完成消息和待办请求" : "View agent progress, results, and requests")
             let emptyDetail = AgentInboxCopy.text(.emptyDetail, language: language)
@@ -193,7 +195,7 @@ final class AgentInboxUITests: XCTestCase {
         let controller = AgentInboxPanelController(
             storeProvider: { store }, present: { _ in isPresented = true }, dismiss: { isPresented = false }
         )
-        let model = AgentInboxViewModel(opener: { _ in .conversation }, markRead: { store.acknowledgeOpened($0) })
+        let model = AgentInboxViewModel(opener: { _ in .conversation }, markRead: controller.acknowledgeOpened)
         controller.show()
         await model.open(selected)
         XCTAssertTrue(isPresented)
@@ -206,6 +208,76 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertFalse(isPresented)
         controller.show()
         XCTAssertTrue(isPresented, "Explicitly hidden messages remain available from the menu")
+    }
+
+    /// An explicit visit to an empty inbox stays open, but consuming its last result closes it.
+    @MainActor
+    func testOpeningLastAntigravityResultClosesMenuCompanionAndAutomaticPanels() async throws {
+        for reason in [AgentInboxPresentation.userRequested, .companionRequested, .taskCompleted] {
+            let store = AgentInboxStore()
+            var dismissals = 0
+            let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in },
+                                                       dismiss: { dismissals += 1 })
+            let item = fixture(application: .antigravity, status: .completed)
+            store.apply(.init(session: item.session, status: .completed, completionID: "result"))
+            let selected = try XCTUnwrap(store.items.first)
+            if reason == .userRequested { controller.show() }
+            else if reason == .companionRequested { controller.toggle() }
+            else { controller.showCompletion(selected) }
+            let model = AgentInboxViewModel(opener: { _ in .conversation }, markRead: controller.acknowledgeOpened)
+            await model.open(selected)
+            await settlePublishedUpdates()
+            XCTAssertTrue(store.items.isEmpty)
+            XCTAssertNil(controller.presentation)
+            XCTAssertEqual(dismissals, 1)
+            controller.show()
+            await settlePublishedUpdates()
+            XCTAssertEqual(controller.presentation, .userRequested)
+        }
+    }
+
+    @MainActor
+    func testLastRowReadBeforeNavigationReturnsClosesWithoutHidingNewWork() async throws {
+        for anotherTurn in [false, true] {
+            let store = AgentInboxStore()
+            let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })
+            let session = fixture(application: .antigravity, status: .completed).session
+            store.apply(.init(session: session, status: .completed, completionID: "initial"))
+            let selected = try XCTUnwrap(store.items.first)
+            controller.toggle()
+            let model = AgentInboxViewModel(opener: { _ in
+                store.apply(.init(session: session, status: .idle, nativeHasUnreadTurn: false))
+                XCTAssertTrue(store.items.isEmpty)
+                if anotherTurn {
+                    store.apply(.init(session: session, status: .completed, completionID: "next"))
+                }
+                return .conversation
+            }, markRead: controller.acknowledgeOpened)
+            await model.open(selected)
+            await settlePublishedUpdates()
+            XCTAssertEqual(controller.presentation, anotherTurn ? .companionRequested : nil)
+            XCTAssertEqual(store.items.count, anotherTurn ? 1 : 0)
+        }
+    }
+
+    @MainActor
+    func testFailedOpenAndSourceWarningKeepManualPanelVisible() async throws {
+        let store = AgentInboxStore()
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })
+        let session = fixture(application: .antigravity, status: .completed).session
+        store.apply(.init(session: session, status: .completed, completionID: "result"))
+        let selected = try XCTUnwrap(store.items.first)
+        controller.show()
+        let model = AgentInboxViewModel(opener: { _ in throw FixtureFailure.unavailable },
+                                        markRead: controller.acknowledgeOpened)
+        await model.open(selected)
+        XCTAssertEqual(controller.presentation, .userRequested)
+        XCTAssertEqual(store.items, [selected])
+        store.setSourceIssue(.incompatibleFormat, for: .codex)
+        model.acknowledge(selected)
+        await settlePublishedUpdates()
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertEqual(controller.presentation, .userRequested)
     }
 
     /// Closing a draft invalidates late native callbacks without consuming the message.

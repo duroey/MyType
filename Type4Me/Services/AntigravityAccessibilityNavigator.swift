@@ -105,7 +105,7 @@ enum AntigravityAccessibilityNavigator {
         let deadline = clock.now + .seconds(configuration.ioTimeoutSeconds * Double(configuration.maximumSnapshotRetries))
         var pressed = false
         var openedPicker = false
-        var enteredSearch = false
+        var query: String?
         while clock.now < deadline {
             try AntigravityLocalRuntime.requireAccess()
             guard endpoint.isCurrent() else { throw AntigravityRuntimeError.untrustedRuntime }
@@ -131,25 +131,30 @@ enum AntigravityAccessibilityNavigator {
                             throw AntigravityRuntimeError.navigationUnavailable
                         }
                         try AntigravityLocalRuntime.requireAccess()
+                        // Reinspect immediately after each one-shot action. Only poll when waiting
+                        // for the native window to change, never between already available controls.
                         if let link = snapshot.conversationLink, let url = url(of: link),
                            AntigravityDesktopNavigator.matchesConversationURL(url, sessionID: sessionID,
                                                                               httpsPort: endpoint.httpsPort) {
                             try press(link)
                             pressed = true
+                            continue
                         } else if let searchTitle {
                             if let field = snapshot.searchField {
                                 let current = attribute(field, kAXValueAttribute) as? String ?? ""
-                                if !enteredSearch, openedPicker || current.isEmpty {
-                                    try enterSearch(searchTitle, in: field)
-                                    enteredSearch = true
-                                } else if enteredSearch, current == searchTitle,
+                                if query == nil, openedPicker || current.isEmpty {
+                                    query = try enterSearch(searchTitle, in: field)
+                                    continue
+                                } else if let query, current == query,
                                           let item = snapshot.matchingPickerItem, !snapshot.ambiguousPickerItems {
                                     try press(item)
                                     pressed = true
+                                    continue
                                 }
                             } else if !openedPicker {
                                 try openPicker(button: snapshot.searchButton, pid: endpoint.appProcessID)
                                 openedPicker = true
+                                continue
                             }
                         }
                     }

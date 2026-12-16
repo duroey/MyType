@@ -7,6 +7,14 @@ final class AgentNotificationService {
     private var task: Task<Void, Never>?
     private var generation = UUID()
     private var codexActivity = CodexInboxActivity()
+    private var antigravityRuntime: (endpoint: AntigravityLocalRuntime.Endpoint, expires: TimeInterval)?
+
+    /// Share the observer's verified runtime only until its next scheduled discovery.
+    var currentAntigravityEndpoint: AntigravityLocalRuntime.Endpoint? {
+        guard let antigravityRuntime, ProcessInfo.processInfo.systemUptime < antigravityRuntime.expires,
+              AgentSessionPrivacy.isAllowed else { return nil }
+        return antigravityRuntime.endpoint
+    }
 
     /// Starts live desktop observers without restoring messages from a previous app lifetime.
     func start() {
@@ -57,6 +65,10 @@ final class AgentNotificationService {
                 group.addTask { [weak self] in
                     let source = AntigravityDesktopNotificationSource(
                         configuration: configuration,
+                        runtimeChanged: { [weak self] endpoint, expires in
+                            guard self?.generation == token else { return }
+                            self?.antigravityRuntime = endpoint.map { ($0, expires) }
+                        },
                         completionCandidates: { [weak self] in
                             guard self?.generation == token, AgentSessionPrivacy.isAllowed else { return [] }
                             return Set(AgentInboxStore.shared.items.lazy.filter {
@@ -82,6 +94,7 @@ final class AgentNotificationService {
     /// Cancels this app's listeners; it never interrupts or closes the original agents.
     func stop() {
         generation = UUID()
+        antigravityRuntime = nil
         task?.cancel()
         task = nil
         for update in codexActivity.receiveRollouts(.init()) { AgentInboxStore.shared.apply(update) }

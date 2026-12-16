@@ -219,11 +219,21 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Hosts the existing MyType style and leaves the queue visible after native navigation.
+    /// Consume the exact snapshot, including when a native receipt beat the navigation callback.
+    /// An intentional visit to an already empty inbox should still show its empty state.
+    func acknowledgeOpened(_ selected: AgentInboxItem) {
+        let store = storeProvider()
+        store.acknowledgeOpened(selected)
+        if presentation != nil, store.items.isEmpty, !store.configurationError, store.sourceIssues.isEmpty {
+            close()
+        }
+    }
+
+    /// Hosts the persistent queue and its native navigation callbacks.
     private func createPanel() {
         let store = storeProvider()
-        let model = AgentInboxViewModel(markRead: { [weak store] selected in
-            store?.acknowledgeOpened(selected)
+        let model = AgentInboxViewModel(markRead: { [weak self] selected in
+            self?.acknowledgeOpened(selected)
         })
         let panel = AgentInboxPanel(
             contentRect: .zero,
@@ -289,7 +299,8 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         let store = storeProvider()
         if presentation.shouldHideWhenQuiet(
             items: store.items, configurationError: store.configurationError,
-            isOpening: model?.openingID != nil, hasOpenFailure: model?.failure != nil,
+            isOpening: model?.openingID != nil,
+            hasOpenFailure: model?.failure != nil && store.items.contains { $0.id == model?.failedID },
             hasSourceIssue: !store.sourceIssues.isEmpty
         ) {
             close()

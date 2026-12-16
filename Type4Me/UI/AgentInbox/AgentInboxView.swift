@@ -118,19 +118,20 @@ struct AgentInboxView: View {
     ///   measured: Whether this row belongs to the measured prefix of the queue.
     ///
     /// Returns:
-    ///   A naturally sized row whose navigation leaves the queue visible.
+    ///   A naturally sized row whose height stays stable during navigation.
     private func row(_ item: AgentInboxItem, measured: Bool) -> some View {
         AgentInboxRow(
             item: item, language: language,
             minimumHeight: layout.minimumRowHeight(itemIDs: store.items.map(\.id), measurements: measurements),
             measured: measured,
             isOpening: model.openingID == item.id,
-            isBusy: model.isBusy,
             failure: model.failedID == item.id ? model.failure : nil,
             onOpen: { Task { await model.open(item) } },
             onAcknowledge: { model.acknowledge(item) },
             onDismiss: { store.dismiss(item.id) }
         )
+        // The model also guards keyboard and accessibility actions against duplicate opens.
+        .allowsHitTesting(!model.isBusy)
         .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -152,7 +153,6 @@ private struct AgentInboxRow: View {
     let minimumHeight: CGFloat
     let measured: Bool
     let isOpening: Bool
-    let isBusy: Bool
     let failure: AgentInboxCopy.Label?
     let onOpen: () -> Void
     let onAcknowledge: () -> Void
@@ -173,7 +173,7 @@ private struct AgentInboxRow: View {
                                         in: Circle())
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain).disabled(isBusy)
+                    .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .help(copy(.acknowledge))
                     .accessibilityLabel(copy(.acknowledge))
@@ -212,7 +212,10 @@ private struct AgentInboxRow: View {
                         .font(.system(size: 14, weight: .semibold)).lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "arrow.up.right").font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsTextTertiary).accessibilityHidden(true)
+                        .foregroundStyle(TF.settingsTextTertiary)
+                        .opacity(isOpening ? 0 : 1)
+                        .overlay { if isOpening { ProgressView().controlSize(.mini) } }
+                        .accessibilityHidden(true)
                 }
                 HStack(spacing: TF.spacingSM) {
                     Text(item.session.sourceDisplayName)
@@ -236,9 +239,7 @@ private struct AgentInboxRow: View {
                         .foregroundStyle(TF.settingsTextSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if isOpening {
-                    Text(copy(.opening)).font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
-                } else if !item.session.canOpenExistingConversation {
+                if !item.session.canOpenExistingConversation {
                     Text(copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication))
                         .font(.system(size: 11)).foregroundStyle(TF.settingsTextTertiary)
                 }
@@ -247,13 +248,14 @@ private struct AgentInboxRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(isBusy || (item.session.isChatGPTConversation && !item.session.canOpenExistingConversation))
+        .disabled(item.session.isChatGPTConversation && !item.session.canOpenExistingConversation)
         .help(navigationHint)
         .accessibilityLabel(AgentInboxCopy.accessibilityLabel(for: item, language: language))
         .accessibilityHint(navigationHint)
     }
 
     private var navigationHint: String {
+        if isOpening { return copy(.opening) }
         if item.session.canOpenExistingConversation { return copy(.open) }
         return copy(item.session.isChatGPTConversation ? .cannotOpen : .openApplication)
     }

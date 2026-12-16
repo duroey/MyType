@@ -427,6 +427,7 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     private let configuration: AgentNotificationConfiguration
     private let home: URL
     private let accessCheck: @Sendable () -> Bool
+    private let runtimeChanged: @MainActor @Sendable (AntigravityLocalRuntime.Endpoint?, TimeInterval) -> Void
     private let completionCandidates: @MainActor @Sendable () -> Set<String>
 
     /// Creates an observer governed by the same conversation permission as the other sources.
@@ -435,13 +436,16 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
     ///   configuration: Polling, network and transcript bounds.
     ///   home: User home, replaceable for isolated filesystem fixtures.
     ///   accessCheck: Permission gate checked before and after every asynchronous read.
+    ///   runtimeChanged: Shares the live runtime and its discovery deadline with inbox navigation.
     ///   completionCandidates: Current Antigravity completions that may need a viewing receipt.
     init(configuration: AgentNotificationConfiguration = .init(), home: URL = FileManager.default.homeDirectoryForCurrentUser,
          accessCheck: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed },
+         runtimeChanged: @escaping @MainActor @Sendable (AntigravityLocalRuntime.Endpoint?, TimeInterval) -> Void = { _, _ in },
          completionCandidates: @escaping @MainActor @Sendable () -> Set<String> = { [] }) {
         self.configuration = configuration
         self.home = home
         self.accessCheck = accessCheck
+        self.runtimeChanged = runtimeChanged
         self.completionCandidates = completionCandidates
     }
 
@@ -464,6 +468,7 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
                 if endpoint == nil || now >= nextDiscovery || endpoint?.isCurrent() != true {
                     endpoint = try AntigravityLocalRuntime.discover(configuration: configuration, home: home)
                     nextDiscovery = now + configuration.discoveryIntervalSeconds
+                    await runtimeChanged(endpoint, nextDiscovery)
                 }
                 guard !Task.isCancelled, accessCheck() else { break }
                 if let endpoint {
@@ -524,6 +529,7 @@ final class AntigravityDesktopNotificationSource: @unchecked Sendable {
             } catch {
                 guard !Task.isCancelled, accessCheck() else { break }
                 endpoint = nil
+                await runtimeChanged(nil, 0)
                 // Endpoint addresses, bearer material and conversation contents never enter logs.
                 let category = String(describing: type(of: error))
                 if lastFailureCategory != category {
