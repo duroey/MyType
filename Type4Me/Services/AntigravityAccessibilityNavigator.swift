@@ -99,6 +99,20 @@ enum AntigravityAccessibilityNavigator {
             }
         }
 
+        // Activation is itself the launcher's fallback. A delayed or stale AX document URL
+        // must never cause another activation after the user has switched away.
+        do {
+            try await locateConversation(sessionID: sessionID, searchTitle: searchTitle,
+                                         endpoint: endpoint, configuration: configuration)
+        } catch is AntigravityRuntimeError {
+            try AntigravityLocalRuntime.requireAccess()
+            throw AntigravityRuntimeError.conversationUnconfirmedAfterActivation
+        }
+    }
+
+    private static func locateConversation(sessionID: String, searchTitle: String?,
+                                           endpoint: AntigravityLocalRuntime.Endpoint,
+                                           configuration: AgentNotificationConfiguration) async throws {
         let application = AXUIElementCreateApplication(endpoint.appProcessID)
         AXUIElementSetMessagingTimeout(application, Float(configuration.socketPollSeconds))
         let clock = ContinuousClock()

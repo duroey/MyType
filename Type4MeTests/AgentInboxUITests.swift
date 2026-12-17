@@ -262,6 +262,108 @@ final class AgentInboxUITests: XCTestCase {
     }
 
     @MainActor
+    func testNativeAntigravityReadClosesLastRowBeforeWindowConfirmationReturns() async throws {
+        for reason in [AgentInboxPresentation.userRequested, .companionRequested, .taskCompleted] {
+            let store = AgentInboxStore()
+            let session = fixture(application: .antigravity, status: .completed).session
+            store.apply(.init(session: session, status: .completed, completionID: "result"))
+            let selected = try XCTUnwrap(store.items.first)
+            var dismissals = 0
+            let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in },
+                                                       dismiss: { dismissals += 1 })
+            let started = expectation(description: "Antigravity activated, waiting for the document URL")
+            var finish: CheckedContinuation<Void, Never>?
+            let model = AgentInboxViewModel(opener: { _ in
+                await withCheckedContinuation { continuation in
+                    finish = continuation
+                    started.fulfill()
+                }
+                XCTAssertTrue(Task.isCancelled)
+                return .applicationOnly
+            }, markRead: { _ in XCTFail("The native read already consumed the row") })
+            controller.bindNavigation(model)
+            if reason == .userRequested { controller.show() }
+            else if reason == .companionRequested { controller.toggle() }
+            else { controller.showCompletion(selected) }
+            let opening = Task { await model.open(selected) }
+            await fulfillment(of: [started], timeout: 1)
+
+            store.apply(.init(session: session, status: .idle))
+            await settlePublishedUpdates()
+            XCTAssertEqual(model.openingID, selected.id, "An idle heartbeat is not a read receipt")
+            XCTAssertEqual(controller.presentation, reason)
+            store.apply(.init(session: session, status: .idle, nativeHasUnreadTurn: false))
+            await settlePublishedUpdates()
+            XCTAssertNil(controller.presentation)
+            XCTAssertEqual(dismissals, 1)
+            XCTAssertFalse(model.isBusy)
+
+            store.apply(.init(session: session, status: .completed, completionID: "next"))
+            controller.show()
+            finish?.resume()
+            await opening.value
+            await settlePublishedUpdates()
+            XCTAssertNil(model.failure)
+            XCTAssertEqual(controller.presentation, .userRequested)
+            XCTAssertEqual(store.items.first?.isUnread, true)
+            XCTAssertEqual(dismissals, 1)
+            store.cancelCompletionAlerts()
+        }
+    }
+
+    @MainActor
+    func testNativeReadReleasesOnlyTheSelectedNavigationAndLeavesOtherRowsUsable() async throws {
+        let store = AgentInboxStore()
+        let selected = fixture(application: .antigravity, status: .completed)
+        let other = fixture(application: .codex, status: .completed)
+        store.apply(.init(session: selected.session, status: .completed, completionID: "first"))
+        store.apply(.init(session: other.session, status: .completed, completionID: "second"))
+        defer { store.cancelCompletionAlerts() }
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })
+        let model = AgentInboxViewModel(opener: { _ in
+            store.apply(.init(session: other.session, status: .idle, nativeHasUnreadTurn: false))
+            await self.settlePublishedUpdates()
+            XCTAssertFalse(Task.isCancelled)
+            store.apply(.init(session: other.session, status: .completed, completionID: "third"))
+            store.apply(.init(session: selected.session, status: .idle, nativeHasUnreadTurn: false))
+            await self.settlePublishedUpdates()
+            XCTAssertTrue(Task.isCancelled)
+            return .applicationOnly
+        }, markRead: { _ in XCTFail("Must not acknowledge another row") })
+        controller.bindNavigation(model)
+        controller.toggle()
+        let item = try XCTUnwrap(store.items.first { $0.id == selected.id })
+        await model.open(item)
+        XCTAssertEqual(controller.presentation, .companionRequested)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(store.items.map { $0.id }, [other.id])
+        XCTAssertEqual(store.items.first?.isUnread, true)
+    }
+
+    @MainActor
+    func testLateAntigravityReadClearsOnlyItsOwnApplicationOnlyFeedback() async throws {
+        let store = AgentInboxStore()
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })
+        let target = fixture(application: .antigravity, status: .completed).session
+        store.apply(.init(session: target, status: .completed, completionID: "result"))
+        let model = AgentInboxViewModel(opener: { _ in .applicationOnly },
+                                        markRead: { _ in XCTFail("No exact navigation receipt") })
+        controller.bindNavigation(model)
+        controller.show()
+        let selected = try XCTUnwrap(store.items.first)
+        await model.open(selected)
+        await settlePublishedUpdates()
+        XCTAssertEqual(model.failure, .openedApplicationOnly)
+        XCTAssertEqual(store.items, [selected])
+        XCTAssertEqual(controller.presentation, .userRequested)
+        store.apply(.init(session: target, status: .idle, nativeHasUnreadTurn: false))
+        await settlePublishedUpdates()
+        XCTAssertNil(controller.presentation)
+        XCTAssertNil(model.failure)
+    }
+
+    @MainActor
     func testFailedOpenAndSourceWarningKeepManualPanelVisible() async throws {
         let store = AgentInboxStore()
         let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })

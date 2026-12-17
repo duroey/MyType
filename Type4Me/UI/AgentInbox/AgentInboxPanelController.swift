@@ -222,11 +222,23 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
     /// Consume the exact snapshot, including when a native receipt beat the navigation callback.
     /// An intentional visit to an already empty inbox should still show its empty state.
     func acknowledgeOpened(_ selected: AgentInboxItem) {
+        storeProvider().acknowledgeOpened(selected)
+        closeIfEmpty()
+    }
+
+    private func closeIfEmpty() {
         let store = storeProvider()
-        store.acknowledgeOpened(selected)
-        if presentation != nil, store.items.isEmpty, !store.configurationError, store.sourceIssues.isEmpty {
-            close()
-        }
+        guard presentation != nil, store.items.isEmpty,
+              !store.configurationError, store.sourceIssues.isEmpty else { return }
+        close()
+    }
+
+    /// Observe the same navigation state that drives the visible rows.
+    func bindNavigation(_ model: AgentInboxViewModel) {
+        self.model = model
+        navigationObserver = model.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reconcileVisibility() }
     }
 
     /// Hosts the persistent queue and its native navigation callbacks.
@@ -252,11 +264,8 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenNone]
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        self.model = model
+        bindNavigation(model)
         self.panel = panel
-        navigationObserver = model.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.reconcileVisibility() }
         contentHeight = layout.contentHeight(itemIDs: store.items.map(\.id), measurements: [:])
         let hosting = NSHostingView(rootView: AgentInboxView(
             store: store, model: model, layout: layout,
@@ -297,10 +306,17 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
     private func reconcileVisibility() {
         guard let presentation else { return }
         let store = storeProvider()
+        // A native read can remove the selected row while its opener is still waiting for
+        // window confirmation. Retire only that obsolete operation, never a replacement row.
+        if let id = model?.openingID ?? model?.failedID, !store.items.contains(where: { $0.id == id }) {
+            closeIfEmpty()
+            guard self.presentation != nil else { return }
+            model?.resetPresentation()
+        }
         if presentation.shouldHideWhenQuiet(
             items: store.items, configurationError: store.configurationError,
             isOpening: model?.openingID != nil,
-            hasOpenFailure: model?.failure != nil && store.items.contains { $0.id == model?.failedID },
+            hasOpenFailure: model?.failure != nil,
             hasSourceIssue: !store.sourceIssues.isEmpty
         ) {
             close()

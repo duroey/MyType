@@ -157,6 +157,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     typealias ApplicationValidator = @Sendable (URL, String) -> Bool
     typealias ExecutableValidator = @Sendable (URL) -> Bool
     typealias ApplicationOpener = @Sendable (URL, URL?) async throws -> Void
+    typealias AntigravityOpener = @Sendable (String, URL, Bool) async throws -> Void
     typealias NativeNoFolderOpener = @Sendable (URL, String) async throws -> Void
     typealias CommandRunner = @Sendable (URL, [String], URL?, TimeInterval) async throws -> CommandResult
 
@@ -169,6 +170,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     private let applicationValidator: ApplicationValidator
     private let executableValidator: ExecutableValidator
     private let applicationOpener: ApplicationOpener
+    private let antigravityOpener: AntigravityOpener
     private let nativeNoFolderOpener: NativeNoFolderOpener
     private let commandRunner: CommandRunner
     private let fileManager: FileManager
@@ -184,6 +186,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
     ///   applicationValidator: Validator for existing apps and their bundle identity.
     ///   executableValidator: Validator for optional command executables.
     ///   applicationOpener: Opener that targets the detected app explicitly.
+    ///   antigravityOpener: Opens a verified local conversation in the Google desktop app.
     ///   nativeNoFolderOpener: Verified native Codex folderless draft route.
     ///   commandRunner: Optional bounded command runner injected by tests.
     init(
@@ -210,6 +213,10 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 destinationURL: destinationURL
             )
         },
+        antigravityOpener: @escaping AntigravityOpener = { sessionID, applicationURL, waitForReadReceipt in
+            try await AntigravityDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL,
+                                                       waitForReadReceipt: waitForReadReceipt)
+        },
         nativeNoFolderOpener: @escaping NativeNoFolderOpener = {
             try await CodexNativeNoFolderService.shared.open(applicationURL: $0, prompt: $1)
         },
@@ -226,6 +233,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
         self.applicationValidator = applicationValidator
         self.executableValidator = executableValidator
         self.applicationOpener = applicationOpener
+        self.antigravityOpener = antigravityOpener
         self.nativeNoFolderOpener = nativeNoFolderOpener
         self.commandRunner = commandRunner ?? { executable, arguments, projectURL, timeout in
             await AgentDesktopLauncherService.runCommand(
@@ -360,6 +368,11 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 } catch let notice as WorkBuddyNavigationNotice {
                     // WorkBuddy accepted the specific route and can still report the read asynchronously.
                     throw notice
+                } catch AntigravityRuntimeError.conversationUnconfirmedAfterActivation {
+                    try Task.checkCancellation()
+                    guard sessionAccessAllowed() else { throw AgentSessionPrivacyError.accessRequired }
+                    DebugFileLogger.log("agent navigation provider=antigravity activated=true conversation_unconfirmed=true")
+                    return .applicationOnly
                 } catch {
                     DebugFileLogger.log("agent navigation provider=\(application.rawValue) session_open_error=\((error as NSError).code)")
                 }
@@ -413,8 +426,7 @@ final class AgentDesktopLauncherService: @unchecked Sendable {
                 throw AgentDesktopLauncherError.invalidSessionIdentifier
             }
             try validateApplication(applicationURL, application: application)
-            try await AntigravityDesktopNavigator.open(sessionID: sessionID, applicationURL: applicationURL,
-                                                       waitForReadReceipt: waitForReadReceipt)
+            try await antigravityOpener(sessionID, applicationURL, waitForReadReceipt)
             return
         }
         if application == .claudeCode, let sessionID {

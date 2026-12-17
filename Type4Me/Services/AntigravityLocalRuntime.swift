@@ -6,6 +6,7 @@ import Security
 /// Failure categories deliberately omit native tokens, conversation text and URLs.
 enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
     case unavailable, untrustedRuntime, invalidRegistry, invalidResponse, responseTooLarge, navigationUnavailable, warmingUp
+    case conversationUnconfirmedAfterActivation
 
     var errorDescription: String? {
         switch self {
@@ -19,6 +20,8 @@ enum AntigravityRuntimeError: Error, LocalizedError, Equatable {
             return L("无法读取 Antigravity 的当前状态。", "Could not read the current Antigravity state.")
         case .navigationUnavailable:
             return L("暂时无法定位 Antigravity 会话，请打开该应用后重试。", "Could not locate the Antigravity conversation. Open the app and try again.")
+        case .conversationUnconfirmedAfterActivation:
+            return AgentConversationOpenResult.applicationOnlyMessage(.antigravity, language: AppLanguage.current)
         }
     }
 }

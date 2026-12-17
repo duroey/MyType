@@ -621,6 +621,32 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testAntigravityFallbackActivatesOnlyIfTheNativeRouteDidNot() async throws {
+        let app = try makeApplication(named: "Antigravity.app", application: .antigravity)
+        let session = AgentSessionDescriptor(sessionID: UUID().uuidString.lowercased(), application: .antigravity,
+            title: "Result", workspacePath: nil, updatedAt: 1, matchTexts: [], openCapability: .antigravityLocalNavigation)
+        for activated in [true, false] {
+            let recorder = Recorder()
+            let service = makeService(recorder: recorder, antigravityOpener: { id, url, waitForReadReceipt in
+                XCTAssertEqual(id, session.sessionID)
+                XCTAssertEqual(url, app)
+                XCTAssertTrue(waitForReadReceipt)
+                guard activated else { throw AntigravityRuntimeError.navigationUnavailable }
+                recorder.recordOpen(url, destinationURL: nil)
+                throw AntigravityRuntimeError.conversationUnconfirmedAfterActivation
+            })
+            let inbox = AgentInboxStore()
+            inbox.apply(.init(session: session, status: .completed, completionID: "turn"))
+            defer { inbox.cancelCompletionAlerts() }
+            let result = try await service.openExistingConversation(session, inbox: inbox,
+                sessionAccessAllowed: { true }, allowApplicationFallback: true)
+            XCTAssertEqual(result, .applicationOnly)
+            XCTAssertEqual(recorder.opens.map { $0.0 }, [app])
+            XCTAssertEqual(inbox.items.first?.isUnread, true)
+        }
+    }
+
+    @MainActor
     func testRejectedExactRouteFallsBackAndKeepsUnreadCompletion() async throws {
         let app = try makeApplication(named: "Codex.app", application: .codex)
         let recorder = Recorder()
@@ -1121,6 +1147,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
     ///   applicationLookup: Optional Launch Services result provider.
     ///   executableValidator: Optional command presence provider.
     ///   applicationOpener: Optional opener override for failure tests.
+    ///   antigravityOpener: Optional native activation and conversation confirmation fixture.
     ///   nativeNoFolderOpener: Folderless route override, isolated from installed apps.
     ///   commandRunner: Optional helper override for version and handoff tests.
     ///
@@ -1132,6 +1159,7 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
         applicationLookup: @escaping AgentDesktopLauncherService.ApplicationLookup = { _ in nil },
         executableValidator: @escaping AgentDesktopLauncherService.ExecutableValidator = { _ in false },
         applicationOpener: AgentDesktopLauncherService.ApplicationOpener? = nil,
+        antigravityOpener: AgentDesktopLauncherService.AntigravityOpener? = nil,
         nativeNoFolderOpener: AgentDesktopLauncherService.NativeNoFolderOpener? = nil,
         commandRunner: AgentDesktopLauncherService.CommandRunner? = nil
     ) -> AgentDesktopLauncherService {
@@ -1143,6 +1171,10 @@ final class AgentDesktopLauncherServiceTests: XCTestCase {
             executableValidator: executableValidator,
             applicationOpener: applicationOpener ?? { appURL, destinationURL in
                 recorder.recordOpen(appURL, destinationURL: destinationURL)
+            },
+            antigravityOpener: antigravityOpener ?? { _, _, _ in
+                XCTFail("Native Antigravity opening was not expected")
+                throw StubError.rejected
             },
             nativeNoFolderOpener: nativeNoFolderOpener ?? { _, _ in
                 XCTFail("Native No Folder opening was not expected")
