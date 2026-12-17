@@ -1821,6 +1821,7 @@ final class AppState {
             agentRoutingResult = nil
             processingFailureFeedback = nil
             deliveryFeedbackOutcome = nil
+            visibleNotice = nil
             if previousDeliveryNotice == .visible { previousDeliveryNotice = .none }
         }
     }
@@ -1832,8 +1833,24 @@ final class AppState {
     var processingLabelOverride: String?
     var processingFinishTime: Date?
     var pinsTranscriptPopup = false
+    private enum NoticeContent: Equatable {
+        case text(String)
+        case voice(FocusVoiceSubmissionMonitor.Notice)
+
+        func message(for language: AppLanguage) -> String {
+            switch self {
+            case .text(let message): return message
+            case .voice(let notice): return notice.message(language: language)
+            }
+        }
+
+        var displayDuration: Duration {
+            self == .voice(.submissionHint) ? .seconds(4) : .seconds(2)
+        }
+    }
+    private var visibleNotice: NoticeContent?
     private struct TransientNotification {
-        let message: String
+        let content: NoticeContent
         let expiresAt: ContinuousClock.Instant
     }
 
@@ -2169,15 +2186,27 @@ final class AppState {
             pendingTransientNotification = nil
             return
         }
-        guard barPhase == .hidden || barPhase == .focusWaiting else {
+        showNotice(.text(message), delay: delay)
+    }
+
+    /// A quick Return may confirm the sample while the first-use hint is still visible.
+    func showVoiceCalibrationNotice(_ notice: FocusVoiceSubmissionMonitor.Notice) {
+        if let pendingTransientNotification, pendingTransientNotification.content != .voice(.submissionHint) { return }
+        let content = NoticeContent.voice(notice)
+        showNotice(content, delay: content.displayDuration)
+    }
+
+    private func showNotice(_ content: NoticeContent, delay: Duration) {
+        let replacesHint = barPhase == .done && visibleNotice == .voice(.submissionHint)
+        guard barPhase == .hidden || barPhase == .focusWaiting || replacesHint else {
             pendingTransientNotification = TransientNotification(
-                message: message,
+                content: content,
                 expiresAt: .now.advanced(by: delay)
             )
             DebugFileLogger.log("transient notice deferred phase=\(barPhase)")
             return
         }
-        presentTransientNotification(message, delay: delay)
+        presentTransientNotification(content, delay: delay)
     }
 
     func cancel() {
@@ -2368,6 +2397,7 @@ final class AppState {
     ///   Localized result feedback, or the original message for custom notices.
     func feedbackMessage(for language: AppLanguage) -> String {
         if previousDeliveryNotice == .visible { return Self.previousDeliveryMessage(for: language) }
+        if let visibleNotice { return visibleNotice.message(for: language) }
         return processingFailureFeedback?.message(english: language == .en)
             ?? agentRoutingResult?.message(language: language)
             ?? deliveryFeedbackOutcome?.completionMessage(for: language)
@@ -2398,8 +2428,8 @@ final class AppState {
 
     private func finishHidingPanel() {
         if presentPendingDeliveryNotice() { return }
-        if let message = takePendingTransientNotification() {
-            presentTransientNotification(message, delay: .seconds(2))
+        if let content = takePendingTransientNotification() {
+            presentTransientNotification(content, delay: content.displayDuration)
         } else {
             onHidePanel?()
         }
@@ -2441,14 +2471,19 @@ final class AppState {
     /// Presents the current notice and retires any older deferred notice.
     ///
     /// Args:
-    ///   message: Localized notice text.
+    ///   content: The notice to render in the current interface language.
     ///   delay: Time before the floating bar hides this notice.
-    private func presentTransientNotification(_ message: String, delay: Duration) {
+    private func presentTransientNotification(_ content: NoticeContent, delay: Duration) {
         pendingTransientNotification = nil
         feedbackKind = .standard
-        feedbackMessage = message
+        feedbackMessage = content.message(for: .current)
+        visibleNotice = content
         DebugFileLogger.log("transient notice presented phase=\(barPhase)")
-        companionTerminalOutcome = .warning
+        switch content {
+        case .text: companionTerminalOutcome = .warning
+        case .voice(.submissionHint): companionTerminalOutcome = .neutral
+        case .voice(.calibrated): companionTerminalOutcome = .success
+        }
         barPhase = .done
         onShowPanel?()
         scheduleAutoHide(for: .done, delay: delay)
@@ -2457,8 +2492,8 @@ final class AppState {
     /// Consumes a pending notice only while it still describes a recent event.
     ///
     /// Returns:
-    ///   The recent notice text, or nil when absent or expired.
-    private func takePendingTransientNotification() -> String? {
+    ///   The recent notice, or nil when absent or expired.
+    private func takePendingTransientNotification() -> NoticeContent? {
         let notification = pendingTransientNotification
         pendingTransientNotification = nil
         guard let notification else { return nil }
@@ -2466,7 +2501,7 @@ final class AppState {
             DebugFileLogger.log("transient notice discarded reason=expired")
             return nil
         }
-        return notification.message
+        return notification.content
     }
 
     /// Presents an actual result with a separately typed companion outcome.

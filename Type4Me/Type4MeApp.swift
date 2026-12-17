@@ -1276,6 +1276,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        inputDeviceChangeObservers.append(NotificationCenter.default.addObserver(
+            forName: FocusVoiceSubmissionMonitor.noticePosted, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let notice = notification.object as? FocusVoiceSubmissionMonitor.Notice else { return }
+            MainActor.assumeIsolated { self?.appState.showVoiceCalibrationNotice(notice) }
+        })
     }
 
     /// Applies focus policy only when the effective microphone changes after startup.

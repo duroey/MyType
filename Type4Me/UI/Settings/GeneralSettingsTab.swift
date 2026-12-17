@@ -788,6 +788,7 @@ struct GeneralSettingsTab: View, SettingsCardHelpers {
             focusWakeupRow
             if focusWakeupEnabled {
                 VStack(alignment: .leading, spacing: 0) {
+                    FocusVoiceCalibrationGuide(placement: .settings)
                     SettingsDivider()
                     focusWakeupModeRow
                     SettingsDivider()

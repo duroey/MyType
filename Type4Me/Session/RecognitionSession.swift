@@ -4200,7 +4200,9 @@ actor RecognitionSession {
                 let effectiveShouldTrackLearning = !isManualInput && effectiveLearningPlan.shouldTrackInjection
                 if let voiceStandardSample, receiptSettings.privacyPolicyAvailable,
                    !receiptSettings.isBlacklisted(bundleIdentifier: actualBundleID) {
-                    await FocusVoiceSubmissionMonitor.shared.observe(voiceStandardSample, in: context)
+                    await FocusVoiceSubmissionMonitor.shared.observe(
+                        voiceStandardSample, in: context, isMessaging: actualCategory == .messaging
+                    )
                     guard !Task.isCancelled, sessionGeneration == myGeneration else { return }
                 }
                 guard Self.trackedCaptureAuthorization(

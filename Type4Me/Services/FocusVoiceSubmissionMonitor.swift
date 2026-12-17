@@ -6,13 +6,17 @@ import Carbon.HIToolbox
 @MainActor
 final class FocusVoiceSubmissionMonitor {
     static let shared = FocusVoiceSubmissionMonitor()
+    nonisolated static let confirmationSeconds = 60
+    nonisolated static let noticePosted = Notification.Name("Type4MeFocusVoiceCalibrationNotice")
+    enum Notice: Sendable { case submissionHint, calibrated }
 
+    private var promptedMicrophones: Set<String> = []
     private var observationID: UUID?
     private var keyMonitor: Any?
     private var expiry: Task<Void, Never>?
     private var verification: Task<Void, Never>?
 
-    func observe(_ sample: FocusVoiceStandard.Sample, in context: TrackedInjectionContext) {
+    func observe(_ sample: FocusVoiceStandard.Sample, in context: TrackedInjectionContext, isMessaging: Bool) {
         stop()
         guard needsSample(sample) else { return }
         let id = UUID()
@@ -27,8 +31,12 @@ final class FocusVoiceSubmissionMonitor {
             }
         }
         guard keyMonitor != nil else { stop(); return }
+        // Offer the hint at most once per microphone in this app session, never in a document or terminal.
+        if isMessaging, promptedMicrophones.insert(sample.deviceUID).inserted {
+            NotificationCenter.default.post(name: Self.noticePosted, object: Notice.submissionHint)
+        }
         expiry = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(60)) }
+            do { try await Task.sleep(for: .seconds(Self.confirmationSeconds)) }
             catch { return }
             guard let self, self.observationID == id else { return }
             self.stop()
@@ -70,6 +78,7 @@ final class FocusVoiceSubmissionMonitor {
                 if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     if FocusVoiceStandard.record(sample) {
                         DebugFileLogger.log("focus wakeup: voice standard set rms=\(sample.rms)")
+                        NotificationCenter.default.post(name: Self.noticePosted, object: Notice.calibrated)
                     }
                     self.stop()
                     return

@@ -65,6 +65,8 @@ struct HomeDashboardView: View {
             header
                 .padding(.bottom, 22)
 
+            FocusVoiceCalibrationGuide(placement: .home(addShortcut: addBinding))
+
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 18) {
                     primaryColumn
@@ -1002,7 +1004,7 @@ struct HomeActivitySummary: Equatable {
     }
 }
 
-private extension View {
+extension View {
     func dashboardCard() -> some View {
         background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)

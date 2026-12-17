@@ -92,7 +92,8 @@ struct SetupWizardView: View {
                 }
                 VStack(spacing: 24) {
                     instructionRow("waveform", L("说出你的想法", "Speak naturally"),
-                                   L("用快捷键开始口述，无需切换当前应用。", "Start dictating with a shortcut, right in the app you use."))
+                                   L("用快捷键在当前应用听写。首次使用自动聚焦听写时，首页会引导你校准说话音量。",
+                                     "Dictate with a shortcut in your current app. Home shows you how to calibrate your speaking volume for Focus Auto Dictation."))
                     instructionRow("text.cursor", L("文字到达光标", "Text where you need it"),
                                    L("结束录音后，文字自动输入到光标位置。", "Finish speaking and your words appear at the cursor."))
                     instructionRow("slider.horizontal.3", L("按你的方式工作", "Make it yours"),
