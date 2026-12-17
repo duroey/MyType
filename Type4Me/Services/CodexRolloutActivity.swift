@@ -33,6 +33,7 @@ struct CodexRolloutActivity {
         var running: [String: Running] = [:]
         var settled: Set<String> = []
         var terminalUpdates: [AgentInboxUpdate] = []
+        var stoppedWriters: [String: CodexInboxTurn] = [:]
     }
 
     private enum Turn: Equatable {
@@ -181,14 +182,14 @@ struct CodexRolloutActivity {
 
     /// Counts live turns and returns terminal events first seen during this monitoring lifetime.
     mutating func snapshot(loadSessions: () throws -> [AgentSessionDescriptor]) -> Snapshot {
-        let writers = activeWriters()
-        if !writers.isEmpty, let refreshed = try? loadSessions() { sessions = refreshed }
+        let writers = scanWriters()
+        if !writers.active.isEmpty, let refreshed = try? loadSessions() { sessions = refreshed }
 
         var result = Snapshot()
         var retained: Set<String> = []
         for session in sessions where session.application == .codex && !Task.isCancelled {
             guard let id = UUID(uuidString: session.sessionID) else { continue }
-            let writerStartedAt = writers[id]
+            let writerStartedAt = writers.active[id]
             guard writerStartedAt != nil || cursors[session.id] != nil else { continue }
             let previous = cursors[session.id]?.turn
             let turn = readTurn(for: session)
@@ -197,6 +198,11 @@ struct CodexRolloutActivity {
                 if let writerStartedAt, let startedAt = identity.startedAt, startedAt >= writerStartedAt {
                     result.running[session.id] = .init(session: session, turn: identity, preview: preview,
                                                        questions: questions.pending, answered: questions.answered)
+                } else if case .running(let prior, _, _) = previous, prior == identity,
+                          writerStartedAt != nil || writers.confirmedAbsent(id) {
+                    // A paused client can release its lock without appending turn_aborted.
+                    // A later writer opening the old transcript does not resume that turn.
+                    result.stoppedWriters[session.id] = identity
                 }
             case .ended(let outcome):
                 result.settled.insert(session.id)
@@ -215,37 +221,60 @@ struct CodexRolloutActivity {
             if retained.count >= configuration.maximumSessions { break }
         }
         cursors = cursors.filter { retained.contains($0.key) }
-        if writers.isEmpty { sessions.removeAll() }
+        if writers.active.isEmpty { sessions.removeAll() }
         return result
     }
 
-    private func activeWriters() -> [UUID: Date] {
-        let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)
-        guard let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
-            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return [:] }
+    private struct WriterScan {
         var active: [UUID: Date] = [:]
-        for entry in entries.prefix(configuration.maximumRegistryEntries) {
-            guard let file = entry as? URL, file.pathExtension == "lock",
-                  let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
-                  let startedAt = writerStart(file) else { continue }
-            active[id] = startedAt
+        var inactive: Set<UUID> = []
+        var unreadable: Set<UUID> = []
+        var complete = false
+
+        func confirmedAbsent(_ id: UUID) -> Bool {
+            active[id] == nil && !unreadable.contains(id) && (complete || inactive.contains(id))
         }
-        return active
     }
 
-    /// Query the kernel's advisory lock state without acquiring a lock on Codex's file.
-    private func writerStart(_ url: URL) -> Date? {
+    private func scanWriters() -> WriterScan {
+        let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)
+        var scan = WriterScan()
+        var failed = false
+        guard FileManager.default.isReadableFile(atPath: directory.path),
+              let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles],
+                errorHandler: { _, _ in failed = true; return true }) else { return scan }
+        for (index, entry) in entries.enumerated() {
+            guard index < configuration.maximumRegistryEntries else { return scan }
+            guard let file = entry as? URL, file.pathExtension == "lock",
+                  let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
+            switch writerState(file) {
+            case .active(let start): scan.active[id] = start
+            case .inactive: scan.inactive.insert(id)
+            case .unavailable: scan.unreadable.insert(id)
+            }
+        }
+        scan.complete = !failed
+        return scan
+    }
+
+    private enum WriterState { case active(Date), inactive, unavailable }
+
+    /// Query the kernel without taking a lock. Failed reads are not evidence of a pause.
+    private func writerState(_ url: URL) -> WriterState {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return errno == ENOENT ? .inactive : .unavailable }
         defer { Darwin.close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, isOwnedFile(info) else { return nil }
+        guard fstat(fd, &info) == 0, isOwnedFile(info) else { return .unavailable }
         var conflict = flock()
         conflict.l_type = Int16(F_WRLCK)
         conflict.l_whence = Int16(SEEK_SET)
-        guard fcntl(fd, F_GETLK, &conflict) == 0, conflict.l_type == Int16(F_WRLCK) else { return nil }
+        guard fcntl(fd, F_GETLK, &conflict) == 0 else { return .unavailable }
+        if conflict.l_type == Int16(F_UNLCK) { return .inactive }
+        guard conflict.l_type == Int16(F_WRLCK) else { return .unavailable }
         let birth = info.st_birthtimespec
-        return Date(timeIntervalSince1970: Double(birth.tv_sec) + Double(birth.tv_nsec / 1_000_000) / 1_000)
+        return .active(Date(timeIntervalSince1970: Double(birth.tv_sec) + Double(birth.tv_nsec / 1_000_000) / 1_000))
     }
 
     private func isOwnedFile(_ info: stat) -> Bool {
@@ -517,8 +546,12 @@ struct CodexInboxActivity {
                     terminal[i].pendingRequests = remaining
                 }
             } else if !nativeOwns(id, turn: previous.turn) {
-                stopped.append(.init(session: previous.session, status: snapshot.settled.contains(id) ? .idle : .unknown,
-                                     pendingRequests: retiring.isEmpty ? nil : remaining))
+                let status: AgentInboxStatus
+                if snapshot.settled.contains(id) { status = .idle }
+                else if snapshot.stoppedWriters[id] == previous.turn { status = .interrupted }
+                else { status = .unknown }
+                stopped.append(.init(session: previous.session, status: status,
+                                     pendingRequests: retiring.isEmpty ? nil : remaining, codexTurn: previous.turn))
             } else if !retiring.isEmpty, let owner = native[id]?.update {
                 stopped.append(.init(session: owner.session, status: owner.status, pendingRequests: remaining,
                                      codexTurn: owner.codexTurn))

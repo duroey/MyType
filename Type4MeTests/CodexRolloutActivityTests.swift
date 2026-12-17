@@ -150,6 +150,77 @@ final class CodexRolloutActivityTests: XCTestCase {
                       "A residual file without a live writer cannot count as active")
     }
 
+    @MainActor
+    func testPausedWriterWithoutTerminalEventLeavesInboxAndCanResume() throws {
+        for removeLock in [false, true] {
+            let fixture = try makeFixture(originator: "codex_exec")
+            defer { try? FileManager.default.removeItem(at: fixture.home) }
+            var activity = CodexRolloutActivity(home: fixture.home)
+            var sources = CodexInboxActivity()
+            let inbox = immediateInbox()
+            inbox.onCompletion = { _ in XCTFail("A pause is not a completion") }
+            let lock = fixture.home.appendingPathComponent("thread-writer-locks/\(sessionID).lock")
+            func poll() -> [AgentInboxUpdate] {
+                sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] }))
+            }
+
+            try append(event("task_started", id: "paused"), to: fixture.transcript)
+            poll().forEach(inbox.apply)
+            XCTAssertEqual(inbox.items.first?.status, .running)
+            try fixture.writer.close()
+            if removeLock { try FileManager.default.removeItem(at: lock) }
+            let stopped = poll()
+            XCTAssertEqual(stopped.map(\.status), [.interrupted])
+            stopped.forEach(inbox.apply)
+            XCTAssertTrue(inbox.items.isEmpty)
+            XCTAssertTrue(poll().isEmpty)
+
+            if removeLock { try Data().write(to: lock) }
+            let resumed = try FileHandle(forWritingTo: lock)
+            defer { try? resumed.close() }
+            XCTAssertEqual(flock(resumed.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+            try append(event("task_started", id: "resumed"), to: fixture.transcript)
+            poll().forEach(inbox.apply)
+            XCTAssertEqual(inbox.items.first?.status, .running)
+            XCTAssertEqual(inbox.items.first?.previewTurn?.id, "resumed")
+        }
+    }
+
+    func testMissingRegistryOrUnreadableTranscriptDoesNotProveAPause() throws {
+        for path in ["thread-writer-locks", "sessions"] {
+            let fixture = try makeFixture()
+            defer { try? FileManager.default.removeItem(at: fixture.home) }
+            var activity = CodexRolloutActivity(home: fixture.home)
+            var sources = CodexInboxActivity()
+            try append(event("task_started", id: "active"), to: fixture.transcript)
+            let started = sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] }))
+            XCTAssertEqual(started.map(\.status), [.running])
+            try fixture.writer.close()
+            try FileManager.default.removeItem(at: fixture.home.appendingPathComponent(path))
+            let lost = sources.receiveRollouts(activity.snapshot(loadSessions: { [fixture.session] }))
+            XCTAssertEqual(lost.map(\.status), [.unknown])
+        }
+    }
+
+    func testStoppedWriterDefersToNativeOwnerAndKeepsPendingRequests() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let session = fixture.session
+        let turn = CodexInboxTurn(id: "active", startedAt: Date())
+        let running = CodexRolloutActivity.Running(session: session, turn: turn, preview: nil)
+        let stopped = CodexRolloutActivity.Snapshot(stoppedWriters: [session.id: turn])
+        let request = AgentInboxRequest(id: "review", kind: .approval, text: "Approval")
+        var sources = CodexInboxActivity()
+        _ = sources.receiveNative(.init(session: session, status: .waiting, pendingRequests: [request], codexTurn: turn))
+        _ = sources.receiveRollouts(.init(running: [session.id: running]))
+        XCTAssertTrue(sources.receiveRollouts(stopped).isEmpty)
+        _ = sources.receiveRollouts(.init(running: [session.id: running]))
+        _ = sources.receiveNative(.init(session: session, status: .unknown))
+        let interrupted = try XCTUnwrap(sources.receiveRollouts(stopped).first)
+        XCTAssertEqual(interrupted.status, .interrupted)
+        XCTAssertNil(interrupted.pendingRequests, "Keep independent requests until their owner resolves them")
+    }
+
     func testLiveCodexRolloutsDoNotDependOnClientOriginator() throws {
         for originator in ["orca_desktop", "codex_cli_rs", "another_codex_client"] {
             let fixture = try makeFixture(originator: originator)
