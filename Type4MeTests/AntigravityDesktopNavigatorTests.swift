@@ -4,7 +4,7 @@ import XCTest
 
 final class AntigravityDesktopNavigatorTests: XCTestCase {
     private let sessionID = "00000000-0000-4000-8000-000000000001"
-    private let httpsPort = 52123
+    private let renderer = AntigravityRenderer(httpPort: 52124, httpsPort: 52123)
     private let debugPort = 52120
 
     /// Retries explicit cold-start transport failures while preserving hard protocol, identity and consent failures.
@@ -85,8 +85,8 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
             maximumBytes: configuration.maximumAntigravityResponseBytes)
         let targets = try JSONDecoder().decode([AntigravityDesktopNavigator.Target].self, from: inventory)
         let target = try AntigravityDesktopNavigator.selectTarget(targets, sessionID: sessionID,
-            httpsPort: endpoint.httpsPort, debugPort: port)
-        let url = try XCTUnwrap(AntigravityDesktopNavigator.socketURL(target: target, httpsPort: endpoint.httpsPort, debugPort: port))
+            renderer: endpoint.renderer, debugPort: port)
+        let url = try XCTUnwrap(AntigravityDesktopNavigator.socketURL(target: target, renderer: endpoint.renderer, debugPort: port))
         let session = AntigravityLocalRuntime.makeSession(configuration: configuration)
         let socket = session.webSocketTask(with: url)
         socket.maximumMessageSize = configuration.maximumAntigravityResponseBytes
@@ -162,11 +162,13 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
 
     /// Builds an exact native UUID route without carrying a previous conversation's project query.
     func testDestinationUsesExactNativeConversation() throws {
-        let url = try AntigravityDesktopNavigator.destinationURL(sessionID: sessionID.uppercased(), httpsPort: httpsPort)
+        let page = try XCTUnwrap(URL(string: "https://127.0.0.1:52123/settings?project=old#section"))
+        let url = try renderer.destinationURL(sessionID: sessionID.uppercased(), on: page)
         XCTAssertEqual(url.absoluteString, "https://127.0.0.1:52123/c/" + sessionID)
         XCTAssertNil(URLComponents(url: url, resolvingAgainstBaseURL: false)?.query)
-        XCTAssertThrowsError(try AntigravityDesktopNavigator.destinationURL(sessionID: "../other", httpsPort: httpsPort))
-        XCTAssertThrowsError(try AntigravityDesktopNavigator.destinationURL(sessionID: sessionID, httpsPort: 65536))
+        XCTAssertThrowsError(try renderer.destinationURL(sessionID: "../other", on: page))
+        let invalid = AntigravityRenderer(httpPort: 52124, httpsPort: 65536)
+        XCTAssertThrowsError(try invalid.destinationURL(sessionID: sessionID, on: page))
     }
 
     /// Requires Electron's browser identifier as well as a valid exact port spelling.
@@ -183,8 +185,38 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
         let other = target(id: "A", url: "https://127.0.0.1:52123/settings")
         let exact = target(id: "B", url: "https://127.0.0.1:52123/c/" + sessionID + "?project=old-project")
         let result = try AntigravityDesktopNavigator.selectTarget([other, exact], sessionID: sessionID,
-                                                                  httpsPort: httpsPort, debugPort: debugPort)
+                                                                  renderer: renderer, debugPort: debugPort)
         XCTAssertEqual(result.id, "B")
+    }
+
+    /// Newer Hub builds display /c/<UUID>?project=… on the daemon's HTTP listener.
+    func testHTTPHubRecognizesTheOpenConversationWithoutChangingOrigins() throws {
+        let address = "http://127.0.0.1:52124/c/" + sessionID + "?project=old-project"
+        let page = try XCTUnwrap(URL(string: address))
+        XCTAssertTrue(renderer.matchesConversationURL(page, sessionID: sessionID))
+        XCTAssertTrue(AntigravityDesktopNavigator.confirmsConversation(receipt(address), sessionID: sessionID,
+                                                                        renderer: renderer))
+        let result = try AntigravityDesktopNavigator.selectTarget([
+            target(id: "A", url: "https://127.0.0.1:52123/settings"),
+            target(id: "B", url: address),
+        ], sessionID: sessionID, renderer: renderer, debugPort: debugPort)
+        XCTAssertEqual(result.id, "B")
+        let other = "00000000-0000-4000-8000-000000000002"
+        XCTAssertFalse(renderer.matchesConversationURL(page, sessionID: other))
+        XCTAssertEqual(try renderer.destinationURL(sessionID: other, on: page).absoluteString,
+                       "http://127.0.0.1:52124/c/" + other)
+    }
+
+    func testHTTPHubRejectsMixedListenersAndUnverifiedOrigins() throws {
+        for origin in [
+            "http://127.0.0.1:52123", "https://127.0.0.1:52124", "http://127.0.0.1:52125",
+            "http://localhost:52124", "http://example.com:52124", "http://user@127.0.0.1:52124",
+            "ws://127.0.0.1:52124", "http://127.0.0.1",
+        ] {
+            let page = try XCTUnwrap(URL(string: origin + "/c/" + sessionID))
+            XCTAssertFalse(renderer.matchesConversationURL(page, sessionID: sessionID))
+            XCTAssertThrowsError(try renderer.destinationURL(sessionID: sessionID, on: page))
+        }
     }
 
     /// Does not choose splash pages, remote sites, other native ports or embedded browser targets.
@@ -199,17 +231,17 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
             target(id: "G", url: "https://127.0.0.1:52123/", socket: "ws://127.0.0.1:52120/devtools/page/G?redirect=other")
         ]
         for candidate in rejected {
-            XCTAssertNil(AntigravityDesktopNavigator.socketURL(target: candidate, httpsPort: httpsPort, debugPort: debugPort))
+            XCTAssertNil(AntigravityDesktopNavigator.socketURL(target: candidate, renderer: renderer, debugPort: debugPort))
         }
         XCTAssertThrowsError(try AntigravityDesktopNavigator.selectTarget(rejected, sessionID: sessionID,
-                                                                         httpsPort: httpsPort, debugPort: debugPort))
+                                                                         renderer: renderer, debugPort: debugPort))
     }
 
     /// Matches only a conversation route on the verified local Antigravity renderer.
     func testNativeConversationURLUsesExactConversationAndOrigin() throws {
         let exact = "https://127.0.0.1:52123/c/" + sessionID
-        XCTAssertTrue(AntigravityDesktopNavigator.matchesConversationURL(
-            try XCTUnwrap(URL(string: exact + "?project=example")), sessionID: sessionID, httpsPort: httpsPort
+        XCTAssertTrue(renderer.matchesConversationURL(
+            try XCTUnwrap(URL(string: exact + "?project=example")), sessionID: sessionID
         ))
         for invalid in [
             "https://127.0.0.1:52123/c/00000000-0000-4000-8000-000000000002",
@@ -220,8 +252,8 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
             exact + "/more",
             "https://127.0.0.1:52123/?conversation=" + sessionID,
         ] {
-            XCTAssertFalse(AntigravityDesktopNavigator.matchesConversationURL(
-                try XCTUnwrap(URL(string: invalid)), sessionID: sessionID, httpsPort: httpsPort
+            XCTAssertFalse(renderer.matchesConversationURL(
+                try XCTUnwrap(URL(string: invalid)), sessionID: sessionID
             ))
         }
     }
@@ -246,14 +278,14 @@ final class AntigravityDesktopNavigatorTests: XCTestCase {
     /// Requires the root frame's exact conversation and origin rather than an incidental child-frame match.
     func testReceiptConfirmsOnlyExactRootFrame() {
         let url = "https://127.0.0.1:52123/c/" + sessionID
-        XCTAssertTrue(AntigravityDesktopNavigator.confirmsConversation(receipt(url), sessionID: sessionID, httpsPort: httpsPort))
+        XCTAssertTrue(AntigravityDesktopNavigator.confirmsConversation(receipt(url), sessionID: sessionID, renderer: renderer))
         XCTAssertFalse(AntigravityDesktopNavigator.confirmsConversation(receipt("https://example.com/c/" + sessionID),
-                                                                        sessionID: sessionID, httpsPort: httpsPort))
+                                                                        sessionID: sessionID, renderer: renderer))
         XCTAssertFalse(AntigravityDesktopNavigator.confirmsConversation(receipt("https://127.0.0.1:52123/settings"),
-                                                                        sessionID: sessionID, httpsPort: httpsPort))
+                                                                        sessionID: sessionID, renderer: renderer))
         let childOnly: [String: Any] = ["frameTree": ["frame": ["url": "https://127.0.0.1:52123/"],
                                                      "childFrames": [["frame": ["url": url]]]]]
-        XCTAssertFalse(AntigravityDesktopNavigator.confirmsConversation(childOnly, sessionID: sessionID, httpsPort: httpsPort))
+        XCTAssertFalse(AntigravityDesktopNavigator.confirmsConversation(childOnly, sessionID: sessionID, renderer: renderer))
     }
 
     /// Constructs one pure debugger target fixture without connecting to an application.

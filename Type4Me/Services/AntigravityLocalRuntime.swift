@@ -47,6 +47,7 @@ enum AntigravityLocalRuntime {
 
         var identity: String { "\(process.pid):\(process.startMilliseconds)" }
         var appProcessID: Int32 { appProcess.pid }
+        var renderer: AntigravityRenderer { AntigravityRenderer(httpPort: httpPort, httpsPort: httpsPort) }
 
         /// Rechecks native process generations, the parent relationship and the API listener.
         ///

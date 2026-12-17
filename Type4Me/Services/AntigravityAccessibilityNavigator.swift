@@ -7,10 +7,12 @@ import os
 
 /// Opens an existing conversation through the verified app's own accessibility controls.
 enum AntigravityAccessibilityNavigator {
+    private typealias NativePage = (element: AXUIElement, address: URL)
+
     private struct WindowSnapshot {
         var displaysConversation = false
         var conversationLink: AXUIElement?
-        var hasNativePage = false
+        var nativePage: NativePage?
         var searchButton: AXUIElement?
         var searchField: AXUIElement?
         var matchingPickerItem: AXUIElement?
@@ -41,14 +43,10 @@ enum AntigravityAccessibilityNavigator {
 
         let deadline = ContinuousClock.now + .seconds(configuration.viewingEvidenceMaxAgeSeconds)
         let limit = configuration.maximumAntigravityNavigationElements
-        let pages = accessibleChildren(of: window, limit: limit, deadline: deadline).filter { node in
-            guard ContinuousClock.now < deadline, attribute(node, kAXRoleAttribute) as? String == "AXWebArea",
-                  let address = url(of: node) else { return false }
-            return AntigravityDesktopNavigator.isNativePage(address, httpsPort: endpoint.httpsPort)
-        }
-        guard pages.count == 1, let page = pages.first, let address = url(of: page) else { return nil }
+        guard let (page, address) = nativePage(in: window, renderer: endpoint.renderer,
+                                               limit: limit, deadline: deadline) else { return nil }
         let pageID = address.lastPathComponent
-        guard AntigravityDesktopNavigator.matchesConversationURL(address, sessionID: pageID, httpsPort: endpoint.httpsPort),
+        guard endpoint.renderer.matchesConversationURL(address, sessionID: pageID),
               let summary = summaries[pageID], summary.isTopLevelLocal else { return nil }
 
         let viewedID: String
@@ -128,7 +126,7 @@ enum AntigravityAccessibilityNavigator {
                 // Core Foundation has established the element type.
                 let window = value as! AXUIElement
                 if attribute(window, kAXRoleAttribute) as? String == kAXWindowRole {
-                    let snapshot = inspect(window, sessionID: sessionID, httpsPort: endpoint.httpsPort,
+                    let snapshot = inspect(window, sessionID: sessionID, renderer: endpoint.renderer,
                                            searchTitle: pressed ? nil : searchTitle,
                                            limit: configuration.maximumAntigravityNavigationElements, deadline: deadline)
                     if snapshot.displaysConversation {
@@ -137,19 +135,24 @@ enum AntigravityAccessibilityNavigator {
                             throw AntigravityRuntimeError.navigationUnavailable
                         }
                         try AntigravityLocalRuntime.requireAccess()
+                        DebugFileLogger.log("agent navigation provider=antigravity route=ax confirmed=true selected=\(pressed)")
                         return
                     }
-                    if !pressed, snapshot.hasNativePage, clock.now < deadline {
+                    if !pressed, let page = snapshot.nativePage, clock.now < deadline {
                         try AntigravityLocalRuntime.requireAccess()
                         guard await isActive(endpoint), endpoint.isCurrent(), clock.now < deadline else {
                             throw AntigravityRuntimeError.navigationUnavailable
                         }
                         try AntigravityLocalRuntime.requireAccess()
+                        // The window can finish switching while we inspect its sidebar. Never click
+                        // an old link or open a picker against the newly displayed document.
+                        guard axElement(attribute(application, kAXFocusedWindowAttribute)) == window,
+                              url(of: page.element) == page.address else { continue }
                         // Reinspect immediately after each one-shot action. Only poll when waiting
                         // for the native window to change, never between already available controls.
                         if let link = snapshot.conversationLink, let url = url(of: link),
-                           AntigravityDesktopNavigator.matchesConversationURL(url, sessionID: sessionID,
-                                                                              httpsPort: endpoint.httpsPort) {
+                           url.scheme == page.address.scheme,
+                           endpoint.renderer.matchesConversationURL(url, sessionID: sessionID) {
                             try press(link)
                             pressed = true
                             continue
@@ -179,50 +182,57 @@ enum AntigravityAccessibilityNavigator {
         throw AntigravityRuntimeError.navigationUnavailable
     }
 
+    /// Stop at top-level web areas. A sidebar link, splash screen or embedded document
+    /// must never take precedence over the conversation already shown in the window.
+    private static func nativePage(in window: AXUIElement, renderer: AntigravityRenderer, limit: Int,
+                                   deadline: ContinuousClock.Instant) -> NativePage? {
+        let pages = accessibleChildren(of: window, limit: limit, deadline: deadline).compactMap { node -> NativePage? in
+            guard ContinuousClock.now < deadline, attribute(node, kAXRoleAttribute) as? String == "AXWebArea",
+                  let address = url(of: node), renderer.contains(address) else { return nil }
+            return (node, address)
+        }
+        return pages.count == 1 ? pages.first : nil
+    }
+
     /// Inspects the focused window for its native app surface and exact conversation links.
     ///
     /// Args:
     ///   window: Focused accessibility window of the verified Antigravity process.
     ///   sessionID: Requested conversation UUID.
-    ///   httpsPort: Current verified renderer origin.
+    ///   renderer: Current verified renderer listeners.
     ///   searchTitle: The selected conversation's unique picker label.
     ///   limit: Hard maximum number of accessibility elements to visit.
     ///   deadline: Monotonic bound on scanning.
     /// Returns:
     ///   Exact destination evidence and a selectable native link, when present.
-    private static func inspect(_ window: AXUIElement, sessionID: String, httpsPort: Int,
+    private static func inspect(_ window: AXUIElement, sessionID: String, renderer: AntigravityRenderer,
                                 searchTitle: String?, limit: Int,
                                 deadline: ContinuousClock.Instant) -> WindowSnapshot {
         var result = WindowSnapshot()
-        var elements = [(element: window, insideNativePage: false, insidePicker: false, insideOptions: false)]
+        guard let page = nativePage(in: window, renderer: renderer, limit: limit, deadline: deadline) else { return result }
+        result.nativePage = page
+        if renderer.matchesConversationURL(page.address, sessionID: sessionID) {
+            result.displaysConversation = true
+            return result
+        }
+        var elements = [(element: page.element, insidePicker: false, insideOptions: false)]
         var seen: Set<AXUIElement> = []
         var cursor = 0
 
         while cursor < elements.count, ContinuousClock.now < deadline, !Task.isCancelled {
-            let (element, insideNativePage, insidePicker, insideOptions) = elements[cursor]
+            let (element, insidePicker, insideOptions) = elements[cursor]
             cursor += 1
             guard seen.insert(element).inserted,
                   let role = attribute(element, kAXRoleAttribute) as? String else { continue }
-            var trusted = insideNativePage
-            if role == "AXWebArea" {
-                // A nested web area cannot prove the Hub view or supply a native conversation link.
-                guard !insideNativePage, let page = url(of: element),
-                      AntigravityDesktopNavigator.isNativePage(page, httpsPort: httpsPort) else { continue }
-                trusted = true
-                result.hasNativePage = true
-                if AntigravityDesktopNavigator.matchesConversationURL(page, sessionID: sessionID, httpsPort: httpsPort) {
-                    result.displaysConversation = true
-                    return result
-                }
-            }
-            if trusted, role == "AXLink", let link = url(of: element),
-               AntigravityDesktopNavigator.matchesConversationURL(link, sessionID: sessionID, httpsPort: httpsPort) {
+            if role == "AXWebArea", element != page.element { continue }
+            if role == "AXLink", let link = url(of: element), link.scheme == page.address.scheme,
+               renderer.matchesConversationURL(link, sessionID: sessionID) {
                 result.conversationLink = element
                 return result
             }
             var picker = insidePicker
             var options = insideOptions
-            if trusted, let searchTitle {
+            if let searchTitle {
                 picker = insidePicker || role == "AXDialog"
                     || attribute(element, kAXSubroleAttribute) as? String == "AXApplicationDialog"
                 options = insideOptions || (picker && (role == kAXListRole || role == "AXListBox"))
@@ -240,7 +250,7 @@ enum AntigravityAccessibilityNavigator {
             }
             guard role != kAXApplicationRole, elements.count < limit,
                   let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] else { continue }
-            elements.append(contentsOf: children.prefix(limit - elements.count).map { ($0, trusted, picker, options) })
+            elements.append(contentsOf: children.prefix(limit - elements.count).map { ($0, picker, options) })
         }
         return result
     }
@@ -346,13 +356,9 @@ extension AntigravityAccessibilityNavigator {
 
         /// Gets the exact owner page of the window being navigated.
         func page() -> AXUIElement? {
-            accessibleChildren(of: window, limit: limit, deadline: deadline).first { node in
-                guard attribute(node, kAXRoleAttribute) as? String == "AXWebArea", let address = url(of: node) else {
-                    return false
-                }
-                return AntigravityDesktopNavigator.matchesConversationURL(address, sessionID: route.ownerID,
-                                                                         httpsPort: runtime.httpsPort)
-            }
+            guard let page = nativePage(in: window, renderer: runtime.renderer, limit: limit, deadline: deadline),
+                  runtime.renderer.matchesConversationURL(page.address, sessionID: route.ownerID) else { return nil }
+            return page.element
         }
 
         /// Reads only the bounded layout needed to identify the selected side tab.
@@ -424,44 +430,31 @@ extension AntigravityAccessibilityNavigator {
                                          application: application, window: window,
                                          storage: storageDirectory.appendingPathComponent("app_storage.json"), deadline: deadline)
 
-        if !wasHidden, try await selectMountedSideQuestion(context, foreground: originallyFront) {
-            try await presentSideQuestion(context, app: app, foreground: originallyFront)
-            return
-        }
-
-        var background = originallyFront
+        var revealed = false
         do {
             try await context.requireForeground(originallyFront)
-            if originallyFront == endpoint.appProcessID {
-                // Hiding yields focus to macOS. Unhiding without activation lets Chromium refresh its
-                // accessibility tree while Antigravity stays behind the app macOS just focused.
-                try setHidden(true, for: application)
-                while ContinuousClock.now < deadline {
-                    if app.isHidden, let displaced = await foregroundPID(), displaced != endpoint.appProcessID {
-                        background = displaced
-                        break
-                    }
-                    try await context.poll()
+            // Keep a visible Hub in place. Changing apps just to refresh the accessibility
+            // tree makes a side question look like an application restart.
+            if wasHidden, app.isHidden {
+                try setHidden(false, for: application)
+                revealed = true
+                while app.isHidden, ContinuousClock.now < deadline { try await context.poll() }
+            }
+            guard !app.isHidden, ContinuousClock.now < deadline else { throw AntigravityRuntimeError.navigationUnavailable }
+            if try await selectMountedSideQuestion(context, foreground: originallyFront) == false {
+                try await navigateSideQuestionOwner(context, searchTitle: ownerSearchTitle, foreground: originallyFront)
+                if try await selectMountedSideQuestion(context, foreground: originallyFront) == false {
+                    try await selectFromNewSideTab(context, foreground: originallyFront)
                 }
             }
-            guard background != endpoint.appProcessID else { throw AntigravityRuntimeError.navigationUnavailable }
-            if app.isHidden { try setHidden(false, for: application) }
-            while app.isHidden, ContinuousClock.now < deadline { try await context.poll() }
-            guard !app.isHidden, ContinuousClock.now < deadline else { throw AntigravityRuntimeError.navigationUnavailable }
-            try await context.requireForeground(background)
-
-            try await navigateSideQuestionOwner(context, searchTitle: ownerSearchTitle, foreground: background)
-            if try await selectMountedSideQuestion(context, foreground: background) == false {
-                try await selectFromNewSideTab(context, foreground: background)
-            }
-            try await presentSideQuestion(context, app: app, foreground: background)
+            try await presentSideQuestion(context, app: app, foreground: originallyFront)
         } catch {
-            if endpoint.isCurrent(), app.isHidden != wasHidden {
-                try? setHidden(wasHidden, for: application)
+            if revealed, !app.isHidden, await foregroundPID() == originallyFront, endpoint.isCurrent() {
+                try? setHidden(true, for: application)
             }
-            // Restore the initial foreground only when the user has stayed in the app selected by the hide action.
-            if originallyFront == endpoint.appProcessID, await foregroundPID() == background, endpoint.isCurrent() {
-                _ = await MainActor.run { app.activate(options: []) }
+            if originallyFront == endpoint.appProcessID, !(error is CancellationError), !(error is AgentSessionPrivacyError) {
+                try AntigravityLocalRuntime.requireAccess()
+                throw AntigravityRuntimeError.conversationUnconfirmedAfterActivation
             }
             throw error
         }
@@ -509,7 +502,7 @@ extension AntigravityAccessibilityNavigator {
         return nil
     }
 
-    /// Loads the owner's conversation inside the background window using its exact link or verified picker.
+    /// Loads the owner's conversation in the same window using its exact link or verified picker.
     private static func navigateSideQuestionOwner(_ context: SideQuestionWindow, searchTitle: String?,
                                                   foreground: pid_t) async throws {
         var openedPicker = false
@@ -517,14 +510,15 @@ extension AntigravityAccessibilityNavigator {
         var selected = false
         while ContinuousClock.now < context.deadline {
             try await context.requireForeground(foreground)
-            let snapshot = inspect(context.window, sessionID: context.route.ownerID, httpsPort: context.runtime.httpsPort,
+            let snapshot = inspect(context.window, sessionID: context.route.ownerID, renderer: context.runtime.renderer,
                                    searchTitle: selected ? nil : searchTitle, limit: context.limit, deadline: context.deadline)
             if snapshot.displaysConversation { return }
-            if !selected, snapshot.hasNativePage {
+            if !selected, let page = snapshot.nativePage {
                 try await context.requireForeground(foreground)
+                guard url(of: page.element) == page.address else { continue }
                 if let link = snapshot.conversationLink, let address = url(of: link),
-                   AntigravityDesktopNavigator.matchesConversationURL(address, sessionID: context.route.ownerID,
-                                                                     httpsPort: context.runtime.httpsPort) {
+                   address.scheme == page.address.scheme,
+                   context.runtime.renderer.matchesConversationURL(address, sessionID: context.route.ownerID) {
                     try press(link)
                     selected = true
                 } else if let searchTitle {
@@ -547,7 +541,7 @@ extension AntigravityAccessibilityNavigator {
         throw AntigravityRuntimeError.navigationUnavailable
     }
 
-    /// Uses the background New Tab page's native Side Questions list to open a closed target.
+    /// Uses the New Tab page's native Side Questions list to open a closed target.
     private static func selectFromNewSideTab(_ context: SideQuestionWindow, foreground: pid_t) async throws {
         var openedPane = false
         var requestedNewTab = false
@@ -587,7 +581,7 @@ extension AntigravityAccessibilityNavigator {
         throw AntigravityRuntimeError.navigationUnavailable
     }
 
-    /// Reloads the native list and validates the same background row before performing its selection.
+    /// Reloads the native list and validates the same row before performing its selection.
     private static func pressNewSideQuestion(_ context: SideQuestionWindow, foreground: pid_t) async throws {
         let configuration = context.configuration
         let fresh = try await AntigravityLocalRuntime.summaries(endpoint: context.runtime, configuration: configuration)
@@ -639,7 +633,12 @@ extension AntigravityAccessibilityNavigator {
                 try await context.poll()
             }
         }
-        try await waitForSideQuestion(context, foreground: context.runtime.appProcessID)
+        do {
+            try await waitForSideQuestion(context, foreground: context.runtime.appProcessID)
+        } catch is AntigravityRuntimeError {
+            try AntigravityLocalRuntime.requireAccess()
+            throw AntigravityRuntimeError.conversationUnconfirmedAfterActivation
+        }
     }
 
     /// Gets the normal app window without requiring Antigravity to be frontmost.

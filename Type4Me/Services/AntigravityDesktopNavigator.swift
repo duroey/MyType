@@ -1,6 +1,44 @@
 import AppKit
 import Foundation
 
+/// Hub versions use either of the signed daemon's two loopback listeners.
+/// Keep each scheme paired with its own port, including when reading a link or a view receipt.
+struct AntigravityRenderer: Sendable {
+    let httpPort: Int
+    let httpsPort: Int
+
+    func contains(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.percentEncodedHost == "127.0.0.1", components.user == nil, components.password == nil,
+              let port = components.port, (1...65_535).contains(port), httpPort != httpsPort else { return false }
+        switch components.scheme {
+        case "http": return port == httpPort
+        case "https": return port == httpsPort
+        default: return false
+        }
+    }
+
+    func matchesConversationURL(_ url: URL, sessionID: String) -> Bool {
+        guard contains(url), let identifier = UUID(uuidString: sessionID),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return components.percentEncodedPath == "/c/" + identifier.uuidString.lowercased()
+    }
+
+    /// Stay on the current renderer, dropping any previous project, query or fragment.
+    func destinationURL(sessionID: String, on page: URL) throws -> URL {
+        guard contains(page), let identifier = UUID(uuidString: sessionID) else {
+            throw AntigravityRuntimeError.navigationUnavailable
+        }
+        var components = URLComponents()
+        components.scheme = page.scheme
+        components.host = "127.0.0.1"
+        components.port = page.port
+        components.path = "/c/" + identifier.uuidString.lowercased()
+        guard let url = components.url else { throw AntigravityRuntimeError.navigationUnavailable }
+        return url
+    }
+}
+
 /// Opens one existing conversation in the already running Google desktop app.
 enum AntigravityDesktopNavigator {
     struct Target: Decodable, Sendable {
@@ -86,8 +124,9 @@ enum AntigravityDesktopNavigator {
         try validate(endpoint: endpoint, debugPort: debugPort)
         let targets = try JSONDecoder().decode([Target].self, from: data)
         guard targets.count <= configuration.maximumSessions else { throw AntigravityRuntimeError.responseTooLarge }
-        let target = try selectTarget(targets, sessionID: identifier, httpsPort: endpoint.httpsPort, debugPort: debugPort)
-        guard let socketURL = socketURL(target: target, httpsPort: endpoint.httpsPort, debugPort: debugPort) else {
+        let renderer = endpoint.renderer
+        let target = try selectTarget(targets, sessionID: identifier, renderer: renderer, debugPort: debugPort)
+        guard let socketURL = socketURL(target: target, renderer: renderer, debugPort: debugPort) else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
         let session = AntigravityLocalRuntime.makeSession(configuration: configuration)
@@ -104,18 +143,18 @@ enum AntigravityDesktopNavigator {
         try await withTaskCancellationHandler {
             socket.resume()
             let initial = try await connection.command("Page.getFrameTree")
-            guard let initialURL = rootFrameURL(initial), isNativePage(initialURL, httpsPort: endpoint.httpsPort) else {
+            guard let initialURL = rootFrameURL(initial), renderer.contains(initialURL) else {
                 throw AntigravityRuntimeError.navigationUnavailable
             }
-            if !confirmsConversation(initial, sessionID: identifier, httpsPort: endpoint.httpsPort) {
-                let destination = try destinationURL(sessionID: identifier, httpsPort: endpoint.httpsPort)
+            if !renderer.matchesConversationURL(initialURL, sessionID: identifier) {
+                let destination = try renderer.destinationURL(sessionID: identifier, on: initialURL)
                 let acknowledgement = try await connection.command("Page.navigate", parameters: ["url": destination.absoluteString])
                 guard acknowledgement["errorText"] == nil else { throw AntigravityRuntimeError.navigationUnavailable }
                 var confirmed = !waitForReadReceipt
                 for attempt in 0..<configuration.maximumSnapshotRetries {
                     if confirmed { break }
                     let current = try await connection.command("Page.getFrameTree")
-                    if confirmsConversation(current, sessionID: identifier, httpsPort: endpoint.httpsPort) {
+                    if confirmsConversation(current, sessionID: identifier, renderer: renderer) {
                         confirmed = true
                         break
                     }
@@ -132,7 +171,7 @@ enum AntigravityDesktopNavigator {
                 guard let application = NSRunningApplication(processIdentifier: endpoint.appProcessID),
                       application.bundleIdentifier == "com.google.antigravity",
                       application.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == endpoint.applicationURL,
-                      application.activate(options: []) else {
+                      application.isActive || application.activate(options: []) else {
                     throw AntigravityRuntimeError.navigationUnavailable
                 }
             }
@@ -293,17 +332,20 @@ enum AntigravityDesktopNavigator {
     /// Args:
     ///   targets: Bounded debugger target inventory.
     ///   sessionID: Native UUID chosen by the user.
-    ///   httpsPort: Verified app renderer origin.
+    ///   renderer: Verified local renderer listeners.
     ///   debugPort: Verified main-process debugging listener.
     /// Returns:
     ///   A native renderer with a matching same-listener WebSocket endpoint.
     /// Raises:
     ///   AntigravityRuntimeError: No verified native renderer is currently open.
-    static func selectTarget(_ targets: [Target], sessionID: String, httpsPort: Int, debugPort: Int) throws -> Target {
-        let candidates = targets.filter { socketURL(target: $0, httpsPort: httpsPort, debugPort: debugPort) != nil }
+    static func selectTarget(_ targets: [Target], sessionID: String, renderer: AntigravityRenderer, debugPort: Int) throws -> Target {
+        let candidates = targets.filter { socketURL(target: $0, renderer: renderer, debugPort: debugPort) != nil }
             .sorted { $0.id < $1.id }
         guard UUID(uuidString: sessionID) != nil,
-              let target = candidates.first(where: { URL(string: $0.url)?.path == "/c/" + sessionID.lowercased() })
+              let target = candidates.first(where: { target in
+                  guard let url = URL(string: target.url) else { return false }
+                  return renderer.matchesConversationURL(url, sessionID: sessionID)
+              })
                 ?? candidates.first else { throw AntigravityRuntimeError.navigationUnavailable }
         return target
     }
@@ -312,13 +354,13 @@ enum AntigravityDesktopNavigator {
     ///
     /// Args:
     ///   target: Target returned by the verified Google main-process debugger.
-    ///   httpsPort: Verified renderer origin port.
+    ///   renderer: Verified local renderer listeners.
     ///   debugPort: Verified debugging port owned by that same main process.
     /// Returns:
     ///   Its exact local WebSocket URL, or nil for splash pages, external pages and mismatched targets.
-    static func socketURL(target: Target, httpsPort: Int, debugPort: Int) -> URL? {
+    static func socketURL(target: Target, renderer: AntigravityRenderer, debugPort: Int) -> URL? {
         guard target.type == "page", isTargetIdentifier(target.id),
-              let pageURL = URL(string: target.url), isNativePage(pageURL, httpsPort: httpsPort),
+              let pageURL = URL(string: target.url), renderer.contains(pageURL),
               let value = target.webSocketDebuggerUrl, let url = URL(string: value),
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == "ws", components.host == "127.0.0.1", components.port == debugPort,
@@ -328,53 +370,17 @@ enum AntigravityDesktopNavigator {
         return url
     }
 
-    /// Builds the native conversation route from a UUID with no inherited project or authentication query.
-    ///
-    /// Args:
-    ///   sessionID: Selected native conversation UUID.
-    ///   httpsPort: Verified renderer HTTPS listener.
-    /// Returns:
-    ///   The exact local app route for that existing conversation.
-    /// Raises:
-    ///   AntigravityRuntimeError: Conversation or origin identity is invalid.
-    static func destinationURL(sessionID: String, httpsPort: Int) throws -> URL {
-        guard let identifier = UUID(uuidString: sessionID)?.uuidString.lowercased(), (1...65_535).contains(httpsPort) else {
-            throw AntigravityRuntimeError.navigationUnavailable
-        }
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "127.0.0.1"
-        components.port = httpsPort
-        components.path = "/c/" + identifier
-        guard let url = components.url else { throw AntigravityRuntimeError.navigationUnavailable }
-        return url
-    }
-
     /// Requires a receipt from the root frame at the exact native conversation path.
     ///
     /// Args:
     ///   result: Result object from Page.getFrameTree, excluding any CDP envelope.
     ///   sessionID: Selected native conversation UUID.
-    ///   httpsPort: Verified renderer origin.
+    ///   renderer: Verified local renderer listeners.
     /// Returns:
     ///   False for a child-frame-only match, external origin or another conversation.
-    static func confirmsConversation(_ result: [String: Any], sessionID: String, httpsPort: Int) -> Bool {
+    static func confirmsConversation(_ result: [String: Any], sessionID: String, renderer: AntigravityRenderer) -> Bool {
         guard let url = rootFrameURL(result) else { return false }
-        return matchesConversationURL(url, sessionID: sessionID, httpsPort: httpsPort)
-    }
-
-    /// Confirms the selected UUID at the verified local renderer origin.
-    ///
-    /// Args:
-    ///   url: Route reported by the native window or its conversation link.
-    ///   sessionID: Previously verified native conversation UUID.
-    ///   httpsPort: Loopback HTTPS port of the signed language server.
-    /// Returns:
-    ///   True for the exact conversation path on that origin.
-    static func matchesConversationURL(_ url: URL, sessionID: String, httpsPort: Int) -> Bool {
-        guard let identifier = UUID(uuidString: sessionID), isNativePage(url, httpsPort: httpsPort),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        return components.percentEncodedPath == "/c/" + identifier.uuidString.lowercased()
+        return renderer.matchesConversationURL(url, sessionID: sessionID)
     }
 
     /// Reads the root frame URL without accepting a matching child frame as navigation evidence.
@@ -387,19 +393,6 @@ enum AntigravityDesktopNavigator {
         guard let tree = result["frameTree"] as? [String: Any], let frame = tree["frame"] as? [String: Any],
               let value = frame["url"] as? String else { return nil }
         return URL(string: value)
-    }
-
-    /// Accepts only the verified app renderer's numeric loopback HTTPS origin.
-    ///
-    /// Args:
-    ///   url: Native target or frame URL.
-    ///   httpsPort: Port belonging to the verified desktop daemon.
-    /// Returns:
-    ///   Whether the URL is the native app origin without embedded credentials.
-    static func isNativePage(_ url: URL, httpsPort: Int) -> Bool {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
-        return components.scheme == "https" && components.host == "127.0.0.1" && components.port == httpsPort
-            && components.user == nil && components.password == nil && (1...65_535).contains(httpsPort)
     }
 
     /// Restricts debugger identifiers to the opaque ASCII form used by Chromium.
