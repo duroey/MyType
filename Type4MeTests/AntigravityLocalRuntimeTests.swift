@@ -67,10 +67,41 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
     func testRegistrationRejectsAliasesAndDuplicatePorts() throws {
         let valid = AntigravityLocalRuntime.Registration(pid: 42, httpPort: 52124, httpsPort: 52123, csrfToken: "token")
         XCTAssertTrue(valid.isValid(filename: "hub_52124.json"))
+        XCTAssertEqual(valid.httpsListener, 52123)
         XCTAssertFalse(valid.isValid(filename: "hub_052124.json"))
         XCTAssertFalse(valid.isValid(filename: "hub_52123.json"))
         let duplicate = AntigravityLocalRuntime.Registration(pid: 42, httpPort: 52124, httpsPort: 52124, csrfToken: "token")
         XCTAssertFalse(duplicate.isValid(filename: "hub_52124.json"))
+    }
+
+    /// An HTTP-only desktop Hub has no HTTPS origin to trust for navigation or viewing receipts.
+    func testHTTPOnlyHubRegistrationAndOrigins() throws {
+        let data = Data("""
+            {"pid":42,"httpPort":52124,"httpsPort":0,"csrfToken":"token","subclientType":"hub"}
+            """.utf8)
+        let hub = try JSONDecoder().decode(AntigravityLocalRuntime.Registration.self, from: data)
+        XCTAssertTrue(hub.isValid(filename: "hub_52124.json"))
+        XCTAssertFalse(hub.isValid(filename: "hub_52125.json"))
+        XCTAssertNil(hub.httpsListener)
+        let renderer = AntigravityRenderer(httpPort: hub.httpPort, httpsPort: hub.httpsListener)
+        XCTAssertTrue(renderer.contains(try XCTUnwrap(URL(string: "http://127.0.0.1:52124/"))))
+        for origin in ["https://127.0.0.1:0", "https://127.0.0.1:52124", "https://127.0.0.1:52123",
+                       "http://127.0.0.1:52125"] {
+            XCTAssertFalse(renderer.contains(try XCTUnwrap(URL(string: origin))))
+        }
+    }
+
+    func testOnlyExplicitHTTPOnlyHubMayOmitHTTPSListener() {
+        for client in [nil, "cli", ""] as [String?] {
+            let record = AntigravityLocalRuntime.Registration(pid: 42, httpPort: 52124, httpsPort: 0,
+                                                               csrfToken: "token", subclientType: client)
+            XCTAssertFalse(record.isValid(filename: "hub_52124.json"))
+        }
+        for (http, https) in [(0, 0), (0, 52123), (52124, -1), (52124, 65536), (52124, 52124)] {
+            let record = AntigravityLocalRuntime.Registration(pid: 42, httpPort: http, httpsPort: https,
+                                                               csrfToken: "token", subclientType: "hub")
+            XCTAssertFalse(record.isValid(filename: "hub_\(http).json"))
+        }
     }
 
     /// Reads the small same-user private record while enforcing the complete byte ceiling.
@@ -176,7 +207,7 @@ final class AntigravityLocalRuntimeTests: XCTestCase {
         let summaries = try AntigravityInboxProjection.decodeSummaries(data)
         XCTAssertTrue(summaries.keys.allSatisfy { UUID(uuidString: $0) != nil })
         let background = try await AntigravityLocalRuntime.backgroundTasks(endpoint: endpoint, configuration: configuration)
-        let schedules = try AntigravityLiveSchedule.candidates(in: background, summaries: summaries)
+        let schedules = try AntigravityBackgroundTasks(data: background, summaries: summaries).schedules
         if let timer = schedules.first(where: {
             Int($0.stepIndex) < (summaries[$0.sessionID]?.stepCount ?? 0)
         }) {

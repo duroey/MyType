@@ -1,24 +1,18 @@
 import Foundation
 
-/// Positive or incomplete evidence about a conversation's live one-shot timer.
-enum AntigravityTimerStatus: Equatable, Sendable {
-    case active, unresolved
+/// A task list can confirm live work even when the foreground executor is idle.
+enum AntigravityBackgroundStatus: Equatable, Sendable {
+    case runningTask, activeTimer, unresolvedTimer
+
+    var isRunning: Bool { self != .unresolvedTimer }
 }
 
-/// Identifies one native background schedule without retaining its description or prompt.
-struct AntigravityLiveSchedule: Hashable, Sendable {
-    let sessionID: String
-    let taskID: String
-    let stepIndex: UInt32
+/// Retains only exact owners and schedule identities, never tool arguments or output.
+struct AntigravityBackgroundTasks {
+    let runningSessions: Set<String>
+    let schedules: [AntigravityLiveSchedule]
 
-    /// Finds live schedule steps in eligible local conversations.
-    ///
-    /// Args:
-    ///   data: Bounded response from the native background task list.
-    ///   summaries: Current native conversation identities and sources.
-    /// Returns:
-    ///   Deduplicated tasks eligible for one-shot timer verification.
-    static func candidates(in data: Data, summaries: [String: AntigravityNativeSummary]) throws -> [Self] {
+    init(data: Data, summaries: [String: AntigravityNativeSummary]) throws {
         struct Response: Decodable {
             struct Entry: Decodable {
                 struct Task: Decodable {
@@ -33,17 +27,45 @@ struct AntigravityLiveSchedule: Hashable, Sendable {
             let tasks: [Entry]?
         }
         let response = try JSONDecoder().decode(Response.self, from: data)
-        let candidates: [Self] = (response.tasks ?? []).compactMap { entry in
+        var sessions = Set<String>()
+        var schedules = Set<AntigravityLiveSchedule>()
+        for entry in response.tasks ?? [] {
             guard let id = entry.conversationId, UUID(uuidString: id) != nil, let summary = summaries[id],
                   summary.isTopLevelLocal, summary.trajectoryMetadata?.sourceMetadata?.sidecar == nil,
-                  let task = entry.task, task.toolName == "schedule", task.isDaemon != true,
-                  let taskID = task.taskId, !taskID.isEmpty, let stepIndex = task.stepIndex else { return nil }
-            return Self(sessionID: id, taskID: taskID, stepIndex: stepIndex)
+                  let task = entry.task, task.isDaemon != true, let tool = task.toolName, !tool.isEmpty,
+                  let taskID = task.taskId, !taskID.isEmpty, let stepIndex = task.stepIndex else { continue }
+            if tool == "schedule" {
+                schedules.insert(.init(sessionID: id, taskID: taskID, stepIndex: stepIndex))
+            } else {
+                sessions.insert(id)
+            }
         }
-        return Set(candidates).sorted {
+        self.runningSessions = sessions
+        self.schedules = schedules.sorted {
             ($0.sessionID, $0.stepIndex, $0.taskID) < ($1.sessionID, $1.stepIndex, $1.taskID)
         }
     }
+
+    /// A verified wake-up takes precedence over ordinary work. An unverified schedule
+    /// cannot hide a running task or independently promote a recurring job.
+    func statuses(classifications: [AntigravityLiveSchedule: Bool]) -> [String: AntigravityBackgroundStatus] {
+        var result = Dictionary(uniqueKeysWithValues: runningSessions.map { ($0, AntigravityBackgroundStatus.runningTask) })
+        for schedule in schedules {
+            if classifications[schedule] == true {
+                result[schedule.sessionID] = .activeTimer
+            } else if classifications[schedule] == nil, result[schedule.sessionID] == nil {
+                result[schedule.sessionID] = .unresolvedTimer
+            }
+        }
+        return result
+    }
+}
+
+/// Identifies one native background schedule without retaining its description or prompt.
+struct AntigravityLiveSchedule: Hashable, Sendable {
+    let sessionID: String
+    let taskID: String
+    let stepIndex: UInt32
 
     /// Classifies the native step matched to this exact live task.
     ///
@@ -100,7 +122,7 @@ struct AntigravityLiveSchedule: Hashable, Sendable {
 }
 
 /// Reuses the classification only while the exact task is listed by the same native runtime.
-struct AntigravityBackgroundTimerObserver {
+struct AntigravityBackgroundTaskObserver {
     private var classifications: [AntigravityLiveSchedule: Bool] = [:]
     private var nextRead = 0
 
@@ -112,17 +134,17 @@ struct AntigravityBackgroundTimerObserver {
     ///   configuration: Existing request and per-poll transcript refresh bounds.
     ///   accessCheck: Shared inbox consent gate.
     /// Returns:
-    ///   Verified or unresolved timers keyed by their exact conversation IDs.
+    ///   Live tasks and timer classifications keyed by their exact conversation IDs.
     mutating func observe(endpoint: AntigravityLocalRuntime.Endpoint,
                           summaries: [String: AntigravityNativeSummary],
                           configuration: AgentNotificationConfiguration,
-                          accessCheck: @Sendable () -> Bool) async throws -> [String: AntigravityTimerStatus] {
+                          accessCheck: @Sendable () -> Bool) async throws -> [String: AntigravityBackgroundStatus] {
         let data = try await AntigravityLocalRuntime.backgroundTasks(endpoint: endpoint, configuration: configuration)
         guard accessCheck() else { throw AgentSessionPrivacyError.accessRequired }
-        let candidates = try AntigravityLiveSchedule.candidates(in: data, summaries: summaries)
-        let live = Set(candidates)
+        let tasks = try AntigravityBackgroundTasks(data: data, summaries: summaries)
+        let live = Set(tasks.schedules)
         classifications = classifications.filter { live.contains($0.key) }
-        let unknown = candidates.filter {
+        let unknown = tasks.schedules.filter {
             classifications[$0] == nil && Int($0.stepIndex) < (summaries[$0.sessionID]?.stepCount ?? 0)
         }
         let count = min(unknown.count, configuration.maximumAntigravityTranscriptReads)
@@ -144,14 +166,6 @@ struct AntigravityBackgroundTimerObserver {
             }
         }
 
-        var observations: [String: AntigravityTimerStatus] = [:]
-        for task in candidates {
-            if classifications[task] == true {
-                observations[task.sessionID] = .active
-            } else if classifications[task] == nil, observations[task.sessionID] == nil {
-                observations[task.sessionID] = .unresolved
-            }
-        }
-        return observations
+        return tasks.statuses(classifications: classifications)
     }
 }

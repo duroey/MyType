@@ -39,7 +39,7 @@ enum AntigravityLocalRuntime {
     struct Endpoint: Sendable {
         let applicationURL: URL
         let httpPort: Int
-        let httpsPort: Int
+        let httpsPort: Int?
         let process: AgentIndexProcessIdentity
         let appProcess: AgentIndexProcessIdentity
         let maximumDescriptors: Int
@@ -49,18 +49,19 @@ enum AntigravityLocalRuntime {
         var appProcessID: Int32 { appProcess.pid }
         var renderer: AntigravityRenderer { AntigravityRenderer(httpPort: httpPort, httpsPort: httpsPort) }
 
-        /// Rechecks native process generations, the parent relationship and the API listener.
+        /// Rechecks native process generations, the parent relationship and every advertised listener.
         ///
         /// Returns:
         ///   True only while both originally verified processes still own this connection.
         func isCurrent() -> Bool {
-            AgentIndexProcessIdentity.read(pid: process.pid) == process
-                && AgentIndexProcessIdentity.read(pid: appProcess.pid) == appProcess
-                && AntigravityLocalRuntime.parentProcessID(process.pid) == appProcess.pid
-                && AntigravityLocalRuntime.ownsLoopbackListener(
-                    pid: process.pid, port: httpPort, maximumDescriptors: maximumDescriptors)
-                && AntigravityLocalRuntime.ownsLoopbackListener(
-                    pid: process.pid, port: httpsPort, maximumDescriptors: maximumDescriptors)
+            guard AgentIndexProcessIdentity.read(pid: process.pid) == process,
+                  AgentIndexProcessIdentity.read(pid: appProcess.pid) == appProcess,
+                  AntigravityLocalRuntime.parentProcessID(process.pid) == appProcess.pid,
+                  AntigravityLocalRuntime.ownsLoopbackListener(
+                    pid: process.pid, port: httpPort, maximumDescriptors: maximumDescriptors) else { return false }
+            guard let httpsPort else { return true }
+            return AntigravityLocalRuntime.ownsLoopbackListener(
+                pid: process.pid, port: httpsPort, maximumDescriptors: maximumDescriptors)
         }
     }
 
@@ -69,6 +70,10 @@ enum AntigravityLocalRuntime {
         let httpPort: Int
         let httpsPort: Int
         let csrfToken: String
+        var subclientType: String?
+
+        // HTTP-only Hub builds explicitly register zero for the disabled HTTPS listener.
+        var httpsListener: Int? { httpsPort == 0 && subclientType == "hub" ? nil : httpsPort }
 
         /// Checks the native record's exact filename, ports and header-safe token.
         ///
@@ -77,9 +82,10 @@ enum AntigravityLocalRuntime {
         /// Returns:
         ///   False for ambiguous filenames, malformed ports or unsafe token bytes.
         func isValid(filename: String) -> Bool {
-            pid > 0 && (1...65_535).contains(httpPort) && (1...65_535).contains(httpsPort)
-                && httpPort != httpsPort && filename == "hub_\(httpPort).json"
-                && AntigravityLocalRuntime.isValidToken(csrfToken)
+            guard pid > 0, (1...65_535).contains(httpPort), filename == "hub_\(httpPort).json",
+                  AntigravityLocalRuntime.isValidToken(csrfToken) else { return false }
+            guard let httpsListener else { return true }
+            return (1...65_535).contains(httpsListener) && httpPort != httpsListener
         }
     }
 
@@ -125,7 +131,7 @@ enum AntigravityLocalRuntime {
                   trustedProcess(pid: parent, identifier: "com.google.antigravity", signingTeam: configuration.antigravitySigningTeamIdentifier) else {
                 continue
             }
-            let endpoint = Endpoint(applicationURL: application, httpPort: record.httpPort, httpsPort: record.httpsPort,
+            let endpoint = Endpoint(applicationURL: application, httpPort: record.httpPort, httpsPort: record.httpsListener,
                                     process: process, appProcess: appProcess,
                                     maximumDescriptors: configuration.maximumAntigravityDescriptors, csrfToken: record.csrfToken)
             guard endpoint.isCurrent() else { continue }

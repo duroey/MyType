@@ -1,11 +1,11 @@
 import AppKit
 import Foundation
 
-/// Hub versions use either of the signed daemon's two loopback listeners.
+/// Hub versions use HTTP and may also advertise an HTTPS loopback listener.
 /// Keep each scheme paired with its own port, including when reading a link or a view receipt.
 struct AntigravityRenderer: Sendable {
     let httpPort: Int
-    let httpsPort: Int
+    let httpsPort: Int?
 
     func contains(_ url: URL) -> Bool {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),

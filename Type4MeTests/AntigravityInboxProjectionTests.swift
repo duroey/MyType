@@ -97,7 +97,7 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         let interim = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Checking again soon")
 
         let waiting = try XCTUnwrap(projection.apply(summaries: [identifier: idle], tails: [identifier: interim],
-                                                     timers: [identifier: .active], runtimeIdentity: "one").first)
+                                                     background: [identifier: .activeTimer], runtimeIdentity: "one").first)
         inbox.apply(waiting)
         XCTAssertEqual(waiting.status, .running)
         XCTAssertEqual(inbox.items.map(\.status), [.running])
@@ -113,7 +113,7 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         let finished = try summary(extra: ["stepCount": 8, "lastModifiedTime": "2033-05-18T03:33:41Z"])
         let final = AntigravityTranscriptTail(stepIndex: 7, date: start.addingTimeInterval(20), text: "Final result")
         let withoutTimerList = projection.apply(summaries: [identifier: finished], tails: [identifier: final],
-                                                timers: nil, runtimeIdentity: "one").first
+                                                background: nil, runtimeIdentity: "one").first
         XCTAssertNil(withoutTimerList?.completionID)
 
         let complete = try XCTUnwrap(projection.apply(summaries: [identifier: finished], tails: [identifier: final],
@@ -136,14 +136,145 @@ final class AntigravityInboxProjectionTests: XCTestCase {
         let idle = try summary(extra: ["annotations": ["lastUserViewTime": "2033-05-18T03:33:31Z"]])
         let progress = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Checking again soon")
         let update = projection.apply(summaries: [identifier: idle], tails: [identifier: progress],
-                                      timers: [identifier: .active], runtimeIdentity: "one").first
+                                      background: [identifier: .activeTimer], runtimeIdentity: "one").first
         XCTAssertEqual(update?.status, .running)
         XCTAssertNil(update?.completionID)
         XCTAssertNil(update?.nativeHasUnreadTurn)
     }
 
-    /// Selects the native schedule only from its owning top-level local conversation.
-    func testTimerCandidatesExcludeDaemonCommandsAndScheduledSidecars() throws {
+    /// The native executor goes idle as soon as it has replied, even with commands still listed.
+    @MainActor
+    func testIdleSessionStaysInInboxUntilLastBackgroundCommandExits() throws {
+        let native = try summary(extra: ["annotations": ["lastUserViewTime": "2033-05-18T03:33:31Z"]])
+        let summaries = [identifier: native]
+        let progress = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Started")
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let inbox = AgentInboxStore()
+        for steps in [[1, 3], [3], [3]] {
+            let entries: [[String: Any]] = steps.map { index in
+                ["conversationId": identifier, "task": ["taskId": "job-\(index)", "toolName": "run_command", "stepIndex": index]]
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["tasks": entries])
+            let tasks = try AntigravityBackgroundTasks(data: data, summaries: summaries)
+            XCTAssertTrue(tasks.schedules.isEmpty)
+            let active = tasks.statuses(classifications: [:])
+            let updates = projection.apply(summaries: summaries, tails: [identifier: progress],
+                                           background: active, runtimeIdentity: "one")
+            updates.forEach { inbox.apply($0) }
+            XCTAssertEqual(inbox.items.map(\.session.sessionID), [identifier])
+            XCTAssertEqual(inbox.items.map(\.status), [.running])
+            XCTAssertNil(updates.first?.completionID)
+            XCTAssertNil(updates.first?.nativeHasUnreadTurn)
+        }
+        let unavailable = try XCTUnwrap(projection.apply(summaries: summaries, tails: [identifier: progress],
+                                                        background: nil, runtimeIdentity: "one").first)
+        inbox.apply(unavailable)
+        XCTAssertNil(unavailable.completionID)
+        XCTAssertEqual(inbox.items.map(\.status), [.unknown])
+
+        let ended = try XCTUnwrap(projection.apply(summaries: summaries, tails: [identifier: progress],
+                                                  background: [:], runtimeIdentity: "one").first)
+        inbox.apply(ended)
+        XCTAssertEqual(ended.status, .idle)
+        XCTAssertNil(ended.completionID)
+        XCTAssertTrue(inbox.items.isEmpty)
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: native))
+
+        // The response can arrive a poll after the command has disappeared, on the same turn.
+        let advanced = try summary(extra: ["stepCount": 8, "lastModifiedTime": "2033-05-18T03:33:41Z"])
+        XCTAssertTrue(projection.needsTail(sessionID: identifier, summary: advanced))
+        let reply = AntigravityTranscriptTail(stepIndex: 7, date: start.addingTimeInterval(20), text: "Done")
+        let late = try XCTUnwrap(projection.apply(summaries: [identifier: advanced], tails: [identifier: reply],
+                                                 runtimeIdentity: "one").first)
+        inbox.apply(late)
+        XCTAssertEqual(inbox.items.map(\.status), [.completed])
+        XCTAssertNotNil(late.completionID)
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: advanced))
+    }
+
+    func testTimerWakesWhileCommandIsStillRunning() throws {
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let active = projection.apply(summaries: [identifier: try summary()], tails: [:],
+                                      background: [identifier: .activeTimer], runtimeIdentity: "one")
+        XCTAssertEqual(active.first?.status, .running)
+        let advanced = try summary(extra: ["stepCount": 8, "lastModifiedTime": "2033-05-18T03:33:41Z"])
+        let reply = AntigravityTranscriptTail(stepIndex: 7, date: start.addingTimeInterval(20), text: "Progress")
+        let command = projection.apply(summaries: [identifier: advanced], tails: [identifier: reply],
+                                       background: [identifier: .runningTask], runtimeIdentity: "one")
+        XCTAssertEqual(command.first?.status, .running)
+        XCTAssertNil(command.first?.completionID)
+        let ended = projection.apply(summaries: [identifier: advanced], tails: [identifier: reply], runtimeIdentity: "one")
+        XCTAssertEqual(ended.first?.status, .idle)
+        XCTAssertNil(ended.first?.completionID)
+        XCTAssertFalse(projection.needsTail(sessionID: identifier, summary: advanced))
+    }
+
+    func testBackgroundTasksIgnoreDaemonsAndUnrelatedOwners() throws {
+        let child = "00000000-0000-4000-8000-000000000002"
+        let cloud = "00000000-0000-4000-8000-000000000003"
+        let sidecar = "00000000-0000-4000-8000-000000000004"
+        let summaries = [
+            identifier: try summary(),
+            child: try summary(extra: ["trajectoryMetadata": ["parentConversationId": identifier]]),
+            cloud: try summary(extra: ["cloud": true]),
+            sidecar: try summary(extra: ["trajectoryMetadata": ["sourceMetadata": ["sidecar": [:]]]]),
+        ]
+        let data = Data("""
+            {"tasks":[
+              {"conversationId":"\(identifier)","task":{"taskId":"daemon","stepIndex":1,"toolName":"run_command","isDaemon":true}},
+              {"conversationId":"\(identifier)","task":{"stepIndex":1,"toolName":"run_command"}},
+              {"conversationId":"\(child)","task":{"taskId":"a","stepIndex":1,"toolName":"run_command"}},
+              {"conversationId":"\(cloud)","task":{"taskId":"b","stepIndex":1,"toolName":"run_command"}},
+              {"conversationId":"\(sidecar)","task":{"taskId":"c","stepIndex":1,"toolName":"run_command"}},
+              {"conversationId":"00000000-0000-4000-8000-000000000005","task":{"taskId":"d","stepIndex":1,"toolName":"run_command"}}
+            ]}
+            """.utf8)
+        let tasks = try AntigravityBackgroundTasks(data: data, summaries: summaries)
+        XCTAssertTrue(tasks.statuses(classifications: [:]).isEmpty)
+    }
+
+    func testBackgroundCommandPrioritizesOlderSessionAndOnlyCompletesWithNewReply() throws {
+        let newer = "00000000-0000-4000-8000-000000000002"
+        let idle = try summary()
+        let recent = try summary(extra: ["lastModifiedTime": "2033-05-18T03:33:35Z"])
+        let foreground = try summary("RUNNING")
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        _ = projection.apply(summaries: [identifier: foreground], tails: [:], runtimeIdentity: "one")
+        let background = [identifier: AntigravityBackgroundStatus.runningTask]
+        let selected = AntigravityInboxProjection.select([newer: recent, identifier: idle], maximum: 1,
+                                                        background: background)
+        XCTAssertEqual(selected.map(\.key), [identifier])
+        let progress = AntigravityTranscriptTail(stepIndex: 4, date: start.addingTimeInterval(10), text: "Started")
+        let running = projection.apply(summaries: [identifier: idle], tails: [identifier: progress],
+                                       background: background, runtimeIdentity: "one")
+        XCTAssertEqual(running.first?.status, .running)
+        XCTAssertNil(running.first?.completionID)
+
+        let finished = try summary(extra: ["stepCount": 8, "lastModifiedTime": "2033-05-18T03:33:41Z"])
+        let final = AntigravityTranscriptTail(stepIndex: 7, date: start.addingTimeInterval(20), text: "Result")
+        let complete = projection.apply(summaries: [identifier: finished], tails: [identifier: final], runtimeIdentity: "one")
+        XCTAssertEqual(complete.first?.status, .completed)
+        XCTAssertNotNil(complete.first?.completionID)
+        let repeated = projection.apply(summaries: [identifier: finished], tails: [identifier: final], runtimeIdentity: "one")
+        XCTAssertNil(repeated.first?.completionID)
+    }
+
+    func testBackgroundTasksRespectPendingRequestsAndCancellation() throws {
+        let waiting = try summary(extra: ["waitingSteps": [["stepIndex": 2, "step": ["status": "CORTEX_STEP_STATUS_WAITING"]]]])
+        let canceled = try summary(reason: "USER_CANCELED")
+        var projection = AntigravityInboxProjection(configuration: .init(), startedAt: start)
+        let pending = projection.apply(summaries: [identifier: waiting], tails: [:],
+                                       background: [identifier: .runningTask], runtimeIdentity: "one")
+        XCTAssertEqual(pending.first?.status, .waiting)
+        XCTAssertEqual(pending.first?.pendingRequests?.count, 1)
+        let interrupted = projection.apply(summaries: [identifier: canceled], tails: [:],
+                                           background: [identifier: .runningTask], runtimeIdentity: "one")
+        XCTAssertEqual(interrupted.first?.status, .interrupted)
+        XCTAssertNil(interrupted.first?.completionID)
+    }
+
+    /// A schedule needs independent step verification even when its owner also has a live command.
+    func testBackgroundCommandsAndSchedulesShareOneOwner() throws {
         let automatedID = "00000000-0000-4000-8000-000000000002"
         let childID = "00000000-0000-4000-8000-000000000003"
         let automated = try summary(extra: ["trajectoryMetadata": ["sourceMetadata": [
@@ -160,11 +291,16 @@ final class AntigravityInboxProjectionTests: XCTestCase {
               {"conversationId":"\(childID)","task":{"taskId":"child","stepIndex":3,"toolName":"schedule"}}
             ]}
             """.utf8)
-        let candidates = try AntigravityLiveSchedule.candidates(in: data, summaries: [
+        let tasks = try AntigravityBackgroundTasks(data: data, summaries: [
             identifier: try summary(), automatedID: automated, childID: child,
         ])
-        XCTAssertEqual(candidates, [.init(sessionID: identifier, taskID: "timer", stepIndex: 3)])
-        XCTAssertTrue(try AntigravityLiveSchedule.candidates(in: Data("{}".utf8), summaries: [:]).isEmpty)
+        XCTAssertEqual(tasks.schedules, [.init(sessionID: identifier, taskID: "timer", stepIndex: 3)])
+        XCTAssertEqual(tasks.statuses(classifications: [:]), [identifier: .runningTask])
+        let timer = try XCTUnwrap(tasks.schedules.first)
+        XCTAssertEqual(tasks.statuses(classifications: [timer: true]), [identifier: .activeTimer])
+        XCTAssertEqual(tasks.statuses(classifications: [timer: false]), [identifier: .runningTask])
+        let empty = try AntigravityBackgroundTasks(data: Data("{}".utf8), summaries: [:])
+        XCTAssertTrue(empty.statuses(classifications: [:]).isEmpty)
     }
 
     /// Requires the exact task identity and distinguishes duration from a non-daemon cron schedule.
