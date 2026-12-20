@@ -54,7 +54,7 @@ hotfix/251-crash-on-launch
 - Keep descriptions specific but compact: prefer `fix/247-agent-context-cleanup`
   over `fix/247-fix-the-problem-reported-in-the-agent-context-issue`.
 - Use the same branch name locally and on its published review branch.
-  `origin/main` is updated only with explicit user authorization.
+  Keep work branches local unless the user requests a review branch.
 - Before merging or opening a PR, rebase or otherwise bring the branch up to
   date with the current `origin/main` as appropriate for the requested
   workflow. Use `--force-with-lease`, never a blind force push, after a
@@ -62,8 +62,12 @@ hotfix/251-crash-on-launch
 - After the change is confirmed in `main`, delete its local and published
   remote branches unless there is an explicitly stated reason to retain them.
   Never delete an integration branch without explicit authorization.
-- `main` is the integration branch. Work directly on it, or push directly to
-  `origin/main`, only when the user explicitly asks for a direct change.
+- `main` is the integration branch. Develop on a short-lived local branch unless
+  explicitly asked to edit `main` directly. The owner has authorized immediate
+  synchronization of completed commits to `duroey/MyType` on GitHub.
+  Unless the user asks for local-only work, push the validated, integrated
+  `main` immediately after each commit and verify the live remote SHA.
+  Keep only `main` on the remote by default.
 
 Existing long-lived feature branches are exceptions until they are merged or
 explicitly retired; do not rename them merely to satisfy this convention.
@@ -75,13 +79,15 @@ Every MyType worktree task must use
 closeout, even when no packaging is requested. The required order is:
 
 **finish the scoped change → validate → commit → integrate into local `main` →
-verify integration → continue the next iteration or delivery.**
+verify integration → push main immediately → verify GitHub → continue the next iteration or delivery.**
 
 - The agent that creates or uses the worktree owns this closeout. Do not leave
   completed work in another checkout and ask the user to remember to merge it.
 - An authorized MyType worktree task includes integrating its completed,
-  validated changes into local `main`; this is not permission to push
-  `origin/main`, publish, or import unrelated upstream history.
+  validated changes into local `main` and immediately syncing `origin/main`.
+  Check the destination and the outgoing commits, then use a normal fast-forward
+  push of `main` only. Resolve divergence without force. This does not authorize
+  publishing binaries, pushing other repositories, or importing unrelated history.
 - Check for concurrent edits in the integration checkout, preserve them, and
   resolve conflicts before proceeding. Verify the task commit is reachable from
   `main`; if a scoped transplant is necessary, record and verify its replacement
@@ -136,7 +142,7 @@ The built binary is at `.build/release/Type4Me`.
 - MyType 正式版当前面向 Apple Silicon。本机打包和覆盖安装直接使用 `scripts/package-app.sh`，设置 `APP_FLAVOR=mytype VARIANT=pure ARCH=arm64` 和递增的 `APP_BUILD`。架构随产品默认值自动选择。按下方 Build Variants 规则处理编译 marker 并在打包后恢复。需要 DMG 时使用 `scripts/build-dmg.sh`，明确要求 Dev 版时使用 `scripts/dev-run.sh`。
 - 本机更新保留已有的豆包离线识别。安装版内含 `Contents/Resources/DoubaoOffline` 时，通过 `DOUBAO_OFFLINE_RUNTIME_DIR` 将该运行时和模型打入候选包，安装前按打包清单验证。该能力可以随 `pure` 变体交付。
 - 打包脚本不负责安装或启动。替换前检查候选应用的标识、版本、架构、签名及 designated requirement，等当前录音结束后再安装；启动后核对实际运行路径、版本与启动日志。
-- Local deployment does not authorize GitHub publication or the archived `official` subscription variant.
+- Local deployment does not authorize publishing a GitHub Release or the archived `official` subscription variant.
 
 ## Build Variants
 
@@ -368,7 +374,7 @@ API keys and other secure values are stored in Keychain, not in this file.
 - Before opening or updating a PR, run `git fetch origin && git rebase origin/main` when the requested workflow calls for a rebase.
 - Resolve conflicts by preserving the intended behavior from both sides and re-run the relevant tests.
 - After rebasing a published work branch, update that branch with `--force-with-lease`; never use a blind force push.
-- Never force-push an integration branch. Direct updates to `origin/main` require explicit user authorization.
+- Never force-push an integration branch. Follow the immediate sync rule above for `origin/main`.
 
 ### Package.swift Conditional Dependencies
 ```swift

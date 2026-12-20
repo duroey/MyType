@@ -1,118 +1,53 @@
-<p align="center">
-  <a href="README.md">简体中文</a> · <b>English</b>
-</p>
-
 # MyType
 
-This repository is [MyType](https://github.com/duroey/MyType), an independently maintained fork of [Type4Me](https://github.com/joewongjc/type4me). It retains voice input and text processing while adding desktop Agent session search, handoff, and a notification inbox.
+[简体中文](README.md) · [Releases](https://github.com/duroey/MyType/releases)
 
-MyType uses `/Applications/MyType.app`, `com.mytype.app`, and `mytype://`; its data lives in `~/Library/Application Support/mytype/`. Follow [this repository's build instructions](CONTRIBUTING.md) for installation. The artwork, demo, and downloads below belong to upstream Type4Me, do not include MyType's Agent features, and must not be used to update a MyType experience build.
+**MyType is the dictation app I use every day on my Mac. I also use it to find work I left open, hand a task to another agent, and get back to the window where the work is happening.**
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/header-en-dark.svg" />
-    <img src="docs/images/header-en.svg" width="100%" alt="Type4Me — voice input for macOS: Say it. Shape it." />
-  </picture>
-</p>
+## Why start with dictation?
 
-<p align="center">
-  <a href="https://github.com/joewongjc/type4me/releases/latest"><img src="https://img.shields.io/github/v/release/joewongjc/type4me?label=release&color=131313" alt="Latest release" /></a>
-  <a href="https://github.com/joewongjc/type4me/releases"><img src="https://img.shields.io/github/downloads/joewongjc/type4me/total?label=downloads&color=3B6FF0" alt="Downloads" /></a>
-  <img src="https://img.shields.io/badge/macOS-14%2B-555" alt="macOS 14+" />
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Proprietary%20%2B%20OSS-555" alt="Proprietary licensing with open-source components" /></a>
-</p>
+Sometimes I have the outline of an idea and I can talk my way through the rest in a few sentences. Put a keyboard in front of me and I start editing the first line. By the time I’m happy with it, I’ve forgotten what I was going to say next.
 
-Type4Me is a free, open-source voice input app for macOS. Hold a hotkey and talk — text streams in at your cursor as you speak. The same hotkey workflow can polish what you said, translate it, ask AI about it, or turn it into a Mac action. You choose the speech engine, the LLM and the prompts; your history stays on your Mac and can be exported anytime.
+I wanted to get the whole thought out while it was still there, in the editor or chat window I was already using. The words should land at the cursor. I could decide later whether to clean them up, rewrite them, or translate them. MyType was originally built on [Type4Me](https://github.com/joewongjc/type4me).
 
-## Upstream Type4Me downloads
+## Why am I still hunting for the right window?
 
-| Edition | Details | Size |
-| --- | --- | --- |
-| ✨ **[Cloud (recommended)](https://github.com/joewongjc/type4me/releases/download/v2.10.0/Type4Me-v2.10.0-cloud.dmg)** | Intel and Apple Silicon. Bring your own speech and LLM API keys; Volcano Engine (Doubao) or Soniox recommended for recognition. [Setup guide](https://my.feishu.cn/wiki/QdEnwBMfUi0mN4k3ucMcNYhUnXr) | ~14 MB |
-| **[Local](https://github.com/joewongjc/type4me/releases/download/v2.10.0/Type4Me-v2.10.0-local-apple-silicon.dmg)** | Apple Silicon only. Bundles SenseVoice + Qwen3-ASR for offline recognition (~8 GB RAM, 32 GB+ Macs recommended). Text processing still needs an API key or local Ollama | ~720 MB |
+Once I started working with several coding agents every day, I kept running into a different problem. Take a request like this one.
 
-Requires macOS 14 (Sonoma) or later. Both editions share the same settings, so you can switch anytime. The app is notarized by Apple; on first launch, grant **Microphone** and **Accessibility** access as prompted.
+> Find yesterday’s Antigravity task. It looked idle, but the command was still running in the background.
 
-## Demo
+Even with a perfect transcript, I had to remember which client, project, and conversation held yesterday’s investigation. Pick the wrong one and I’d have to explain everything again. That’s how a few unusual features found their way into a dictation app.
 
-<video src="https://github.com/user-attachments/assets/d5ad6da9-b924-4fd6-9812-d0d9868563a4" width="720" controls>Type4Me demo video</video>
+### The same sentence can be text or a request
 
-Each mode can have several global hotkeys, and each hotkey can be hold-to-talk or press-to-toggle.
+While writing this README, I want the sentence above typed exactly as I said it. When I’m working on the bug, I want yesterday’s conversation on screen. The words are identical. That’s why there are separate shortcuts for dictation and agent requests. With the second one, I can describe the work, review matching sessions, and open the original conversation. I can also start a new task.
 
-## Built-in modes + your own
+### I want to see what the agent did
 
-| Mode | What it does |
-| --- | --- |
-| **Quick Mode** | ⚡️ Speech recognition only — the fastest path |
-| **Intelli Sense** | Your everyday mode: handles self-corrections, drops filler words, and adapts wording to the current app and context |
-| **Translation** | Translates automatically into any of 18 target languages |
-| **Ask Anything** | Select text anywhere and ask about it by voice; follow-ups are kept as conversations |
-| **Mac Actions** | "Open Safari", "Volume to 30", "Lock screen" — said and done |
-| **Voice Polish** | Turns speech into clean written text with a consistent, predictable style |
-| **Prompt Optimization** | Expands a one-line request into a well-structured prompt for ChatGPT or Claude |
-| **Task Delegation** | Combines your voice, the selection and the clipboard to produce a finished result |
+I can ask one agent to investigate and pass the context to another to make a fix. When it tells me the fix is ready, I often want to see the diff or the exact command it ran. Another summary still leaves me looking for the evidence.
 
-Not sure which one to use? Start with **Intelli Sense**. You can also create your own modes: prompt templates accept `{text}` (what you said), `{selected}` (selected text) and `{clipboard}`, so any text workflow can live behind one hotkey. When you can't talk, the manual input hotkey lets you type instead and still run any mode.
+That led to session handoff and a shared inbox. I can see which tasks in Codex, Claude Code, and Antigravity are still running or need my attention, then jump straight back to the original session. **I can walk away while the work runs and step back in when I need to.**
 
-Examples and use cases for each mode: [Modes & Features](docs/usage/modes.en.md).
+### Why would a dictation app need a camera?
 
-## Extended features
+With push-to-talk, releasing a key is a clear signal that I’m done. When both hands are busy demonstrating something, volume alone tells the app very little. Someone nearby might be talking. I might just be pausing to think.
 
-- **Local and cloud recognition**: the Local edition runs SenseVoice + Qwen3-ASR on your Mac, completely free; in the cloud, choose from 15 services including Volcano Engine (Doubao), Soniox and OpenAI.
-- **Any LLM**: Doubao, DeepSeek, Kimi, Zhipu, MiniMax, Xiaomi MiMo, OpenAI, Claude, Gemini, OpenRouter, or Ollama and any OpenAI-compatible endpoint.
-- **Voice Revise**: Spotted a mistake? Press `Fn` + `R` and say "make it 2 PM" — only that part changes, and you can undo by button or voice.
-- **Vocabulary**: hotwords improve recognition of names and jargon; snippets expand phrases like "my email" into the real address. With [type4me-vocab-skill](https://github.com/joewongjc/type4me-vocab-skill) installed, tell your AI agent "don't transcribe Qwen3.5 as Queen 3.5" and it maintains your vocabulary for you.
-- **Menu bar control center**: see recording status and switch mode, microphone, speech engine, LLM and translation target from the menu bar.
-- **History & usage**: every raw transcript and processed result is saved, searchable and exportable to CSV; the usage dashboard tracks tokens, estimated cost and latency per model. The home page shows time spoken, word count and an activity heatmap.
-- **Local backups**: history, modes, vocabulary, hotkeys and settings are snapshotted daily; the latest seven are kept.
-- **URL Scheme**: drive MyType recording from Stream Deck, Shortcuts, Raycast, Alfred or scripts with commands like `mytype://toggle`, without stealing focus. See the [command reference](docs/usage/url-scheme.en.md).
+That’s why I built optional focus dictation. MyType uses facial cues, lip movement, and audio together to decide when I’m speaking. Regular keyboard-triggered dictation still works independently. I can choose local or cloud recognition and configure text processing separately.
 
-## Screenshots
+## Where I want to take this
 
-<table>
-  <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/ed1b714f-fbaf-41ac-92dc-546e0f0e5428" alt="Home: usage overview, activity heatmap and My Modes" /></td>
-    <td width="50%"><img src="docs/screenshots/screenshot-askit.png" alt="Ask Anything: ask about the selected text" /></td>
-  </tr>
-  <tr>
-    <td><img src="https://github.com/user-attachments/assets/3008f47a-7718-4f83-9961-7a0339568ceb" alt="History and LLM usage dashboard" /></td>
-    <td><img src="https://github.com/user-attachments/assets/63e0bd41-3d79-482f-a0e0-e48c6037dbf0" alt="Appearance settings with a live recording bar preview" /></td>
-  </tr>
-</table>
+Some things are much easier to show. If I’m teaching someone to reconcile two spreadsheets, I might point at the screen, say “leave this column out,” select a few rows, and explain why. The transcript alone won’t tell you which column I meant.
 
-## Tips
+I want MyType to hear me and see two views at once. A camera facing me can help establish who I’m addressing and where I’m looking. The screen or a first-person view gives meaning to “this column” or “that other window.” I’d like to walk through a task once, explain my decisions as I go, and turn that demonstration into a procedure someone else or an agent can follow with one click.
 
-- **Use a cloud speech engine**: it's cheap. About 50,000 characters (5 hours) of heavy use cost the author roughly ¥5 (~$0.70), and Volcano Engine gives new users 40 free hours. Local models work, but they use a lot of memory and SenseVoice is weak on English words.
-- **Pick a small, non-reasoning LLM**: cleaning up text doesn't need reasoning. The author uses Seed-2.0-lite; models whose thinking can't be turned off (e.g. MiniMax M2.7) are much slower. If processing feels slow, open an Issue with your provider and model.
-- **Install the vocabulary Skill**: every voice input tool struggles with proper nouns. After a day or two with the [Skill](https://github.com/joewongjc/type4me-vocab-skill), your recurring mistakes are fixed for good.
+**Full duplex matters to me because I change my mind while the work is running.** The calculation starts and I say, “Wait, I picked the wrong sheet. Use the one on the right.” The front end should hear the correction immediately, follow my new point of reference, and stop or redirect the job. I should still be able to open the working session and take over.
 
-## Why Type4Me
+Focus dictation, session search, handoff, the shared inbox, and an experimental MiniCPM-o duplex call are in the project today. Connecting both video inputs, live corrections, and one-click procedure generation is still work ahead.
 
-Every voice input tool I tried had at least one of these problems: expensive ($30/month), closed (no history export), rigid (no custom prompts), or slow (forced rewriting plus network latency).
+[Read the longer vision](https://github.com/duroey/duroey/blob/main/THESIS.md) · [Report an issue](https://github.com/duroey/MyType/issues)
 
-As a former fan of the priciest one, my feeling was always: **"How can it be this good and this frustrating at the same time?"** And not everything you say needs to sound polished.
+## Installation and updates
 
-## Contributing
+MyType targets Apple Silicon Macs running macOS 14 or later. Distribution builds will appear on [MyType Releases](https://github.com/duroey/MyType/releases). Older installations need one full upgrade to a build with the new updater. After that, check for updates in the menu bar or Settings → About. MyType prefers a matching delta when available.
 
-Issues and PRs for this fork are welcome. Upstream integrations must preserve MyType's app identity, data and credential isolation, Agent features, and existing user settings, with relevant behavior verified before merging.
-
-Building from source, code signing and architecture are covered in [CONTRIBUTING.md](CONTRIBUTING.md); design docs start at [docs/README.md](docs/README.md). To have an AI agent deploy from source, just give it this repository's link.
-
-## Acknowledgments
-
-[SenseVoice](https://github.com/FunAudioLLM/SenseVoice) · [streaming-sensevoice](https://github.com/pengzhendong/streaming-sensevoice) · [asr-decoder](https://github.com/pengzhendong/asr-decoder) · [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) · [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) · [mlx-qwen3-asr](https://github.com/moona3k/mlx-qwen3-asr)
-
-## Star History
-
-<a href="https://star-history.dera.page/#joewongjc/type4me&type=date&legend=top-left">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://star-history.dera.page/svg?repos=joewongjc%2Ftype4me&type=date&theme=dark&legend=top-left" />
-    <img alt="Star History Chart" src="https://star-history.dera.page/svg?repos=joewongjc%2Ftype4me&type=date&legend=top-left" />
-  </picture>
-</a>
-
-## License
-
-MyType uses a [proprietary commercial licensing notice](LICENSE). Original additions that the rights holders can license on new terms require separate authorization.
-Upstream Type4Me remains under the [MIT License](Type4Me/Resources/ThirdPartyNotices/Type4Me-LICENSE); other components retain their own licenses. See the [third-party notices](Type4Me/Resources/THIRD_PARTY_LICENSES.txt).
-Rights already granted for earlier releases and other material under MIT or another license are unaffected.
+[License](LICENSE) · [Third-party notices](Type4Me/Resources/THIRD_PARTY_LICENSES.txt)
