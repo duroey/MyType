@@ -625,8 +625,7 @@ final class LookToSpeakMonitor {
             cameraSourceEpoch = observation.sourceEpoch
             gate.consume(observation, now: now, hasOwnerCrop: frame != nil)
             if !isCalibrating, let frame {
-                presenceMonitor.consumeVideo(frame)
-                recordSynchronizedInputIfNeeded(now: now)
+                consumeOwnerFrame(frame, now: now)
                 if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
             recordVisualVote(now: now)
@@ -646,8 +645,7 @@ final class LookToSpeakMonitor {
             publish(gate.state)
         case .ownerFrame(let frame):
             if !isCalibrating {
-                presenceMonitor.consumeVideo(frame)
-                recordSynchronizedInputIfNeeded(now: ProcessInfo.processInfo.systemUptime)
+                consumeOwnerFrame(frame, now: ProcessInfo.processInfo.systemUptime)
             }
         case .identityAvailability(let available):
             identityAvailable = available
@@ -688,6 +686,12 @@ final class LookToSpeakMonitor {
             gate.invalidate(unavailableState)
             publish(unavailableState)
         }
+    }
+
+    private func consumeOwnerFrame(_ frame: FocusOwnerFrame, now: TimeInterval) {
+        let turnedAway = gate.isTurnedAway(at: frame.timestamp, sourceEpoch: frame.sourceEpoch)
+        presenceMonitor.consumeVideo(frame, turnedAway: turnedAway)
+        recordSynchronizedInputIfNeeded(now: now)
     }
 
     /// Revokes stale frames promptly, including when no further callbacks arrive.
@@ -868,7 +872,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     private var firstFrameTime: TimeInterval = 0
     private var trackedFace: CGRect?
     private var speakerSourceEpoch = 0
-    private var excludedFace: (bounds: CGRect, at: TimeInterval)?
     private var reportedAnalysisFailure = false
     private var captureClockMapper = CaptureClockTimestampMapper()
     private let identityQueue = DispatchQueue(label: "com.mytype.look-to-speak.identity", qos: .userInitiated)
@@ -1513,12 +1516,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
                 receive(.enrollmentCandidate(profile, sourceEpoch: speakerSourceEpoch), generation)
             }
         } else if let ownerProfile, sourceEpoch == speakerSourceEpoch {
-            excludedFace = nil
-            if faceCount == 1, let candidate = candidates.first,
-               OwnerFaceProfile.normalized(candidate.1) != nil,
-               OwnerFaceMatcher.match([candidate.1], profile: ownerProfile) == nil {
-                excludedFace = (candidate.0, timestamp)
-            }
             let before = ownerTracker.epoch
             ownerTracker.applyRecognition(candidates, profile: ownerProfile,
                 capturedSingleTrackedOwner: capturedSingleTrackedOwner, currentFaces: latestFaces.map(\.boundingBox),
@@ -1533,17 +1530,12 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         }
     }
 
-    /// A missing crop is unknown unless recent detections identify an empty scene
-    /// or the same single face that the identity encoder explicitly rejected.
+    /// Empty scenes and fresh failed lookups count. A profile that cannot
+    /// be encoded gets no new identity lease while the old track is valid.
     private func ownerAbsent(at time: TimeInterval) -> Bool {
         guard latestFacesAt > 0, (0...configuration.visualMaximumAge).contains(time - latestFacesAt) else { return false }
         if latestFaces.isEmpty { return true }
-        guard latestFaces.count == 1, let current = latestFaces.first?.boundingBox, let excludedFace,
-              (0...OwnerFaceSettings.maximumResultAge).contains(time - excludedFace.at) else { return false }
-        let overlap = current.intersection(excludedFace.bounds)
-        let union = current.width * current.height + excludedFace.bounds.width * excludedFace.bounds.height
-            - overlap.width * overlap.height
-        return !overlap.isNull && union > 0 && overlap.width * overlap.height / union >= ActiveSpeakerTiming.minimumTrackOverlap
+        return reportedIdentityAvailability == true && ownerTracker.hasRecentMiss(at: time)
     }
 
     /// Revokes worker-side identity as well as crops after a camera-analysis discontinuity.
@@ -1551,7 +1543,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
     /// Args:
     ///   now: Failure uptime; every earlier in-flight identity result becomes ineligible.
     private func invalidateVisualSource(now: TimeInterval) {
-        excludedFace = nil
         latestFaces.removeAll(keepingCapacity: true)
         latestFacesAt = 0
         ownerTracker.invalidate(now: now)
@@ -1652,7 +1643,6 @@ private final class LookToSpeakCameraWorker: NSObject, @unchecked Sendable,
         analysisCadence = LookToSpeakAnalysisCadence()
         reportedFirstImage = false
         initialFrameCount = 0
-        excludedFace = nil
         latestFaces.removeAll(keepingCapacity: false)
         latestFacesAt = 0
         ownerTracker.invalidate(now: ProcessInfo.processInfo.systemUptime)

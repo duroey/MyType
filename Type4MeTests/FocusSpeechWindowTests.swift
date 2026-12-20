@@ -34,10 +34,24 @@ final class FocusSpeechWindowTests: XCTestCase {
         }
         for negative in [20, 21] {
             let absent = (0..<24).map { FocusSpeechWindow.Picture(time: Double($0) / 25, owner: $0 < negative ? false : nil) }
-            XCTAssertEqual(FocusSpeechWindow.ownerAbsent(absent, expected: 24), negative == 21)
+            XCTAssertEqual(FocusSpeechWindow.visualEnd(absent, expected: 24), negative == 21 ? .ownerAbsent : nil)
             let owner = absent.map { FocusSpeechWindow.Picture(time: $0.time, owner: true) }
-            XCTAssertFalse(FocusSpeechWindow.ownerAbsent(owner, expected: 24))
+            XCTAssertNil(FocusSpeechWindow.visualEnd(owner, expected: 24))
         }
+    }
+
+    func testTurnAndAbsenceShareOneVotePerRealExposure() {
+        var pictures = (0..<20).map {
+            FocusSpeechWindow.Picture(time: Double($0) / 25, owner: true, turnedAway: true)
+        }
+        XCTAssertNil(FocusSpeechWindow.visualEnd(pictures, expected: 24))
+        pictures.append(.init(time: 0.80, owner: nil))
+        XCTAssertNil(FocusSpeechWindow.visualEnd(pictures, expected: 24))
+        pictures.append(.init(time: 0.84, owner: false))
+        XCTAssertEqual(FocusSpeechWindow.visualEnd(pictures, expected: 24), .ownerTurnedAway)
+        let window = FocusSpeechWindow(packets: [], pictures: pictures, start: 0, end: 0.96,
+                                       expectedPictures: 24, threshold: 60)
+        XCTAssertTrue(window.hasOwner, "Identity and the separate opening attention check are unchanged")
     }
 
     func testHalfSecondPauseBetweenSpokenPacketsDoesNotClose() {

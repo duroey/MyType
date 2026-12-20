@@ -51,7 +51,10 @@ struct FocusSpeechWindow {
     struct Picture: Equatable {
         let time: TimeInterval
         let owner: Bool?
+        var turnedAway = false
     }
+
+    enum VisualEnd: String { case ownerAbsent, ownerTurnedAway }
 
     let packets: [Packet]
     let pictures: [Picture]
@@ -71,8 +74,18 @@ struct FocusSpeechWindow {
     var hasOwner: Bool { Self.opens(pictures.filter { $0.owner == true }.count, of: max(pictures.count, expectedPictures)) }
     var isLoud: Bool { Self.opens(packets.filter { $0.rms >= threshold }.count, of: Self.packetCount) }
 
-    static func ownerAbsent(_ pictures: [Picture], expected: Int) -> Bool {
-        closes(pictures.filter { $0.owner == false }.count, of: max(expected, pictures.count))
+    /// Preserve identity for admission. Once recording, a verified owner who
+    /// has turned to the side and an observed absence both vote to finish.
+    static func visualEnd(_ pictures: [Picture], expected: Int) -> VisualEnd? {
+        let total = max(expected, pictures.count)
+        var absent = 0
+        var turned = 0
+        for picture in pictures {
+            if picture.owner == false { absent += 1 }
+            else if picture.owner == true && picture.turnedAway { turned += 1 }
+        }
+        if closes(absent, of: total) { return .ownerAbsent }
+        return closes(absent + turned, of: total) ? .ownerTurnedAway : nil
     }
 }
 

@@ -153,12 +153,29 @@ final class OwnerFaceIdentityTests: XCTestCase {
             XCTAssertEqual(tracker.observe([ownerBox], timestamp: time), 0)
             tracker.applyRecognition([], profile: profile, capturedSingleTrackedOwner: true,
                                      currentFaces: [ownerBox], capturedAt: time, observedAt: time, now: time + 0.01)
+            XCTAssertFalse(tracker.hasRecentMiss(at: time + 0.01))
         }
         let expired = 10 + OwnerFaceSettings.identityLease + 0.01
         XCTAssertNil(tracker.observe([ownerBox], timestamp: expired))
+        XCTAssertFalse(tracker.hasRecentMiss(at: expired), "No new identity result has arrived yet")
         tracker.applyRecognition([], profile: profile, capturedSingleTrackedOwner: false,
                                  currentFaces: [ownerBox], capturedAt: expired, observedAt: expired, now: expired)
         XCTAssertNil(tracker.observe([ownerBox], timestamp: expired + 0.01))
+        XCTAssertTrue(tracker.hasRecentMiss(at: expired + 0.01))
+        XCTAssertFalse(tracker.hasRecentMiss(at: expired + OwnerFaceSettings.maximumResultAge + 0.01))
+    }
+
+    func testIdentityMissCannotSurviveReacquisitionOrSourceChange() {
+        var tracker = OwnerFaceTracker()
+        tracker.reject(capturedAt: 10, now: 10.01)
+        XCTAssertFalse(tracker.hasRecentMiss(at: 9.99))
+        XCTAssertTrue(tracker.hasRecentMiss(at: 10.02))
+        XCTAssertEqual(tracker.confirm(ownerBox, candidates: [ownerBox], capturedAt: 10.1, now: 10.11), 0)
+        tracker.reject(capturedAt: 10.05, now: 10.12)
+        XCTAssertFalse(tracker.hasRecentMiss(at: 10.12))
+        tracker.reject(capturedAt: 10.2, now: 10.21)
+        tracker.invalidate(now: 10.22)
+        XCTAssertFalse(tracker.hasRecentMiss(at: 10.23))
     }
 
     func testContradictoryIdentityOrAnUnmeasuredMultiFaceSceneRevokesImmediately() throws {

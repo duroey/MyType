@@ -224,7 +224,12 @@ final class FocusPresenceMonitor {
         evidenceNotBefore = uptime()
         clearAudioInput()
         resetWindows()
-        pictures.removeAll(keepingCapacity: true)
+        // A face can leave the track mid-turn. Keep its endpoint votes
+        // within this utterance while discarding all admission evidence.
+        if !observingClosure || reason != .videoTrack {
+            pictures.removeAll(keepingCapacity: true)
+            if observingClosure { closingEvidenceStart = evidenceNotBefore }
+        }
         video.clear()
         videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
         cameraEpoch = nil
@@ -286,7 +291,8 @@ final class FocusPresenceMonitor {
     ///
     /// Args:
     ///   frame: Verified owner track and original exposure time.
-    func consumeVideo(_ frame: FocusOwnerFrame) {
+    ///   turnedAway: Fresh horizontal head turn on this track at exposure time.
+    func consumeVideo(_ frame: FocusOwnerFrame, turnedAway: Bool = false) {
         guard running else { return }
         receivedVideoFrames += 1
         let now = uptime()
@@ -305,7 +311,7 @@ final class FocusPresenceMonitor {
             cameraEpoch = frame.sourceEpoch
         }
         video.append(frame)
-        recordPicture(owner: true, at: frame.timestamp)
+        recordPicture(owner: true, at: frame.timestamp, turnedAway: turnedAway)
         while let first = video.first, frame.timestamp - first.timestamp > ActiveSpeakerTiming.maximumContextDuration {
             video.discardFirst()
         }
@@ -365,9 +371,9 @@ final class FocusPresenceMonitor {
         return .init(startedAt: start, endedAt: start + videoSpan, selection: selection)
     }
 
-    private func recordPicture(owner: Bool?, at time: TimeInterval) {
+    private func recordPicture(owner: Bool?, at time: TimeInterval, turnedAway: Bool = false) {
         guard pictures.last.map({ $0.time < time }) ?? true else { return }
-        pictures.append(.init(time: time, owner: owner))
+        pictures.append(.init(time: time, owner: owner, turnedAway: turnedAway))
         let floor = time - ActiveSpeakerTiming.maximumContextDuration
         pictures.removeAll { $0.time < floor }
     }
@@ -429,9 +435,9 @@ final class FocusPresenceMonitor {
         guard running, evaluatingWindows, !notifying else { return }
         defer { logDiagnosticsIfNeeded(now: now) }
         if let start = closingEvidenceStart {
-            if ownerAbsent(now: now, notBefore: max(start, evidenceNotBefore)) {
+            if let reason = visualEnd(now: now, notBefore: start) {
                 endWindowEvaluation()
-                onCloseWindow?("ownerAbsent")
+                onCloseWindow?(reason.rawValue)
             }
             return
         }
@@ -445,11 +451,10 @@ final class FocusPresenceMonitor {
         notifying = false
     }
 
-    /// During recording the camera can close only on observed absence of the owner.
-    private func ownerAbsent(now: TimeInterval, notBefore: TimeInterval) -> Bool {
-        guard let last = pictures.last?.time, fresh(last, now: now) else { return false }
+    private func visualEnd(now: TimeInterval, notBefore: TimeInterval) -> FocusSpeechWindow.VisualEnd? {
+        guard let last = pictures.last?.time, fresh(last, now: now) else { return nil }
         let floor = max(notBefore, last + pictureInterval - FocusSpeechWindow.duration - 0.000_001)
-        return FocusSpeechWindow.ownerAbsent(pictures.filter { $0.time >= floor }, expected: expectedPictures)
+        return FocusSpeechWindow.visualEnd(pictures.filter { $0.time >= floor }, expected: expectedPictures)
     }
 
     /// Emits bounded scheduling diagnostics without media, device IDs, or face measurements.

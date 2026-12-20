@@ -228,6 +228,7 @@ struct OwnerFaceTracker: Sendable {
     private var verifiedAt: TimeInterval?
     private var invalidatedAt: TimeInterval = 0
     private var latestIdentityAt: TimeInterval = 0
+    private var lastMissAt: TimeInterval?
     private(set) var epoch = 0
 
     /// Applies a completed recognition to the live track. A single tracked face whose landmarks
@@ -269,6 +270,7 @@ struct OwnerFaceTracker: Sendable {
         if let box, association(box, candidates: candidates) != index { invalidate(now: now) }
         self.box = candidates[index]
         verifiedAt = capturedAt
+        lastMissAt = nil
         latestIdentityAt = capturedAt
         lastObservedAt = observationTime
         return index
@@ -280,6 +282,13 @@ struct OwnerFaceTracker: Sendable {
         return timestamp >= lastObservedAt && timestamp >= verifiedAt
             && timestamp - lastObservedAt <= OwnerFaceSettings.maximumTrackingGap
             && timestamp - verifiedAt <= OwnerFaceSettings.identityLease
+    }
+
+    /// Only a completed, fresh lookup can count against the owner when faces
+    /// are visible. Losing a track while recognition is pending is inconclusive.
+    func hasRecentMiss(at timestamp: TimeInterval) -> Bool {
+        guard let lastMissAt else { return false }
+        return fresh(lastMissAt, now: timestamp)
     }
 
     /// Tracks only an unambiguous owner while its original identity lease is fresh.
@@ -310,6 +319,7 @@ struct OwnerFaceTracker: Sendable {
               capturedAt >= invalidatedAt else { return }
         latestIdentityAt = capturedAt
         invalidate(now: now)
+        lastMissAt = capturedAt
     }
 
     /// Clears track ownership and makes in-flight evidence older than this boundary unusable.
@@ -320,6 +330,7 @@ struct OwnerFaceTracker: Sendable {
         if box != nil { epoch &+= 1 }
         box = nil
         verifiedAt = nil
+        lastMissAt = nil
         lastObservedAt = nil
         if now.isFinite { invalidatedAt = max(invalidatedAt, now) }
     }

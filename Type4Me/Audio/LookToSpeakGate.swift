@@ -318,6 +318,15 @@ struct LookToSpeakGate: Sendable {
             } == true
     }
 
+    /// Vision runs less often than the camera. Only a fresh horizontal turn on
+    /// this track can vote on an intervening exposure. Gaze loss alone cannot.
+    func isTurnedAway(at timestamp: TimeInterval, sourceEpoch: Int) -> Bool {
+        guard active, !enrollingOwner, self.sourceEpoch == sourceEpoch,
+              lastFrameVote == .yaw, let lastObservationAt else { return false }
+        return isFresh(lastObservationAt, maximumAge: min(configuration.visualMaximumAge,
+                                                          OwnerFaceSettings.maximumTrackingGap), now: timestamp)
+    }
+
     /// The indicator can reuse a settled vote while an actual supporting owner crop is still fresh.
     func hasVerifiedGaze(now: TimeInterval) -> Bool {
         guard hasFacingCropMajority, isAttentive(now: now),

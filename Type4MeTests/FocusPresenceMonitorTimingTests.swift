@@ -369,6 +369,54 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
     }
 
     @MainActor
+    func testTurnClosesWithOngoingSoundAtCameraCadenceOnlyAfterSevenEighths() {
+        for fps in [20, 25, 30, 60] {
+            let (monitor, clock) = makeMonitor(.standard25)
+            let interval = 1 / Double(fps)
+            monitor.updateCaptureFrameInterval(interval)
+            let required = Int(ceil(Double(FocusSpeechWindow.pictureCount(frameInterval: interval)) * 7 / 8))
+            var reasons: [String] = []
+            monitor.onCloseWindow = { reasons.append($0) }
+            let start = clock.now
+            monitor.didClaimUtterance()
+            var nextAudio = start
+            for i in 0..<(fps + required + 2) {
+                clock.now = start + Double(i) * interval
+                while nextAudio + 0.02 <= clock.now {
+                    monitor.consumeAudio(pcm(900), timing: .init(sourceStartedAt: nextAudio, clock: .uptime))
+                    nextAudio += 0.02
+                }
+                // A brief glance, a return to the screen, then a sustained turn.
+                monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1),
+                                     turnedAway: i < fps / 4 || i >= fps)
+                XCTAssertEqual(reasons, i + 1 < fps + required ? [] : ["ownerTurnedAway"])
+            }
+        }
+    }
+
+    @MainActor
+    func testTurnFollowedByTrackLossKeepsVotesOnlyForTheSameCamera() {
+        for reset in [FocusPresenceMonitor.SourceResetReason.videoTrack, .cameraSource, .visualAnalysis] {
+            let (monitor, clock) = makeMonitor(.standard25)
+            var reasons: [String] = []
+            monitor.onCloseWindow = { reasons.append($0) }
+            monitor.didClaimUtterance()
+            let start = clock.now
+            for i in 0..<21 {
+                clock.now = start + Double(i) / 25
+                if i < 12 {
+                    monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), turnedAway: true)
+                } else {
+                    if i == 12 { monitor.invalidateSource(reason: reset) }
+                    monitor.consumeMissingPicture(owner: false, at: clock.now)
+                }
+                if i < 20 { XCTAssertTrue(reasons.isEmpty) }
+            }
+            XCTAssertEqual(reasons, reset == .videoTrack ? ["ownerTurnedAway"] : [])
+        }
+    }
+
+    @MainActor
     func testOnlyThisUtterancesRecentAbsentExposuresCanEndRecording() {
         for timing in ActiveSpeakerInputTiming.allCases {
             let (monitor, clock) = makeMonitor(timing)

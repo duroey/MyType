@@ -555,6 +555,34 @@ final class LookToSpeakGateTests: XCTestCase {
         XCTAssertEqual(gate.state, .calibrating, "The first-frame startup window should retain useful guidance.")
     }
 
+    func testOnlyFreshHorizontalTurnsOnTheSameOwnerTrackCanEndSpeech() {
+        var (gate, now) = readyGate()
+        now += 0.125
+        gate.consume(observation(at: now, yaw: 0.9), now: now)
+        XCTAssertTrue(gate.isTurnedAway(at: now, sourceEpoch: 0))
+        XCTAssertTrue(gate.isTurnedAway(at: now + 0.12, sourceEpoch: 0))
+        XCTAssertFalse(gate.isTurnedAway(at: now - 0.01, sourceEpoch: 0))
+        XCTAssertFalse(gate.isTurnedAway(at: now + 0.12, sourceEpoch: 1))
+        XCTAssertFalse(gate.isTurnedAway(at: now + OwnerFaceSettings.maximumTrackingGap + 0.01, sourceEpoch: 0))
+
+        now += 0.125
+        var eyes = observation(at: now)
+        eyes.eyeX = 0.95
+        gate.consume(eyes, now: now)
+        XCTAssertEqual(gate.lastFrameVote, .eyeX)
+        XCTAssertFalse(gate.isTurnedAway(at: now, sourceEpoch: 0))
+        now += 0.125
+        var reading = observation(at: now)
+        reading.pitch = 0.7
+        gate.consume(reading, now: now)
+        XCTAssertFalse(gate.isTurnedAway(at: now, sourceEpoch: 0))
+        now += 0.125
+        gate.consume(observation(at: now, yaw: -0.9), now: now)
+        XCTAssertTrue(gate.isTurnedAway(at: now, sourceEpoch: 0))
+        gate.invalidate()
+        XCTAssertFalse(gate.isTurnedAway(at: now, sourceEpoch: 0))
+    }
+
     /// Uses available eye signals without inventing pupil coordinates when absent.
     func testEyeDirectionIsUsedWhenAvailable() {
         var (gate, now) = readyGate()
