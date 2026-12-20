@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && /bin/pwd -P)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && /bin/pwd -P)"
-APP_VERSION="${APP_VERSION:-2.11.1}"
+APP_VERSION="${APP_VERSION:-2.11.2}"
 APP_FLAVOR="${APP_FLAVOR:-mytype}"  # mytype, public, or personal
 VARIANT="${VARIANT:-pure}"          # pure, official, local, or cloud(alias pure)
 ARCH="${ARCH:-}"                    # MyType is arm64-only; other flavors retain their variant defaults.
