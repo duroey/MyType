@@ -100,10 +100,10 @@ def inspect_app(app, feed, version, build, public):
 def get_previous(tools, work, feed, releases, build):
     """Only use full archives authenticated by the corresponding signed feed."""
     previous = {}
-    for release in releases:
+    for index, release in enumerate(releases):
         if len(previous) == HISTORY:
             break
-        folder = work / ("history-" + str(len(previous)))
+        folder = work / f"history-{index}"
         folder.mkdir(exist_ok=True)
         if isinstance(release, Path):
             folder = release
@@ -120,6 +120,12 @@ def get_previous(tools, work, feed, releases, build):
         require(old.isdigit() and int(old) < int(build), f"Build must exceed {old}")
         full = source.find("enclosure")
         name = full.attrib["url"].split("/")[-1]
+        # A signed, patch-only trial advances the build number but cannot be
+        # used as the full archive for generating a subsequent delta.
+        if name.endswith(".delta") and any(
+            patch.get("url") == full.get("url") for patch in source.findall(f"{NS}deltas/enclosure")
+        ):
+            continue
         require(re.fullmatch(r"MyType-[A-Za-z0-9.-]+\.dmg", name), "Unexpected archive name")
         if not isinstance(release, Path):
             require(name in names and full.attrib["url"] == f"{URL}/download/{tag}/{name}",
