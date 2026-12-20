@@ -160,14 +160,20 @@ def generate_feed(tools, work, assets, dmg, previous, notes, version, build, tag
     require(item.findtext(NS + "version") == build and item.findtext(NS + "shortVersionString") == version,
             "The feed does not describe the new build")
     require(item.findtext("description", "").strip() == notes.strip(), "Missing embedded release notes")
-    full = item.find("enclosure")
-    require(full.attrib["url"] == prefix + dmg.name, "Incorrect full update URL")
-    verify_file(tools, dmg, full)
+    full = item.findall("enclosure")
+    require(len(full) == 1 and full[0].get("url") == prefix + dmg.name,
+            f"{feed} must point to the full DMG for this release")
+    deltas = item.findall(f"{NS}deltas/enclosure")
+    # Sparkle can omit every patch. Only local rehearsals may bootstrap a full-only build.
+    require(not public or deltas,
+            f"{feed} has no delta. Check compatible signed previous builds before publishing.")
+    verify_file(tools, dmg, full[0])
     shutil.copy2(dmg, assets / dmg.name)
-    for delta in item.findall(f"{NS}deltas/enclosure"):
+    for delta in deltas:
         source = delta.attrib[NS + "deltaFrom"]
         patch = archives / delta.attrib["url"].split("/")[-1]
-        require(source in previous and delta.attrib["url"] == prefix + patch.name, "Invalid delta source or URL")
+        require(source in previous and patch.suffix == ".delta" and delta.attrib["url"] == prefix + patch.name,
+                "Invalid delta source or URL")
         verify_file(tools, patch, delta)
         # A signature only authenticates the patch. Also apply it to the actual old
         # image and verify the reconstructed app before exposing the new feed.

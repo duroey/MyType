@@ -8,6 +8,8 @@
 
 标准版读取 [appcast.xml](https://github.com/duroey/MyType/releases/latest/download/appcast.xml)。带豆包离线资源的安装只读取 [appcast-offline.xml](https://github.com/duroey/MyType/releases/latest/download/appcast-offline.xml)。正式 Release 尚未发布时，这些链接可能返回 404。不能通过修改旧清单或绕过签名把离线用户转到标准版。
 
+[2.11.2 标准版](https://github.com/duroey/MyType/releases/tag/v2.11.2) 的完整 DMG 是补充上传的本地签名体验包，未经 Apple 公证。该版本原有的应用内更新清单只提供增量包，标准版首次安装或增量更新失败时请手动下载 DMG。离线版仅供已安装的用户更新。
+
 ## 本机演练
 
 在装有 MyType 的维护者 Mac 上运行。当前账号的钥匙串应包含名为 MyType 的本地代码签名身份，以及 Sparkle 账号 `com.mytype.app.sparkle` 下与 [更新公钥](../scripts/sparkle-public-key.txt) 配套的签名私钥。不要把私钥写到仓库、构建参数或日志中。更换机器前通过安全渠道备份和迁移密钥。
@@ -27,13 +29,19 @@ python3 scripts/release-mytype.py 2.11.0 2026122003 \
   --offline-runtime /Applications/MyType.app/Contents/Resources/DoubaoOffline
 ```
 
-本机模式只生成文件，不安装、不上传。首版每个渠道只有完整包和已签名的清单。以后提供最多三个旧版资产目录，按新到旧重复使用 `--previous`。生成器只保留值得下载的补丁。每个补丁都会实际应用到对应的旧包并验证还原结果。产物清单在 `assets/SHA256SUMS.txt`。
+本机模式只生成文件，不安装、不上传。未传旧包时生成的完整包和签名清单仅可用作演练基线。按新到旧重复使用 `--previous` 可指定最多三个旧版资产目录。每份补丁从一个旧构建直接升级到目标构建，客户端只下载匹配的一份。生成器只保留值得下载的补丁，并逐个应用到对应的旧包验证还原结果。产物清单在 `assets/SHA256SUMS.txt`。
+
+从 2.11.2 制作下一版标准版补丁时，本机演练可用 `--previous dist/local/v2.11.2-2026122006/assets`。该目录保留了构建时签名的完整包清单。脚本从 GitHub 获取历史版本时会跳过主附件为补丁的旧清单。
 
 ## 正式发行
 
+每个新版本都要按[发布技能](../.agents/skills/mytype-release/SKILL.md#github-发版必备文件)同时提供同一目标构建的完整 DMG 和至少一个可用增量包。各发布渠道独立核对。没有可用补丁时先补齐基线并重新生成，再公开发布。
+
 1. 使用已有 Sparkle 签名账号。准备 Developer ID Application 和 `xcrun notarytool` 钥匙串配置，默认配置名为 `mytype-notary`。用 `AGENTSVIEW_BINARY` 与 `AGENTSVIEW_LICENSE` 指向已核验可分发的 arm64 helper 和许可证。确认模型、依赖及许可的发行范围，尤其是 [EdgeFace 权重说明](../Type4Me/Resources/OwnerFace/source.json)。只有具备分发许可时才提供离线运行时。
 2. 准备中英文说明文件，使用单独一行 `---` 分隔。先把源码同步到 GitHub，确认 `gh` 具备仓库发布权限。使用全新构建号。脚本会读取最近的正式 Release，验证旧包与清单签名，构建并公证应用和 DMG，生成补丁并回放验证。
-3. 选一种发布方式。用 `--draft` 只上传到草稿，在 GitHub 检查并手动设为最新正式版。用 `--publish` 一次完成构建、草稿上传、核对和发布。脚本可填充同标签的空草稿，不覆盖已有附件。已有离线渠道时需继续提供 `--offline-runtime`。
+3. 用 `--draft` 上传到草稿，按[发版检查步骤](../.agents/skills/mytype-release/references/packaging.md#github-发版检查)核验后再设为最新正式版。也可用 `--publish` 自动核对草稿并发布。两种模式都会在上传前逐渠道检查完整 DMG 与增量包，缺少任意一类就停止。脚本可填充同标签的空草稿，不覆盖已有附件。
+
+当前脚本在上一版有离线更新清单时会要求 `--offline-runtime`。这一检查用于保持离线更新渠道连续，不能据此推定已经取得分发许可。仅发布标准版时，单独核对标准版附件及既有离线更新渠道，切勿上传未获许可的运行时或模型。
 
 ```sh
 python3 scripts/release-mytype.py 2.11.0 2026122002 \
