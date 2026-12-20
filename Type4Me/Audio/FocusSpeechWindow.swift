@@ -51,7 +51,9 @@ struct FocusSpeechWindow {
     struct Picture: Equatable {
         let time: TimeInterval
         let owner: Bool?
-        var turnedAway = false
+        var direction: LookToSpeakGate.FrameVote = .invalidFrame
+
+        var facingOwner: Bool { owner == true && direction.isFacing }
     }
 
     enum VisualEnd: String { case ownerAbsent, ownerTurnedAway }
@@ -71,18 +73,22 @@ struct FocusSpeechWindow {
     static func opens(_ votes: Int, of total: Int) -> Bool { total > 0 && votes * 2 >= total }
     static func closes(_ votes: Int, of total: Int) -> Bool { total > 0 && votes * 8 >= total * 7 }
 
-    var hasOwner: Bool { Self.opens(pictures.filter { $0.owner == true }.count, of: max(pictures.count, expectedPictures)) }
+    /// A match and a screen-facing direction must describe the same exposure.
+    static func hasFacingOwner(_ pictures: [Picture], expected: Int) -> Bool {
+        opens(pictures.filter(\.facingOwner).count, of: max(expected, pictures.count))
+    }
+
+    var hasFacingOwner: Bool { Self.hasFacingOwner(pictures, expected: expectedPictures) }
     var isLoud: Bool { Self.opens(packets.filter { $0.rms >= threshold }.count, of: Self.packetCount) }
 
-    /// Preserve identity for admission. Once recording, a verified owner who
-    /// has turned to the side and an observed absence both vote to finish.
+    /// Missing pose and eye-only deviations are neutral when recording.
     static func visualEnd(_ pictures: [Picture], expected: Int) -> VisualEnd? {
         let total = max(expected, pictures.count)
         var absent = 0
         var turned = 0
         for picture in pictures {
             if picture.owner == false { absent += 1 }
-            else if picture.owner == true && picture.turnedAway { turned += 1 }
+            else if picture.owner == true && picture.direction == .yaw { turned += 1 }
         }
         if closes(absent, of: total) { return .ownerAbsent }
         return closes(absent + turned, of: total) ? .ownerTurnedAway : nil

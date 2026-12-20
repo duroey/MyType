@@ -14,7 +14,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             for tick in 0...packets {
                 clock.now = start + Double(tick) * 0.02
                 while start + Double(index) / Double(deliveredFPS) <= clock.now {
-                    monitor.consumeVideo(.init(timestamp: start + Double(index) / Double(deliveredFPS), sourceEpoch: 1))
+                    monitor.consumeVideo(.init(timestamp: start + Double(index) / Double(deliveredFPS), sourceEpoch: 1), direction: .facing)
                     index += 1
                 }
                 if tick > 0 {
@@ -50,7 +50,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             let start = clock.now
             for index in 0..<10 {
                 clock.now = start + Double(index) / 30
-                monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1))
+                monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .facing)
                 XCTAssertFalse(monitor.hasUsableVideoInput(now: clock.now))
             }
             monitor.invalidateSource()
@@ -67,7 +67,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         let initial = monitor.sourceGeneration
         monitor.invalidateSource(reason: .faceFrameUnavailable)
         XCTAssertEqual(monitor.sourceGeneration, initial)
-        monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1))
+        monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .facing)
         monitor.invalidateSource(reason: .faceFrameUnavailable)
         monitor.invalidateSource(reason: .faceFrameUnavailable)
         XCTAssertEqual(monitor.sourceGeneration, initial + 1)
@@ -133,18 +133,18 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
                 let time = start + Double(index) * 0.02
                 clock.now = time + 0.02
                 if index < 22, index.isMultiple(of: 2) {
-                    monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1))
+                    monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1), direction: .facing)
                 }
                 monitor.consumeAudio(pcm(), timing: .init(sourceStartedAt: time, clock: .uptime))
             }
             let picture = FocusOwnerFrame(timestamp: start + 0.44, sourceEpoch: 1)
             let packet = CapturedAudioFrameTiming(sourceStartedAt: start + 0.46, clock: .uptime)
             clock.now = start + 0.48
-            if audioLast { monitor.consumeVideo(picture) }
+            if audioLast { monitor.consumeVideo(picture, direction: .facing) }
             else { monitor.consumeAudio(pcm(), timing: packet) }
             XCTAssertNil(monitor.openWindow(now: clock.now))
             if audioLast { monitor.consumeAudio(pcm(), timing: packet) }
-            else { monitor.consumeVideo(picture) }
+            else { monitor.consumeVideo(picture, direction: .facing) }
             let window = try XCTUnwrap(monitor.openWindow(now: clock.now))
             XCTAssertEqual(window.packets.count, 24)
             XCTAssertEqual(window.pictures.count, 12)
@@ -165,7 +165,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             clock.now = time + 0.02
             if index == 24 { monitor.configureInput(deviceID: "camera", inputTiming: .standard25) }
             if index >= 24, index.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1))
+                monitor.consumeVideo(.init(timestamp: time, sourceEpoch: 1), direction: .facing)
             }
             let audio = pcm(index < 24 ? Int16(200 + index) : 0)
             original.append(audio)
@@ -177,6 +177,59 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         XCTAssertEqual(window.start, start, accuracy: 0.000_001)
         XCTAssertEqual(monitor.admittedPackets()?.map(\.data), original)
         XCTAssertNil(monitor.openWindow(now: clock.now, endingAfter: clock.now))
+    }
+
+    @MainActor
+    func testReadinessAndLoudAdmissionUseTheSameExposuresInBothDeliveryOrders() {
+        for (fps, required) in [(20, 10), (25, 12), (30, 15), (60, 29)] {
+            for audioFirst in [true, false] {
+                let (monitor, clock) = makeMonitor(.standard25)
+                monitor.updateCaptureFrameInterval(1 / Double(fps))
+                let start = clock.now
+                var audio = 0
+                for i in 0..<(2 * required) {
+                    let time = start + Double(i) / Double(fps)
+                    clock.now = start + Double(i + 1) / Double(fps)
+                    let frame = FocusOwnerFrame(timestamp: time, sourceEpoch: 1)
+                    let direction: LookToSpeakGate.FrameVote = i.isMultiple(of: 2) ? .yaw : .cameraForward
+                    if !audioFirst { monitor.consumeVideo(frame, direction: direction) }
+                    while (audio + 1) * fps <= (i + 1) * 50 {
+                        let timing = CapturedAudioFrameTiming(sourceStartedAt: start + Double(audio) / 50, clock: .uptime)
+                        monitor.consumeAudio(pcm(900), timing: timing)
+                        audio += 1
+                    }
+                    if audioFirst { monitor.consumeVideo(frame, direction: direction) }
+                    let ready = i + 1 == 2 * required
+                    XCTAssertEqual(monitor.hasFacingOwner(now: clock.now), ready)
+                    XCTAssertEqual(monitor.openWindow(now: clock.now) != nil, ready)
+                }
+                clock.now += ActiveSpeakerTiming.maximumCaptureAge + 0.01
+                XCTAssertFalse(monitor.hasFacingOwner(now: clock.now))
+                XCTAssertNil(monitor.openWindow(now: clock.now))
+            }
+        }
+    }
+
+    @MainActor
+    func testRearmingKeepsReadinessButAReacquiredTrackMustQualifyAgain() {
+        let (monitor, clock) = makeMonitor(.standard25)
+        for _ in 0..<12 {
+            clock.now += 0.04
+            monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .facing)
+        }
+        XCTAssertTrue(monitor.hasFacingOwner(now: clock.now))
+        monitor.prepareForNextUtterance()
+        XCTAssertTrue(monitor.hasFacingOwner(now: clock.now))
+        monitor.didClaimUtterance()
+        for _ in 0..<12 {
+            clock.now += 0.04
+            monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .facing)
+        }
+        clock.now += 0.04
+        monitor.invalidateSource(reason: .videoTrack)
+        monitor.prepareForNextUtterance()
+        monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 2), direction: .facing)
+        XCTAssertFalse(monitor.hasFacingOwner(now: clock.now))
     }
 
     @MainActor
@@ -208,7 +261,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
                 clock.now = start + Double(tick) * 0.02
                 monitor.consumeAudio(pcm(0), timing: .init(sourceStartedAt: clock.now - 0.02, clock: .uptime))
                 while start + Double(index) / 30 <= clock.now - 0.14 {
-                    monitor.consumeVideo(.init(timestamp: start + Double(index) / 30, sourceEpoch: 1))
+                    monitor.consumeVideo(.init(timestamp: start + Double(index) / 30, sourceEpoch: 1), direction: .facing)
                     index += 1
                 }
                 if tick > 40 { XCTAssertTrue(monitor.hasUsableVideoInput(now: clock.now)) }
@@ -236,7 +289,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             if index < 12 {
                 let capturedAt = start + 0.465 + Double(index) / 25
                 if capturedAt <= clock.now - 0.14 {
-                    monitor.consumeVideo(.init(timestamp: capturedAt, sourceEpoch: 1))
+                    monitor.consumeVideo(.init(timestamp: capturedAt, sourceEpoch: 1), direction: .facing)
                     index += 1
                 }
             }
@@ -284,7 +337,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         XCTAssertNotNil(monitor.openWindow(now: clock.now)?.start)
         let generation = monitor.sourceGeneration
         clock.now += ActiveSpeakerTiming.maximumVideoGap + 0.001
-        monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1))
+        monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .facing)
         XCTAssertGreaterThan(monitor.sourceGeneration, generation)
         XCTAssertNil(monitor.admittedPackets())
         XCTAssertNil(monitor.openWindow(now: clock.now)?.start)
@@ -322,7 +375,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         // All twelve exposures lie inside the audio interval, including its last half-open packet.
         let windowStart = clock.now - 0.445
         for index in 0..<12 {
-            monitor.consumeVideo(.init(timestamp: windowStart + Double(index) * monitor.inputTiming.videoFrameInterval, sourceEpoch: 1))
+            monitor.consumeVideo(.init(timestamp: windowStart + Double(index) * monitor.inputTiming.videoFrameInterval, sourceEpoch: 1), direction: .facing)
         }
         let window = try XCTUnwrap(monitor.openWindow(now: clock.now))
         XCTAssertTrue(window.isLoud)
@@ -341,7 +394,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1))
+                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1), direction: .facing)
             }
             let packet = pcm(index < 48 && !index.isMultiple(of: 2) ? Int16(200 + index) : Int16(index))
             original.append(packet)
@@ -360,7 +413,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             let t = start + Double(index) * 0.02
             clock.now = t + 0.02
             if index.isMultiple(of: 2) {
-                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1))
+                monitor.consumeVideo(.init(timestamp: t, sourceEpoch: 1), direction: .facing)
             }
             monitor.consumeAudio(pcm(900), timing: .init(sourceStartedAt: t, clock: .uptime))
         }
@@ -388,7 +441,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
                 }
                 // A brief glance, a return to the screen, then a sustained turn.
                 monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1),
-                                     turnedAway: i < fps / 4 || i >= fps)
+                                     direction: (i < fps / 4 || i >= fps) ? .yaw : .facing)
                 XCTAssertEqual(reasons, i + 1 < fps + required ? [] : ["ownerTurnedAway"])
             }
         }
@@ -405,7 +458,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
             for i in 0..<21 {
                 clock.now = start + Double(i) / 25
                 if i < 12 {
-                    monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), turnedAway: true)
+                    monitor.consumeVideo(.init(timestamp: clock.now, sourceEpoch: 1), direction: .yaw)
                 } else {
                     if i == 12 { monitor.invalidateSource(reason: reset) }
                     monitor.consumeMissingPicture(owner: false, at: clock.now)
@@ -466,7 +519,7 @@ final class FocusPresenceMonitorTimingTests: XCTestCase {
         for tick in 0..<ticks {
             clock.now = start + Double(tick) * 0.02
             while nextVideo <= clock.now {
-                monitor.consumeVideo(.init(timestamp: nextVideo, sourceEpoch: epoch))
+                monitor.consumeVideo(.init(timestamp: nextVideo, sourceEpoch: epoch), direction: .facing)
                 frame += 1
                 nextVideo = start + Double(frame) / videoFPS
             }

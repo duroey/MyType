@@ -318,13 +318,27 @@ struct LookToSpeakGate: Sendable {
             } == true
     }
 
-    /// Vision runs less often than the camera. Only a fresh horizontal turn on
-    /// this track can vote on an intervening exposure. Gaze loss alone cannot.
-    func isTurnedAway(at timestamp: TimeInterval, sourceEpoch: Int) -> Bool {
-        guard active, !enrollingOwner, self.sourceEpoch == sourceEpoch,
-              lastFrameVote == .yaw, let lastObservationAt else { return false }
-        return isFresh(lastObservationAt, maximumAge: min(configuration.visualMaximumAge,
-                                                          OwnerFaceSettings.maximumTrackingGap), now: timestamp)
+    /// Vision runs less often than the camera. Reuse only the latest fresh
+    /// direction of the same verified track, never the smoothed gaze decision.
+    func directionVote(at timestamp: TimeInterval, sourceEpoch: Int) -> FrameVote {
+        let maximumAge = min(configuration.visualMaximumAge, OwnerFaceSettings.maximumTrackingGap)
+        guard active, !enrollingOwner, self.sourceEpoch == sourceEpoch, let lastObservationAt,
+              isFresh(lastObservationAt, maximumAge: maximumAge, now: timestamp) else { return .invalidFrame }
+        return lastFrameVote
+    }
+
+    /// Focus dictation gets its majority from camera exposures. The separate
+    /// landmark history used for mouth motion cannot grant or veto this vote.
+    func focusState(hasFacingOwner: Bool, now: TimeInterval) -> LookToSpeakState {
+        guard active, !enrollingOwner, hasReference, let lastObservationAt,
+              isFresh(lastObservationAt, maximumAge: configuration.visualMaximumAge, now: now)
+        else { return state == .attentive ? .analysisUnavailable : state }
+        switch state {
+        case .attentive, .waitingForAttention, .analysisUnavailable:
+            if hasFacingOwner { return .attentive }
+            return lastFrameVote == .poseUnavailable ? .analysisUnavailable : .waitingForAttention
+        default: return state
+        }
     }
 
     /// The indicator can reuse a settled vote while an actual supporting owner crop is still fresh.

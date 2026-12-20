@@ -12,13 +12,28 @@ final class FocusSpeechWindowTests: XCTestCase {
             }
             for owners in [11, 12] {
                 let frames = (0..<24).map { index in
-                    FocusSpeechWindow.Picture(time: Double(index) * 0.04, owner: index.isMultiple(of: 2) && index / 2 < owners)
+                    FocusSpeechWindow.Picture(time: Double(index) * 0.04,
+                        owner: index.isMultiple(of: 2) && index / 2 < owners, direction: .facing)
                 }
                 let window = FocusSpeechWindow(packets: packets, pictures: frames, start: 0, end: 0.96, expectedPictures: 24, threshold: 100)
                 XCTAssertEqual(window.isLoud, loudCount == 24)
-                XCTAssertEqual(window.hasOwner, owners == 12)
+                XCTAssertEqual(window.hasFacingOwner, owners == 12)
             }
         }
+    }
+
+    func testOwnerAndDirectionCannotWinOnDifferentExposures() {
+        let disjoint = (0..<24).map { i in
+            FocusSpeechWindow.Picture(time: Double(i) / 25, owner: i < 12, direction: i < 12 ? .yaw : .facing)
+        }
+        XCTAssertFalse(FocusSpeechWindow.hasFacingOwner(disjoint, expected: 24))
+        XCTAssertNil(FocusSpeechWindow.visualEnd(Array(disjoint.prefix(12)), expected: 24))
+        let neutral = (0..<24).map { i in
+            FocusSpeechWindow.Picture(time: Double(i) / 25, owner: true,
+                                      direction: i.isMultiple(of: 2) ? .eyeX : .poseUnavailable)
+        }
+        XCTAssertFalse(FocusSpeechWindow.hasFacingOwner(neutral, expected: 24))
+        XCTAssertNil(FocusSpeechWindow.visualEnd(neutral, expected: 24))
     }
 
     func testClosingNeedsSevenEighthsOfTheSame960msWindowInNegativeVotes() {
@@ -42,7 +57,7 @@ final class FocusSpeechWindowTests: XCTestCase {
 
     func testTurnAndAbsenceShareOneVotePerRealExposure() {
         var pictures = (0..<20).map {
-            FocusSpeechWindow.Picture(time: Double($0) / 25, owner: true, turnedAway: true)
+            FocusSpeechWindow.Picture(time: Double($0) / 25, owner: true, direction: .yaw)
         }
         XCTAssertNil(FocusSpeechWindow.visualEnd(pictures, expected: 24))
         pictures.append(.init(time: 0.80, owner: nil))
@@ -51,7 +66,7 @@ final class FocusSpeechWindowTests: XCTestCase {
         XCTAssertEqual(FocusSpeechWindow.visualEnd(pictures, expected: 24), .ownerTurnedAway)
         let window = FocusSpeechWindow(packets: [], pictures: pictures, start: 0, end: 0.96,
                                        expectedPictures: 24, threshold: 60)
-        XCTAssertTrue(window.hasOwner, "Identity and the separate opening attention check are unchanged")
+        XCTAssertFalse(window.hasFacingOwner, "A recognized profile cannot open the window")
     }
 
     func testHalfSecondPauseBetweenSpokenPacketsDoesNotClose() {

@@ -68,7 +68,7 @@ final class LookToSpeakMonitor {
     var onOwnerProfileChange: ((OwnerFaceProfileState) -> Void)?
     private(set) var state: LookToSpeakState = .disabled
     private(set) var presentationState: LookToSpeakState = .disabled
-    var authorizationEpoch: Int { gate.authorizationEpoch }
+    private(set) var authorizationEpoch = 0
     var isCalibrating: Bool { calibration.isRunning }
 
     private var configuration: LookToSpeakSettings.Configuration
@@ -101,8 +101,7 @@ final class LookToSpeakMonitor {
     var openingThreshold: ((TimeInterval) -> Float?)? {
         didSet {
             presenceMonitor.openingThreshold = { [weak self] start in
-                guard let self, self.requested, !self.isCalibrating,
-                      self.gate.isAttentive(now: ProcessInfo.processInfo.systemUptime) else { return nil }
+                guard let self, self.requested, !self.isCalibrating else { return nil }
                 return self.openingThreshold?(start)
             }
         }
@@ -178,6 +177,7 @@ final class LookToSpeakMonitor {
         lastVisualDiagnosticAt = now
         identityAvailable = nil
         requested = true
+        authorizationEpoch &+= 1
         speechNotBefore = now
         readinessTiming = .init(requestedAt: now, focusAt: focusAt, clickAt: clickAt)
         presenceMonitor.start()
@@ -221,9 +221,10 @@ final class LookToSpeakMonitor {
         guard isEnabled() else { stop(); return }
         guard requested, !isCalibrating else { return }
         gate.prepareForNextUtterance(now: ProcessInfo.processInfo.systemUptime)
+        authorizationEpoch &+= 1
         speechNotBefore = notBefore ?? ProcessInfo.processInfo.systemUptime
         presenceMonitor.prepareForNextUtterance(notBefore: speechNotBefore)
-        publish(gate.state)
+        publishCaptureState(now: ProcessInfo.processInfo.systemUptime)
     }
 
     /// Stops the camera and all live evidence while retaining the same-device pose.
@@ -475,7 +476,7 @@ final class LookToSpeakMonitor {
         refresh(now: now)
         return isEnabled()
             && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
-            && gate.isAttentive(now: now)
+            && state == .attentive
     }
 
     /// Checks whether a new automatic recording has current visual speech evidence.
@@ -498,15 +499,14 @@ final class LookToSpeakMonitor {
     func speechEvidenceStart(
         now: TimeInterval = ProcessInfo.processInfo.systemUptime, notBefore: TimeInterval = 0
     ) -> TimeInterval? {
-        guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now),
-              let attentionStart = gate.attentionIntervalStart(now: now) else {
+        guard notBefore.isFinite, notBefore >= 0, isAttentive(now: now) else {
             recordAdmissionCheck(.attentionUnavailable, now: now)
             return nil
         }
         // The current gaze authorizes this window. Its PCM may already have arrived
         // while the camera was waking up on the same field and capture source.
         let boundary = max(notBefore, speechNotBefore, presenceMonitor.evidenceNotBefore)
-        guard let window = presenceMonitor.openWindow(now: now, notBefore: boundary, endingAfter: attentionStart) else {
+        guard let window = presenceMonitor.openWindow(now: now, notBefore: boundary) else {
             recordAdmissionCheck(.windowPending, now: now)
             return nil
         }
@@ -556,7 +556,7 @@ final class LookToSpeakMonitor {
         let summary = LookToSpeakGate.FrameVote.allCases.compactMap { vote in
             visualVotes[vote].map { "\(vote.rawValue):\($0)" }
         }.joined(separator: ",")
-        DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(gate.state) measuredHz=\(rate) analysis=\(cameraPhase.rawValue)")
+        DebugFileLogger.log("look-to-speak: visual votes=[\(summary)] state=\(state) measuredHz=\(rate) analysis=\(cameraPhase.rawValue)")
         lastVisualDiagnosticAt = now
         visualVotes.removeAll(keepingCapacity: true)
     }
@@ -628,9 +628,6 @@ final class LookToSpeakMonitor {
                 consumeOwnerFrame(frame, now: now)
                 if observation.ownerMatched { readinessTiming?.record(.ownerFrame, at: observation.timestamp) }
             }
-            recordVisualVote(now: now)
-            if gate.hasVerifiedGaze(now: now) { readinessTiming?.record(.gazeVote, at: now) }
-
             if isCalibrating {
                 if !hadReference, gate.hasReference {
                     camera?.beginIdentityEnrollment(after: observation.timestamp, sourceEpoch: observation.sourceEpoch,
@@ -642,10 +639,13 @@ final class LookToSpeakMonitor {
                 calibration.recordAutomaticCalibration()
                 publishCalibration()
             }
-            publish(gate.state)
+            publishCaptureState(now: now)
+            recordVisualVote(now: now)
         case .ownerFrame(let frame):
             if !isCalibrating {
-                consumeOwnerFrame(frame, now: ProcessInfo.processInfo.systemUptime)
+                let now = ProcessInfo.processInfo.systemUptime
+                consumeOwnerFrame(frame, now: now)
+                publishCaptureState(now: now)
             }
         case .identityAvailability(let available):
             identityAvailable = available
@@ -666,7 +666,10 @@ final class LookToSpeakMonitor {
             enrollmentHandoff.accept(profile, epoch: sourceEpoch)
             advanceCalibration(now: ProcessInfo.processInfo.systemUptime)
         case .unverifiedPicture(let time, let owner):
-            if !isCalibrating { presenceMonitor.consumeMissingPicture(owner: owner, at: time) }
+            if !isCalibrating {
+                presenceMonitor.consumeMissingPicture(owner: owner, at: time)
+                publishCaptureState(now: ProcessInfo.processInfo.systemUptime)
+            }
         case .ownerLost:
             guard !isCalibrating else { return }
             presenceMonitor.invalidateSource(reason: .videoTrack)
@@ -689,8 +692,8 @@ final class LookToSpeakMonitor {
     }
 
     private func consumeOwnerFrame(_ frame: FocusOwnerFrame, now: TimeInterval) {
-        let turnedAway = gate.isTurnedAway(at: frame.timestamp, sourceEpoch: frame.sourceEpoch)
-        presenceMonitor.consumeVideo(frame, turnedAway: turnedAway)
+        let direction = gate.directionVote(at: frame.timestamp, sourceEpoch: frame.sourceEpoch)
+        presenceMonitor.consumeVideo(frame, direction: direction)
         recordSynchronizedInputIfNeeded(now: now)
     }
 
@@ -720,7 +723,7 @@ final class LookToSpeakMonitor {
             return
         }
         gate.expire(now: now)
-        publish(gate.state)
+        publishCaptureState(now: now)
     }
 
     /// Records when the live camera and microphone first supply synchronized input.
@@ -741,14 +744,21 @@ final class LookToSpeakMonitor {
         camera?.setPhase(phase, generation: generation)
     }
 
+    private func publishCaptureState(now: TimeInterval) {
+        guard !isCalibrating else { publish(gate.state); return }
+        let ready = presenceMonitor.hasFacingOwner(now: now)
+        let resolved = gate.focusState(hasFacingOwner: ready, now: now)
+        if resolved == .attentive { readinessTiming?.record(.gazeVote, at: now) }
+        publish(resolved, verifiedGaze: resolved == .attentive)
+    }
+
     /// Publishes semantic state so every visible surface can localize it on demand.
-    private func publish(_ newState: LookToSpeakState) {
+    private func publish(_ newState: LookToSpeakState, verifiedGaze: Bool = false) {
         let controlState: LookToSpeakState
         if requested, !isCalibrating, identityAvailable == false {
             controlState = .identityUnavailable
         } else { controlState = newState }
         let now = ProcessInfo.processInfo.systemUptime
-        let verifiedGaze = gate.hasVerifiedGaze(now: now)
         updateCameraPhase(verifiedGaze: verifiedGaze, now: now)
         let visibleState = LookToSpeakReadinessPresentation.resolve(
             state: controlState, monitoring: requested, calibrating: isCalibrating,
@@ -762,6 +772,7 @@ final class LookToSpeakMonitor {
         }
         let controlChanged = state != controlState
         let presentationChanged = presentationState != visibleState
+        if state == .attentive, controlChanged { authorizationEpoch &+= 1 }
         state = controlState
         presentationState = visibleState
         if controlChanged { onStateChange?(controlState) }

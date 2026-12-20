@@ -87,6 +87,7 @@ final class FocusPresenceMonitor {
     private var video = FocusCaptureRing<FocusOwnerFrame>(capacity: ActiveSpeakerTiming.maximumVideoFrames)
     private var videoInputReadiness = ActiveSpeakerInputSelection.VideoReadiness()
     private var cameraEpoch: Int?
+    private var visualTrackStart: TimeInterval = 0
     private var sourceResets = 0
     private var sourceResetReasons: [SourceResetReason: Int] = [:]
     private var lastDiagnosticAt: TimeInterval = 0
@@ -222,6 +223,7 @@ final class FocusPresenceMonitor {
         sourceResets += 1
         sourceResetReasons[reason, default: 0] += 1
         evidenceNotBefore = uptime()
+        visualTrackStart = evidenceNotBefore
         clearAudioInput()
         resetWindows()
         // A face can leave the track mid-turn. Keep its endpoint votes
@@ -291,8 +293,8 @@ final class FocusPresenceMonitor {
     ///
     /// Args:
     ///   frame: Verified owner track and original exposure time.
-    ///   turnedAway: Fresh horizontal head turn on this track at exposure time.
-    func consumeVideo(_ frame: FocusOwnerFrame, turnedAway: Bool = false) {
+    ///   direction: Direction of the same track at exposure time.
+    func consumeVideo(_ frame: FocusOwnerFrame, direction: LookToSpeakGate.FrameVote) {
         guard running else { return }
         receivedVideoFrames += 1
         let now = uptime()
@@ -311,7 +313,7 @@ final class FocusPresenceMonitor {
             cameraEpoch = frame.sourceEpoch
         }
         video.append(frame)
-        recordPicture(owner: true, at: frame.timestamp, turnedAway: turnedAway)
+        recordPicture(owner: true, at: frame.timestamp, direction: direction)
         while let first = video.first, frame.timestamp - first.timestamp > ActiveSpeakerTiming.maximumContextDuration {
             video.discardFirst()
         }
@@ -371,9 +373,9 @@ final class FocusPresenceMonitor {
         return .init(startedAt: start, endedAt: start + videoSpan, selection: selection)
     }
 
-    private func recordPicture(owner: Bool?, at time: TimeInterval, turnedAway: Bool = false) {
+    private func recordPicture(owner: Bool?, at time: TimeInterval, direction: LookToSpeakGate.FrameVote) {
         guard pictures.last.map({ $0.time < time }) ?? true else { return }
-        pictures.append(.init(time: time, owner: owner, turnedAway: turnedAway))
+        pictures.append(.init(time: time, owner: owner, direction: direction))
         let floor = time - ActiveSpeakerTiming.maximumContextDuration
         pictures.removeAll { $0.time < floor }
     }
@@ -381,7 +383,7 @@ final class FocusPresenceMonitor {
     func consumeMissingPicture(owner: Bool?, at time: TimeInterval) {
         let now = uptime()
         guard running, fresh(time, now: now) else { return }
-        recordPicture(owner: owner, at: time)
+        recordPicture(owner: owner, at: time, direction: .noOwner)
         evaluateWindow(now: now)
     }
 
@@ -405,12 +407,26 @@ final class FocusPresenceMonitor {
 
     private func registerWindow(clock: AudioCaptureClockSnapshot, through videoEnd: TimeInterval) {
         let packet = ActiveSpeakerTiming.packetDuration
-        // Include complete original packets through the interval represented by the newest exposure.
+        // One exposure can cover several complete audio packets. When audio
+        // arrives first, check the same packet boundaries as video-first input.
         guard let lastIndex = packets.lastIndex(where: {
             clock.uptime(for: $0.timing.sourceStartedAt + packet).map { $0 <= videoEnd + pictureInterval + 0.000_001 } == true
         }) else { return }
+        var firstIndex = lastIndex
+        while firstIndex > packets.startIndex,
+              let end = clock.uptime(for: packets[firstIndex - 1].timing.sourceStartedAt + packet),
+              end > videoEnd + 0.000_001 {
+            firstIndex -= 1
+        }
+        for index in firstIndex...lastIndex {
+            if let previous = lastCandidateEnd, packets[index].number < previous.packet { continue }
+            registerWindow(clock: clock, lastIndex: index)
+        }
+    }
+
+    private func registerWindow(clock: AudioCaptureClockSnapshot, lastIndex: Int) {
         let last = packets[lastIndex]
-        guard let end = clock.uptime(for: last.timing.sourceStartedAt + packet) else { return }
+        guard let end = clock.uptime(for: last.timing.sourceStartedAt + ActiveSpeakerTiming.packetDuration) else { return }
         let floor = max(evidenceNotBefore, end - FocusSpeechWindow.duration - 0.000_001)
         let block = packets[...lastIndex].suffix(FocusSpeechWindow.packetCount).drop {
             ($0.timing.capturedAt(using: clock) ?? -.infinity) < floor
@@ -424,7 +440,7 @@ final class FocusPresenceMonitor {
         lastCandidateEnd = (last.number, newest)
         let window = FocusSpeechWindow(packets: Array(block), pictures: frames, start: start, end: end,
                                        expectedPictures: expectedPictures, threshold: threshold)
-        if window.hasOwner {
+        if window.hasFacingOwner {
             if window.isLoud { candidates.append(window) }
             else { quietAudioWindows += 1 }
         }
@@ -451,10 +467,26 @@ final class FocusPresenceMonitor {
         notifying = false
     }
 
+    /// While the microphone is warming up, readiness uses the same visual
+    /// votes and denominator as admission, ending at the latest exposure.
+    func hasFacingOwner(now: TimeInterval) -> Bool {
+        guard running, hasFreshOwnerFrame(now: now) else { return false }
+        // Microphone rearming preserves gaze, but a new track must earn its
+        // own checkmark even when the previous utterance retained end votes.
+        let frames = recentPictures(now: now, notBefore: visualTrackStart)
+        return FocusSpeechWindow.hasFacingOwner(frames, expected: expectedPictures)
+    }
+
+    private func recentPictures(now: TimeInterval, notBefore: TimeInterval) -> [FocusSpeechWindow.Picture] {
+        guard let last = pictures.last?.time, fresh(last, now: now) else { return [] }
+        // Center the boundary between exposures to match pictureCount's
+        // nearest-frame rounding, e.g. 28.8 exposures at 30 fps give 29.
+        let floor = max(notBefore, last + pictureInterval / 2 - FocusSpeechWindow.duration - 0.000_001)
+        return pictures.filter { $0.time >= floor }
+    }
+
     private func visualEnd(now: TimeInterval, notBefore: TimeInterval) -> FocusSpeechWindow.VisualEnd? {
-        guard let last = pictures.last?.time, fresh(last, now: now) else { return nil }
-        let floor = max(notBefore, last + pictureInterval - FocusSpeechWindow.duration - 0.000_001)
-        return FocusSpeechWindow.visualEnd(pictures.filter { $0.time >= floor }, expected: expectedPictures)
+        FocusSpeechWindow.visualEnd(recentPictures(now: now, notBefore: notBefore), expected: expectedPictures)
     }
 
     /// Emits bounded scheduling diagnostics without media, device IDs, or face measurements.
