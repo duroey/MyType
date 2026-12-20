@@ -367,8 +367,9 @@ compile_owner_face_model
 # Embed only the release component verified above, never an unrelated PATH binary.
 if [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     mkdir -p "$APP_PATH/Contents/Helpers"
-    cp "$AGENTSVIEW_BINARY" "$APP_PATH/Contents/Helpers/agentsview"
-    cp "$AGENTSVIEW_LICENSE" "$APP_PATH/Contents/Resources/AGENTSVIEW_LICENSE"
+    # Do not inherit an owner's 0700/0600 modes when reusing a local component.
+    install -m 0755 "$AGENTSVIEW_BINARY" "$APP_PATH/Contents/Helpers/agentsview"
+    install -m 0644 "$AGENTSVIEW_LICENSE" "$APP_PATH/Contents/Resources/AGENTSVIEW_LICENSE"
 fi
 BINARY_DIR="$(dirname "$BINARY")"
 # SwiftPM links Sparkle dynamically. Preserve framework symlinks, and copy its

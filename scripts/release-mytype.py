@@ -84,6 +84,8 @@ def inspect_app(app, feed, version, build, public):
     for name in ("Helpers/agentsview", "Resources/AGENTSVIEW_LICENSE", "Resources/SPARKLE_LICENSE",
                  "Frameworks/Sparkle.framework/Sparkle", "Resources/THIRD_PARTY_LICENSES.txt"):
         require((contents / name).is_file(), f"Missing {name}")
+    for name, mode in (("Helpers/agentsview", 0o755), ("Resources/AGENTSVIEW_LICENSE", 0o644)):
+        require((contents / name).stat().st_mode & 0o777 == mode, f"Incorrect permissions for {name}")
     require(not (contents / "Resources/MyTypeCredentials.json").exists(), "Unexpected embedded credentials")
     runtime = contents / "Resources/DoubaoOffline"
     require(runtime.is_dir() == (feed == "appcast-offline.xml"), "Wrong offline runtime variant")
@@ -236,7 +238,11 @@ def main():
     assets = work / "assets"
     require(not work.exists(), f"Output exists, inspect before retrying: {work}")
     assets.mkdir(parents=True)
+    # Local rehearsals can use a warm SwiftPM scratch directory. Always invoke
+    # swift build for the checked-out revision, even when inputs are unchanged.
     scratch = work / "spm"
+    if args.local and env.get("SWIFTPM_SCRATCH_PATH"):
+        scratch = Path(env["SWIFTPM_SCRATCH_PATH"]).resolve()
     run("swift", "package", "--scratch-path", scratch, "resolve")
     tools = scratch / "artifacts/sparkle/Sparkle/bin"
     require(out(tools / "generate_keys", "--account", ACCOUNT, "-p") == KEY, "Signing account does not match public key")
@@ -263,6 +269,12 @@ def main():
         with mounted_app(dmg) as app:
             inspect_app(app, feed, args.version, args.build, not args.local)
         generate_feed(tools, folder, assets, dmg, bases, notes, args.version, args.build, tag, feed, not args.local)
+        # Keep the signed app, assets, and logs. Remove only redundant staging
+        # copies in the fresh directory created for this variant.
+        for temp in [folder / "archives", folder / "dmg-stage", *folder.glob("history-*")]:
+            shutil.rmtree(temp)
+        for temp in (folder / (stem + ".dmg"), dmg, folder / "app-notary.zip"):
+            temp.unlink(missing_ok=True)
     with (assets / "SHA256SUMS.txt").open("w") as manifest:
         for file in sorted(assets.iterdir()):
             if file.name == "SHA256SUMS.txt":
