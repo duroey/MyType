@@ -1,6 +1,6 @@
 # MyType
 
-[简体中文](README.md) · [Releases](https://github.com/duroey/MyType/releases)
+[简体中文](README.md) · [Releases](https://github.com/duroey/MyType/releases) · [Builds and updates](docs/releases.md)
 
 **MyType is the dictation app I use every day on my Mac. I also use it to find work I left open, hand a task to another agent, and get back to the window where the work is happening.**
 

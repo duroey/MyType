@@ -6,6 +6,7 @@ struct AboutTab: View {
 
     @Environment(AppState.self) private var appState
     @Environment(AppUpdater.self) private var appUpdater
+    @AppStorage("tf_language") private var language = AppLanguage.systemDefault
     @State private var showIssueReporter = false
 
     var body: some View {
@@ -42,12 +43,12 @@ struct AboutTab: View {
             // Links
             HStack(spacing: 12) {
                 linkButton("GitHub", icon: "chevron.left.forwardslash.chevron.right") {
-                    if let url = URL(string: "https://github.com/duroey/mytype-native") {
+                    if let url = URL(string: "https://github.com/duroey/MyType") {
                         NSWorkspace.shared.open(url)
                     }
                 }
                 linkButton(L("反馈", "Feedback"), icon: "envelope") {
-                    if let url = URL(string: "https://github.com/duroey/mytype-native/issues") {
+                    if let url = URL(string: "https://github.com/duroey/MyType/issues") {
                         NSWorkspace.shared.open(url)
                     }
                 }
@@ -67,220 +68,87 @@ struct AboutTab: View {
 
     // MARK: - Update Section
 
-    @ViewBuilder
     private var updateSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(L("软件更新", "Software Update"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(TF.settingsText)
-
+                Text(L("软件更新", "Software Update")).font(.system(size: 13, weight: .medium))
                 Spacer()
-
-                if appState.isCheckingUpdate {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Button {
-                        Task {
-                            await UpdateChecker.shared.checkNow(appState: appState)
-                        }
-                    } label: {
-                        Text(L("检查更新", "Check for Updates"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(TF.settingsText)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6).fill(TF.settingsBg)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(TF.settingsTextTertiary.opacity(0.2), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
+                if appUpdater.canCheck {
+                    Button(L("检查更新", "Check for Updates")) { appUpdater.checkNow() }
+                }
+                linkButton(L("版本记录", "Release History"), icon: "arrow.up.right") {
+                    NSWorkspace.shared.open(MyTypeUpdatePolicy.releases)
                 }
             }
-
-            if appState.availableUpdates.isEmpty && !appState.isCheckingUpdate {
-                if appState.lastUpdateCheck != nil {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                            .font(.system(size: 12))
-                        Text(L("已是最新版本", "You're up to date"))
-                            .font(.system(size: 12))
-                            .foregroundStyle(TF.settingsTextSecondary)
-                    }
+            if let release = appUpdater.release {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("MyType \(release.version) (\(release.build))").font(.system(size: 12, weight: .semibold))
+                    ReleaseNotesMarkupView(markup: release.releaseNotes(language: AppLanguage(rawValue: language) ?? .en))
                 }
-            } else if !appState.availableUpdates.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(appState.availableUpdates) { update in
-                        updateCard(update)
-                    }
-                }
-
-                // Update action area
-                updateActionArea
-
-                // GitHub link as secondary option
-                Button {
-                    if let url = URL(string: "https://github.com/duroey/mytype-native/releases") {
-                        NSWorkspace.shared.open(url)
-                    }
-                } label: {
-                    Label(L("在 GitHub 上查看", "View on GitHub"), systemImage: "arrow.up.right")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsTextTertiary)
-                }
-                .buttonStyle(.plain)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(TF.settingsBg))
             }
+            updateActionArea
         }
+        .font(.system(size: 12))
+        .foregroundStyle(TF.settingsText)
+        .onAppear { appState.hasUnseenUpdate = false }
+        .onChange(of: appUpdater.release?.build) { _, _ in appState.hasUnseenUpdate = false }
     }
-
-    // MARK: - Update Action Area
 
     @ViewBuilder
     private var updateActionArea: some View {
         switch appUpdater.state {
+        case .unavailable:
+            Text(L("此构建未启用应用内更新。", "In-app updates are unavailable in this build."))
         case .idle:
-            if let latest = appState.availableUpdates.first {
-                let sizeText = latest.formattedSize(isLocalInstallation: appUpdater.isLocalInstallation)
-                    .map { " (\($0))" } ?? ""
-                let buttonTitle = appUpdater.isLocalInstallation
-                    ? L("下载本地版更新\(sizeText)", "Download Local Update\(sizeText)")
-                    : L("下载更新\(sizeText)", "Download Update\(sizeText)")
-                Button {
-                    appUpdater.downloadUpdate(release: latest)
-                } label: {
-                    Label(buttonTitle, systemImage: "arrow.down.circle")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(.blue))
-                }
-                .buttonStyle(.plain)
-            }
-
-        case .downloading(let progress):
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
-
-                    Text("\(Int(progress * 100))%")
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(TF.settingsTextSecondary)
-                        .frame(width: 36, alignment: .trailing)
-                }
-
-                Button {
-                    appUpdater.cancelDownload()
-                } label: {
-                    Text(L("取消", "Cancel"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-        case .verifying:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(L("校验中...", "Verifying..."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(TF.settingsTextSecondary)
-            }
-
-        case .readyToInstall:
-            VStack(alignment: .leading, spacing: 6) {
-                Button {
-                    appUpdater.installAndRestart()
-                } label: {
-                    Label(
-                        L("安装并重启", "Install and Restart"),
-                        systemImage: "arrow.triangle.2.circlepath"
-                    )
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(.green))
-                }
-                .buttonStyle(.plain)
-
-                Text(L("mytype 将关闭并自动重启", "mytype will close and restart automatically"))
-                    .font(.system(size: 10))
-                    .foregroundStyle(TF.settingsTextTertiary)
-            }
-
-        case .installing:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(L("安装中，请勿关闭应用...", "Installing, do not close the app..."))
-                    .font(.system(size: 12))
-                    .foregroundStyle(TF.settingsTextSecondary)
-            }
-
-        case .failed(let message):
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .font(.system(size: 12))
-                    Text(message)
-                        .font(.system(size: 11))
-                        .foregroundStyle(TF.settingsTextSecondary)
-                        .lineLimit(2)
-                }
-
-                Button {
-                    appUpdater.retryDownload()
-                } label: {
-                    Text(L("重试", "Retry"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(TF.settingsText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6).fill(TF.settingsBg)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(TF.settingsTextTertiary.opacity(0.2), lineWidth: 1)
-                        )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    // MARK: - Update Card
-
-    private func updateCard(_ update: UpdateInfo) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+            Text(L("每天自动检查。下载前会先询问你。", "Checks daily and asks before downloading."))
+        case .current:
+            Label(L("已是最新版本", "You’re up to date"), systemImage: "checkmark.circle")
+        case .checking:
             HStack {
-                Text("v\(update.version)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(TF.settingsText)
-                Text(update.date)
-                    .font(.system(size: 11))
-                    .foregroundStyle(TF.settingsTextTertiary)
+                ProgressView().controlSize(.small)
+                Text(L("正在检查更新…", "Checking for updates…"))
+                Button(L("取消", "Cancel")) { appUpdater.cancelDownload() }
             }
-
-            ReleaseNotesMarkupView(markup: update.notes)
+        case .offered:
+            if let release = appUpdater.release {
+                HStack {
+                    Button(release.downloadTitle(language: AppLanguage(rawValue: language) ?? .en)) {
+                        appUpdater.download()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button(L("稍后提醒", "Remind Me Later")) { appUpdater.dismissOffer() }
+                }
+            }
+        case .downloading(let progress):
+            HStack {
+                Text(appUpdater.release?.isDelta == true ? L("增量更新", "Delta Update") : L("完整更新", "Full Update"))
+                ProgressView(value: progress)
+                Text("\(Int(progress * 100))%").monospacedDigit()
+                Button(L("取消", "Cancel")) { appUpdater.cancelDownload() }
+            }
+        case .verifying:
+            Label(L("正在验证并解包更新…", "Verifying and extracting update…"), systemImage: "checkmark.shield")
+        case .readyToInstall:
+            Button(L("安装并重启", "Install and Restart")) { appUpdater.installAndRestart() }
+                .buttonStyle(.borderedProminent)
+            Text(L("录音和文字投递结束后才会重启。", "Restart waits for recording and text delivery to finish."))
+        case .waitingForIdle:
+            HStack {
+                Text(L("正在等待听写和投递结束…", "Waiting for dictation and delivery to finish…"))
+                Button(L("取消重启", "Cancel Restart")) { appUpdater.stopWaiting() }
+            }
+        case .installing:
+            Text(L("正在安装更新…", "Installing update…"))
+            if appUpdater.canRetryRelaunch {
+                Button(L("重试重启", "Retry Restart")) { appUpdater.retryRelaunch() }
+            }
+        case .failed(let code):
+            Label(L("更新失败（\(code)），请稍后重试。", "Update failed (\(code)). Please try again later."),
+                  systemImage: "exclamationmark.triangle")
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8).fill(TF.settingsBg)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(TF.settingsTextTertiary.opacity(0.15), lineWidth: 1)
-        )
     }
 
     // MARK: - Helpers

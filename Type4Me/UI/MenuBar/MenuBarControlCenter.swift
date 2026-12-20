@@ -408,21 +408,9 @@ final class MenuBarActionCoordinator {
     }
 
     func performUpdateAction() {
-        let updater = appDelegate.appUpdater
-        switch updater.state {
-        case .idle:
-            if let release = appDelegate.appState.availableUpdates.first {
-                updater.downloadUpdate(release: release)
-            }
-        case .downloading:
-            updater.cancelDownload()
-        case .readyToInstall:
-            updater.installAndRestart()
-        case .failed:
-            updater.retryDownload()
-        case .verifying, .installing:
-            break
-        }
+        appDelegate.navigationModel.selectedTab = .about
+        appDelegate.presentSettings()
+        appDelegate.appUpdater.checkNow()
     }
 }
 
@@ -752,7 +740,7 @@ struct MenuBarControlCenterView: View {
                 Label(issue.title, systemImage: "exclamationmark.triangle.fill")
             }
         }
-        if shouldShowUpdate {
+        if appUpdater.state != .unavailable {
             Divider()
             Button(updateActionTitle) {
                 actions.performUpdateAction()
@@ -772,31 +760,16 @@ struct MenuBarControlCenterView: View {
         MenuBarPresentation.locksRuntimeSettings(in: appState.barPhase)
     }
 
-    private var shouldShowUpdate: Bool {
-        if !appState.availableUpdates.isEmpty { return true }
-        switch appUpdater.state {
-        case .idle: return false
-        case .downloading, .verifying, .readyToInstall, .installing, .failed: return true
-        }
-    }
-
     private var updateActionTitle: String {
         switch appUpdater.state {
-        case .idle:
-            if let release = appState.availableUpdates.first {
-                return L("有新版本 \(release.version)…", "Update \(release.version)…")
-            }
-            return L("检查更新…", "Check for Updates…")
+        case .offered:
+            return L("查看新版本…", "View Available Update…")
         case .downloading(let progress):
-            return L("取消更新下载（\(Int(progress * 100))%）", "Cancel Update Download (\(Int(progress * 100))%)")
-        case .verifying:
-            return L("正在验证更新…", "Verifying Update…")
-        case .readyToInstall:
-            return L("安装更新并重启", "Install Update and Restart")
-        case .installing:
-            return L("正在安装更新…", "Installing Update…")
-        case .failed:
-            return L("重试更新下载", "Retry Update Download")
+            return L("更新下载中（\(Int(progress * 100))%）", "Downloading Update (\(Int(progress * 100))%)")
+        case .verifying, .readyToInstall, .waitingForIdle, .installing, .checking:
+            return L("查看更新进度…", "View Update Progress…")
+        case .unavailable, .idle, .current, .failed:
+            return L("检查更新…", "Check for Updates…")
         }
     }
 

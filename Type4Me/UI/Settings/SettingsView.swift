@@ -521,7 +521,7 @@ struct SettingsView: View {
         beforeCommit?()
         selectedTab = tab
         if tab == .about {
-            UpdateChecker.shared.markAsSeen(appState: appState)
+            appState.hasUnseenUpdate = false
         }
         if let afterCommit {
             DispatchQueue.main.async(execute: afterCommit)

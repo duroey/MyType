@@ -1879,10 +1879,7 @@ final class AppState {
 
     // MARK: Update Check
 
-    var availableUpdates: [UpdateInfo] = []
     var hasUnseenUpdate: Bool = false
-    var isCheckingUpdate: Bool = false
-    var lastUpdateCheck: Date? = nil
 
     // MARK: Setup
 

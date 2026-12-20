@@ -108,6 +108,12 @@ Source and conversion metadata: OwnerFace/source.json
 
 ---
 
+Sparkle (macOS updates)
+Source: https://github.com/sparkle-project/Sparkle
+Full license and notices: SPARKLE_LICENSE
+
+---
+
 Bundled full license texts are in ThirdPartyNotices/ and, when those components
 are included, AGENTSVIEW_LICENSE, ActiveSpeaker/LR-ASD-LICENSE,
 OwnerFace/EdgeFace-CODE-LICENSE, OwnerFace/EdgeFace-WEIGHTS-LICENSE and Jieba/*_LICENSE. The respective source

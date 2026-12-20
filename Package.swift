@@ -41,7 +41,7 @@ var targets: [Target] = [
     ),
     .executableTarget(
         name: "Type4Me",
-        dependencies: ["Type4MeIntelliSenseCore", "Type4MeReviseCore"]
+        dependencies: ["Type4MeIntelliSenseCore", "Type4MeReviseCore", .product(name: "Sparkle", package: "Sparkle")]
             + (hasSherpaFramework ? ["SherpaOnnxLib"] : [])
             + (hasCppJiebaBridge ? ["CppJiebaBridge"] : []),
         path: "Type4Me",
@@ -55,6 +55,7 @@ var targets: [Target] = [
             .linkedFramework("Foundation"),
         ] : []) + [
             .linkedFramework("MediaPlayer"),
+            .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
         ]
     ),
     .testTarget(
@@ -94,6 +95,8 @@ let package = Package(
         .library(name: "Type4MeIntelliSenseCore", targets: ["Type4MeIntelliSenseCore"]),
         .library(name: "Type4MeReviseCore", targets: ["Type4MeReviseCore"]),
     ],
-    dependencies: [],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.11.0"),
+    ],
     targets: targets
 )

@@ -40,7 +40,7 @@ fi
 APP_PATH="${APP_PATH:-$PROJECT_DIR/dist/${APP_NAME}.app}"
 APP_EXECUTABLE="${APP_EXECUTABLE:-Type4Me}"
 APP_ICON_NAME="${APP_ICON_NAME:-AppIcon}"
-APP_VERSION="${APP_VERSION:-2.10.0}"
+APP_VERSION="${APP_VERSION:-2.11.0}"
 APP_BUILD="${APP_BUILD:-1}"
 MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-14.0}"
 VARIANT="${VARIANT:-cloud}"    # cloud or local
@@ -274,6 +274,9 @@ fi
 BINARY="${BINARY:-}"
 if [ -z "$BINARY" ]; then
     BUILD_ARGS=(-c release --package-path "$PROJECT_DIR" --arch arm64)
+    if [ -n "${SWIFTPM_SCRATCH_PATH:-}" ]; then
+        BUILD_ARGS+=(--scratch-path "$SWIFTPM_SCRATCH_PATH")
+    fi
     if [ "$ARCH" != "arm64" ]; then
         BUILD_ARGS+=(--arch x86_64)
     fi
@@ -368,6 +371,22 @@ if [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     cp "$AGENTSVIEW_LICENSE" "$APP_PATH/Contents/Resources/AGENTSVIEW_LICENSE"
 fi
 BINARY_DIR="$(dirname "$BINARY")"
+# SwiftPM links Sparkle dynamically. Preserve framework symlinks, and copy its
+# license from the same resolved artifact even with a custom build directory.
+SPARKLE_SOURCE="$BINARY_DIR/Sparkle.framework"
+SPARKLE_FRAMEWORK="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+SPARKLE_ROOT="$(cd "$BINARY_DIR" && pwd -P)"
+while [ "$SPARKLE_ROOT" != "/" ] && [ ! -s "$SPARKLE_ROOT/artifacts/sparkle/Sparkle/LICENSE" ]; do
+    SPARKLE_ROOT="$(dirname "$SPARKLE_ROOT")"
+done
+SPARKLE_LICENSE="$SPARKLE_ROOT/artifacts/sparkle/Sparkle/LICENSE"
+if [ ! -f "$SPARKLE_SOURCE/Sparkle" ] || [ ! -s "$SPARKLE_LICENSE" ]; then
+    echo "ERROR: Missing Sparkle.framework or license from this SwiftPM build."
+    exit 1
+fi
+mkdir -p "$APP_PATH/Contents/Frameworks"
+ditto "$SPARKLE_SOURCE" "$SPARKLE_FRAMEWORK"
+cp "$SPARKLE_LICENSE" "$APP_PATH/Contents/Resources/SPARKLE_LICENSE"
 find "$BINARY_DIR" -maxdepth 1 -name "*.bundle" -exec cp -R {} "$APP_PATH/Contents/Resources/" \; 2>/dev/null || true
 
 if [ -f "$PROJECT_DIR/CppJiebaBridge/marker" ]; then
@@ -442,6 +461,21 @@ ${NATIVE_ARCHITECTURE_PLIST}
 </dict>
 </plist>
 EOF
+
+# Keep the offline runtime on its own feed. Never replace it with a smaller
+# archive by accident. Other products and the Sherpa variant do not share it.
+if [ "$APP_FLAVOR" = "mytype" ] && [ "$APP_BUNDLE_ID" = "com.mytype.app" ] && [ "$VARIANT" != "local" ]; then
+    FEED_NAME=appcast.xml
+    if [ -n "$DOUBAO_OFFLINE_RUNTIME_DIR" ]; then FEED_NAME=appcast-offline.xml; fi
+    plutil -insert SUFeedURL -string "https://github.com/duroey/MyType/releases/latest/download/$FEED_NAME" "$INFO_PLIST"
+    plutil -insert SUPublicEDKey -string "$(cat "$PROJECT_DIR/scripts/sparkle-public-key.txt")" "$INFO_PLIST"
+    plutil -insert SURequireSignedFeed -bool YES "$INFO_PLIST"
+    plutil -insert SURequireFeedBundleIdentifier -bool YES "$INFO_PLIST"
+    plutil -insert SUVerifyUpdateBeforeExtraction -bool YES "$INFO_PLIST"
+    plutil -insert SUEnableAutomaticChecks -bool YES "$INFO_PLIST"
+    plutil -insert SUScheduledCheckInterval -integer 86400 "$INFO_PLIST"
+    plutil -insert SUAllowsAutomaticUpdates -bool NO "$INFO_PLIST"
+fi
 
 mkdir -p "$APP_PATH/Contents/Resources/Sounds"
 cp "$PROJECT_DIR/Type4Me/Resources/Sounds/"*.wav "$APP_PATH/Contents/Resources/Sounds/" 2>/dev/null || true
@@ -657,6 +691,13 @@ if [ "$NEEDS_SIGN" = "1" ]; then
         -exec codesign --force --options runtime "${CODESIGN_TIMESTAMP_ARGS[@]}" --sign "$SIGNING_IDENTITY" {} \; 2>/dev/null || true
     codesign_macho_tree "$APP_PATH/Contents/Resources/qwen3-asr-server-dist"
 
+    # Seal the nested services before the framework, then the host application.
+    SPARKLE_VERSION="$SPARKLE_FRAMEWORK/Versions/Current"
+    for service in "$SPARKLE_VERSION"/XPCServices/*.xpc "$SPARKLE_VERSION"/Updater.app "$SPARKLE_VERSION"/Autoupdate; do
+        codesign_file "$service"
+    done
+    codesign_file "$SPARKLE_FRAMEWORK"
+    codesign --verify --deep --strict "$SPARKLE_FRAMEWORK"
     codesign_macho_tree "$APP_PATH/Contents/Helpers"
     codesign_doubao_runtime "$DOUBAO_BUNDLE_DIR"
 

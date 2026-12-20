@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && /bin/pwd -P)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && /bin/pwd -P)"
-APP_VERSION="${APP_VERSION:-2.10.0}"
+APP_VERSION="${APP_VERSION:-2.11.0}"
 APP_FLAVOR="${APP_FLAVOR:-mytype}"  # mytype, public, or personal
 VARIANT="${VARIANT:-pure}"          # pure, official, local, or cloud(alias pure)
 ARCH="${ARCH:-}"                    # MyType is arm64-only; other flavors retain their variant defaults.
@@ -148,7 +148,7 @@ JIEBA_AVAILABLE="no"
 [ "$ENABLE_CPPJIEBA" = "1" ] && [ -f "$PROJECT_DIR/CppJiebaBridge/marker" ] && JIEBA_AVAILABLE="yes"
 BUILD_STATE="${VARIANT}-sherpa:${SHERPA_AVAILABLE}-sub:${SUB_AVAILABLE}-jieba:${JIEBA_AVAILABLE}"
 LAST_STATE_FILE="$PROJECT_DIR/.build/.variant-state"
-if [ -f "$LAST_STATE_FILE" ] && [ "$(cat "$LAST_STATE_FILE")" != "$BUILD_STATE" ]; then
+if [ -z "${SWIFTPM_SCRATCH_PATH:-}" ] && [ -f "$LAST_STATE_FILE" ] && [ "$(cat "$LAST_STATE_FILE")" != "$BUILD_STATE" ]; then
     echo "Build state changed, cleaning build cache..."
     swift package clean 2>/dev/null || true
 fi
@@ -196,15 +196,20 @@ APP_PATH="$APP" \
 bash "$SCRIPT_DIR/package-app.sh"
 
 mkdir -p "$PROJECT_DIR/.build"
-echo "$BUILD_STATE" > "$LAST_STATE_FILE"
+if [ -z "${SWIFTPM_SCRATCH_PATH:-}" ]; then echo "$BUILD_STATE" > "$LAST_STATE_FILE"; fi
 xattr -cr "$APP"
 
-COMMON=(--force --options runtime --timestamp="$TIMESTAMP_URL" --sign "$SIGNING_IDENTITY")
+TIMESTAMP_ARG="--timestamp=$TIMESTAMP_URL"
+if [ "$SKIP_NOTARIZE" = "1" ] && [ "$SIGNING_IDENTITY" = "${LOCAL_SIGNING_IDENTITY:-MyType}" ]; then
+    TIMESTAMP_ARG="--timestamp=none"
+fi
+COMMON=(--force --options runtime "$TIMESTAMP_ARG" --sign "$SIGNING_IDENTITY")
 if [ "$SIGNING_IDENTITY" != "-" ]; then
     echo "Re-signing nested code inside-out..."
 
     if [ -d "$APP/Contents/Frameworks" ]; then
         while IFS= read -r -d '' item; do
+            [ "$item" = "$APP/Contents/Frameworks/Sparkle.framework" ] && continue
             codesign "${COMMON[@]}" --deep "$item"
         done < <(find "$APP/Contents/Frameworks" -mindepth 1 -maxdepth 1 -print0)
     fi
@@ -219,7 +224,7 @@ if [ "$SIGNING_IDENTITY" != "-" ]; then
         [ "$file" = "$APP/Contents/MacOS/Type4Me" ] && continue
         # package-app.sh signs this dependency tree before its framework seals.
         # Re-signing individual files here would invalidate those seals and worker entitlements.
-        case "$file" in "$APP/Contents/Resources/DoubaoOffline/"*) continue ;; esac
+        case "$file" in "$APP/Contents/Resources/DoubaoOffline/"*|"$APP/Contents/Frameworks/Sparkle.framework/"*) continue ;; esac
         if file "$file" | grep -q 'Mach-O'; then
             if [ -n "$HELPER_ENTITLEMENTS" ] && [ -f "$HELPER_ENTITLEMENTS" ]; then
                 codesign "${COMMON[@]}" --entitlements "$HELPER_ENTITLEMENTS" "$file"
@@ -269,7 +274,7 @@ ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "$VOLUME_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_TMP"
 
 if [ "$SIGNING_IDENTITY" != "-" ]; then
-    codesign --force --timestamp="$TIMESTAMP_URL" --sign "$SIGNING_IDENTITY" "$DMG_TMP"
+    codesign --force "$TIMESTAMP_ARG" --sign "$SIGNING_IDENTITY" "$DMG_TMP"
     codesign --verify --verbose=2 "$DMG_TMP"
 fi
 

@@ -6,6 +6,7 @@ on:
 
 jobs:
   update-tap:
+    if: github.repository == 'joewongjc/type4me'
     runs-on: ubuntu-latest
     steps:
       - name: Get release info

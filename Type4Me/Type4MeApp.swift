@@ -641,10 +641,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Start periodic update checking
-        UpdateChecker.shared.startPeriodicChecking(appState: appState)
+        appUpdater.start(appState: appState) { [weak self] in
+            guard let self else { return false }
+            let idle = await self.session.canStartRecording
+            return MyTypeUpdatePolicy.canRestart(
+                phase: self.appState.barPhase, sessionIdle: idle,
+                hasFollowUp: self.askAnythingCoordinator.isRecordingFollowUp
+                    || self.selectionAskController?.isRecordingFollowUp == true
+            )
+        }
         LLMPricingSyncService.shared.start()
-        appUpdater.checkPostUpdateStatus()
 
         // Reconcile current mode against the active provider before hotkeys are registered.
         refreshModeAvailability()
@@ -3115,6 +3121,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         backupSchedulerTask = Task.detached(priority: .utility) {
             await DataBackupScheduler.run()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Recheck at the actual termination request, in case another dictation started
+        // between the install click and Sparkle's installer taking control.
+        guard appUpdater.state == .installing else { return .terminateNow }
+        Task { @MainActor in
+            await appUpdater.waitUntilIdle()
+            sender.reply(toApplicationShouldTerminate: appUpdater.state == .installing)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
