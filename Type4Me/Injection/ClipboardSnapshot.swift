@@ -63,22 +63,30 @@ struct ClipboardSnapshot: Sendable {
         var items: [[Flavor]] = []
         var remainingBytes = configuration.maximumClipboardSnapshotBytes
         for (index, item) in declaredItems.enumerated() {
+            // AppKit may advertise UTF-8 for UTF-16 data without a raw UTF-8 flavor.
+            // Conversely, the raw API can append legacy conversions not declared by the owner.
             var id: PasteboardItemID?
-            let names = item.types.map(\.rawValue)
-            guard !names.isEmpty, filePromises.isDisjoint(with: names),
-                  PasteboardGetItemIdentifier(board, index + 1, &id) == noErr, let id else { return incomplete }
+            var rawNames: CFArray?
+            let declaredNames = Set(item.types.map(\.rawValue))
+            guard PasteboardGetItemIdentifier(board, index + 1, &id) == noErr, let id,
+                  PasteboardCopyItemFlavors(board, id, &rawNames) == noErr,
+                  let names = rawNames as? [String], filePromises.isDisjoint(with: declaredNames),
+                  filePromises.isDisjoint(with: names) else { return incomplete }
             var flavors: [Flavor] = []
-            for name in names {
-                var bytes: CFData?
+            for name in names where declaredNames.contains(name) {
                 var flags: PasteboardFlavorFlags = []
-                guard PasteboardGetItemFlavorFlags(board, id, name as CFString, &flags) == noErr,
-                      PasteboardCopyItemFlavorData(board, id, name as CFString, &bytes) == noErr, let bytes,
+                guard PasteboardGetItemFlavorFlags(board, id, name as CFString, &flags) == noErr else { return incomplete }
+                // macOS regenerates these conversions from the original bytes on demand.
+                if flags.contains(.systemTranslated) { continue }
+                var bytes: CFData?
+                guard PasteboardCopyItemFlavorData(board, id, name as CFString, &bytes) == noErr, let bytes,
                       CFDataGetLength(bytes) <= remainingBytes else { return incomplete }
                 remainingBytes -= CFDataGetLength(bytes)
                 // The OS owns the translated/promised status. We now hold the actual bytes.
                 let writableFlags = flags.intersection([.senderOnly, .senderTranslated, .notSaved, .requestOnly])
                 flavors.append(Flavor(name: name, bytes: bytes as Data, flags: writableFlags))
             }
+            guard !flavors.isEmpty else { return incomplete }
             items.append(flavors)
         }
         guard pb.changeCount == changeCount else { return incomplete }

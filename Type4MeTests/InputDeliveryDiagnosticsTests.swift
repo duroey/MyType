@@ -145,11 +145,14 @@ final class InputDeliveryDiagnosticsTests: XCTestCase {
 /// Exercises the production transaction using only in-memory fixture data.
 private final class MemoryDiagnosticClipboard: TextDeliveryClipboard {
     var text: String?
-    private var changeCount = 0
+    private(set) var changeCount = 0
 
     func capture() -> ClipboardSnapshot { .init(items: [], changeCount: changeCount) }
 
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? {
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? {
+        guard generation == changeCount else { return nil }
         if let snapshot, snapshot.changeCount != changeCount { return nil }
         changeCount += 1
         self.text = text

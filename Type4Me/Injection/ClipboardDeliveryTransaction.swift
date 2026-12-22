@@ -91,15 +91,25 @@ struct TextDeliveryClipboardReceipt {
 }
 
 protocol TextDeliveryClipboard {
+    var changeCount: Int { get }
     func capture() -> ClipboardSnapshot
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt?
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt?
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int)
+}
+
+extension TextDeliveryClipboard {
+    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot? = nil) -> TextDeliveryClipboardReceipt? {
+        write(text, transient: transient, restoring: snapshot, ifUnchangedSince: snapshot?.changeCount ?? changeCount)
+    }
 }
 
 final class SystemTextDeliveryClipboard: TextDeliveryClipboard {
     private static let deliveryIdentifierType = NSPasteboard.PasteboardType("com.mytype.text-delivery-id")
     let pasteboard: NSPasteboard
+    var changeCount: Int { pasteboard.changeCount }
     private let configuration: TextDeliveryConfiguration
 
     /// Uses a supplied pasteboard so isolated checks never touch the user's clipboard.
@@ -111,15 +121,18 @@ final class SystemTextDeliveryClipboard: TextDeliveryClipboard {
     func capture() -> ClipboardSnapshot { ClipboardSnapshot.capture(from: pasteboard, configuration: configuration) }
 
     /// Publishes text and its transient marker together, then verifies the stored text.
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot? = nil) -> TextDeliveryClipboardReceipt? {
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? {
         let item = NSPasteboardItem()
         let identifier = UUID().uuidString
         guard item.setString(text, forType: .string),
               item.setString(identifier, forType: Self.deliveryIdentifierType) else { return nil }
         if transient { PasteboardHistoryPolicy.markTransient(item) }
         if let snapshot {
-            guard snapshot.isComplete, pasteboard.changeCount == snapshot.changeCount else { return nil }
+            guard snapshot.isComplete, snapshot.changeCount == generation else { return nil }
         }
+        guard changeCount == generation else { return nil }
         let clearedGeneration = pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
             if let snapshot {
@@ -320,10 +333,14 @@ final class TextDeliveryCoordinator {
     ///
     /// Args:
     ///   text: Complete result, including any portion already dispatched.
+    ///   generation: Protect any newer copy made while preparing the temporary paste.
     /// Returns:
     ///   Success only when the new clipboard contents have been verified.
-    private func retainForManualPaste(_ text: String) -> TextDeliveryResult {
-        clipboard.write(text, transient: false, restoring: nil) != nil ? .clipboardOnly : .clipboardWriteFailed
+    private func retainForManualPaste(_ text: String, ifUnchangedSince generation: Int? = nil) -> TextDeliveryResult {
+        let current = clipboard.changeCount
+        if let generation, generation != current { return .clipboardChanged }
+        let receipt = clipboard.write(text, transient: false, restoring: nil, ifUnchangedSince: current)
+        return receipt == nil ? .clipboardWriteFailed : .clipboardOnly
     }
 
     /// Converts a failed delivery into a manual-paste fallback on the same serial lane.
@@ -331,13 +348,20 @@ final class TextDeliveryCoordinator {
     /// Args:
     ///   outcome: Result after the delivery transaction has finished its cleanup.
     ///   text: Complete result retained when automatic input did not finish.
+    ///   originalChangeCount: Clipboard generation before a potentially slow snapshot.
     /// Returns:
     ///   The completed delivery or the verified clipboard fallback.
-    private func recoverFailure(_ outcome: TextDeliveryResult, text: String) -> TextDeliveryResult {
+    private func recoverFailure(
+        _ outcome: TextDeliveryResult, text: String, originalChangeCount: Int? = nil
+    ) -> TextDeliveryResult {
         switch outcome {
-        case .inserted, .inputDispatched, .clipboardOnly, .pasteAttempted,
-             .clipboardBackupUnavailable, .clipboardChanged, .clipboardWriteFailed:
+        case .inserted, .inputDispatched, .clipboardOnly, .pasteAttempted, .clipboardChanged:
             return outcome
+        case .clipboardBackupUnavailable, .clipboardWriteFailed:
+            // A failed temporary paste may still allow a permanent copy. Never
+            // retry the input action or overwrite a copy made during preparation.
+            guard let originalChangeCount else { return outcome }
+            return retainForManualPaste(text, ifUnchangedSince: originalChangeCount)
         default:
             return retainForManualPaste(text)
         }
@@ -383,6 +407,7 @@ final class TextDeliveryCoordinator {
         queue.async { [self] in
             let target = prepareTarget()
             if Self.requiresPaste(text, bundleIdentifier: bundleIdentifier, pageURL: pageURL) {
+                let originalChangeCount = retainResult ? nil : clipboard.changeCount
                 let transaction = ClipboardDeliveryTransaction(clipboard: clipboard, configuration: configuration, wait: wait)
                 let outcome = transaction.deliver(text, to: target, restoreOriginal: !retainResult) { dispatch in
                     if dispatch == .inputDispatched { publish(dispatch) }
@@ -390,7 +415,7 @@ final class TextDeliveryCoordinator {
                 // A completed send already returned to the user. Its later cleanup
                 // must not overwrite a newer clipboard or change that feedback.
                 if result.withLock({ $0 == nil }) {
-                    publish(recoverFailure(outcome, text: text))
+                    publish(recoverFailure(outcome, text: text, originalChangeCount: originalChangeCount))
                 }
             } else {
                 let outcome = ClipboardFreeDeliveryTransaction(configuration: configuration).deliver(to: target)

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import Type4Me
 
@@ -314,6 +315,45 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 
+    /// AppKit can offer a virtual UTF-8 type for an item whose raw text is only UTF-16.
+    func testWeChatPastesOnceAndRestoresOriginalUTF16AndPrivateFormats() async throws {
+        let board = isolatedClipboard()
+        var reference: Pasteboard?
+        XCTAssertEqual(PasteboardCreate(board.pasteboard.name.rawValue as CFString, &reference), noErr)
+        let raw = try XCTUnwrap(reference)
+        XCTAssertEqual(PasteboardClear(raw), noErr)
+        let item = try XCTUnwrap(PasteboardItemID(bitPattern: 3))
+        let formats: [(String, Data)] = [
+            ("public.utf16-plain-text", try XCTUnwrap("原内容".data(using: .utf16LittleEndian))),
+            ("com.trolltech.anymime.WeChat_RichEdit_Format", Data([0xff, 0x00, 0x80])),
+        ]
+        for (name, bytes) in formats {
+            XCTAssertEqual(PasteboardPutItemFlavor(raw, item, name as CFString, bytes as CFData, []), noErr)
+        }
+
+        let target = SimpleDeliveryTarget()
+        let queue = DispatchQueue(label: "MyType.tests.wechat-utf16")
+        let delivery = TextDeliveryCoordinator(clipboard: board, queue: queue, wait: { _ in })
+        var received: String?
+        target.shortcut = {
+            received = board.pasteboard.string(forType: .string)
+            return true
+        }
+        target.observe = { received == nil ? .unchanged : .inserted }
+        let result = await Task.detached {
+            delivery.deliver("口述内容", retainResult: false, bundleIdentifier: "com.tencent.xinWeChat") { target }
+        }.value
+        queue.sync {}
+
+        XCTAssertEqual(result, .inputDispatched)
+        XCTAssertEqual(received, "口述内容")
+        XCTAssertEqual(target.shortcutCalls, 1)
+        XCTAssertEqual(target.unicodeCalls + target.directCalls, 0)
+        let restored = try XCTUnwrap(board.capture().items.first)
+        XCTAssertEqual(restored.map(\.name), formats.map { $0.0 } + [PasteboardHistoryPolicy.transientType.rawValue])
+        XCTAssertEqual(restored.prefix(formats.count).map(\.bytes), formats.map { $0.1 })
+    }
+
     func testPreferredAppPastesSingleLineOnceWithoutReadback() async {
         let board = isolatedClipboard()
         let target = SimpleDeliveryTarget()
@@ -504,18 +544,49 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
         XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
     }
 
-    func testBackupFailureEndsDeliveryOnFirstAttempt() async {
+    func testBackupFailureCopiesFullTextWithoutResending() async {
+        for (text, bundle) in [("单行口述", "com.tencent.xinWeChat"), ("一\n二", "com.example.Editor")] {
+            let board = isolatedClipboard()
+            let unavailable = FirstSnapshotUnavailableClipboard(base: board)
+            let target = SimpleDeliveryTarget()
+            let delivery = TextDeliveryCoordinator(clipboard: unavailable, wait: { _ in })
+            let result = await Task.detached {
+                delivery.deliver(text, retainResult: false, bundleIdentifier: bundle) { target }
+            }.value
+
+            XCTAssertEqual(result, .clipboardOnly)
+            XCTAssertEqual(TextInjectionEngine.deliveryOutcome(result), .copiedToClipboard)
+            XCTAssertEqual(unavailable.captures, 1)
+            XCTAssertEqual(target.shortcutCalls + target.unicodeCalls + target.directCalls, 0)
+            XCTAssertEqual(board.pasteboard.string(forType: .string), text)
+            XCTAssertFalse(board.pasteboard.types?.contains(PasteboardHistoryPolicy.transientType) == true)
+        }
+    }
+
+    func testNewCopyDuringFailedBackupTakesPrecedenceOverDictation() async {
         let board = isolatedClipboard()
         let unavailable = FirstSnapshotUnavailableClipboard(base: board)
-        let queue = DispatchQueue(label: "MyType.tests.unavailable-backup")
-        let delivery = TextDeliveryCoordinator(clipboard: unavailable, queue: queue, wait: { _ in })
+        unavailable.duringCapture = { _ = board.write("user copy", transient: false) }
+        let delivery = TextDeliveryCoordinator(clipboard: unavailable, wait: { _ in })
         let target = SimpleDeliveryTarget()
         let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
-        queue.sync {}
-        XCTAssertEqual(result, .clipboardBackupUnavailable)
+        XCTAssertEqual(result, .clipboardChanged)
         XCTAssertEqual(unavailable.captures, 1)
         XCTAssertEqual(target.shortcutCalls, 0)
-        XCTAssertEqual(board.pasteboard.string(forType: .string), "original")
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "user copy")
+    }
+
+    func testFailedTemporaryWriteOnlyReportsCopyWhenPermanentWriteSucceeds() async {
+        for canCopy in [true, false] {
+            let board = isolatedClipboard()
+            let clipboard = RejectingRecoveryClipboard(base: board, allowPermanentCopy: canCopy)
+            let target = SimpleDeliveryTarget()
+            let delivery = TextDeliveryCoordinator(clipboard: clipboard, wait: { _ in })
+            let result = await Task.detached { delivery.deliver("一\n二", retainResult: false) { target } }.value
+            XCTAssertEqual(result, canCopy ? .clipboardOnly : .clipboardWriteFailed)
+            XCTAssertEqual(target.shortcutCalls, 0)
+            XCTAssertEqual(board.pasteboard.string(forType: .string), canCopy ? "一\n二" : "original")
+        }
     }
 
     /// A later target snapshots the field after the earlier paste has actually changed it.
@@ -616,18 +687,24 @@ final class SimplifiedTextDeliveryTests: XCTestCase {
 
 private final class FirstSnapshotUnavailableClipboard: TextDeliveryClipboard {
     let base: SystemTextDeliveryClipboard
+    var changeCount: Int { base.changeCount }
+    var duringCapture: () -> Void = {}
     private(set) var captures = 0
 
     init(base: SystemTextDeliveryClipboard) { self.base = base }
     func capture() -> ClipboardSnapshot {
         captures += 1
         if captures == 1 {
-            return ClipboardSnapshot(items: [], changeCount: base.pasteboard.changeCount, isComplete: false)
+            let previous = changeCount
+            duringCapture()
+            return ClipboardSnapshot(items: [], changeCount: previous, isComplete: false)
         }
         return base.capture()
     }
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? {
-        base.write(text, transient: transient, restoring: snapshot)
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? {
+        base.write(text, transient: transient, restoring: snapshot, ifUnchangedSince: generation)
     }
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { base.owns(text, receipt: receipt) }
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { base.restore(snapshot, changeCount: changeCount) }
@@ -666,9 +743,16 @@ private final class SimpleDeliveryTarget: TextDeliveryTarget, ClipboardFreeTextD
 /// Isolates a failed OS clipboard write while keeping snapshot and ownership behavior real.
 private struct RejectingRecoveryClipboard: TextDeliveryClipboard {
     let base: SystemTextDeliveryClipboard
+    var allowPermanentCopy = false
+    var changeCount: Int { base.changeCount }
 
     func capture() -> ClipboardSnapshot { base.capture() }
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? { nil }
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? {
+        guard allowPermanentCopy, !transient else { return nil }
+        return base.write(text, transient: false, restoring: snapshot, ifUnchangedSince: generation)
+    }
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { base.owns(text, receipt: receipt) }
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { base.restore(snapshot, changeCount: changeCount) }
 }

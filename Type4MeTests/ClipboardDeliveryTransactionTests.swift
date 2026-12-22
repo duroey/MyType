@@ -246,6 +246,14 @@ final class ClipboardDeliveryTransactionTests: XCTestCase {
         XCTAssertEqual(backing.pasteboard.string(forType: .string), "new")
     }
 
+    func testManualRecoveryCannotClearANewerClipboardGeneration() {
+        let board = isolatedClipboard()
+        let original = board.changeCount
+        XCTAssertNotNil(board.write("new copy", transient: false))
+        XCTAssertNil(board.write("dictation", transient: false, restoring: nil, ifUnchangedSince: original))
+        XCTAssertEqual(board.pasteboard.string(forType: .string), "new copy")
+    }
+
     /// Matching text and a later generation are insufficient without this write's token.
     func testReceiptCannotClaimAnotherSameTextWrite() throws {
         let board = isolatedClipboard()
@@ -372,8 +380,11 @@ private final class StubDeliveryTarget: TextDeliveryTarget {
 
 private struct RejectingDeliveryClipboard: TextDeliveryClipboard {
     let backing: SystemTextDeliveryClipboard
+    var changeCount: Int { backing.changeCount }
     func capture() -> ClipboardSnapshot { backing.capture() }
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? { nil }
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? { nil }
     func owns(_ text: String, receipt: TextDeliveryClipboardReceipt) -> Bool { backing.owns(text, receipt: receipt) }
     func restore(_ snapshot: ClipboardSnapshot, changeCount: Int) { backing.restore(snapshot, changeCount: changeCount) }
 }
@@ -381,9 +392,12 @@ private struct RejectingDeliveryClipboard: TextDeliveryClipboard {
 /// Reproduces a clipboard manager republishing identical text before the write returns to its caller.
 private struct SameTextRaceClipboard: TextDeliveryClipboard {
     let backing: SystemTextDeliveryClipboard
+    var changeCount: Int { backing.changeCount }
     func capture() -> ClipboardSnapshot { backing.capture() }
-    func write(_ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?) -> TextDeliveryClipboardReceipt? {
-        let receipt = backing.write(text, transient: transient, restoring: snapshot)
+    func write(
+        _ text: String, transient: Bool, restoring snapshot: ClipboardSnapshot?, ifUnchangedSince generation: Int
+    ) -> TextDeliveryClipboardReceipt? {
+        let receipt = backing.write(text, transient: transient, restoring: snapshot, ifUnchangedSince: generation)
         _ = backing.write(text, transient: false)
         return receipt
     }
