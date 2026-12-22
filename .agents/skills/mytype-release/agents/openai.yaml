@@ -1,6 +1,6 @@
 interface:
   display_name: "MyType 集成与分发"
-  short_description: "工作树任务先合并主线，再核对打包、签名与安装，避免功能遗漏"
-  default_prompt: "使用 $mytype-release 完成 MyType 工作树集成，再按本次交付范围逐项完成 checklist 并报告证据。"
+  short_description: "集成并同步主线，每次 MyType 产品更新都发布全量包和增量包"
+  default_prompt: "使用 $mytype-release 集成并同步主线。每次产品更新都要发版，同时发布全量包和增量包，核验线上更新并报告清单和下载链接。"
 policy:
   allow_implicit_invocation: true

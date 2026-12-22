@@ -1,6 +1,6 @@
 # MyType 发布与应用内更新
 
-源码提交合入 `main` 后立即同步 GitHub。只有发布正式 Release 才会改变应用收到的更新。发版脚本从当前 `main` 构建，使用 SwiftPM 固定版本的 Sparkle 工具。公开发行时还会核对 GitHub 上的提交。
+**每次 MyType 产品更新都要发版。** 完成功能或修复后，立即将已集成的 `main` 同步到 GitHub，在同一任务内发布标准版完整 DMG 和增量补丁并验证 Latest。即使先装到本机体验，也无需等用户再提发版。范围与例外见[仓库约定](../AGENTS.md#每次产品更新都要发版)。发版脚本使用 SwiftPM 固定版本的 Sparkle 工具。
 
 ## 第一次安装
 
@@ -33,7 +33,15 @@ python3 scripts/release-mytype.py 2.11.0 2026122003 \
 
 从 2.11.2 制作下一版标准版补丁时，本机演练可用 `--previous dist/local/v2.11.2-2026122006/assets`。该目录保留了构建时签名的完整包清单。脚本从 GitHub 获取历史版本时会跳过主附件为补丁的旧清单。
 
-## 正式发行
+## 发布标准体验版
+
+沿用 MyType 本地签名的非商业体验版按以下步骤发布。公证发行使用下一节的流程。
+
+1. 从与 GitHub 一致的 `main` 构建，递增版本和构建号。用 `--local` 和 `--previous` 准备标准版及直达补丁，省略 `--offline-runtime`。核对签名证书与上一版一致，在中英文说明中链接完整 DMG，注明未经 Apple 公证、首次打开可能被拦截。
+2. 按[发版检查步骤](../.agents/skills/mytype-release/references/packaging.md#github-发版检查)验证完整 DMG、每个增量补丁及签名清单。仅将核验过的文件放到独立上传目录。若需保留旧的离线入口，原样带上已验证的旧签名清单。为该目录生成 `SHA256SUMS.txt`。
+3. 用 `gh release create` 在 `duroey/MyType` 创建指向已验证提交的草稿，显式指定 `--draft`、`--target` 和 `--notes-file`。上传并核对草稿附件后，通过 `gh release edit` 使用 `--draft=false --latest` 发布。核对远端标签、Latest、公开下载和应用内的补丁选择与全量回退。不得覆盖历史附件。
+
+## 公证发行
 
 每个新版本都要按[发布技能](../.agents/skills/mytype-release/SKILL.md#github-发版必备文件)同时提供同一目标构建的完整 DMG 和至少一个可用增量包。各发布渠道独立核对。没有可用补丁时先补齐基线并重新生成，再公开发布。
 

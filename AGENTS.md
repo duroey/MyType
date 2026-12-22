@@ -79,15 +79,16 @@ Every MyType worktree task must use
 closeout, even when no packaging is requested. The required order is:
 
 **finish the scoped change → validate → commit → integrate into local `main` →
-verify integration → push main immediately → verify GitHub → continue the next iteration or delivery.**
+verify integration → push main immediately → verify GitHub → publish each completed
+MyType product update and verify public downloads → finish delivery.**
 
 - The agent that creates or uses the worktree owns this closeout. Do not leave
   completed work in another checkout and ask the user to remember to merge it.
 - An authorized MyType worktree task includes integrating its completed,
   validated changes into local `main` and immediately syncing `origin/main`.
   Check the destination and the outgoing commits, then use a normal fast-forward
-  push of `main` only. Resolve divergence without force. This does not authorize
-  publishing binaries, pushing other repositories, or importing unrelated history.
+  push of `main` only. Resolve divergence without force. The release authorization
+  below is specific to MyType. Do not push other repositories or import unrelated history.
 - Check for concurrent edits in the integration checkout, preserve them, and
   resolve conflicts before proceeding. Verify the task commit is reachable from
   `main`; if a scoped transplant is necessary, record and verify its replacement
@@ -98,6 +99,12 @@ verify integration → push main immediately → verify GitHub → continue the 
   continue resolving that task; do not report it complete or proceed to a
   dependent iteration. Explicitly abandoned work stays identified as unmerged
   and must not be silently included.
+
+### 每次产品更新都要发版
+
+- 用户已长期授权。每次完成 MyType 功能更新或修复，包括先安装到本机体验的更新，都要在同一任务内从已同步的 `main` 发布到 `duroey/MyType` 的 GitHub Releases，设为 Latest 并验证公网下载和应用内更新。无需再等用户说“发版”。只推源码、只装本机或只建草稿均未完成交付。
+- 按 [mytype-release](.agents/skills/mytype-release/SKILL.md#github-发版必备文件) 递增版本和构建号，在同一 Release 同时提供标准版完整 DMG、签名增量补丁、签名更新清单及校验值。保护已有离线更新入口，不公开豆包离线引擎或权重。
+- 用户明确要求仅本地、暂不发布时遵从当次要求。纯文档、纯测试、仅发版元数据变更和同一已发布版本的重装不重复发版。发布受阻时记录具体缺口，继续解决，不能将未上线的更新标为已交付。
 
 ### MyType 与 Pet 的接口变更
 
@@ -142,7 +149,7 @@ The built binary is at `.build/release/Type4Me`.
 - MyType 正式版当前面向 Apple Silicon。本机打包和覆盖安装直接使用 `scripts/package-app.sh`，设置 `APP_FLAVOR=mytype VARIANT=pure ARCH=arm64` 和递增的 `APP_BUILD`。架构随产品默认值自动选择。按下方 Build Variants 规则处理编译 marker 并在打包后恢复。需要 DMG 时使用 `scripts/build-dmg.sh`，明确要求 Dev 版时使用 `scripts/dev-run.sh`。
 - 本机更新保留已有的豆包离线识别。安装版内含 `Contents/Resources/DoubaoOffline` 时，通过 `DOUBAO_OFFLINE_RUNTIME_DIR` 将该运行时和模型打入候选包，安装前按打包清单验证。该能力可以随 `pure` 变体交付。
 - 打包脚本不负责安装或启动。替换前检查候选应用的标识、版本、架构、签名及 designated requirement，等当前录音结束后再安装；启动后核对实际运行路径、版本与启动日志。
-- Local deployment does not authorize publishing a GitHub Release or the archived `official` subscription variant.
+- Follow the product update release rule above. Keep the archived `official` subscription variant disabled.
 
 ## Build Variants
 
