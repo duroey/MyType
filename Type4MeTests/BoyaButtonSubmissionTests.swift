@@ -4,22 +4,51 @@ import ApplicationServices
 
 final class BoyaButtonSubmissionTests: XCTestCase {
     func testEmptyInputReceivesDefaultReply() {
-        XCTAssertEqual(BoyaButtonActionSender.submission(characterCount: 0), .defaultReply)
+        XCTAssertEqual(readInput(characterCount: 0, bundleIdentifier: nil), .defaultReply)
+    }
+
+    func testOnlyWhitespaceOrInvisibleEditorMarkersReceiveGoBeforeReturn() {
+        for text in [" ", "\n", "\r\n\t", "\u{00A0}\u{3000}", "\u{2028}\u{2029}",
+                     "\u{200B}", "\u{FEFF}", " \u{2060}\u{200C}\u{200D}\n"] {
+            XCTAssertEqual(readInput(
+                characterCount: text.utf16.count, value: text, bundleIdentifier: "com.example.editor"
+            ), .defaultReply)
+        }
     }
 
     func testExistingTextIsSubmittedWithoutAppendingGo() {
-        for text in ["继续检查", "Go", "hello", " ", "\n", "🦊"] {
-            XCTAssertEqual(BoyaButtonActionSender.submission(characterCount: text.utf16.count), .returnOnly)
+        for text in ["继续检查", "Go", "hello", "🦊", " \u{200B}字\n", "\t。 ", "👩‍💻", "\u{FFFC}"] {
+            XCTAssertEqual(readInput(
+                characterCount: text.utf16.count, value: text, childClasses: [[]]
+            ), .returnOnly)
         }
     }
 
     func testLargeInputNeedsOnlyReturn() {
-        XCTAssertEqual(BoyaButtonActionSender.submission(characterCount: 1_000_000), .returnOnly)
+        XCTAssertEqual(readInput(characterCount: 1_000_000), .returnOnly)
     }
 
     func testUnknownOrInvalidInputDoesNotReceiveGo() {
-        XCTAssertNil(BoyaButtonActionSender.submission(characterCount: nil))
-        XCTAssertNil(BoyaButtonActionSender.submission(characterCount: -1))
+        XCTAssertNil(readInput(characterCount: nil))
+        XCTAssertNil(readInput(characterCount: -1))
+        XCTAssertEqual(readInput(characterCount: 3, value: " ", childClasses: [[]]), .returnOnly)
+        XCTAssertEqual(readInput(characterCount: 3, snapshot: "", childClasses: [[]]), .returnOnly)
+    }
+
+    func testSnapshotFallbackUsesTheSameBlankRuleWithOrWithoutACount() {
+        for count: Int? in [nil, 2] {
+            XCTAssertEqual(readInput(characterCount: count, snapshot: "\u{200B}\n", childClasses: [[]]), .defaultReply)
+            XCTAssertEqual(readInput(characterCount: count, snapshot: "x\n", childClasses: [[]]), .returnOnly)
+        }
+        XCTAssertEqual(readInput(characterCount: nil, snapshot: ""), .defaultReply)
+    }
+
+    func testWhitespaceOnlyParagraphsDoNotNeedAnEmptyEditorMarker() {
+        for app in ["com.openai.codex", "com.anthropic.claudefordesktop"] {
+            XCTAssertEqual(readInput(
+                characterCount: 3, value: " \n\n", bundleIdentifier: app, childClasses: [[], []]
+            ), .defaultReply)
+        }
     }
 
     func testCodexEmptyComposerDoesNotCountItsVisiblePlaceholderAsDraftText() {
@@ -46,7 +75,7 @@ final class BoyaButtonSubmissionTests: XCTestCase {
         ), .returnOnly)
     }
 
-    func testClaudeExistingTextAndWhitespaceAreNotReplacedWithGo() {
+    func testClaudePositiveCountAloneDoesNotJustifyAddingGo() {
         for count in [1, 16] {
             XCTAssertEqual(readInput(
                 characterCount: count, bundleIdentifier: "com.anthropic.claudefordesktop",
@@ -97,10 +126,12 @@ final class BoyaButtonSubmissionTests: XCTestCase {
         XCTAssertNil(readInput(deadline: ProcessInfo.processInfo.systemUptime - 1))
     }
 
-    /// Replays native metadata without reading a live app or posting keyboard events.
+    /// Replays native attributes without reading a live app or posting keyboard events.
     ///
     /// Args:
-    ///   characterCount: AX-reported UTF-16 length, including generated placeholder text.
+    ///   characterCount: AX-reported UTF-16 length, or nil when unsupported.
+    ///   value: The control's AXValue, when available.
+    ///   snapshot: Text from the bounded fallback reader, when available.
     ///   bundleIdentifier: Owner of the verified control.
     ///   editorClasses: Root CSS classes, or nil when the attribute is unavailable.
     ///   childClasses: Classes on each direct child paragraph of the editor.
@@ -108,7 +139,9 @@ final class BoyaButtonSubmissionTests: XCTestCase {
     /// Returns:
     ///   The production reader's submission decision for the fixture.
     private func readInput(
-        characterCount: Int = 16,
+        characterCount: Int? = 16,
+        value: String? = nil,
+        snapshot: String? = nil,
         bundleIdentifier: String? = "com.openai.codex",
         editorClasses: [String]? = ["ProseMirror"],
         childClasses: [[String]] = [["placeholder"]],
@@ -122,12 +155,16 @@ final class BoyaButtonSubmissionTests: XCTestCase {
             readAttribute: { name, element in
                 if CFEqual(element, input) {
                     switch name as String {
-                    case kAXNumberOfCharactersAttribute as String:
+                    case kAXNumberOfCharactersAttribute:
+                        guard let characterCount else { return (.attributeUnsupported, nil) }
                         return (.success, NSNumber(value: characterCount))
+                    case kAXValueAttribute:
+                        guard let value else { return (.attributeUnsupported, nil) }
+                        return (.success, value as CFString)
                     case "AXDOMClassList":
                         guard let editorClasses else { return (.attributeUnsupported, nil) }
                         return (.success, editorClasses as CFArray)
-                    case kAXChildrenAttribute as String:
+                    case kAXChildrenAttribute:
                         return (.success, children as CFArray)
                     default:
                         return (.attributeUnsupported, nil)
@@ -138,7 +175,8 @@ final class BoyaButtonSubmissionTests: XCTestCase {
                     return (.success, childClasses[index] as CFArray)
                 }
                 return (.attributeUnsupported, nil)
-            }
+            },
+            readSnapshot: { _, _, _ in snapshot }
         )
     }
 }

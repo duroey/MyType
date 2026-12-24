@@ -213,18 +213,15 @@ final class BoyaButtonActionSender {
                                foregroundPID: currentForeground, submission: submission)
     }
 
-    /// Chooses the key action only from a successfully read count of input characters.
-    ///
-    /// Args:
-    ///   characterCount: Actual field length, including spaces and newlines; nil means unreadable.
-    /// Returns:
-    ///   A submission action, or nil when the input's contents cannot be determined.
-    nonisolated static func submission(characterCount: Int?) -> Submission? {
-        guard let characterCount, characterCount >= 0 else { return nil }
-        return characterCount == 0 ? .defaultReply : .returnOnly
+    /// Ignore whitespace and invisible editor markers only for this decision. Leave the draft intact.
+    nonisolated static func submission(for text: String) -> Submission {
+        let isBlank = text.unicodeScalars.allSatisfy {
+            $0.properties.isWhitespace || $0.properties.isDefaultIgnorableCodePoint
+        }
+        return isBlank ? .defaultReply : .returnOnly
     }
 
-    /// Reads the authorized control's length, excluding verified desktop-editor empty states.
+    /// Checks the authorized control for a draft, excluding verified desktop-editor empty states.
     ///
     /// Args:
     ///   element: Verified non-secure editable input, never an ancestor or a window.
@@ -232,35 +229,53 @@ final class BoyaButtonActionSender {
     ///   configuration: Existing bounded input-reading limits.
     ///   deadline: Shared monotonic deadline for focus validation and content inspection.
     ///   readAttribute: Optional native-read boundary for isolated input fixtures.
+    ///   readSnapshot: Bounded fallback for controls that do not expose a complete AXValue.
     /// Returns:
     ///   The action for the current contents, or nil after an unreadable or expired result.
     nonisolated static func readSubmission(
         _ element: AXUIElement, applicationBundleIdentifier: String?,
         configuration: TextDeliveryConfiguration, deadline: Double,
-        readAttribute: AttributeReader? = nil
+        readAttribute: AttributeReader? = nil,
+        readSnapshot: (AXUIElement, TextDeliveryConfiguration, Double) -> String? = {
+            CorrectionInputReader.read(element: $0, configuration: $1, deadline: $2)?.value
+        }
     ) -> Submission? {
         let read = readAttribute ?? { name, target in
             attribute(name, from: target, configuration: configuration, deadline: deadline)
         }
+        guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         let result = read(kAXNumberOfCharactersAttribute as CFString, element)
+        var reportedLength: Int?
         if result.status == .success {
             guard let value = result.value, CFGetTypeID(value) == CFNumberGetTypeID() else { return nil }
             var count: Int64 = 0
             guard CFNumberGetValue(unsafeBitCast(value, to: CFNumber.self), .sInt64Type, &count),
-                  let length = Int(exactly: count), ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            if length > 0, length <= configuration.maximumValueUTF16Length,
-               hasEmptyEditorDecoration(
-                   element, applicationBundleIdentifier: applicationBundleIdentifier, read: read
-               ) {
+                  let length = Int(exactly: count), length >= 0,
+                  ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            if length == 0 { return .defaultReply }
+            if length > configuration.maximumValueUTF16Length { return .returnOnly }
+            if hasEmptyEditorDecoration(
+                element, applicationBundleIdentifier: applicationBundleIdentifier, read: read
+            ) {
                 return ProcessInfo.processInfo.systemUptime < deadline ? .defaultReply : nil
             }
+            // A positive count can be entirely whitespace. Never infer a blank draft from a fragment.
+            let field = read(kAXValueAttribute as CFString, element)
             guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            return submission(characterCount: length)
+            if field.status == .success, let text = field.value as? String, text.utf16.count == length {
+                return submission(for: text)
+            }
+            reportedLength = length
+        } else if result.status != .attributeUnsupported && result.status != .noValue {
+            return nil
         }
-        guard result.status == .attributeUnsupported || result.status == .noValue,
-              let input = CorrectionInputReader.read(element: element, configuration: configuration, deadline: deadline)
-        else { return nil }
-        return submission(characterCount: input.value.utf16.count)
+        let text = readSnapshot(element, configuration, deadline)
+        guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+        guard let text, text.utf16.count <= configuration.maximumValueUTF16Length,
+              reportedLength == nil || reportedLength == text.utf16.count else {
+            return reportedLength == nil ? nil : .returnOnly
+        }
+        return submission(for: text)
     }
 
     /// Recognizes verified empty-editor markers without comparing or retaining any input text.
@@ -352,7 +367,7 @@ final class BoyaButtonActionSender {
     /// Reads one bounded attribute while retaining the operation's common deadline.
     ///
     /// Args:
-    ///   name: Control metadata or character count; never a text-value key.
+    ///   name: Control metadata, character count, or the verified field's bounded value.
     ///   element: Focused input control.
     ///   configuration: Maximum duration of an individual accessibility call.
     ///   deadline: Shared monotonic deadline for the validation operation.
