@@ -2,9 +2,42 @@ import Foundation
 
 /// Resolves one user-authored side question against the native owner's overview order.
 struct AntigravitySideQuestionRoute: Equatable, Sendable {
+    /// Native labels belong to the Hub's locale, independently of MyType's language.
+    enum Control {
+        case newTab, togglePane, search, section, seeAll, overview, untitled
+        case editTitle(String), deleteRow(String)
+
+        func matches(_ label: String?) -> Bool {
+            guard let label else { return false }
+            switch self {
+            case .newTab: return label == "New Tab" || label == "New tab" || label == "新标签页"
+            case .togglePane: return label == "Toggle Side Panel" || label == "显示/隐藏侧边栏" || label == "切换侧边面板"
+            case .search: return label == "Search for content to open" || label == "搜索要打开的内容"
+            case .section: return label == "Side Questions" || label == "分支问题"
+            case .seeAll: return label == "See all" || label == "查看全部"
+            case .overview: return label == "Overview" || label == "概览"
+            case .untitled: return label == "Side Question" || label == "支线提问"
+            case .editTitle(let title):
+                return label == "Edit side question title: " + title || label == "编辑支线提问标题：" + title
+            case .deleteRow(let title):
+                return label == "Delete side question: " + title || label == "删除分支问题：" + title
+            }
+        }
+    }
+
     struct TabState {
         let active: Bool
         let directTitle: String?
+
+        /// Include file and artifact tabs in the ambiguity check. The label alone
+        /// cannot distinguish a document from a side question with the same name.
+        func mountedTabIndex(in titles: [String?]) -> Int? {
+            guard let directTitle else { return nil }
+            let matches = titles.indices.filter { index in
+                titles[index].map(AntigravitySideQuestionRoute.normalizedLabel) == directTitle
+            }
+            return matches.count == 1 ? matches.first : nil
+        }
     }
 
     private struct Row: Equatable, Sendable {

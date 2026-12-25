@@ -65,6 +65,43 @@ final class AntigravitySideQuestionRouteTests: XCTestCase {
         XCTAssertEqual(try ambiguous.tabState(layout(activeID: selectedID, onlyTarget: true)).directTitle, "Same title")
     }
 
+    func testMountedQuestionBesideDocumentsDoesNotRequireNewTabButton() throws {
+        let route = try XCTUnwrap(AntigravitySideQuestionRoute.resolve(
+            sessionID: selectedID, summaries: catalog(otherTitle: "Neighbor"), maximumRows: 20
+        ))
+        let state = try route.tabState(layout(activeID: otherID))
+        XCTAssertEqual(state.mountedTabIndex(in: ["Same  title", "main.tex", "Artifact"]), 0)
+        XCTAssertEqual(state.mountedTabIndex(in: ["Neighbor", "Same title", "New Tab"]), 1)
+        XCTAssertNil(state.mountedTabIndex(in: ["Same title", "Same title"]))
+        XCTAssertNil(state.mountedTabIndex(in: ["same title", "Same title 2", nil]))
+        let unbound = try route.tabState(layout(activeID: otherID, misboundContent: true))
+        XCTAssertNil(unbound.mountedTabIndex(in: ["Same title"]))
+    }
+
+    func testHubSideQuestionControlsRecognizeBothLanguagesAndLegacyCasing() {
+        typealias Control = AntigravitySideQuestionRoute.Control
+        let labels: [(Control, String, String)] = [
+            (.newTab, "New Tab", "新标签页"),
+            (.togglePane, "Toggle Side Panel", "显示/隐藏侧边栏"),
+            (.search, "Search for content to open", "搜索要打开的内容"),
+            (.section, "Side Questions", "分支问题"),
+            (.seeAll, "See all", "查看全部"),
+            (.overview, "Overview", "概览"),
+            (.untitled, "Side Question", "支线提问"),
+            (.editTitle("Abc"), "Edit side question title: Abc", "编辑支线提问标题：Abc"),
+            (.deleteRow("Abc"), "Delete side question: Abc", "删除分支问题：Abc"),
+        ]
+        for (control, english, chinese) in labels {
+            XCTAssertTrue(control.matches(english))
+            XCTAssertTrue(control.matches(chinese))
+            XCTAssertFalse(control.matches(english + " 2"))
+            XCTAssertFalse(control.matches(nil))
+        }
+        XCTAssertTrue(Control.newTab.matches("New tab"))
+        XCTAssertFalse(Control.newTab.matches("New Side Question"))
+        XCTAssertFalse(Control.editTitle("Abc").matches("Edit side question title: abc"))
+    }
+
     /// Passive viewing identifies the active side tab only when its owner, ID and heading are corroborated.
     func testActiveViewingRouteRequiresExactOwnerAndUnambiguousMountedTab() throws {
         let summaries = try catalog(otherTitle: "Neighbor")

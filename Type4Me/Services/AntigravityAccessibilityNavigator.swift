@@ -341,6 +341,7 @@ enum AntigravityAccessibilityNavigator {
 }
 
 extension AntigravityAccessibilityNavigator {
+    private typealias SideControl = AntigravitySideQuestionRoute.Control
     private static let sideQuestionNavigation = OSAllocatedUnfairLock(initialState: false)
 
     private struct SideQuestionWindow {
@@ -448,6 +449,7 @@ extension AntigravityAccessibilityNavigator {
                 }
             }
             try await presentSideQuestion(context, app: app, foreground: originallyFront)
+            DebugFileLogger.log("agent navigation provider=antigravity route=ax-side-question confirmed=true")
         } catch {
             if revealed, !app.isHidden, await foregroundPID() == originallyFront, endpoint.isCurrent() {
                 try? setHidden(true, for: application)
@@ -466,10 +468,10 @@ extension AntigravityAccessibilityNavigator {
         guard let page = context.page(), let tab = context.tabState() else { return false }
         let nodes = accessibleChildren(of: page, limit: context.limit, deadline: context.deadline)
         if tab.active, showsSideQuestion(context.route, in: nodes, deadline: context.deadline) { return true }
-        guard let title = tab.directTitle, let control = mountedTabControl(in: nodes, title: title, deadline: context.deadline)
-            else { return false }
+        guard let title = tab.directTitle,
+              let control = mountedTabControl(in: nodes, state: tab, deadline: context.deadline) else { return false }
         try await context.requireForeground(foreground)
-        guard context.page() == page, context.tabState()?.directTitle == title else {
+        guard context.page() == page, context.tabState()?.directTitle == title, ContinuousClock.now < context.deadline else {
             throw AntigravityRuntimeError.navigationUnavailable
         }
         try press(control)
@@ -477,29 +479,22 @@ extension AntigravityAccessibilityNavigator {
         return true
     }
 
-    /// Finds a unique selection button in the native auxiliary tab strip.
-    private static func mountedTabControl(in nodes: [AXUIElement], title: String,
+    /// Inspect the tab containers directly. The adjacent New Tab button can be
+    /// renamed, localized or hidden without changing the mounted tabs.
+    private static func mountedTabControl(in nodes: [AXUIElement], state: AntigravitySideQuestionRoute.TabState,
                                           deadline: ContinuousClock.Instant) -> AXUIElement? {
-        guard let add = onlyControl(in: nodes, named: "New tab") else { return nil }
-        var parent = axElement(attribute(add, kAXParentAttribute))
-        for _ in 0..<5 {
-            guard let container = parent else { break }
-            let tabs = accessibleChildren(of: container, limit: 160, deadline: deadline).filter { element in
-                (attribute(element, "AXDOMClassList") as? [String])?.contains("agy-aux-tab") == true
-            }
-            if !tabs.isEmpty {
-                let matches = tabs.compactMap { tab in
-                    (attribute(tab, kAXChildrenAttribute) as? [AXUIElement])?.first(where: { button in
-                        attribute(button, kAXRoleAttribute) as? String == kAXButtonRole
-                            && label(of: button).map(AntigravitySideQuestionRoute.normalizedLabel) == title
-                            && canPress(button)
-                    })
-                }
-                return matches.count == 1 ? matches.first : nil
-            }
-            parent = axElement(attribute(container, kAXParentAttribute))
+        var buttons: [AXUIElement] = []
+        for node in nodes {
+            guard ContinuousClock.now < deadline, !Task.isCancelled else { return nil }
+            guard (attribute(node, "AXDOMClassList") as? [String])?.contains("agy-aux-tab") == true else { continue }
+            // Only the leading button selects a tab. Siblings can close or unpin it.
+            guard let button = (attribute(node, kAXChildrenAttribute) as? [AXUIElement])?.first,
+                  attribute(button, kAXRoleAttribute) as? String == kAXButtonRole else { return nil }
+            buttons.append(button)
         }
-        return nil
+        guard let index = state.mountedTabIndex(in: buttons.map { label(of: $0) }),
+              canPress(buttons[index]), ContinuousClock.now < deadline else { return nil }
+        return buttons[index]
     }
 
     /// Loads the owner's conversation in the same window using its exact link or verified picker.
@@ -566,11 +561,11 @@ extension AntigravityAccessibilityNavigator {
                             expandedList = true
                         }
                     }
-                } else if !requestedNewTab, let add = onlyControl(in: nodes, named: "New tab") {
+                } else if !requestedNewTab, let add = onlyControl(in: nodes, matching: .newTab) {
                     try await context.requireForeground(foreground)
                     try press(add)
                     requestedNewTab = true
-                } else if !openedPane, !requestedNewTab, let toggle = onlyControl(in: nodes, named: "Toggle Side Panel") {
+                } else if !openedPane, !requestedNewTab, let toggle = onlyControl(in: nodes, matching: .togglePane) {
                     try await context.requireForeground(foreground)
                     try press(toggle)
                     openedPane = true
@@ -702,9 +697,9 @@ extension AntigravityAccessibilityNavigator {
     }
 
     /// Recognizes a single named action in the verified native view.
-    private static func onlyControl(in nodes: [AXUIElement], named name: String) -> AXUIElement? {
+    private static func onlyControl(in nodes: [AXUIElement], matching control: SideControl) -> AXUIElement? {
         let matches = nodes.filter { node in
-            attribute(node, kAXRoleAttribute) as? String == kAXButtonRole && label(of: node) == name && canPress(node)
+            attribute(node, kAXRoleAttribute) as? String == kAXButtonRole && control.matches(label(of: node)) && canPress(node)
         }
         return matches.count == 1 ? matches.first : nil
     }
@@ -712,7 +707,7 @@ extension AntigravityAccessibilityNavigator {
     /// Verifies that the native auxiliary New Tab page is visible.
     private static func hasNewTabPage(in nodes: [AXUIElement]) -> Bool {
         nodes.contains { node in
-            attribute(node, kAXRoleAttribute) as? String == kAXTextFieldRole && label(of: node) == "Search for content to open"
+            attribute(node, kAXRoleAttribute) as? String == kAXTextFieldRole && SideControl.search.matches(label(of: node))
         }
     }
 
@@ -720,7 +715,7 @@ extension AntigravityAccessibilityNavigator {
     private static func newTabSideQuestions(in nodes: [AXUIElement], context: SideQuestionWindow) -> SideQuestionList? {
         let headings = nodes.filter {
             attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole
-                && attribute($0, kAXValueAttribute) as? String == "Side Questions"
+                && SideControl.section.matches(attribute($0, kAXValueAttribute) as? String)
         }
         guard headings.count == 1, let heading = headings.first else { return nil }
         var parent = axElement(attribute(heading, kAXParentAttribute))
@@ -729,7 +724,7 @@ extension AntigravityAccessibilityNavigator {
             let views = accessibleChildren(of: container, limit: 220, deadline: context.deadline)
             let rows = views.compactMap { node in sideQuestionRowLabel(node).map { (element: node, label: $0) } }
             if !rows.isEmpty {
-                return SideQuestionList(rows: rows, seeAll: onlyControl(in: views, named: "See all"))
+                return SideQuestionList(rows: rows, seeAll: onlyControl(in: views, matching: .seeAll))
             }
             parent = axElement(attribute(container, kAXParentAttribute))
         }
@@ -742,11 +737,11 @@ extension AntigravityAccessibilityNavigator {
               let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement],
               let first = children.first, attribute(first, kAXRoleAttribute) as? String == kAXStaticTextRole,
               let title = attribute(first, kAXValueAttribute) as? String else { return nil }
-        let deleteLabel = "Delete side question: " + title
+        let deleteLabel = SideControl.deleteRow(title)
         let hasQuestionActions = children.contains { child in
             guard attribute(child, kAXRoleAttribute) as? String == kAXGroupRole,
                   let actions = attribute(child, kAXChildrenAttribute) as? [AXUIElement] else { return false }
-            return actions.contains { label(of: $0) == deleteLabel }
+            return actions.contains { deleteLabel.matches(label(of: $0)) }
         }
         return hasQuestionActions ? title : nil
     }
@@ -760,9 +755,9 @@ extension AntigravityAccessibilityNavigator {
             guard let role = attribute(node, kAXRoleAttribute) as? String,
                   role == kAXGroupRole || role == kAXButtonRole, let title = label(of: node) else { continue }
             if role == kAXGroupRole {
-                if title == "Overview" { return false }
-                if route.selectedLabel == "Side Question", title == "Side Question" { headingVisible = true }
-            } else if AntigravitySideQuestionRoute.normalizedLabel(title) == "Edit side question title: " + route.selectedLabel {
+                if SideControl.overview.matches(title) { return false }
+                if route.selectedLabel == "Side Question", SideControl.untitled.matches(title) { headingVisible = true }
+            } else if SideControl.editTitle(route.selectedLabel).matches(AntigravitySideQuestionRoute.normalizedLabel(title)) {
                 headingVisible = true
             }
         }
