@@ -239,6 +239,112 @@ final class CodexRolloutActivityTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAgentExecDoesNotPublishRequestsOrTerminalAlertsAndAllowsTakeover() throws {
+        let fixture = try makeFixture(originator: "codex_exec")
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        var activity = CodexRolloutActivity(home: fixture.home, isAgentExec: { _ in true })
+        var sources = CodexInboxActivity()
+        let inbox = immediateInbox()
+        func poll() {
+            let snapshot = activity.snapshot { [fixture.session] }
+            inbox.discardDelegatedCodexTurns(snapshot.delegated)
+            sources.receiveRollouts(snapshot).forEach(inbox.apply)
+        }
+
+        try append(event("task_started", id: "external", trigger: "exec"), to: fixture.transcript)
+        try append(message("Background progress"), to: fixture.transcript)
+        poll()
+        XCTAssertTrue(inbox.items.isEmpty)
+        let request = #"{"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"card","arguments":"{\"questions\":[{\"title\":\"Input?\"}]}"}}"#
+        let receipt = #"{"type":"response_item","payload":{"type":"function_call_output","call_id":"card","output":"{\"accepted\":true}"}}"#
+        try append(request + "\n" + receipt + "\n", to: fixture.transcript)
+        poll()
+        XCTAssertTrue(inbox.items.isEmpty)
+        try append(event("task_complete", id: "external", preview: "Done"), to: fixture.transcript)
+        try fixture.writer.close()
+        poll()
+        XCTAssertTrue(inbox.items.isEmpty)
+
+        let lock = fixture.home.appendingPathComponent("thread-writer-locks/\(sessionID).lock")
+        let resumed = try FileHandle(forWritingTo: lock)
+        defer { try? resumed.close() }
+        XCTAssertEqual(flock(resumed.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+        try append(event("task_started", id: "mine", trigger: "composer"), to: fixture.transcript)
+        try append(message("My progress"), to: fixture.transcript)
+        poll()
+        XCTAssertEqual(inbox.items.first?.preview, "My progress")
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [])
+        try append(event("task_complete", id: "mine"), to: fixture.transcript)
+        poll()
+        XCTAssertEqual(inbox.items.first?.unreadCodexCompletionTurnID, "mine")
+    }
+
+    func testExecWithoutConfirmedAgentAndNonExecOriginsRemainVisible() throws {
+        for trigger in ["exec", "composer", "remote_android", "other", nil] {
+            let fixture = try makeFixture(originator: "codex_exec")
+            defer { try? FileManager.default.removeItem(at: fixture.home) }
+            var activity = CodexRolloutActivity(home: fixture.home, isAgentExec: { _ in
+                XCTAssertEqual(trigger, "exec")
+                return false
+            })
+            try append(event("task_started", id: "mine", trigger: trigger), to: fixture.transcript)
+            let snapshot = activity.snapshot { [fixture.session] }
+            XCTAssertEqual(snapshot.running[fixture.session.id]?.turn.id, "mine")
+            XCTAssertTrue(snapshot.delegated.isEmpty)
+            try append(event("task_complete", id: "mine"), to: fixture.transcript)
+            XCTAssertEqual(activity.snapshot { [fixture.session] }.terminalUpdates.first?.completionID, "mine")
+        }
+    }
+
+    @MainActor
+    func testDelegationMatchesOnlyTheExactTurnInBothSources() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let external = CodexInboxTurn(id: "external", startedAt: Date())
+        let manual = CodexInboxTurn(id: "manual", startedAt: Date().addingTimeInterval(1))
+        let pending = AgentInboxRequest(id: "card", kind: .input, text: "Input?")
+        let early = AgentInboxUpdate(session: fixture.session, status: .waiting, pendingRequests: [pending], codexTurn: external)
+        let takeover = AgentInboxUpdate(session: fixture.session, status: .running, codexTurn: manual)
+        let hidden = [fixture.session.id: external]
+        let inbox = immediateInbox()
+        var sources = CodexInboxActivity()
+        inbox.apply(sources.receiveNative(early))
+        inbox.discardDelegatedCodexTurns(hidden)
+        XCTAssertTrue(sources.receiveRollouts(.init(delegated: hidden)).isEmpty)
+        XCTAssertTrue(inbox.items.isEmpty)
+        XCTAssertTrue(sources.isDelegated(early))
+        XCTAssertFalse(sources.isDelegated(takeover))
+        XCTAssertFalse(sources.isDelegated(.init(session: fixture.session, status: .waiting)))
+        inbox.apply(sources.receiveNative(takeover))
+        inbox.discardDelegatedCodexTurns(hidden)
+        XCTAssertEqual(inbox.items.first?.previewTurn, manual)
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [])
+    }
+
+    func testVerifiedAgentExecutorVersusTerminalOrUnverifiableParent() {
+        let config = AgentNotificationConfiguration()
+        let engine = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+        func classify(_ paths: [String], signed: Bool = true) -> Bool {
+            let writer = AgentIndexProcessIdentity(pid: 100, startMilliseconds: 100, executable: "/bin/codex")
+            return CodexExecLauncher.hasAgentParent(writer, configuration: config, parent: { process in
+                let index = 100 - Int(process.pid)
+                guard paths.indices.contains(index) else { return nil }
+                return .init(pid: process.pid - 1, startMilliseconds: 50, executable: paths[index])
+            }, signedBy: { _, _ in signed })
+        }
+        XCTAssertTrue(classify([engine]))
+        XCTAssertTrue(classify(["/bin/sh", engine]))
+        XCTAssertTrue(classify(["/bin/zsh", "/opt/bin/codex-code-mode-host"]))
+        XCTAssertTrue(classify(["/opt/bin/claude"]))
+        XCTAssertFalse(classify([engine], signed: false))
+        XCTAssertFalse(classify(["/bin/zsh", "/usr/bin/login", "/Applications/Terminal.app/Contents/MacOS/Terminal"]))
+        XCTAssertFalse(classify(["/bin/sh", "/bin/node", engine]))
+        XCTAssertFalse(classify(["/tmp/language_server"]))
+        XCTAssertFalse(classify(["/Applications/Antigravity.app/Contents/MacOS/Antigravity"]))
+        XCTAssertFalse(classify([]))
+    }
+
     func testRolloutMustMatchTheCatalogSessionID() throws {
         let fixture = try makeFixture(originator: "orca_desktop")
         defer { try? FileManager.default.removeItem(at: fixture.home) }
@@ -417,9 +523,10 @@ final class CodexRolloutActivityTests: XCTestCase {
     }
 
     private func event(_ type: String, id: String, time: TimeInterval = Date().timeIntervalSince1970,
-                       preview: String? = nil, failed: Bool = false) throws -> String {
+                       preview: String? = nil, failed: Bool = false, trigger: String? = nil) throws -> String {
         var payload: [String: Any] = ["type": type, "turn_id": id]
         payload[type == "task_started" ? "started_at" : "completed_at"] = time
+        if let trigger { payload["turn_attribution"] = ["turn_id": id, "turn_trigger": trigger] }
         if let preview { payload["last_agent_message"] = preview }
         if failed { payload["error"] = ["message": "Synthetic error"] }
         let data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "payload": payload])

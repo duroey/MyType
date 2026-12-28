@@ -116,7 +116,7 @@ final class AgentNotificationService {
     }
 
     private func receiveCodexNative(_ update: AgentInboxUpdate, generation token: UUID) {
-        guard generation == token, AgentSessionPrivacy.isAllowed else { return }
+        guard generation == token, AgentSessionPrivacy.isAllowed, !codexActivity.isDelegated(update) else { return }
         receive(codexActivity.receiveNative(update), generation: token)
     }
 
@@ -129,6 +129,9 @@ final class AgentNotificationService {
     ///   Local Codex sessions and exact completed turns currently awaiting acknowledgment.
     private func receiveCodexRollouts(_ snapshot: CodexRolloutActivity.Snapshot, generation token: UUID) -> [String: String] {
         guard !Task.isCancelled, generation == token, AgentSessionPrivacy.isAllowed else { return [:] }
+        if !snapshot.delegated.isEmpty {
+            AgentInboxStore.shared.discardDelegatedCodexTurns(snapshot.delegated)
+        }
         for update in codexActivity.receiveRollouts(snapshot) { receive(update, generation: token) }
         return AgentInboxStore.shared.unreadCodexCompletionTurns
     }

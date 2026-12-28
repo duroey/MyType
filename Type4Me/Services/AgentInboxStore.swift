@@ -302,6 +302,19 @@ final class AgentInboxStore: ObservableObject {
         }
     }
 
+    /// Drop only an exact CLI turn that arrived via desktop IPC before its launcher was known.
+    /// Its requests must not be inherited by the next interactive turn of this conversation.
+    func discardDelegatedCodexTurns(_ turns: [String: CodexInboxTurn]) {
+        for (id, turn) in turns {
+            if dismissed[id]?.previewTurn?.id == turn.id { dismissed[id] = nil }
+            guard let index = items.firstIndex(where: { $0.id == id && $0.previewTurn?.id == turn.id }) else { continue }
+            cancelCompletionAlert(id)
+            items.remove(at: index)
+            lastObserved[id] = nil
+            companionChanges.send(.init(state: CompanionActivity.Agent.resolve(items), events: []))
+        }
+    }
+
     /// Hides one local row; fresh native activity can bring it back.
     ///
     /// Args:

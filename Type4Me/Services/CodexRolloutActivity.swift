@@ -34,10 +34,12 @@ struct CodexRolloutActivity {
         var settled: Set<String> = []
         var terminalUpdates: [AgentInboxUpdate] = []
         var stoppedWriters: [String: CodexInboxTurn] = [:]
+        var delegated: [String: CodexInboxTurn] = [:]
     }
 
     private enum Turn: Equatable {
         case running(CodexInboxTurn, VisiblePreview?, QuestionState)
+        case delegated(CodexInboxTurn)
         case ended(Outcome)
     }
 
@@ -133,14 +135,17 @@ struct CodexRolloutActivity {
     private let home: URL
     private let configuration: AgentNotificationConfiguration
     private let monitoringStartedAt: Date
+    private let isAgentExec: @Sendable (CodexExecLauncher.Invocation) -> Bool
     private var sessions: [AgentSessionDescriptor] = []
     private var cursors: [String: Cursor] = [:]
 
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),
-         configuration: AgentNotificationConfiguration = .init(), monitoringStartedAt: Date = Date()) {
+         configuration: AgentNotificationConfiguration = .init(), monitoringStartedAt: Date = Date(),
+         isAgentExec: (@Sendable (CodexExecLauncher.Invocation) -> Bool)? = nil) {
         self.home = home
         self.configuration = configuration
         self.monitoringStartedAt = monitoringStartedAt
+        self.isAgentExec = isAgentExec ?? { CodexExecLauncher.isAgentLaunched($0, configuration: configuration) }
     }
 
     /// Polls local turn activity and reconciles the exact unread completions retained by the inbox.
@@ -189,10 +194,11 @@ struct CodexRolloutActivity {
         var retained: Set<String> = []
         for session in sessions where session.application == .codex && !Task.isCancelled {
             guard let id = UUID(uuidString: session.sessionID) else { continue }
-            let writerStartedAt = writers.active[id]
+            let writer = writers.active[id]
+            let writerStartedAt = writer?.startedAt
             guard writerStartedAt != nil || cursors[session.id] != nil else { continue }
             let previous = cursors[session.id]?.turn
-            let turn = readTurn(for: session)
+            let turn = readTurn(for: session, writer: writer)
             switch turn {
             case .running(let identity, let preview, let questions):
                 if let writerStartedAt, let startedAt = identity.startedAt, startedAt >= writerStartedAt {
@@ -204,6 +210,9 @@ struct CodexRolloutActivity {
                     // A later writer opening the old transcript does not resume that turn.
                     result.stoppedWriters[session.id] = identity
                 }
+            case .delegated(let identity):
+                result.delegated[session.id] = identity
+                result.settled.insert(session.id)
             case .ended(let outcome):
                 result.settled.insert(session.id)
                 if turn != previous, let endedAt = outcome.endedAt, endedAt >= monitoringStartedAt,
@@ -225,8 +234,13 @@ struct CodexRolloutActivity {
         return result
     }
 
+    private struct Writer {
+        let lock: CodexExecLauncher.FileID
+        let startedAt: Date
+    }
+
     private struct WriterScan {
-        var active: [UUID: Date] = [:]
+        var active: [UUID: Writer] = [:]
         var inactive: Set<UUID> = []
         var unreadable: Set<UUID> = []
         var complete = false
@@ -249,7 +263,7 @@ struct CodexRolloutActivity {
             guard let file = entry as? URL, file.pathExtension == "lock",
                   let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
             switch writerState(file) {
-            case .active(let start): scan.active[id] = start
+            case .active(let writer): scan.active[id] = writer
             case .inactive: scan.inactive.insert(id)
             case .unavailable: scan.unreadable.insert(id)
             }
@@ -258,7 +272,7 @@ struct CodexRolloutActivity {
         return scan
     }
 
-    private enum WriterState { case active(Date), inactive, unavailable }
+    private enum WriterState { case active(Writer), inactive, unavailable }
 
     /// Query the kernel without taking a lock. Failed reads are not evidence of a pause.
     private func writerState(_ url: URL) -> WriterState {
@@ -274,14 +288,15 @@ struct CodexRolloutActivity {
         if conflict.l_type == Int16(F_UNLCK) { return .inactive }
         guard conflict.l_type == Int16(F_WRLCK) else { return .unavailable }
         let birth = info.st_birthtimespec
-        return .active(Date(timeIntervalSince1970: Double(birth.tv_sec) + Double(birth.tv_nsec / 1_000_000) / 1_000))
+        let start = Date(timeIntervalSince1970: Double(birth.tv_sec) + Double(birth.tv_nsec / 1_000_000) / 1_000)
+        return .active(.init(lock: .init(info), startedAt: start))
     }
 
     private func isOwnedFile(_ info: stat) -> Bool {
         info.st_mode & S_IFMT == S_IFREG && info.st_uid == getuid()
     }
 
-    private mutating func readTurn(for session: AgentSessionDescriptor) -> Turn? {
+    private mutating func readTurn(for session: AgentSessionDescriptor, writer: Writer?) -> Turn? {
         guard let path = session.transcriptPath else { return nil }
         let root = home.appendingPathComponent("sessions", isDirectory: true).resolvingSymlinksInPath()
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -324,7 +339,11 @@ struct CodexRolloutActivity {
                     guard !Task.isCancelled else { return nil }
                     if Self.lifecycleMarkers.contains(where: { line.range(of: $0) != nil }),
                        let record = try? decoder.decode(Record.self, from: line), record.type == "event_msg" {
-                        apply(record, to: &cursor.turn)
+                        apply(record, to: &cursor.turn) { turnID, startedAt in
+                            guard let writer, startedAt >= writer.startedAt,
+                                  Self.isExecStart(line, turnID: turnID) else { return false }
+                            return isAgentExec(.init(lock: writer.lock, transcript: .init(info), startedAt: startedAt))
+                        }
                     } else if case .running(_, _, let questions) = cursor.turn,
                               Self.visibleMessageMarkers.allSatisfy({ line.range(of: $0) != nil })
                                 || line.range(of: Self.questionMarker) != nil
@@ -397,16 +416,29 @@ struct CodexRolloutActivity {
         turn = .running(identity, previous, questions)
     }
 
-    /// Advances the verified lifecycle without replaying an earlier turn's terminal event.
-    private func apply(_ record: Record, to turn: inout Turn?) {
+    /// Attribution is optional. An unfamiliar shape must not break the turn lifecycle.
+    private static func isExecStart(_ line: Data, turnID: String) -> Bool {
+        guard let record = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let payload = record["payload"] as? [String: Any],
+              let attribution = payload["turn_attribution"] as? [String: Any],
+              attribution["turn_trigger"] as? String == "exec" else { return false }
+        return attribution["turn_id"] == nil || attribution["turn_id"] as? String == turnID
+    }
+
+    /// Decide once per start. The same thread may be resumed later by a person.
+    private func apply(_ record: Record, to turn: inout Turn?, isDelegated: (String, Date) -> Bool) {
         let payload = record.payload
         switch payload.type {
         case "task_started":
             guard let id = payload.turn_id, AgentSessionMetadataValidation.isValidIdentifier(id),
                   let start = Self.eventDate(record.timestamp, fallback: payload.started_at) else { return }
             if case .running(let identity, _, _) = turn, identity.id == id { return }
-            turn = .running(.init(id: id, startedAt: start), nil, .init())
+            if case .delegated(let identity) = turn, identity.id == id { return }
+            let identity = CodexInboxTurn(id: id, startedAt: start)
+            turn = isDelegated(id, start) ? .delegated(identity) : .running(identity, nil, .init())
         case "task_complete", "turn_aborted":
+            // The writer can already have exited by the time its final bytes are read.
+            if case .delegated = turn { return }
             let id = payload.turn_id.flatMap { AgentSessionMetadataValidation.isValidIdentifier($0) ? $0 : nil }
             var identity = id.map { CodexInboxTurn(id: $0, startedAt: nil) }
             var lastPreview: String?
@@ -444,6 +476,14 @@ struct CodexInboxActivity {
     private var native: [String: NativeObservation] = [:]
     private var running: [String: CodexRolloutActivity.Running] = [:]
     private var ownerRequests: [String: [AgentInboxRequest]] = [:]
+    private var delegated: [String: CodexInboxTurn] = [:]
+
+    /// A desktop snapshot of the same CLI turn can race the local writer scan.
+    /// Never infer ownership of another turn (or a request without a turn ID).
+    func isDelegated(_ update: AgentInboxUpdate) -> Bool {
+        guard let turn = delegated[update.session.id] else { return false }
+        return update.codexTurn?.id == turn.id
+    }
 
     /// Keeps the running preview on disconnect and protects a confirmed newer turn from an older native snapshot.
     mutating func receiveNative(_ update: AgentInboxUpdate) -> AgentInboxUpdate {
@@ -504,6 +544,11 @@ struct CodexInboxActivity {
 
     /// Publishes a changed local preview even while a native observer tracks the same live turn.
     mutating func receiveRollouts(_ snapshot: CodexRolloutActivity.Snapshot) -> [AgentInboxUpdate] {
+        delegated = snapshot.delegated
+        for (id, turn) in delegated where native[id]?.update.codexTurn?.id == turn.id {
+            native[id] = nil
+            ownerRequests[id] = nil
+        }
         for (id, active) in snapshot.running {
             if let previous = running[id], previous.turn.id != active.turn.id {
                 let ended = Set(previous.questions.map(\.id) + previous.answered)
