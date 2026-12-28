@@ -7,7 +7,7 @@ import Observation
 @Observable
 final class AgentEmbeddingService {
     struct Configuration: Codable, Equatable, Sendable {
-        var endpoint = "http://127.0.0.1:18741"
+        var endpoint = AgentEmbeddingEndpoint.primary.baseURL
         var applicationBundleID = "com.electron.ollama"
         var executableRelativePath = "Contents/Resources/ollama"
         var manifestRelativePath = "manifests/registry.ollama.ai/library/qwen3-embedding/0.6b"
@@ -33,7 +33,7 @@ final class AgentEmbeddingService {
 
         /// Rejects external inference destinations, unexpected models and unbounded work.
         var isValid: Bool {
-            endpoint == "http://127.0.0.1:18741"
+            endpoint == AgentEmbeddingEndpoint.primary.baseURL
                 && applicationBundleID == "com.electron.ollama"
                 && executableRelativePath == "Contents/Resources/ollama"
                 && manifestRelativePath == "manifests/registry.ollama.ai/library/qwen3-embedding/0.6b"
@@ -128,6 +128,7 @@ final class AgentEmbeddingService {
     @ObservationIgnored private var executable: URL?
     @ObservationIgnored private var models: URL?
     @ObservationIgnored private var runningModels: URL?
+    @ObservationIgnored private var runningEndpoint: AgentEmbeddingEndpoint?
     @ObservationIgnored private var child: Process?
     @ObservationIgnored private var retiringChild: Process?
     @ObservationIgnored private var identity: AgentIndexProcessIdentity?
@@ -138,7 +139,11 @@ final class AgentEmbeddingService {
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
     @ObservationIgnored private var downloadSession: URLSession?
 
-    var isReady: Bool { phase == .ready && runtimeIsAlive && AgentSemanticSearchPreference.isEnabled }
+    var readyEndpoint: AgentEmbeddingEndpoint? {
+        guard phase == .ready, AgentSemanticSearchPreference.isEnabled, runtimeIsAlive else { return nil }
+        return runningEndpoint
+    }
+    var isReady: Bool { readyEndpoint != nil }
     var isDownloading: Bool { phase == .downloading || downloadTask != nil }
     var approximateModelBytes: Int64 { configuration?.approximateModelBytes ?? Configuration().approximateModelBytes }
 
@@ -338,6 +343,33 @@ final class AgentEmbeddingService {
         }
     }
 
+    /// An update can leave an old, unverifiable Ollama listening on the primary port.
+    /// Leave it untouched and try the other local address under the same ownership rules.
+    private func selectRuntime(_ configuration: Configuration, executable: URL, models: URL,
+                               owner: Int) async throws -> (AgentEmbeddingEndpoint, AgentIndexProcessIdentity?) {
+        for endpoint in AgentEmbeddingEndpoint.allCases {
+            let available = await portIsAbsent(configuration, endpoint: endpoint)
+            try requireOwner(owner)
+            if available { return (endpoint, nil) }
+            let inspection = Task.detached(priority: .utility) {
+                AgentEmbeddingRuntimeInspector.find(
+                    executable: executable, models: models, endpoint: endpoint,
+                    maximumProcesses: configuration.maximumInspectedProcesses,
+                    maximumDescriptors: configuration.maximumInspectedDescriptors,
+                    maximumArgumentBytes: configuration.maximumProcessArgumentBytes
+                )
+            }
+            let existing = await withTaskCancellationHandler {
+                await inspection.value
+            } onCancel: { inspection.cancel() }
+            try requireOwner(owner)
+            if let existing, AgentIndexProcessIdentity.read(pid: existing.pid) == existing {
+                return (endpoint, existing)
+            }
+        }
+        throw RuntimeError.occupied
+    }
+
     /// Reuses a verified local-only runtime or launches a child when the port is free.
     ///
     /// Args:
@@ -349,7 +381,7 @@ final class AgentEmbeddingService {
     ///   Error: Port conflict, startup failure or cancellation.
     private func startRuntime(_ configuration: Configuration, models: URL, owner: Int) async throws {
         try requireOwner(owner)
-        if runtimeIsAlive, runningModels == models { return }
+        if runtimeIsAlive, runningModels == models, runningEndpoint != nil { return }
         terminateOwnedRuntime()
         let shutdownClock = ContinuousClock()
         let shutdownDeadline = shutdownClock.now.advanced(by: .seconds(configuration.shutdownTimeoutSeconds))
@@ -360,28 +392,15 @@ final class AgentEmbeddingService {
         }
         retiringChild = nil
         guard let executable else { throw RuntimeError.unavailable }
-        if !(await portIsAbsent(configuration)) {
-            let inspection = Task.detached(priority: .utility) {
-                AgentEmbeddingRuntimeInspector.find(
-                    executable: executable, models: models,
-                    maximumProcesses: configuration.maximumInspectedProcesses,
-                    maximumDescriptors: configuration.maximumInspectedDescriptors,
-                    maximumArgumentBytes: configuration.maximumProcessArgumentBytes
-                )
-            }
-            let existing = await withTaskCancellationHandler {
-                await inspection.value
-            } onCancel: { inspection.cancel() }
-            try requireOwner(owner)
-            guard let existing, AgentIndexProcessIdentity.read(pid: existing.pid) == existing else {
-                throw RuntimeError.occupied
-            }
+        let (endpoint, existing) = try await selectRuntime(configuration, executable: executable, models: models, owner: owner)
+        try requireOwner(owner)
+        if let existing {
             borrowedIdentity = existing
             runningModels = models
-            DebugFileLogger.log("embedding runtime: reused verified local process")
+            runningEndpoint = endpoint
+            DebugFileLogger.log("embedding runtime: reused verified local process port=\(endpoint.rawValue)")
             return
         }
-        try requireOwner(owner)
         guard attempts < configuration.maximumLaunchAttempts else { throw RuntimeError.unavailable }
         attempts += 1
         let process = Process()
@@ -390,7 +409,7 @@ final class AgentEmbeddingService {
         process.environment = [
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": NSTemporaryDirectory(),
-            "OLLAMA_HOST": "127.0.0.1:18741", "OLLAMA_MODELS": models.path,
+            "OLLAMA_HOST": endpoint.address, "OLLAMA_MODELS": models.path,
             "OLLAMA_NO_CLOUD": "1", "OLLAMA_NOPRUNE": "1",
             "OLLAMA_KEEP_ALIVE": configuration.keepAlive, "OLLAMA_NUM_PARALLEL": "1",
         ]
@@ -402,7 +421,7 @@ final class AgentEmbeddingService {
         child = process
         runningModels = models
         identity = AgentIndexProcessIdentity.read(pid: process.processIdentifier)
-        guard identity != nil else {
+        guard let identity else {
             if process.isRunning { process.terminate() }
             child = nil
             throw RuntimeError.unavailable
@@ -413,9 +432,20 @@ final class AgentEmbeddingService {
         while clock.now < deadline {
             try requireOwner(owner)
             guard process.isRunning else { throw RuntimeError.unavailable }
-            if let body = try? await read(configuration, path: "/api/version"),
+            if let body = try? await read(configuration, endpoint: endpoint, path: "/api/version"),
                let version = try? JSONDecoder().decode([String: String].self, from: body),
-               version["version"]?.isEmpty == false { return }
+               version["version"]?.isEmpty == false {
+                try requireOwner(owner)
+                // A different listener can win the race between probing and binding the port.
+                guard AgentEmbeddingRuntimeInspector.ownsListener(identity, endpoint: endpoint,
+                        maximumDescriptors: configuration.maximumInspectedDescriptors) else {
+                    terminateOwnedRuntime()
+                    throw RuntimeError.occupied
+                }
+                runningEndpoint = endpoint
+                DebugFileLogger.log("embedding runtime: verified local child port=\(endpoint.rawValue)")
+                return
+            }
             try await Task.sleep(for: .seconds(configuration.startupProbeIntervalSeconds))
         }
         terminateOwnedRuntime()
@@ -433,7 +463,8 @@ final class AgentEmbeddingService {
     /// Raises:
     ///   Error: The bounded model-list request failed.
     private func runtimeHasModel(_ configuration: Configuration) async throws -> Bool {
-        let data = try await read(configuration, path: "/api/tags")
+        guard let runningEndpoint, runtimeIsAlive else { throw RuntimeError.unavailable }
+        let data = try await read(configuration, endpoint: runningEndpoint, path: "/api/tags")
         let list = try JSONDecoder().decode(ModelList.self, from: data)
         return list.models.contains { $0.name == configuration.model && $0.remote_host == nil && $0.remote_model == nil }
     }
@@ -450,7 +481,8 @@ final class AgentEmbeddingService {
         let session = makeSession(configuration, download: true)
         downloadSession = session
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: URL(string: configuration.endpoint + "/api/pull")!)
+        guard let runningEndpoint, runtimeIsAlive else { throw RuntimeError.unavailable }
+        var request = URLRequest(url: URL(string: runningEndpoint.baseURL + "/api/pull")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": configuration.model, "stream": true])
@@ -504,11 +536,11 @@ final class AgentEmbeddingService {
     ///
     /// Raises:
     ///   Error: Transport, status, cancellation or size validation failed.
-    private func read(_ configuration: Configuration, path: String) async throws -> Data {
+    private func read(_ configuration: Configuration, endpoint: AgentEmbeddingEndpoint, path: String) async throws -> Data {
         let session = makeSession(configuration)
         defer { session.invalidateAndCancel() }
         return try await withTaskCancellationHandler {
-            let (bytes, response) = try await session.bytes(from: URL(string: configuration.endpoint + path)!)
+            let (bytes, response) = try await session.bytes(from: URL(string: endpoint.baseURL + path)!)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw RuntimeError.invalidResponse }
             var body = Data()
             for try await byte in bytes {
@@ -546,8 +578,8 @@ final class AgentEmbeddingService {
     ///
     /// Returns:
     ///   True only if no listener accepts a connection.
-    private func portIsAbsent(_ configuration: Configuration) async -> Bool {
-        do { _ = try await read(configuration, path: "/api/version"); return false }
+    private func portIsAbsent(_ configuration: Configuration, endpoint: AgentEmbeddingEndpoint) async -> Bool {
+        do { _ = try await read(configuration, endpoint: endpoint, path: "/api/version"); return false }
         catch let error as URLError { return error.code == .cannotConnectToHost }
         catch { return false }
     }
@@ -566,8 +598,7 @@ final class AgentEmbeddingService {
 
     /// Signals only the child whose kernel start time still matches this service's record.
     private func terminateOwnedRuntime() {
-        if let child, child.isRunning, let identity,
-           AgentIndexProcessIdentity.read(pid: identity.pid) == identity {
+        if let child, let identity, identity.isCurrentChild(child) {
             child.terminate()
             retiringChild = child
         }
@@ -575,6 +606,7 @@ final class AgentEmbeddingService {
         identity = nil
         borrowedIdentity = nil
         runningModels = nil
+        runningEndpoint = nil
     }
 }
 

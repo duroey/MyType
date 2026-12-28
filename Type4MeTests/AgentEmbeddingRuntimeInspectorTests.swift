@@ -5,6 +5,22 @@ import XCTest
 final class AgentEmbeddingRuntimeInspectorTests: XCTestCase {
     private let models = URL(fileURLWithPath: "/tmp/MyType fixture/models")
 
+    func testFallbackRequiresItsOwnLoopbackPortAndTheSameLocalPolicy() throws {
+        XCTAssertEqual(AgentEmbeddingEndpoint.allCases.map(\.address), ["127.0.0.1:18741", "127.0.0.1:18743"])
+        let launch = try XCTUnwrap(AgentEmbeddingRuntimeInspector.parseLaunch(
+            fixture(overrides: ["OLLAMA_HOST": "127.0.0.1:18743"])
+        ))
+        XCTAssertTrue(launch.isCompatible(models: models, endpoint: .fallback))
+        XCTAssertFalse(launch.isCompatible(models: models, endpoint: .primary))
+        for change in [["OLLAMA_HOST": "0.0.0.0:18743"], ["OLLAMA_NO_CLOUD": "0"],
+                       ["OLLAMA_MODELS": "/tmp/different-models"], ["OLLAMA_HOST": "127.0.0.1:18741"]] {
+            var fields = ["OLLAMA_HOST": "127.0.0.1:18743"]
+            fields.merge(change) { _, new in new }
+            let other = try XCTUnwrap(AgentEmbeddingRuntimeInspector.parseLaunch(fixture(overrides: fields)))
+            XCTAssertFalse(other.isCompatible(models: models, endpoint: .fallback))
+        }
+    }
+
     /// Preserves paths with spaces while discarding unrelated environment values.
     func testLegacyLocalLaunchIsRecognizedWithoutRetainingOtherEnvironment() {
         let launch = AgentEmbeddingRuntimeInspector.parseLaunch(fixture(extra: ["UNRELATED_SECRET=fixture-only"]))

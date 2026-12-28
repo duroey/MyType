@@ -88,7 +88,7 @@ enum AgentIndexBootstrap {
     /// Args:
     ///   directory: MyType's private index directory, never a source archive.
     ///   home: User home used to locate supported local transcript roots.
-    ///   semanticEnabled: Whether a verified local runtime can currently serve the model.
+    ///   embeddingEndpoint: Verified local model listener, or nil for keyword search only.
     ///   configuration: Packaged privacy policy and bounded defaults.
     ///
     /// Returns:
@@ -97,7 +97,7 @@ enum AgentIndexBootstrap {
     /// Raises:
     ///   AgentIndexError: Existing paths or model identity cannot be safely preserved.
     ///   Error: Private directory, backup, or config creation failed.
-    static func prepare(directory: URL, home: URL, semanticEnabled: Bool,
+    static func prepare(directory: URL, home: URL, embeddingEndpoint: AgentEmbeddingEndpoint?,
                         configuration: Configuration) throws -> Result {
         try configuration.validate()
         let manager = FileManager.default
@@ -131,7 +131,7 @@ enum AgentIndexBootstrap {
             }
             previous = try Data(contentsOf: target)
         }
-        let rendered = try render(home: home, semanticEnabled: semanticEnabled,
+        let rendered = try render(home: home, embeddingEndpoint: embeddingEndpoint,
                                   previous: previous, configuration: configuration)
         let data = Data(rendered.utf8)
         guard data.count <= configuration.maximumConfigurationBytes else { throw AgentIndexError.invalidConfiguration }
@@ -145,14 +145,14 @@ enum AgentIndexBootstrap {
             try data.write(to: target, options: .atomic)
         }
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-        return Result(configurationChanged: changed, createdProfile: !existed, semanticEnabled: semanticEnabled)
+        return Result(configurationChanged: changed, createdProfile: !existed, semanticEnabled: embeddingEndpoint != nil)
     }
 
     /// Renders an allowlisted config while retaining only compatible embedding identity and local helper secrets.
     ///
     /// Args:
     ///   home: User home supplying Claude, Codex and current-account WorkBuddy transcripts.
-    ///   semanticEnabled: Whether to enable local vector construction and queries.
+    ///   embeddingEndpoint: Verified local model listener, or nil to disable vector indexing.
     ///   previous: Optional prior configuration, bounded by the caller.
     ///   configuration: Packaged defaults and privacy limits.
     ///
@@ -161,9 +161,10 @@ enum AgentIndexBootstrap {
     ///
     /// Raises:
     ///   AgentIndexError: An existing embedding identity is unsupported or ambiguous.
-    static func render(home: URL, semanticEnabled: Bool, previous: Data?,
+    static func render(home: URL, embeddingEndpoint: AgentEmbeddingEndpoint?, previous: Data?,
                        configuration: Configuration) throws -> String {
         try configuration.validate()
+        let semanticEnabled = embeddingEndpoint != nil
         let existing = try preservedScalars(previous, maximumBytes: configuration.maximumConfigurationBytes)
         let identity = try embeddingIdentity(existing, configuration: configuration)
         let auth = ["auth_token", "cursor_secret"].compactMap { key -> String? in
@@ -229,7 +230,7 @@ enum AgentIndexBootstrap {
         default_server = "local"
 
         [vector.embeddings.servers.local]
-        endpoint = "http://127.0.0.1:18741/v1"
+        endpoint = "\((embeddingEndpoint ?? .primary).baseURL)/v1"
         api_key_env = ""
         batch_size = \(configuration.embeddingBatchSize)
         concurrency = \(configuration.embeddingConcurrency)

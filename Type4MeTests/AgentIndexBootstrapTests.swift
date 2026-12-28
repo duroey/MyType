@@ -3,6 +3,22 @@ import XCTest
 @testable import Type4Me
 
 final class AgentIndexBootstrapTests: XCTestCase {
+    func testSwitchingVerifiedListenersPreservesEmbeddingIdentityAndDisablesStaleEndpoint() throws {
+        let home = URL(fileURLWithPath: "/fixture")
+        let config = try policy()
+        let primary = try AgentIndexBootstrap.render(home: home, embeddingEndpoint: .primary,
+                                                      previous: nil, configuration: config)
+        let fallback = try AgentIndexBootstrap.render(home: home, embeddingEndpoint: .fallback,
+                                                       previous: Data(primary.utf8), configuration: config)
+        XCTAssertTrue(fallback.contains("endpoint = \"http://127.0.0.1:18743/v1\""))
+        XCTAssertEqual(fallback, primary.replacingOccurrences(of: "127.0.0.1:18741", with: "127.0.0.1:18743"))
+        let disabled = try AgentIndexBootstrap.render(home: home, embeddingEndpoint: nil,
+                                                       previous: Data(fallback.utf8), configuration: config)
+        XCTAssertTrue(disabled.contains("[vector]\nenabled = false"))
+        XCTAssertTrue(disabled.contains("run_after_sync = false"))
+        XCTAssertFalse(disabled.contains("18743"))
+    }
+
     /// Checks that a fresh install creates only a private config and leaves ingestion to the helper.
     ///
     /// Raises:
@@ -12,7 +28,7 @@ final class AgentIndexBootstrapTests: XCTestCase {
             let profile = root.appendingPathComponent("profile")
             let result = try AgentIndexBootstrap.prepare(directory: profile,
                                                          home: root.appendingPathComponent("home"),
-                                                         semanticEnabled: false, configuration: policy())
+                                                         embeddingEndpoint: nil, configuration: policy())
             XCTAssertTrue(result.createdProfile)
             XCTAssertFalse(result.semanticEnabled)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: profile.path), ["config.toml"])
@@ -72,7 +88,7 @@ final class AgentIndexBootstrapTests: XCTestCase {
             try archive.write(to: root.appendingPathComponent("sessions.db"))
             try vectors.write(to: root.appendingPathComponent("vectors.db"))
             let result = try AgentIndexBootstrap.prepare(directory: root, home: root.appendingPathComponent("home"),
-                                                         semanticEnabled: true, configuration: policy())
+                                                         embeddingEndpoint: .primary, configuration: policy())
             XCTAssertTrue(result.configurationChanged)
             let generated = try String(contentsOf: config, encoding: .utf8)
             XCTAssertFalse(generated.contains("example"))
@@ -103,12 +119,12 @@ final class AgentIndexBootstrapTests: XCTestCase {
         try withDirectory { root in
             let home = root.appendingPathComponent("home")
             let config = try policy()
-            _ = try AgentIndexBootstrap.prepare(directory: root, home: home, semanticEnabled: false, configuration: config)
+            _ = try AgentIndexBootstrap.prepare(directory: root, home: home, embeddingEndpoint: nil, configuration: config)
             let keywordConfig = try Data(contentsOf: root.appendingPathComponent("config.toml"))
-            let unchanged = try AgentIndexBootstrap.prepare(directory: root, home: home, semanticEnabled: false, configuration: config)
+            let unchanged = try AgentIndexBootstrap.prepare(directory: root, home: home, embeddingEndpoint: nil, configuration: config)
             XCTAssertFalse(unchanged.configurationChanged)
-            _ = try AgentIndexBootstrap.prepare(directory: root, home: home, semanticEnabled: true, configuration: config)
-            let backToKeywords = try AgentIndexBootstrap.prepare(directory: root, home: home, semanticEnabled: false, configuration: config)
+            _ = try AgentIndexBootstrap.prepare(directory: root, home: home, embeddingEndpoint: .primary, configuration: config)
+            let backToKeywords = try AgentIndexBootstrap.prepare(directory: root, home: home, embeddingEndpoint: nil, configuration: config)
             XCTAssertTrue(backToKeywords.configurationChanged)
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("config.toml")), keywordConfig)
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("config.before-local-search.toml")), keywordConfig)
@@ -129,7 +145,7 @@ final class AgentIndexBootstrapTests: XCTestCase {
         "max_input_chars" = 2048
         """
         let text = try AgentIndexBootstrap.render(home: URL(fileURLWithPath: "/synthetic/quoted\"home\nline"),
-                                                  semanticEnabled: false, previous: Data(previous.utf8), configuration: policy())
+                                                  embeddingEndpoint: nil, previous: Data(previous.utf8), configuration: policy())
         XCTAssertTrue(text.contains("query_prefix = \"kept\""))
         XCTAssertTrue(text.contains("quoted\\\"home\\nline/.claude/projects"))
     }
@@ -144,7 +160,7 @@ final class AgentIndexBootstrapTests: XCTestCase {
             let file = root.appendingPathComponent("config.toml")
             try original.write(to: file)
             XCTAssertThrowsError(try AgentIndexBootstrap.prepare(directory: root, home: root,
-                                                                 semanticEnabled: true, configuration: policy()))
+                                                                 embeddingEndpoint: .primary, configuration: policy()))
             XCTAssertEqual(try Data(contentsOf: file), original)
             XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("config.before-local-search.toml").path))
         }
@@ -163,7 +179,7 @@ final class AgentIndexBootstrapTests: XCTestCase {
             try bytes.write(to: outside)
             try FileManager.default.createSymbolicLink(at: profile.appendingPathComponent("sessions.db"), withDestinationURL: outside)
             XCTAssertThrowsError(try AgentIndexBootstrap.prepare(directory: profile, home: root,
-                                                                 semanticEnabled: false, configuration: policy()))
+                                                                 embeddingEndpoint: nil, configuration: policy()))
             XCTAssertEqual(try Data(contentsOf: outside), bytes)
             XCTAssertFalse(FileManager.default.fileExists(atPath: profile.appendingPathComponent("config.toml").path))
         }

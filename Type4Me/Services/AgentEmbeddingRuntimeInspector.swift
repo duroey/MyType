@@ -1,6 +1,16 @@
 import Darwin
 import Foundation
 
+/// The indexer and Ollama must agree on a verified loopback listener. Neither address
+/// is taken from a previous profile or from a service responding on the network.
+enum AgentEmbeddingEndpoint: UInt16, CaseIterable, Sendable {
+    case primary = 18741
+    case fallback = 18743
+
+    var address: String { "127.0.0.1:\(rawValue)" }
+    var baseURL: String { "http://" + address }
+}
+
 /// Verifies an existing local runtime without taking ownership of or signalling it.
 enum AgentEmbeddingRuntimeInspector {
     struct Launch: Equatable, Sendable {
@@ -13,9 +23,9 @@ enum AgentEmbeddingRuntimeInspector {
         ///   models: Existing cache selected by the application.
         /// Returns:
         ///   True only for a local serve process using this cache with cloud features disabled.
-        func isCompatible(models: URL) -> Bool {
+        func isCompatible(models: URL, endpoint: AgentEmbeddingEndpoint = .primary) -> Bool {
             guard arguments.count == 2, arguments[1] == "serve",
-                  environment["OLLAMA_HOST"] == "127.0.0.1:18741",
+                  environment["OLLAMA_HOST"] == endpoint.address,
                   ["1", "true"].contains(environment["OLLAMA_NO_CLOUD"] ?? ""),
                   let path = environment["OLLAMA_MODELS"], path.hasPrefix("/") else { return false }
             return URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
@@ -23,17 +33,18 @@ enum AgentEmbeddingRuntimeInspector {
         }
     }
 
-    /// Finds the kernel-verified owner of the fixed local port among same-user Ollama processes.
+    /// Finds the kernel-verified owner of one allowed port among same-user Ollama processes.
     ///
     /// Args:
     ///   executable: Detected Ollama executable; no other executable is accepted.
     ///   models: Complete local cache selected by MyType.
+    ///   endpoint: The same port must appear in the launch environment and the live socket.
     ///   maximumProcesses: Bound on same-user process enumeration.
     ///   maximumDescriptors: Bound on one candidate's open-file metadata.
     ///   maximumArgumentBytes: Bound on native launch metadata, never logged or persisted.
     /// Returns:
     ///   A stable compatible identity, or nil when ownership or local-only policy cannot be proven.
-    static func find(executable: URL, models: URL, maximumProcesses: Int,
+    static func find(executable: URL, models: URL, endpoint: AgentEmbeddingEndpoint = .primary, maximumProcesses: Int,
                      maximumDescriptors: Int, maximumArgumentBytes: Int) -> AgentIndexProcessIdentity? {
         guard (128...16_384).contains(maximumProcesses), (128...16_384).contains(maximumDescriptors),
               (4096...1_048_576).contains(maximumArgumentBytes) else { return nil }
@@ -49,9 +60,8 @@ enum AgentEmbeddingRuntimeInspector {
                   String(cString: path) == expected,
                   let identity = AgentIndexProcessIdentity.read(pid: pid), identity.executable == expected,
                   let launch = readLaunch(pid: pid, maximumBytes: maximumArgumentBytes),
-                  launch.isCompatible(models: models),
-                  hasLocalListener(pid: pid, maximumDescriptors: maximumDescriptors),
-                  AgentIndexProcessIdentity.read(pid: pid) == identity else { continue }
+                  launch.isCompatible(models: models, endpoint: endpoint),
+                  ownsListener(identity, endpoint: endpoint, maximumDescriptors: maximumDescriptors) else { continue }
             return identity
         }
         return nil
@@ -117,11 +127,15 @@ enum AgentEmbeddingRuntimeInspector {
     /// Confirms that this process actually owns an IPv4 loopback listener on the dedicated port.
     ///
     /// Args:
-    ///   pid: Candidate whose executable and launch policy have been checked.
+    ///   identity: Candidate whose executable and launch policy have been checked.
+    ///   endpoint: Expected IPv4 loopback listener.
     ///   maximumDescriptors: Bound on open-file enumeration.
     /// Returns:
     ///   False for wildcard/public listeners, another port, metadata failure, or an exhausted bound.
-    private static func hasLocalListener(pid: Int32, maximumDescriptors: Int) -> Bool {
+    static func ownsListener(_ identity: AgentIndexProcessIdentity, endpoint: AgentEmbeddingEndpoint,
+                             maximumDescriptors: Int) -> Bool {
+        guard (128...16_384).contains(maximumDescriptors) else { return false }
+        let pid = identity.pid
         var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: maximumDescriptors)
         let capacity = Int32(descriptors.count * MemoryLayout<proc_fdinfo>.stride)
         let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, capacity)
@@ -134,8 +148,10 @@ enum AgentEmbeddingRuntimeInspector {
                   socket.psi.soi_kind == SOCKINFO_TCP, socket.psi.soi_family == AF_INET else { continue }
             let tcp = socket.psi.soi_proto.pri_tcp
             if tcp.tcpsi_state == TSI_S_LISTEN,
-               UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)) == 18741,
-               tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1") { return true }
+               UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport)) == endpoint.rawValue,
+               tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1") {
+                return AgentIndexProcessIdentity.read(pid: pid) == identity
+            }
         }
         return false
     }

@@ -240,7 +240,7 @@ final class AgentIndexService {
     /// Only a verified helper and verified local embedding runtime may receive semantic queries.
     var semanticSearchAvailable: Bool {
         configuredForSemantics && semanticBackendAvailable && readinessVerified && helperIsAlive
-            && AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
+            && configuredEmbeddingEndpoint == AgentEmbeddingService.shared.readyEndpoint
     }
     @ObservationIgnored private let settings: Result<Configuration, AgentIndexError>
     @ObservationIgnored private let paths: Paths
@@ -248,7 +248,8 @@ final class AgentIndexService {
     @ObservationIgnored private var client: AgentIndexClient?
     @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
     @ObservationIgnored private var pollDelay: Task<Void, Never>?
-    @ObservationIgnored private var configuredForSemantics = false
+    @ObservationIgnored private var configuredEmbeddingEndpoint: AgentEmbeddingEndpoint?
+    private var configuredForSemantics: Bool { configuredEmbeddingEndpoint != nil }
     @ObservationIgnored private var semanticBackendAvailable = false
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
@@ -384,7 +385,7 @@ final class AgentIndexService {
         syncTask = nil
         refreshing = false
         readinessVerified = false
-        configuredForSemantics = false
+        configuredEmbeddingEndpoint = nil
         semanticBackendAvailable = false
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         wakeObserver = nil
@@ -442,7 +443,7 @@ final class AgentIndexService {
             do {
                 await AgentEmbeddingService.shared.ensureAvailable()
                 try requireOwner(owner)
-                configuredForSemantics = AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
+                configuredEmbeddingEndpoint = AgentEmbeddingService.shared.readyEndpoint
                 let policy = try bootstrapSettings.get()
                 try await acquireHelper(owner: owner, configuration: configuration, bootstrapConfiguration: policy)
                 try requireOwner(owner)
@@ -457,8 +458,7 @@ final class AgentIndexService {
                     try requireOwner(owner)
                     await AgentEmbeddingService.shared.ensureAvailable()
                     try requireOwner(owner)
-                    let wanted = AgentSemanticSearchPreference.isEnabled && AgentEmbeddingService.shared.isReady
-                    if wanted != configuredForSemantics {
+                    if AgentEmbeddingService.shared.readyEndpoint != configuredEmbeddingEndpoint {
                         plannedRestart = true
                         break
                     }
@@ -553,7 +553,8 @@ final class AgentIndexService {
         try requireOwner(owner)
         _ = try AgentIndexBootstrap.prepare(directory: paths.dataDirectory,
                                              home: FileManager.default.homeDirectoryForCurrentUser,
-                                             semanticEnabled: configuredForSemantics, configuration: bootstrapConfiguration)
+                                             embeddingEndpoint: configuredEmbeddingEndpoint,
+                                             configuration: bootstrapConfiguration)
         try requireOwner(owner)
         let process = Process()
         process.executableURL = paths.helper
@@ -1134,6 +1135,26 @@ struct AgentIndexProcessIdentity: Equatable, Sendable {
         pid == other.pid && startMilliseconds == other.startMilliseconds
     }
 
+    /// A package update can unlink a live child's executable. Only use this narrower
+    /// check for stopping a child we launched, never to trust a model or borrow a PID.
+    func isCurrentChild(_ process: Process) -> Bool {
+        guard process.isRunning, process.processIdentifier == pid,
+              let info = Self.processInfo(pid: pid), info.pbi_ppid == getpid() else { return false }
+        return Self.startTime(info) == startMilliseconds
+    }
+
+    private static func processInfo(pid: Int32) -> proc_bsdinfo? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == getuid() else { return nil }
+        return info
+    }
+
+    private static func startTime(_ info: proc_bsdinfo) -> UInt64 {
+        info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000
+    }
+
     /// Reads same-user process identity directly from the kernel, avoiding command or environment dumps.
     ///
     /// Args:
@@ -1142,14 +1163,11 @@ struct AgentIndexProcessIdentity: Equatable, Sendable {
     /// Returns:
     ///   Executable and millisecond creation time, or nil for an unverifiable process.
     static func read(pid: Int32) -> Self? {
-        guard pid > 0 else { return nil }
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_uid == getuid() else { return nil }
+        guard let info = processInfo(pid: pid) else { return nil }
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
         let path = URL(fileURLWithPath: String(cString: buffer)).resolvingSymlinksInPath().standardizedFileURL.path
-        return Self(pid: pid, startMilliseconds: info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000, executable: path)
+        return Self(pid: pid, startMilliseconds: startTime(info), executable: path)
     }
 }
 

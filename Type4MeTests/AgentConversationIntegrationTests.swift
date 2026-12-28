@@ -17,7 +17,7 @@ final class AgentConversationIntegrationTests: XCTestCase {
         let resource = repository.appendingPathComponent("Type4Me/Resources/AgentIndexBootstrapConfig.json")
         let policy = try JSONDecoder().decode(AgentIndexBootstrap.Configuration.self, from: Data(contentsOf: resource))
         let text = try AgentIndexBootstrap.render(home: URL(fileURLWithPath: "/fixture/history-owner"),
-            semanticEnabled: false, previous: nil, configuration: policy)
+            embeddingEndpoint: nil, previous: nil, configuration: policy)
         let reconciliation = try XCTUnwrap(text.split(separator: "\n").first { $0.hasPrefix("reconcile_agents = ") })
         for provider in expected {
             XCTAssertFalse(policy.disabledAgents.contains(provider), provider)
