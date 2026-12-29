@@ -136,7 +136,15 @@ struct CodexRolloutActivity {
     private let configuration: AgentNotificationConfiguration
     private let monitoringStartedAt: Date
     private let isAgentExec: @Sendable (CodexExecLauncher.Invocation) -> Bool
-    private var sessions: [AgentSessionDescriptor] = []
+    private var sessions: [UUID: AgentSessionDescriptor] = [:]
+    private var paths: [String: UUID] = [:]
+    private var awaitingMetadata: [UUID: TimeInterval] = [:]
+    private var ignored: Set<UUID> = []
+    private var paused: [UUID: CodexInboxTurn] = [:]
+    private var unavailable = Set<UUID>()
+    private var catalogUnavailable = false
+    private var running: [UUID: Running] = [:]
+    private var delegated: [UUID: CodexInboxTurn] = [:]
     private var cursors: [String: Cursor] = [:]
 
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),
@@ -148,75 +156,230 @@ struct CodexRolloutActivity {
         self.isAgentExec = isAgentExec ?? { CodexExecLauncher.isAgentLaunched($0, configuration: configuration) }
     }
 
-    /// Polls local turn activity and reconciles the exact unread completions retained by the inbox.
-    ///
-    /// Args:
-    ///   isAllowed: Whether the user currently allows access to agent sessions.
-    ///   applySnapshot: Applies activity and returns the session and turn IDs of pending completion notices.
-    ///   acknowledgeReads: Consumes matching, committed read receipts in the current inbox.
+    /// Start listening before bootstrap so changes during the initial snapshot are retained.
     func run(isAllowed: @escaping @Sendable () -> Bool = { AgentSessionPrivacy.isAllowed },
+             events: CodexRolloutEvents = .init(), invalidations: CodexInboxInvalidations = .init(),
+             pendingReads: @escaping @MainActor @Sendable () -> [String: String] = { [:] },
              applySnapshot: @escaping @MainActor @Sendable (Snapshot) -> [String: String],
              acknowledgeReads: @escaping @MainActor @Sendable ([String: String]) -> Void) async {
         let worker = Task.detached(priority: .utility) {
+            guard !Task.isCancelled, isAllowed() else { return }
             var activity = self
             let catalog = CodexMetadataSessionCatalog(metadataDirectory: home, configuration: .init(excludesSubagents: true))
-            var reportedReadFailure = false
-            while !Task.isCancelled && isAllowed() {
-                let snapshot = activity.snapshot(loadSessions: catalog.loadSessions)
+            let watcher = CodexInboxFileWatcher(home: home, onChange: { events.changed($0) })
+            var timer: DispatchSourceTimer?
+            defer {
+                timer?.cancel()
+                watcher.stop()
+            }
+            events.changed(.init(rescan: true))
+            var previousTargets: [String: String] = [:]
+            var activityRetry: Task<Void, Never>?
+            var retryCount = 0
+            var receiptRetry: Task<Void, Never>?
+            var receiptFailures = 0
+            defer {
+                activityRetry?.cancel()
+                receiptRetry?.cancel()
+            }
+            for await _ in events.wakeups {
                 guard !Task.isCancelled, isAllowed() else { return }
-                let pending = await applySnapshot(snapshot)
+                let batch = events.take()
+                var files = batch.files
+                if files.rescan {
+                    // A failed subscription may be retried, but must never fall back to periodic disk reads.
+                    while !watcher.start() {
+                        DebugFileLogger.log("[AgentInbox] source=codex stage=watch unavailable")
+                        do { try await Task.sleep(for: .seconds(configuration.discoveryIntervalSeconds)) }
+                        catch { return }
+                        guard !Task.isCancelled, isAllowed() else { return }
+                    }
+                }
+                if batch.checkRunning {
+                    files.writers.formUnion(activity.stoppedWriterIDs())
+                }
+                var targets: [String: String]?
+                if files.database || files.rescan { invalidations.invalidateReceipts() }
+                if files.rescan || files.titles || !files.transcripts.isEmpty || !files.writers.isEmpty
+                    || (files.database && !activity.awaitingMetadata.isEmpty) {
+                    let previous = activity.running.mapValues(\.turn)
+                    let snapshot = activity.snapshot(changes: files, eligibility: catalog.inboxEligibility) {
+                        let sessions = try catalog.loadSessions()
+                        guard !Task.isCancelled, isAllowed() else { throw CancellationError() }
+                        invalidations.publishSessions(sessions)
+                        return sessions
+                    }
+                    guard !Task.isCancelled, isAllowed() else { return }
+                    // Retry a transient failure a bounded number of times. A directory we cannot
+                    // read never proves a pause or warrants a permanent polling loop.
+                    if activity.catalogUnavailable || !activity.unavailable.isEmpty {
+                        if retryCount < 2 {
+                            retryCount += 1
+                            let retry = CodexInboxFileWatcher.Change(writers: activity.unavailable,
+                                                                   rescan: activity.catalogUnavailable)
+                            activityRetry?.cancel()
+                            activityRetry = Task {
+                                try? await Task.sleep(for: .milliseconds(500))
+                                if !Task.isCancelled { events.changed(retry) }
+                            }
+                        }
+                    } else {
+                        activityRetry?.cancel()
+                        retryCount = 0
+                    }
+                    if previous != activity.running.mapValues(\.turn) || files.titles || files.rescan {
+                        invalidations.activeTurnsChanged(activity.running.values.map(\.session))
+                    }
+                    if snapshot.running.isEmpty {
+                        timer?.cancel()
+                        timer = nil
+                    } else if timer == nil {
+                        timer = events.runningTimer(interval: configuration.codexReadReconcileIntervalSeconds)
+                    }
+                    watcher.watchTranscripts(Set(snapshot.running.values.compactMap { $0.session.transcriptPath }))
+                    targets = await applySnapshot(snapshot)
+                }
                 guard !Task.isCancelled, isAllowed() else { return }
+                if targets == nil, batch.completion || (files.database && !previousTargets.isEmpty) {
+                    targets = await pendingReads()
+                }
+                guard !Task.isCancelled, isAllowed() else { return }
+                guard let pending = targets else { continue }
+                let changed = pending != previousTargets
+                previousTargets = pending
+                guard !pending.isEmpty, changed || files.database || files.rescan || batch.completion else { continue }
                 do {
                     let read = try catalog.readCompletionReceipts(for: pending)
                     if !read.isEmpty, !Task.isCancelled, isAllowed() { await acknowledgeReads(read) }
-                    reportedReadFailure = false
+                    receiptFailures = 0
+                    receiptRetry?.cancel()
                 } catch is CancellationError {
                     return
                 } catch {
-                    if !reportedReadFailure {
+                    if receiptFailures == 0 {
                         DebugFileLogger.log("[AgentInbox] source=codex stage=readReceipts database=unavailable")
-                        reportedReadFailure = true
+                    }
+                    if receiptFailures < 2 {
+                        receiptFailures += 1
+                        receiptRetry?.cancel()
+                        let delay = 350 * receiptFailures
+                        receiptRetry = Task {
+                            try? await Task.sleep(for: .milliseconds(delay))
+                            if !Task.isCancelled { events.completionArrived() }
+                        }
                     }
                 }
-                do { try await Task.sleep(for: .seconds(configuration.codexReadReconcileIntervalSeconds)) }
-                catch { return }
             }
         }
         await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
     }
 
-    /// Counts live turns and returns terminal events first seen during this monitoring lifetime.
-    mutating func snapshot(loadSessions: () throws -> [AgentSessionDescriptor]) -> Snapshot {
-        let writers = scanWriters()
-        if !writers.active.isEmpty, let refreshed = try? loadSessions() { sessions = refreshed }
-
-        var result = Snapshot()
-        var retained: Set<String> = []
-        for session in sessions where session.application == .codex && !Task.isCancelled {
+    /// Map file events to catalog identities without reading unrelated transcripts. SQLite can
+    /// publish a thread later than its log, and unrelated WAL writes do not prove its absence.
+    private mutating func affectedSessions(_ changes: CodexInboxFileWatcher.Change,
+        eligibility: ((Set<UUID>) throws -> [UUID: Bool])?,
+        loadSessions: () throws -> [AgentSessionDescriptor]) -> Set<UUID> {
+        var affected = changes.writers
+        for path in changes.transcripts {
+            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            if let id = paths[path] ?? UUID(uuidString: String(name.suffix(36))) {
+                affected.insert(id)
+            }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        awaitingMetadata = awaitingMetadata.filter { $0.value > now }
+        if changes.database || changes.titles || changes.rescan {
+            affected.formUnion(awaitingMetadata.keys)
+        }
+        let unknown = Set(affected.filter { sessions[$0] == nil && !ignored.contains($0) }
+            .prefix(configuration.maximumRegistryEntries))
+        var reload = changes.rescan || changes.titles
+        if !unknown.isEmpty {
+            let eligible = (try? eligibility?(unknown)) ?? [:]
+            for id in unknown {
+                if eligible[id] == false {
+                    ignored.insert(id)
+                    awaitingMetadata[id] = nil
+                } else {
+                    if awaitingMetadata.count < configuration.maximumRegistryEntries {
+                        awaitingMetadata[id] = awaitingMetadata[id] ?? (now + 60)
+                    }
+                    if eligible[id] == true || eligibility == nil { reload = true }
+                }
+            }
+        }
+        if changes.rescan {
+            // The activity timer never reaches this bootstrap/recovery path.
+            affected.formUnion(registryIDs())
+            affected.formUnion(running.keys)
+            affected.formUnion(delegated.keys)
+        }
+        if ignored.count > configuration.maximumRegistryEntries { ignored.removeAll() }
+        guard reload else { return affected }
+        guard let refreshed = try? loadSessions() else {
+            catalogUnavailable = true
+            return affected
+        }
+        catalogUnavailable = false
+        let previous = sessions
+        sessions.removeAll(keepingCapacity: true)
+        paths.removeAll(keepingCapacity: true)
+        for session in refreshed where session.application == .codex {
             guard let id = UUID(uuidString: session.sessionID) else { continue }
-            let writer = writers.active[id]
-            let writerStartedAt = writer?.startedAt
-            guard writerStartedAt != nil || cursors[session.id] != nil else { continue }
+            sessions[id] = session
+            if let path = session.transcriptPath { paths[path] = id }
+            if let active = running[id], active.session.title != session.title {
+                running[id] = .init(session: session, turn: active.turn, preview: active.preview,
+                                    questions: active.questions, answered: active.answered)
+            }
+            if awaitingMetadata.removeValue(forKey: id) != nil || ignored.remove(id) != nil
+                || (previous[id] != nil && previous[id]?.transcriptPath != session.transcriptPath) {
+                affected.insert(id)
+            }
+        }
+        paused = paused.filter { sessions[$0.key] != nil }
+        affected.formUnion(running.keys.filter { sessions[$0] == nil })
+        affected.formUnion(delegated.keys.filter { sessions[$0] == nil })
+        let retained = Set(sessions.values.map(\.id))
+        cursors = cursors.filter { retained.contains($0.key) }
+        return affected
+    }
+
+    /// Refresh only the named sessions. The reducer needs a complete set of still-running
+    /// turns even when an event concerns just one transcript.
+    mutating func snapshot(changes: CodexInboxFileWatcher.Change = .init(rescan: true),
+                           eligibility: ((Set<UUID>) throws -> [UUID: Bool])? = nil,
+                           loadSessions: () throws -> [AgentSessionDescriptor]) -> Snapshot {
+        let affected = affectedSessions(changes, eligibility: eligibility, loadSessions: loadSessions)
+        var result = Snapshot()
+        for id in affected where !Task.isCancelled {
+            let prior = running.removeValue(forKey: id)
+            let wasUnavailable = unavailable.remove(id) != nil
+            delegated.removeValue(forKey: id)
+            guard let session = sessions[id] else { continue }
             let previous = cursors[session.id]?.turn
-            let turn = readTurn(for: session, writer: writer)
+            let turn = readTurn(for: session, id: id)
             switch turn {
             case .running(let identity, let preview, let questions):
-                if let writerStartedAt, let startedAt = identity.startedAt, startedAt >= writerStartedAt {
-                    result.running[session.id] = .init(session: session, turn: identity, preview: preview,
-                                                       questions: questions.pending, answered: questions.answered)
-                } else if case .running(let prior, _, _) = previous, prior == identity,
-                          writerStartedAt != nil || writers.confirmedAbsent(id) {
-                    // A paused client can release its lock without appending turn_aborted.
-                    // A later writer opening the old transcript does not resume that turn.
+                guard paused[id] != identity else { continue }
+                paused[id] = nil
+                let state = writerState(id)
+                if case .active(let writer) = state, let startedAt = identity.startedAt,
+                   startedAt >= writer.startedAt, running.count < configuration.maximumSessions {
+                    running[id] = .init(session: session, turn: identity, preview: preview,
+                                        questions: questions.pending, answered: questions.answered)
+                } else if case .unavailable = state {
+                    if prior != nil || wasUnavailable { unavailable.insert(id) }
+                } else if prior?.turn == identity {
+                    paused[id] = identity
                     result.stoppedWriters[session.id] = identity
                 }
             case .delegated(let identity):
-                result.delegated[session.id] = identity
+                delegated[id] = identity
                 result.settled.insert(session.id)
             case .ended(let outcome):
                 result.settled.insert(session.id)
-                if turn != previous, let endedAt = outcome.endedAt, endedAt >= monitoringStartedAt,
-                   writerStartedAt.map({ endedAt >= $0 }) ?? true {
+                if turn != previous, let endedAt = outcome.endedAt, endedAt >= monitoringStartedAt {
                     let completionID = outcome.status == .completed ? outcome.turn?.id : nil
                     if outcome.status != .completed || completionID != nil {
                         result.terminalUpdates.append(.init(session: session, status: outcome.status,
@@ -224,13 +387,14 @@ struct CodexRolloutActivity {
                                                             codexTurn: outcome.turn))
                     }
                 }
-            case nil: break
+            case nil:
+                if prior != nil || wasUnavailable { unavailable.insert(id) }
             }
-            if writerStartedAt != nil { retained.insert(session.id) }
-            if retained.count >= configuration.maximumSessions { break }
         }
-        cursors = cursors.filter { retained.contains($0.key) }
-        if writers.active.isEmpty { sessions.removeAll() }
+        for active in running.values { result.running[active.session.id] = active }
+        for (id, turn) in delegated {
+            if let session = sessions[id] { result.delegated[session.id] = turn }
+        }
         return result
     }
 
@@ -239,45 +403,39 @@ struct CodexRolloutActivity {
         let startedAt: Date
     }
 
-    private struct WriterScan {
-        var active: [UUID: Writer] = [:]
-        var inactive: Set<UUID> = []
-        var unreadable: Set<UUID> = []
-        var complete = false
-
-        func confirmedAbsent(_ id: UUID) -> Bool {
-            active[id] == nil && !unreadable.contains(id) && (complete || inactive.contains(id))
+    /// List candidate names only at bootstrap or after an event-stream gap. File existence
+    /// alone is never evidence of activity. Closed turns do not need a kernel lock query.
+    private func registryIDs() -> Set<UUID> {
+        let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)
+        guard let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
+            options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles]) else { return [] }
+        var result = Set<UUID>()
+        for case let file as URL in entries.prefix(configuration.maximumRegistryEntries) where file.pathExtension == "lock" {
+            if let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) { result.insert(id) }
         }
+        return result
     }
 
-    private func scanWriters() -> WriterScan {
-        let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)
-        var scan = WriterScan()
-        var failed = false
-        guard FileManager.default.isReadableFile(atPath: directory.path),
-              let entries = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil,
-                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles],
-                errorHandler: { _, _ in failed = true; return true }) else { return scan }
-        for (index, entry) in entries.enumerated() {
-            guard index < configuration.maximumRegistryEntries else { return scan }
-            guard let file = entry as? URL, file.pathExtension == "lock",
-                  let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent) else { continue }
-            switch writerState(file) {
-            case .active(let writer): scan.active[id] = writer
-            case .inactive: scan.inactive.insert(id)
-            case .unavailable: scan.unreadable.insert(id)
-            }
-        }
-        scan.complete = !failed
-        return scan
+    /// This is the entire periodic path. A live writer needs no directory listing, metadata
+    /// lookup, transcript read or inbox update. On release, consume any final bytes first.
+    func stoppedWriterIDs() -> Set<UUID> {
+        Set(running.compactMap { id, active in
+            if case .active(let writer) = writerState(id), let start = active.turn.startedAt,
+               start >= writer.startedAt { return nil }
+            return id
+        })
     }
 
     private enum WriterState { case active(Writer), inactive, unavailable }
 
     /// Query the kernel without taking a lock. Failed reads are not evidence of a pause.
-    private func writerState(_ url: URL) -> WriterState {
+    private func writerState(_ id: UUID) -> WriterState {
+        let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)
+        let url = directory.appendingPathComponent(id.uuidString.lowercased() + ".lock")
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return errno == ENOENT ? .inactive : .unavailable }
+        guard fd >= 0 else {
+            return errno == ENOENT && FileManager.default.isReadableFile(atPath: directory.path) ? .inactive : .unavailable
+        }
         defer { Darwin.close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, isOwnedFile(info) else { return .unavailable }
@@ -296,7 +454,7 @@ struct CodexRolloutActivity {
         info.st_mode & S_IFMT == S_IFREG && info.st_uid == getuid()
     }
 
-    private mutating func readTurn(for session: AgentSessionDescriptor, writer: Writer?) -> Turn? {
+    private mutating func readTurn(for session: AgentSessionDescriptor, id: UUID) -> Turn? {
         guard let path = session.transcriptPath else { return nil }
         let root = home.appendingPathComponent("sessions", isDirectory: true).resolvingSymlinksInPath()
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
@@ -327,7 +485,18 @@ struct CodexRolloutActivity {
         let incremental = previous.flatMap { cursor in
             cursor.size < info.st_size && info.st_size - cursor.offset <= limit ? cursor : nil
         }
-        let offset = incremental?.offset ?? max(0, info.st_size - limit)
+        var offset = incremental?.offset ?? max(0, info.st_size - limit)
+        // Residual lock files are common. When an old transcript ends with a complete
+        // terminal event, bootstrap from a small suffix instead of decoding prior turns.
+        let recent = info.st_size - 65_536
+        if previous == nil, recent > offset,
+           (try? file.seek(toOffset: UInt64(recent))) != nil, let tail = try? file.read(upToCount: 65_536),
+           tail.last == 0x0A, let last = tail.dropLast().lastIndex(of: 0x0A),
+           let record = try? decoder.decode(Record.self, from: tail[(last + 1)...]),
+           record.type == "event_msg", record.payload.type == "task_complete" || record.payload.type == "turn_aborted",
+           let end = Self.eventDate(record.timestamp, fallback: record.payload.completed_at), end < monitoringStartedAt {
+            offset = recent + off_t(last)
+        }
         guard (try? file.seek(toOffset: UInt64(offset))) != nil,
               let data = try? file.read(upToCount: Int(info.st_size - offset)) else { return nil }
         var cursor = Cursor(device: info.st_dev, inode: info.st_ino, size: info.st_size,
@@ -340,8 +509,8 @@ struct CodexRolloutActivity {
                     if Self.lifecycleMarkers.contains(where: { line.range(of: $0) != nil }),
                        let record = try? decoder.decode(Record.self, from: line), record.type == "event_msg" {
                         apply(record, to: &cursor.turn) { turnID, startedAt in
-                            guard let writer, startedAt >= writer.startedAt,
-                                  Self.isExecStart(line, turnID: turnID) else { return false }
+                            guard Self.isExecStart(line, turnID: turnID), case .active(let writer) = writerState(id),
+                                  startedAt >= writer.startedAt else { return false }
                             return isAgentExec(.init(lock: writer.lock, transcript: .init(info), startedAt: startedAt))
                         }
                     } else if case .running(_, _, let questions) = cursor.turn,
@@ -559,6 +728,7 @@ struct CodexInboxActivity {
             let id = active.session.id
             let previous = running[id]
             guard previous?.turn != active.turn || previous?.preview != active.preview
+                    || previous?.session.title != active.session.title
                     || previous?.questions != active.questions || previous?.answered != active.answered else { return nil }
             let hasQuestions = !active.questions.isEmpty || !active.answered.isEmpty || previous?.questions.isEmpty == false
             let observation = native[id]

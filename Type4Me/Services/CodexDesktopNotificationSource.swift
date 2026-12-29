@@ -4,19 +4,67 @@ import Foundation
 import Security
 import OSLog
 
+/// Share the rollout reader's catalog while the socket worker owns all subscription state.
+final class CodexInboxInvalidations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var catalog: [AgentSessionDescriptor] = []
+    private var active: [AgentSessionDescriptor] = []
+    private var activeChanged = false
+    private var discovery = false
+    private var receipts = false
+
+    init() {}
+
+    func publishSessions(_ sessions: [AgentSessionDescriptor]) {
+        lock.withLock {
+            catalog = sessions
+            discovery = true
+        }
+    }
+
+    func sessionSnapshot() -> [AgentSessionDescriptor] { lock.withLock { catalog } }
+
+    func activeTurnsChanged(_ sessions: [AgentSessionDescriptor]) {
+        lock.withLock {
+            active = sessions
+            activeChanged = true
+        }
+    }
+
+    func invalidateDiscovery() { lock.withLock { discovery = true } }
+    func invalidateReceipts() { lock.withLock { receipts = true } }
+
+    /// Active turns can change immediately, even while a catalog refresh is coalescing.
+    func take(allowDiscovery: Bool) -> (discovery: Bool, receipts: Bool, active: [AgentSessionDescriptor]?) {
+        lock.withLock {
+            let reload = allowDiscovery && discovery
+            let refresh = receipts
+            let priority: [AgentSessionDescriptor]? = reload || activeChanged ? active : nil
+            if reload { discovery = false }
+            activeChanged = false
+            receipts = false
+            return (reload, refresh, priority)
+        }
+    }
+}
+
 /// Passively follows desktop-owned conversations; it never starts an agent or sends user input.
 final class CodexDesktopNotificationSource: @unchecked Sendable {
     typealias SessionLoader = @Sendable () throws -> [AgentSessionDescriptor]
     private let configuration: AgentNotificationConfiguration
+    private let invalidations: CodexInboxInvalidations
     private let loadSessions: SessionLoader
 
     /// Creates a bounded observer of Codex's existing, same-user desktop IPC endpoint.
     ///
     /// Args:
     ///   configuration: Discovery, socket, memory, and preview limits.
-    ///   loadSessions: Optional metadata reader for isolated tests; metadata alone never proves ownership.
-    init(configuration: AgentNotificationConfiguration = .init(), loadSessions: SessionLoader? = nil) {
+    ///   invalidations: Coalesced metadata and receipt changes from the local file watcher.
+    ///   loadSessions: Shared catalog snapshot or an independent reader. Metadata alone never proves ownership.
+    init(configuration: AgentNotificationConfiguration = .init(), invalidations: CodexInboxInvalidations = .init(),
+         loadSessions: SessionLoader? = nil) {
         self.configuration = configuration
+        self.invalidations = invalidations
         self.loadSessions = loadSessions ?? {
             try CodexMetadataSessionCatalog(configuration: .init(excludesSubagents: true)).loadSessions()
         }
@@ -75,79 +123,65 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                          "method": "initialize", "params": ["clientType": "mytype-notification-observer"]])
         let initializationDeadline = ProcessInfo.processInfo.systemUptime + configuration.ioTimeoutSeconds
         var clientID: String?
-        var pending: [String: (session: AgentSessionDescriptor, deadline: TimeInterval)] = [:]
-        var sessions: [String: AgentSessionDescriptor] = [:]
+        var discovery = CodexInboxOwnerDiscovery(configuration: configuration)
         var owners: [String: String] = [:]
         var reducers: [String: CodexInboxStateReducer] = [:]
         var followDeadlines: [String: TimeInterval] = [:]
         var pendingReadRefreshes: Set<String> = []
         var readReconciliation = CodexReadReconciliationSchedule(configuration: configuration)
         var retries: [String: Int] = [:]
-        var cooldowns: [String: TimeInterval] = [:]
-        var nextDiscovery: TimeInterval = 0
+        var allowReloadAfter: TimeInterval = 0
         do {
             while !Task.isCancelled {
                 let now = ProcessInfo.processInfo.systemUptime
                 if clientID == nil, now >= initializationDeadline { throw CodexInboxError.timeout }
-                if let clientID, now >= nextDiscovery {
-                    let candidates = try loadSessions().filter {
-                        $0.application == .codex && UUID(uuidString: $0.sessionID) != nil
-                    }.sorted { $0.updatedAt > $1.updatedAt }.prefix(configuration.maximumSessions)
-                    // Old metadata is only a discovery candidate; no matching live owner means no inbox entry.
-                    let wanted = Set(candidates.map(\.sessionID))
+                let changes = clientID.map { _ in invalidations.take(allowDiscovery: now >= allowReloadAfter) }
+                if changes?.receipts == true { readReconciliation.invalidate() }
+                if let clientID, let active = changes?.active {
+                    var catalog: [AgentSessionDescriptor]?
+                    if changes?.discovery == true {
+                        catalog = try loadSessions()
+                        allowReloadAfter = now + configuration.reconnectDelaySeconds
+                    }
+                    let previous = discovery.sessions
+                    discovery.replaceSessions(catalog, active: active, owners: owners)
+                    let wanted = Set(discovery.sessions.keys)
                     let previousIssue = health.issue
                     health.retainSessions(wanted)
                     if health.issue != previousIssue { await reportIssue(health.issue) }
                     for id in Array(owners.keys) where !wanted.contains(id) {
                         try socket.follow(clientID: clientID, ownerID: owners[id]!, sessionID: id, following: false)
-                        if let session = sessions[id] { await emit(.init(session: session, status: .unknown)) }
-                        owners[id] = nil; reducers[id] = nil; sessions[id] = nil; followDeadlines[id] = nil
+                        if let session = previous[id] { await emit(.init(session: session, status: .unknown)) }
+                        owners[id] = nil; reducers[id] = nil; followDeadlines[id] = nil
                     }
-                    for id in Array(sessions.keys) where !wanted.contains(id) {
-                        sessions[id] = nil; reducers[id] = nil; followDeadlines[id] = nil; retries[id] = nil; cooldowns[id] = nil
-                    }
-                    pending = pending.filter { wanted.contains($0.value.session.sessionID) }
                     retries = retries.filter { wanted.contains($0.key) }
-                    cooldowns = cooldowns.filter { wanted.contains($0.key) }
                     pendingReadRefreshes.formIntersection(wanted)
-                    for session in candidates where cooldowns[session.sessionID, default: 0] <= now
-                        && !pending.values.contains(where: { $0.session.sessionID == session.sessionID }) {
-                        let id = UUID().uuidString
-                        pending[id] = (session, now + configuration.ioTimeoutSeconds)
-                        try socket.send(["type": "request", "requestId": id, "sourceClientId": clientID,
+                }
+                if let clientID {
+                    for request in discovery.requests(now: now) {
+                        try socket.send(["type": "request", "requestId": request.requestID, "sourceClientId": clientID,
                                          "version": 1, "method": "thread-owner-discovery",
                                          "timeoutMs": Int(configuration.ioTimeoutSeconds * 1_000),
-                                         "params": ["hostId": "local", "conversationId": session.sessionID]])
-                    }
-                    nextDiscovery = now + configuration.discoveryIntervalSeconds
-                }
-                for id in Array(pending.keys) where pending[id]!.deadline < now {
-                    let session = pending.removeValue(forKey: id)!.session
-                    if owners[session.sessionID] != nil {
-                        await emit(.init(session: session, status: .unknown))
-                        if let clientID, let owner = owners.removeValue(forKey: session.sessionID) {
-                            try socket.follow(clientID: clientID, ownerID: owner, sessionID: session.sessionID, following: false)
-                        }
-                        reducers[session.sessionID] = nil; followDeadlines[session.sessionID] = nil
+                                         "params": ["hostId": "local", "conversationId": request.sessionID]])
                     }
                 }
                 for id in Array(followDeadlines.keys) where followDeadlines[id]! < now {
                     guard let owner = owners[id], let clientID else { continue }
-                    if let session = sessions[id] { await emit(.init(session: session, status: .unknown)) }
+                    if let session = discovery.sessions[id] { await emit(.init(session: session, status: .unknown)) }
                     let attempts = retries[id, default: 0] + 1
                     retries[id] = attempts
                     if attempts > configuration.maximumSnapshotRetries {
                         try socket.follow(clientID: clientID, ownerID: owner, sessionID: id, following: false)
                         owners[id] = nil; reducers[id] = nil; followDeadlines[id] = nil; retries[id] = nil
                         pendingReadRefreshes.remove(id)
-                        cooldowns[id] = now + configuration.discoveryIntervalSeconds
+                        discovery.retry(id, after: now + configuration.discoveryIntervalSeconds)
                         continue
                     }
                     try socket.follow(clientID: clientID, ownerID: owner, sessionID: id, following: false)
                     try socket.follow(clientID: clientID, ownerID: owner, sessionID: id, following: true)
                     followDeadlines[id] = now + configuration.ioTimeoutSeconds
                 }
-                if let clientID {
+                if let clientID, readReconciliation.isDue(now: now) {
                     let candidates = Set(owners.keys.filter { reducers[$0]?.readReconciliationTurnID != nil })
                     for id in readReconciliation.dueSessionIDs(candidates: candidates,
                         inFlight: Set(followDeadlines.keys), now: now) {
@@ -175,11 +209,12 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                             throw CodexInboxError.protocolMismatch
                         }
                         clientID = value
+                        invalidations.invalidateDiscovery()
                         let previousIssue = health.issue
                         health.recordSuccess()
                         if health.issue != previousIssue { await reportIssue(health.issue) }
-                    } else if let discovery = pending.removeValue(forKey: requestID), let clientID {
-                        let id = discovery.session.sessionID
+                    } else if let session = discovery.resolve(requestID), let clientID {
+                        let id = session.sessionID
                         let owner = packet["handledByClientId"] as? String
                         guard packet["resultType"] as? String == "success", let owner, UUID(uuidString: owner) != nil else {
                             let previousIssue = health.issue
@@ -187,17 +222,19 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                             if health.issue != previousIssue { await reportIssue(health.issue) }
                             if let previous = owners.removeValue(forKey: id) {
                                 try socket.follow(clientID: clientID, ownerID: previous, sessionID: id, following: false)
-                                await emit(.init(session: discovery.session, status: .unknown))
+                                await emit(.init(session: session, status: .unknown))
+                                discovery.retry(id, after: now + configuration.reconnectDelaySeconds)
                             }
                             reducers[id] = nil; followDeadlines[id] = nil
+                            pendingReadRefreshes.remove(id)
                             continue
                         }
-                        sessions[id] = discovery.session
                         if owners[id] != owner {
                             if let previous = owners[id] {
                                 try socket.follow(clientID: clientID, ownerID: previous, sessionID: id, following: false)
-                                await emit(.init(session: discovery.session, status: .unknown))
+                                await emit(.init(session: session, status: .unknown))
                             }
+                            pendingReadRefreshes.remove(id)
                             owners[id] = owner
                             reducers[id] = CodexInboxStateReducer(configuration: configuration)
                             retries[id] = 0
@@ -220,13 +257,29 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                     }
                 }
                 if packet["method"] as? String == "client-status-changed",
-                   let params = packet["params"] as? [String: Any], params["status"] as? String == "disconnected",
-                   let disconnected = params["clientId"] as? String {
-                    for id in Array(owners.keys) where owners[id] == disconnected {
-                        if let session = sessions[id] { await emit(.init(session: session, status: .unknown)) }
-                        owners[id] = nil; reducers[id] = nil; followDeadlines[id] = nil
+                   let params = packet["params"] as? [String: Any],
+                   let peer = params["clientId"] as? String, peer != clientID {
+                    if params["status"] as? String == "disconnected" {
+                        for id in Array(owners.keys) where owners[id] == peer {
+                            if let session = discovery.sessions[id] { await emit(.init(session: session, status: .unknown)) }
+                            owners[id] = nil; reducers[id] = nil; followDeadlines[id] = nil
+                            pendingReadRefreshes.remove(id)
+                            discovery.retry(id, after: now + configuration.reconnectDelaySeconds)
+                        }
+                    } else if params["status"] as? String == "connected" {
+                        for id in discovery.sessions.keys where owners[id] == nil { discovery.request(id) }
                     }
-                    nextDiscovery = min(nextDiscovery, now + configuration.reconnectDelaySeconds)
+                    continue
+                }
+                // An ownership transfer can precede the previous owner's disconnect. Only a
+                // targeted discovery response may switch subscriptions or authorize a new sender.
+                if let method = packet["method"] as? String,
+                   method == "thread-stream-following-status-requested" || method == "thread-stream-state-changed",
+                   let params = packet["params"] as? [String: Any], params["hostId"] as? String == "local",
+                   let id = params["conversationId"] as? String,
+                   let sender = packet["sourceClientId"] as? String, sender != owners[id] {
+                    discovery.request(id)
+                    continue
                 }
                 if packet["method"] as? String == "thread-stream-following-status-requested",
                    CodexInboxProtocolCompatibility.nonnegativeInteger(packet["version"]) != nil,
@@ -240,7 +293,7 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                 guard packet["method"] as? String == "thread-stream-state-changed",
                       let parameters = packet["params"] as? [String: Any],
                       let id = parameters["conversationId"] as? String,
-                      let owner = owners[id], let session = sessions[id], var reducer = reducers[id], let clientID else { continue }
+                      let owner = owners[id], let session = discovery.sessions[id], var reducer = reducers[id], let clientID else { continue }
                 do {
                     let update = try reducer.accept(packet: packet, ownerID: owner, session: session)
                     reducers[id] = reducer
@@ -283,7 +336,7 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                         try socket.follow(clientID: clientID, ownerID: owner, sessionID: id, following: false)
                         owners[id] = nil; reducers[id] = nil; followDeadlines[id] = nil; retries[id] = nil
                         pendingReadRefreshes.remove(id)
-                        cooldowns[id] = now + configuration.discoveryIntervalSeconds
+                        discovery.retry(id, after: now + configuration.discoveryIntervalSeconds)
                         continue
                     }
                     reducers[id]?.invalidateRevision()
@@ -294,7 +347,7 @@ final class CodexDesktopNotificationSource: @unchecked Sendable {
                 }
             }
         } catch {
-            for (id, session) in sessions where owners[id] != nil { await emit(.init(session: session, status: .unknown)) }
+            for (id, session) in discovery.sessions where owners[id] != nil { await emit(.init(session: session, status: .unknown)) }
             throw error
         }
         // Socket close is the router's authoritative follower cleanup, including cancellation during a partial frame.
@@ -305,11 +358,101 @@ enum CodexInboxError: Error, Equatable {
     case socketUnavailable, untrustedPeer, timeout, disconnected, protocolMismatch, unsupportedState, revisionGap, invalidPatch, capacityExceeded
 }
 
-/// Bounds owner refreshes and rotates unresolved completions without accumulating a request queue.
+/// Keeps at most one outstanding ownership probe per catalog entry. A timeout retries
+/// that entry alone and never tears down an otherwise healthy stream.
+struct CodexInboxOwnerDiscovery {
+    private let configuration: AgentNotificationConfiguration
+    private(set) var sessions: [String: AgentSessionDescriptor] = [:]
+    private var recent: [AgentSessionDescriptor] = []
+    private var activeIDs: Set<String> = []
+    private var queued: Set<String> = []
+    private var pending: [String: (id: String, deadline: TimeInterval)] = [:]
+    private var notBefore: [String: TimeInterval] = [:]
+    private var attempts: [String: Int] = [:]
+
+    init(configuration: AgentNotificationConfiguration) { self.configuration = configuration }
+
+    /// A turn transition can promote a previously dormant thread without reading the catalog.
+    mutating func replaceSessions(_ catalog: [AgentSessionDescriptor]?, active: [AgentSessionDescriptor] = [],
+                                  owners: [String: String] = [:]) {
+        func valid(_ session: AgentSessionDescriptor) -> Bool {
+            session.application == .codex && UUID(uuidString: session.sessionID) != nil
+        }
+        let limit = configuration.maximumSessions
+        if let catalog {
+            recent = Array(catalog.filter(valid).sorted { $0.updatedAt > $1.updatedAt }.prefix(limit))
+        }
+        let live = active.filter(valid).sorted { $0.updatedAt > $1.updatedAt }.prefix(limit)
+        var next = Dictionary(live.map { ($0.sessionID, $0) }, uniquingKeysWith: { first, _ in first })
+        activeIDs = Set(next.keys)
+        for session in recent where next.count < limit || activeIDs.contains(session.sessionID) {
+            next[session.sessionID] = session
+        }
+        queued.formIntersection(next.keys)
+        let inFlight = Set(pending.values.map { $0.id })
+        for (id, session) in next where owners[id] == nil && !inFlight.contains(id) {
+            if sessions[id] != session || activeIDs.contains(id) { queued.insert(id) }
+        }
+        pending = pending.filter { next[$0.value.id] != nil }
+        notBefore = notBefore.filter { next[$0.key] != nil }
+        attempts = attempts.filter { next[$0.key] != nil }
+        sessions = next
+    }
+
+    mutating func request(_ id: String) {
+        if sessions[id] != nil { queued.insert(id) }
+    }
+
+    /// Discard replies issued before the disconnect or failed subscription.
+    mutating func retry(_ id: String, after deadline: TimeInterval) {
+        guard sessions[id] != nil else { return }
+        pending = pending.filter { $0.value.id != id }
+        attempts[id] = nil
+        notBefore[id] = deadline
+        queued.insert(id)
+    }
+
+    mutating func requests(now: TimeInterval) -> [(requestID: String, sessionID: String)] {
+        for (key, request) in pending where request.deadline <= now {
+            pending[key] = nil
+            if attempts[request.id, default: 0] < configuration.maximumSubscriptionAttempts {
+                queued.insert(request.id)
+                notBefore[request.id] = now + configuration.reconnectDelaySeconds
+            } else {
+                attempts[request.id] = nil
+            }
+        }
+        guard !queued.isEmpty else { return [] }
+        let inFlight = Set(pending.values.map { $0.id })
+        let due = queued.filter { !inFlight.contains($0) && notBefore[$0, default: 0] <= now }
+        queued.subtract(due)
+        return due.compactMap { sessions[$0] }.sorted {
+            let left = activeIDs.contains($0.sessionID), right = activeIDs.contains($1.sessionID)
+            return left == right ? $0.updatedAt > $1.updatedAt : left
+        }.map { session in
+            let id = session.sessionID
+            let key = UUID().uuidString
+            pending[key] = (id, now + configuration.ioTimeoutSeconds)
+            attempts[id, default: 0] += 1
+            notBefore[id] = now + configuration.reconnectDelaySeconds
+            return (key, id)
+        }
+    }
+
+    mutating func resolve(_ requestID: String) -> AgentSessionDescriptor? {
+        guard let request = pending.removeValue(forKey: requestID) else { return nil }
+        attempts[request.id] = nil
+        return sessions[request.id]
+    }
+}
+
+/// Each receipt change schedules one finite pass over unresolved completions.
 struct CodexReadReconciliationSchedule {
     private let intervalSeconds: TimeInterval
     private let maximumRefreshes: Int
     private var nextCheck: TimeInterval = 0
+    private var invalidated = false
+    private var remaining: Set<String> = []
     private var lastScheduled: [String: TimeInterval] = [:]
 
     /// Creates a small read-state reconciliation budget from the notification configuration.
@@ -319,6 +462,12 @@ struct CodexReadReconciliationSchedule {
     init(configuration: AgentNotificationConfiguration) {
         intervalSeconds = configuration.codexReadReconcileIntervalSeconds
         maximumRefreshes = configuration.maximumCodexReadRefreshes
+    }
+
+    mutating func invalidate() { invalidated = true }
+
+    func isDue(now: TimeInterval) -> Bool {
+        now >= nextCheck && (invalidated || !remaining.isEmpty)
     }
 
     /// Selects the longest-unchecked completions, leaving outstanding requests untouched.
@@ -331,15 +480,22 @@ struct CodexReadReconciliationSchedule {
     /// Returns:
     ///   A bounded set of session identities to refresh this cycle.
     mutating func dueSessionIDs(candidates: Set<String>, inFlight: Set<String>, now: TimeInterval) -> [String] {
+        guard isDue(now: now) else { return [] }
+        if invalidated {
+            remaining = candidates
+            invalidated = false
+        } else {
+            remaining.formIntersection(candidates)
+        }
         lastScheduled = lastScheduled.filter { candidates.contains($0.key) }
-        guard now >= nextCheck else { return [] }
         nextCheck = now + intervalSeconds
         let available = max(0, maximumRefreshes - inFlight.count)
-        let selected = candidates.subtracting(inFlight).sorted {
+        let selected = remaining.subtracting(inFlight).sorted {
             let left = lastScheduled[$0] ?? -TimeInterval.infinity
             let right = lastScheduled[$1] ?? -TimeInterval.infinity
             return left == right ? $0 < $1 : left < right
         }.prefix(available)
+        remaining.subtract(selected)
         for id in selected { lastScheduled[id] = now }
         return Array(selected)
     }

@@ -6,6 +6,67 @@ import XCTest
 final class CodexRolloutActivityTests: XCTestCase {
     private let sessionID = "11111111-1111-4111-8111-111111111111"
 
+    func testOnlyChangedTranscriptsAreConsumedAndLockChecksNeverReloadTheCatalog() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let id = try XCTUnwrap(UUID(uuidString: sessionID))
+        var activity = CodexRolloutActivity(home: fixture.home)
+        try append(event("task_started", id: "first"), to: fixture.transcript)
+        var loads = 0
+        func catalog() -> [AgentSessionDescriptor] {
+            loads += 1
+            return [fixture.session]
+        }
+        XCTAssertEqual(activity.snapshot(loadSessions: catalog).running.count, 1)
+        try append(message("visible"), to: fixture.transcript)
+        XCTAssertTrue(activity.stoppedWriterIDs().isEmpty)
+        let unchanged = activity.snapshot(changes: .init(database: true), loadSessions: catalog)
+        XCTAssertNil(unchanged.running[fixture.session.id]?.preview, "WAL activity cannot consume a transcript")
+        let preview = activity.snapshot(changes: .init(transcripts: [fixture.transcript.path]), loadSessions: catalog)
+        XCTAssertEqual(preview.running[fixture.session.id]?.preview?.text, "visible")
+        try fixture.writer.close()
+        XCTAssertEqual(activity.stoppedWriterIDs(), [id])
+        let paused = activity.snapshot(changes: .init(writers: [id]), loadSessions: catalog)
+        XCTAssertEqual(paused.stoppedWriters[fixture.session.id]?.id, "first")
+        XCTAssertTrue(activity.stoppedWriterIDs().isEmpty)
+        XCTAssertEqual(loads, 1)
+
+        let lock = fixture.home.appendingPathComponent("thread-writer-locks/\(sessionID).lock")
+        let reopened = try FileHandle(forWritingTo: lock)
+        defer { try? reopened.close() }
+        XCTAssertEqual(flock(reopened.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+        XCTAssertTrue(activity.snapshot(changes: .init(writers: [id]), loadSessions: catalog).running.isEmpty)
+        try append(event("task_started", id: "next"), to: fixture.transcript)
+        let next = activity.snapshot(changes: .init(transcripts: [fixture.transcript.path]), loadSessions: catalog)
+        XCTAssertEqual(next.running[fixture.session.id]?.turn.id, "next")
+        XCTAssertEqual(loads, 1)
+    }
+
+    func testDelayedCatalogRowSurvivesUnrelatedWALChangesAndFiltersSubagents() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let id = try XCTUnwrap(UUID(uuidString: sessionID))
+        let excluded = UUID()
+        var activity = CodexRolloutActivity(home: fixture.home)
+        try append(event("task_started", id: "pending"), to: fixture.transcript)
+        var loads = 0
+        func catalog() -> [AgentSessionDescriptor] { loads += 1; return [fixture.session] }
+        let first = activity.snapshot(changes: .init(writers: [id, excluded]),
+                                      eligibility: { _ in [excluded: false] }, loadSessions: catalog)
+        XCTAssertTrue(first.running.isEmpty)
+        for _ in 0..<3 {
+            _ = activity.snapshot(changes: .init(writers: [excluded], database: true), eligibility: { ids in
+                XCTAssertEqual(ids, [id])
+                return [:]
+            }, loadSessions: catalog)
+        }
+        XCTAssertEqual(loads, 0)
+        let arrived = activity.snapshot(changes: .init(database: true),
+                                        eligibility: { _ in [id: true] }, loadSessions: catalog)
+        XCTAssertEqual(arrived.running[fixture.session.id]?.turn.id, "pending")
+        XCTAssertEqual(loads, 1)
+    }
+
     @MainActor
     func testLocalTurnRestoresRunningAndUnreadCompletionWithoutReplayingHistory() throws {
         let fixture = try makeFixture()

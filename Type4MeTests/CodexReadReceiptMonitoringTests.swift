@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class CodexReadReceiptMonitoringTests: XCTestCase {
     /// A completed row is reconciled after another reader acknowledges it, even with no active writer or desktop owner.
-    func testReadInAnotherClientIsConsumedOnTheNextPoll() async throws {
+    func testWALCommitAcknowledgesCompletionWithoutPollingForActivity() async throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -18,6 +18,7 @@ final class CodexReadReceiptMonitoringTests: XCTestCase {
         let writer = try XCTUnwrap(connection)
         defer { sqlite3_close(writer) }
         XCTAssertEqual(sqlite3_exec(writer, """
+            PRAGMA journal_mode=WAL;
             CREATE TABLE thread_read_receipts(thread_id TEXT PRIMARY KEY, first_unread_turn TEXT,
                                               revision TEXT NOT NULL, last_published_turn TEXT);
             INSERT INTO thread_read_receipts VALUES ('\(thread)', '\(turn)', 'before', '\(turn)');
@@ -31,25 +32,30 @@ final class CodexReadReceiptMonitoringTests: XCTestCase {
         store.apply(.init(session: session, status: .completed, completionID: turn,
                           codexTurn: .init(id: turn, startedAt: Date())))
         let acknowledged = expectation(description: "Other client's read reaches this queue")
-        var polls = 0
+        let bootstrapped = expectation(description: "Watcher subscribed before the first read")
+        var observations = 0
         let monitor = Task {
-            await CodexRolloutActivity(home: home, configuration: configuration).run(isAllowed: { true }) { snapshot in
+            await CodexRolloutActivity(home: home, configuration: configuration).run(isAllowed: { true }, pendingReads: {
+                store.unreadCodexCompletionTurns
+            }) { snapshot in
                 XCTAssertTrue(snapshot.running.isEmpty)
                 XCTAssertTrue(snapshot.terminalUpdates.isEmpty)
-                polls += 1
-                if polls == 2 {
-                    XCTAssertEqual(store.items.first?.isUnread, true)
-                    XCTAssertEqual(sqlite3_exec(writer, "UPDATE thread_read_receipts SET first_unread_turn=NULL, revision='after'",
-                                                nil, nil, nil), SQLITE_OK)
-                }
+                observations += 1
+                if observations == 1 { bootstrapped.fulfill() }
                 return store.unreadCodexCompletionTurns
             } acknowledgeReads: { receipts in
-                XCTAssertGreaterThanOrEqual(polls, 2)
                 store.acknowledgeCodexReadReceipts(receipts)
                 acknowledged.fulfill()
             }
         }
-        await fulfillment(of: [acknowledged], timeout: 2)
+        await fulfillment(of: [bootstrapped], timeout: 2)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(observations, 1, "No activity snapshots while idle")
+        XCTAssertEqual(store.items.first?.isUnread, true)
+        XCTAssertEqual(sqlite3_exec(writer, "UPDATE thread_read_receipts SET first_unread_turn=NULL, revision='after'",
+                                    nil, nil, nil), SQLITE_OK)
+        await fulfillment(of: [acknowledged], timeout: 3)
+        XCTAssertEqual(observations, 1, "Reading a receipt does not rebuild the activity snapshot")
         monitor.cancel()
         await monitor.value
         XCTAssertTrue(store.items.isEmpty)

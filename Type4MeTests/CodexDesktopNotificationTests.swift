@@ -760,20 +760,150 @@ final class CodexDesktopNotificationTests: XCTestCase {
         XCTAssertEqual(reducer.readReconciliationTurnID, "turn-1")
     }
 
-    /// Reconciliation remains bounded, skips in-flight work and rotates all unresolved candidates.
+    func testReceiptBurstsCannotTriggerDiscoveryOrConsumeDeferredCatalogChanges() {
+        let changes = CodexInboxInvalidations()
+        for _ in 0..<100 { changes.invalidateReceipts() }
+        let receipts = changes.take(allowDiscovery: true)
+        XCTAssertTrue(receipts.receipts)
+        XCTAssertFalse(receipts.discovery)
+        XCTAssertFalse(changes.take(allowDiscovery: true).receipts)
+
+        changes.invalidateDiscovery()
+        changes.invalidateDiscovery()
+        changes.invalidateReceipts()
+        let deferred = changes.take(allowDiscovery: false)
+        XCTAssertFalse(deferred.discovery)
+        XCTAssertTrue(deferred.receipts)
+        XCTAssertTrue(changes.take(allowDiscovery: true).discovery)
+        XCTAssertFalse(changes.take(allowDiscovery: true).discovery)
+    }
+
+    func testSharedSessionCatalogAndActiveTurnsCoalesceIndependently() {
+        let signals = CodexInboxInvalidations()
+        let old = session()
+        let recent = AgentSessionDescriptor(sessionID: UUID().uuidString, application: .codex, title: "Recent",
+            workspacePath: nil, updatedAt: 3, matchTexts: [], openCapability: .codexDeepLink)
+        signals.publishSessions([old])
+        let first = signals.sessionSnapshot()
+        signals.publishSessions([recent, old])
+        signals.activeTurnsChanged([old])
+        let turn = signals.take(allowDiscovery: false)
+        XCTAssertFalse(turn.discovery)
+        XCTAssertEqual(turn.active, [old])
+        XCTAssertEqual(first, [old])
+        XCTAssertEqual(signals.sessionSnapshot(), [recent, old])
+        let reload = signals.take(allowDiscovery: true)
+        XCTAssertTrue(reload.discovery)
+        XCTAssertEqual(reload.active, [old])
+        XCTAssertNil(signals.take(allowDiscovery: true).active)
+        signals.activeTurnsChanged([])
+        let ended = signals.take(allowDiscovery: true)
+        XCTAssertFalse(ended.discovery)
+        XCTAssertEqual(ended.active, [])
+    }
+
+    func testResumedOlderThreadTakesPriorityAndDoesNotReprobeSubscribedOwners() {
+        var configuration = AgentNotificationConfiguration()
+        configuration.maximumSessions = 2
+        var discovery = CodexInboxOwnerDiscovery(configuration: configuration)
+        let old = session()
+        let recent = AgentSessionDescriptor(sessionID: UUID().uuidString, application: .codex, title: "Recent",
+            workspacePath: nil, updatedAt: 3, matchTexts: [], openCapability: .codexDeepLink)
+        let second = AgentSessionDescriptor(sessionID: UUID().uuidString, application: .codex, title: "Second",
+            workspacePath: nil, updatedAt: 2, matchTexts: [], openCapability: .codexDeepLink)
+        let catalog = [old, second, recent]
+        var reconnect = CodexInboxOwnerDiscovery(configuration: configuration)
+        reconnect.replaceSessions(catalog, active: [old])
+        XCTAssertEqual(reconnect.requests(now: 0).map { $0.sessionID }, [old.sessionID, recent.sessionID])
+        discovery.replaceSessions(catalog)
+        let initial = discovery.requests(now: 0)
+        XCTAssertEqual(initial.map { $0.sessionID }, [recent.sessionID, second.sessionID])
+        for probe in initial { XCTAssertNotNil(discovery.resolve(probe.requestID)) }
+
+        // A turn change alone must promote the older thread, even with stale timestamps.
+        discovery.replaceSessions(nil, active: [old, recent])
+        let promoted = discovery.requests(now: 10)
+        XCTAssertEqual(Set(discovery.sessions.keys), [old.sessionID, recent.sessionID])
+        XCTAssertEqual(promoted.map { $0.sessionID }, [recent.sessionID, old.sessionID])
+        for probe in promoted { XCTAssertNotNil(discovery.resolve(probe.requestID)) }
+        let verified = [old.sessionID: ownerID, recent.sessionID: ownerID]
+        discovery.replaceSessions(nil, active: [old], owners: verified)
+        discovery.replaceSessions(catalog, active: [old], owners: verified)
+        XCTAssertTrue(discovery.requests(now: 100).isEmpty)
+        discovery.replaceSessions(nil, active: [], owners: verified)
+        XCTAssertEqual(discovery.requests(now: 101).map { $0.sessionID }, [second.sessionID])
+        XCTAssertNil(discovery.sessions[old.sessionID])
+    }
+
+    func testOwnerDiscoveryOnlyProbesChangedOrExplicitlySignalledSessions() throws {
+        var discovery = CodexInboxOwnerDiscovery(configuration: .init())
+        let original = session()
+        let other = AgentSessionDescriptor(sessionID: UUID().uuidString, application: .codex, title: "Second",
+            workspacePath: nil, updatedAt: 2, matchTexts: [], openCapability: .codexDeepLink)
+        discovery.replaceSessions([original, other])
+        let initial = discovery.requests(now: 0)
+        XCTAssertEqual(initial.map { $0.sessionID }, [other.sessionID, sessionID])
+        for request in initial { XCTAssertNotNil(discovery.resolve(request.requestID)) }
+        discovery.replaceSessions([other, original])
+        XCTAssertTrue(discovery.requests(now: 600).isEmpty)
+
+        let renamed = AgentSessionDescriptor(sessionID: sessionID, application: .codex, title: "New title",
+            workspacePath: nil, updatedAt: 1, matchTexts: [], openCapability: .codexDeepLink)
+        discovery.replaceSessions([renamed, other])
+        let changed = discovery.requests(now: 601)
+        XCTAssertEqual(changed.map { $0.sessionID }, [sessionID])
+        let probe = try XCTUnwrap(changed.first)
+        discovery.retry(sessionID, after: 604)
+        XCTAssertNil(discovery.resolve(probe.requestID))
+        for _ in 0..<100 { discovery.request(sessionID) }
+        XCTAssertTrue(discovery.requests(now: 603).isEmpty)
+        let transfer = discovery.requests(now: 604)
+        XCTAssertEqual(transfer.map { $0.sessionID }, [sessionID])
+        discovery.replaceSessions([other])
+        XCTAssertNil(discovery.resolve(try XCTUnwrap(transfer.first).requestID))
+        discovery.request(sessionID)
+        XCTAssertTrue(discovery.requests(now: 900).isEmpty)
+    }
+
+    func testTimedOutDiscoveryRetriesOnlyThatSessionAndEventuallyStops() throws {
+        var configuration = AgentNotificationConfiguration()
+        configuration.maximumSubscriptionAttempts = 2
+        configuration.ioTimeoutSeconds = 3
+        configuration.reconnectDelaySeconds = 1
+        var discovery = CodexInboxOwnerDiscovery(configuration: configuration)
+        discovery.replaceSessions([session()])
+        let first = try XCTUnwrap(discovery.requests(now: 0).first)
+        XCTAssertTrue(discovery.requests(now: 3).isEmpty)
+        XCTAssertNil(discovery.resolve(first.requestID))
+        XCTAssertEqual(discovery.requests(now: 4).count, 1)
+        XCTAssertTrue(discovery.requests(now: 7).isEmpty)
+        XCTAssertTrue(discovery.requests(now: 600).isEmpty)
+        discovery.request(sessionID)
+        XCTAssertEqual(discovery.requests(now: 601).count, 1)
+    }
+
+    /// One event drains a bounded pass, skips in-flight work and stops without another event.
     func testReadReconciliationCadenceCapacityAndFairness() {
         var configuration = AgentNotificationConfiguration()
         configuration.codexReadReconcileIntervalSeconds = 2
         configuration.maximumCodexReadRefreshes = 2
         var schedule = CodexReadReconciliationSchedule(configuration: configuration)
         let candidates: Set<String> = ["a", "b", "c", "d"]
+        XCTAssertFalse(schedule.isDue(now: 0))
+        for _ in 0..<100 { schedule.invalidate() }
         XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: ["b"], now: 0), ["a"])
         XCTAssertTrue(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 1).isEmpty)
         XCTAssertTrue(schedule.dueSessionIDs(candidates: candidates, inFlight: ["a", "b"], now: 2).isEmpty)
         XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 4), ["b", "c"])
-        XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 6), ["d", "a"])
-        XCTAssertTrue(schedule.dueSessionIDs(candidates: [], inFlight: [], now: 8).isEmpty)
-        XCTAssertEqual(schedule.dueSessionIDs(candidates: ["b"], inFlight: [], now: 10), ["b"])
+        XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 6), ["d"])
+        XCTAssertTrue(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 600).isEmpty)
+        schedule.invalidate()
+        XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 601), ["a", "b"])
+        schedule.invalidate()
+        XCTAssertTrue(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 602).isEmpty)
+        XCTAssertEqual(schedule.dueSessionIDs(candidates: candidates, inFlight: [], now: 603), ["c", "d"])
+        XCTAssertTrue(schedule.dueSessionIDs(candidates: [], inFlight: [], now: 605).isEmpty)
+        XCTAssertFalse(schedule.isDue(now: 607))
     }
 
     /// Unknown and wrongly typed read fields retain the completion instead of silently marking it read.

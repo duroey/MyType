@@ -47,16 +47,25 @@ final class AgentNotificationService {
                 guard !Task.isCancelled, self?.generation == token, AgentSessionPrivacy.isAllowed else { return }
                 AgentInboxStore.shared.acknowledgeCodexReadReceipts(receipts)
             }
+            let codexEvents = CodexRolloutEvents()
+            let invalidations = CodexInboxInvalidations()
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { [weak self] in
-                    await CodexDesktopNotificationSource(configuration: configuration)
+                    await CodexDesktopNotificationSource(configuration: configuration, invalidations: invalidations,
+                                                         loadSessions: { invalidations.sessionSnapshot() })
                         .run(reportIssue: reportCodexIssue) { [weak self] update in
                             guard !Task.isCancelled else { return }
                             await self?.receiveCodexNative(update, generation: token)
+                            if update.completionID != nil { codexEvents.completionArrived() }
                         }
                 }
                 group.addTask {
                     await CodexRolloutActivity(configuration: configuration).run(
+                        events: codexEvents, invalidations: invalidations,
+                        pendingReads: { [weak self] in
+                            guard self?.generation == token, AgentSessionPrivacy.isAllowed else { return [:] }
+                            return AgentInboxStore.shared.unreadCodexCompletionTurns
+                        },
                         applySnapshot: applyCodexSnapshot, acknowledgeReads: acknowledgeCodexReads
                     )
                 }
@@ -120,10 +129,10 @@ final class AgentNotificationService {
         receive(codexActivity.receiveNative(update), generation: token)
     }
 
-    /// Applies local activity first so even a completion that just arrived can be checked in the same poll.
+    /// Applies local activity first so even a completion that just arrived can be checked immediately.
     ///
     /// Args:
-    ///   snapshot: Local turns observed during this poll.
+    ///   snapshot: Local turns observed in this event batch.
     ///   token: Monitoring generation that requested the snapshot.
     /// Returns:
     ///   Local Codex sessions and exact completed turns currently awaiting acknowledgment.

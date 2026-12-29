@@ -434,6 +434,41 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         }.prefix(configuration.maximumSessions))
     }
 
+    /// Distinguish a newly created transcript whose row has not committed yet from a
+    /// deliberately excluded subagent. Only look up the affected keys, never the title index.
+    func inboxEligibility(for ids: Set<UUID>) throws -> [UUID: Bool] {
+        try Task.checkCancellation()
+        guard !ids.isEmpty, ids.count <= configuration.maximumDatabaseRows,
+              let url = try newestDatabaseURL(requiresCompleteEnumeration: true) else { return [:] }
+        return try withAvailableDatabase(at: url) { database in
+            let columns = try databaseColumns(database)
+            guard columns.contains("id"), columns.contains("archived") else {
+                throw AgentSessionCatalogError.incompatibleSchema
+            }
+            let sql = "SELECT archived = 0 AND (\(inboxOriginPredicate(columns: columns))) FROM threads WHERE id = ?1"
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+                throw SQLiteReadFailure(database, stage: "eligibility_prepare")
+            }
+            defer { sqlite3_finalize(statement) }
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+            var eligibility: [UUID: Bool] = [:]
+            for id in ids {
+                try Task.checkCancellation()
+                guard sqlite3_reset(statement) == SQLITE_OK,
+                      sqlite3_bind_text(statement, 1, id.uuidString.lowercased(), -1, transient) == SQLITE_OK else {
+                    throw SQLiteReadFailure(database, stage: "eligibility_bind")
+                }
+                switch sqlite3_step(statement) {
+                case SQLITE_ROW: eligibility[id] = sqlite3_column_int(statement, 0) == 1
+                case SQLITE_DONE: break
+                default: throw SQLiteReadFailure(database, stage: "eligibility_step")
+                }
+            }
+            return eligibility
+        }.value
+    }
+
     /// Reads positive native acknowledgements for the completed turns currently in the inbox.
     ///
     /// Args:
