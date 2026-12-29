@@ -1,6 +1,6 @@
 # MyType
 
-[English](README.en.md) · [版本发布](https://github.com/duroey/MyType/releases) · [构建与更新](docs/releases.md)
+[English](README.en.md) · [版本发布](https://github.com/duroey/MyType/releases) · [构建与更新](docs/releases.md) · [项目笔记](https://duroey.github.io/zh/mytype/) · [作者主页](https://duroey.github.io/zh/)
 
 **MyType 是我每天在 Mac 上用的语音输入法。现在，我也用它找回正在做的事，把任务交给不同的 Agent，随时回到它们的工作窗口。**
 
