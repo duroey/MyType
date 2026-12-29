@@ -5,14 +5,16 @@ package main
 import (
 	"context"
 	"fmt"
-	"go.kenn.io/agentsview/internal/config"
-	"go.kenn.io/agentsview/internal/db"
-	"go.kenn.io/agentsview/internal/vector"
-	kit "go.kenn.io/kit/vector"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/spf13/pflag"
+	"go.kenn.io/agentsview/internal/config"
+	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/vector"
+	kit "go.kenn.io/kit/vector"
 )
 
 func must(err error) {
@@ -26,11 +28,30 @@ func main() {
 	root, err := os.MkdirTemp("", "compact-dialogue-*")
 	must(err)
 	defer os.RemoveAll(root)
+	// Exercise the daemon's actual TOML merge, including opt-in and opt-out.
+	must(os.Setenv("AGENTSVIEW_DATA_DIR", root))
+	load := func(option string, want bool) bool {
+		data := "[vector.embed]\nmax_wait = \"15m\"\nbackstop_interval = \"1h\"\n" + option
+		must(os.WriteFile(filepath.Join(root, "config.toml"), []byte(data), 0600))
+		flags := pflag.NewFlagSet("serve", pflag.ContinueOnError)
+		must(flags.Parse(nil))
+		cfg, err := config.LoadPFlags(flags)
+		must(err)
+		policy := cfg.Vector.Embed
+		if cfg.DataDir != root || policy.CompactDialogue != want || policy.MaxWait != "15m" || policy.BackstopInterval != "1h" {
+			panic("daemon configuration did not load the requested dialogue policy")
+		}
+		return policy.CompactDialogue
+	}
+	load("", false)
+	load("compact_dialogue = false\n", false)
+	enabled := load("compact_dialogue = true\n", true)
+	fmt.Println("daemon TOML defaults, opt-out and opt-in OK")
 	d, err := db.Open(ctx, filepath.Join(root, "sessions.db"))
 	must(err)
 	defer d.Close()
 	must(d.SetIndexScope(config.IndexScopeConfig{ActiveDays: 30}))
-	d.SetDialogueSearch(true)
+	d.SetDialogueSearch(enabled)
 	ix, err := vector.Open(ctx, filepath.Join(root, "vectors.db"), false, 2048)
 	must(err)
 	defer ix.Close()
@@ -70,8 +91,14 @@ func main() {
 	old, newer := "assistant:"+strings.Repeat("旧", 100), "assistant:"+strings.Repeat("新", 1024)
 	write(a, old, b, long, "user:好的", newer)
 	build("previous index", 6)
-	ix.CompactDialogue = true
+	ix.CompactDialogue = enabled
+	if !ix.NeedsCompactPass(ctx) {
+		panic("missing first compact pass")
+	}
 	build("switch without rebuilding", 0)
+	if ix.NeedsCompactPass(ctx) {
+		panic("first compact pass did not finish")
+	}
 	write("user:嗯", a, old, b, long, "user:好的", newer)
 	build("positions changed", 0)
 	write("user:嗯", b, old, a, long, "user:好的", newer)

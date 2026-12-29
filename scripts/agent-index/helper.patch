@@ -7,6 +7,14 @@
 +	CompactDialogue bool `toml:"compact_dialogue" json:"compact_dialogue,omitempty"`
  	// RunAfterSync enables debounced embedding of sync deltas.
  	// Defaults to true when unset; read it via RunAfterSyncEnabled.
+@@ -1969,4 +1971,7 @@
+ 		c.Vector.Embeddings.Servers = normalizedEmbeddingsServers(file.Vector.Embeddings.Servers, meta)
+ 	}
++	if meta.IsDefined("vector", "embed", "compact_dialogue") {
++		c.Vector.Embed.CompactDialogue = file.Vector.Embed.CompactDialogue
++	}
+ 	if file.Vector.Embed.RunAfterSync != nil {
+ 		c.Vector.Embed.RunAfterSync = file.Vector.Embed.RunAfterSync
 --- a/internal/vector/build.go
 +++ b/internal/vector/build.go
 @@ -299,4 +299,9 @@
@@ -51,17 +59,16 @@
 +	database.SetDialogueSearch(cfg.Vector.Embed.CompactDialogue)
  	if cfg.ArchiveContent.UsageOnly() || database.ArchiveContent().UsageOnly() || !cfg.Vector.Enabled {
  		return vectorServing{}, nil
-@@ -795,4 +803,9 @@
+@@ -795,4 +803,8 @@
  		return vectorServing{}, err
  	}
-+	ix.CompactDialogue = cfg.Vector.Embed.CompactDialogue
 +	debounce := embedDebounceInterval
-+	if ix.CompactDialogue {
++	if cfg.Vector.Embed.CompactDialogue {
 +		debounce = 5 * time.Minute
 +	}
  	mgr := embeddingManager(ix, database, encoders, cfg, vector.MessageIndexSpec().Name)
  	recallMgr := embeddingManager(
-@@ -806,7 +819,8 @@
+@@ -806,7 +818,8 @@
  	})
  	scheduler := newEmbedScheduler(
 -		mgr, embedDebounceInterval, messageBackstop, cfg.Vector.IncludeAutomated, idle,
@@ -71,6 +78,14 @@
 +	scheduler.firstCompactPass = ix.NeedsCompactPass(ctx)
  	recallScheduler := newEmbedScheduler(
  		recallMgr, embedDebounceInterval, recallBackstop(cfg, backstop), false, idle,
+--- a/cmd/agentsview/embeddings.go
++++ b/cmd/agentsview/embeddings.go
+@@ -630,4 +630,5 @@
+ ) *vector.Manager {
+ 	if store != vector.RecallIndexSpec().Name {
++		ix.CompactDialogue = cfg.Vector.Embed.CompactDialogue
+ 		gen := vectorGeneration(cfg.Vector.Embeddings)
+ 		target := vector.BuildTarget{
 --- a/internal/vector/index.go
 +++ b/internal/vector/index.go
 @@ -192,9 +192,11 @@
