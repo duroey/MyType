@@ -213,6 +213,7 @@ enum AgentIndexBootstrap {
         include_automated = false
 
         [vector.embed]
+        compact_dialogue = true
         run_after_sync = \(semanticEnabled)
         recall = false
         backstop_interval = \(quote(configuration.embeddingBackstopInterval))

@@ -79,7 +79,7 @@ if [ "$APP_FLAVOR" = "mytype" ] || [ -n "${AGENTSVIEW_BINARY:-}" ]; then
     fi
     HELPER_VALIDATION_ARGS=(--binary "$AGENTSVIEW_BINARY" --arch "$ARCH" --deployment-target "$MIN_SYSTEM_VERSION")
     if [ "$APP_FLAVOR" = "mytype" ]; then
-        HELPER_VALIDATION_ARGS+=(--require-workbuddy-account-scope)
+        HELPER_VALIDATION_ARGS+=(--require-workbuddy-account-scope --require-compact-dialogue)
     fi
     python3 "$PROJECT_DIR/scripts/validate-agent-index-helper.py" "${HELPER_VALIDATION_ARGS[@]}"
 fi

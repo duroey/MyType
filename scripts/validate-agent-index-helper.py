@@ -132,10 +132,18 @@ def main() -> int:
     parser.add_argument("--arch", choices=("universal", "arm64"), default="universal")
     parser.add_argument("--deployment-target", default="14.0")
     parser.add_argument("--require-workbuddy-account-scope", action="store_true")
+    parser.add_argument("--require-compact-dialogue", action="store_true")
     args = parser.parse_args()
     try:
         result = validate_helper(args.binary, args.arch, args.deployment_target,
                                  require_workbuddy_account_scope=args.require_workbuddy_account_scope)
+        if args.require_compact_dialogue:
+            version = run_tool([result["binary"], "version"])
+            if not version.split(" (", 1)[0].endswith("-compact-v1"):
+                raise HelperValidationError(
+                    "Rebuild the compact dialogue helper with scripts/agent-index/build.sh"
+                )
+            result["compact_dialogue"] = True
     except HelperValidationError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1

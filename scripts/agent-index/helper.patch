@@ -1,0 +1,227 @@
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -416,4 +416,6 @@
+ // VectorEmbedConfig configures when the daemon runs embedding work.
+ type VectorEmbedConfig struct {
++	// CompactDialogue selects short user turns and a recent assistant reply.
++	CompactDialogue bool `toml:"compact_dialogue" json:"compact_dialogue,omitempty"`
+ 	// RunAfterSync enables debounced embedding of sync deltas.
+ 	// Defaults to true when unset; read it via RunAfterSyncEnabled.
+--- a/internal/vector/build.go
++++ b/internal/vector/build.go
+@@ -299,4 +299,9 @@
+ 	}
+ 	result.Activated = activated
++	if ix.NeedsCompactPass(ctx) {
++		if err := ix.metaSet(ctx, compactPassKey, "1"); err != nil {
++			return result, err
++		}
++	}
+ 	if o.CorpusRevision != "" {
+ 		if err := ix.metaSet(
+--- a/cmd/agentsview/embed_scheduler.go
++++ b/cmd/agentsview/embed_scheduler.go
+@@ -92,4 +92,6 @@
+ // activity.
+ type embedScheduler struct {
++	firstCompactPass bool
++
+ 	mgr      embedManager
+ 	debounce time.Duration
+@@ -192,5 +194,9 @@
+ 			pendingSince = time.Now()
+ 		}
+-		delay := min(s.debounce, max(time.Duration(0), s.maxWait-time.Since(pendingSince)))
++		wait := s.maxWait
++		if s.firstCompactPass {
++			wait = min(wait, embedDebounceInterval)
++		}
++		delay := min(s.debounce, max(time.Duration(0), wait-time.Since(pendingSince)))
+ 		resetTimer(debounceTimer, delay)
+ 	}
+@@ -230,4 +236,5 @@
+ 			armDebounce()
+ 		case <-debounceTimer.C:
++			s.firstCompactPass = false
+ 			pendingSince = time.Time{}
+ 			req := vector.BuildRequest{Backstop: pendingBackstop, IncludeAutomated: s.includeAutomated}
+@@ -710,4 +717,5 @@
+ 	idle *server.IdleTracker,
+ ) (vectorServing, error) {
++	database.SetDialogueSearch(cfg.Vector.Embed.CompactDialogue)
+ 	if cfg.ArchiveContent.UsageOnly() || database.ArchiveContent().UsageOnly() || !cfg.Vector.Enabled {
+ 		return vectorServing{}, nil
+@@ -795,4 +803,9 @@
+ 		return vectorServing{}, err
+ 	}
++	ix.CompactDialogue = cfg.Vector.Embed.CompactDialogue
++	debounce := embedDebounceInterval
++	if ix.CompactDialogue {
++		debounce = 5 * time.Minute
++	}
+ 	mgr := embeddingManager(ix, database, encoders, cfg, vector.MessageIndexSpec().Name)
+ 	recallMgr := embeddingManager(
+@@ -806,7 +819,8 @@
+ 	})
+ 	scheduler := newEmbedScheduler(
+-		mgr, embedDebounceInterval, messageBackstop, cfg.Vector.IncludeAutomated, idle,
++		mgr, debounce, messageBackstop, cfg.Vector.IncludeAutomated, idle,
+ 	)
+ 	scheduler.maxWait = maxWait
++	scheduler.firstCompactPass = ix.NeedsCompactPass(ctx)
+ 	recallScheduler := newEmbedScheduler(
+ 		recallMgr, embedDebounceInterval, recallBackstop(cfg, backstop), false, idle,
+--- a/internal/vector/index.go
++++ b/internal/vector/index.go
+@@ -192,9 +192,11 @@
+ // derived from spec's VectorsPrefix.
+ type Index struct {
+-	db       *sql.DB
+-	store    *sqlitevec.Store[string, string]
+-	spec     IndexSpec
+-	split    kitvec.SplitOptions
+-	readOnly bool
++	// CompactDialogue is set before publishing the message index to readers.
++	CompactDialogue bool
++	db              *sql.DB
++	store           *sqlitevec.Store[string, string]
++	spec            IndexSpec
++	split           kitvec.SplitOptions
++	readOnly        bool
+
+ 	// versionMismatch records a read-path Open's version-gate finding: the
+--- a/internal/vector/mirror.go
++++ b/internal/vector/mirror.go
+@@ -203,4 +203,10 @@
+ 	}
+
++	// A whole scoped pass retires the previous reply, even when a session
++	// no longer contains a single eligible message. Never change Recall.
++	compact := ix.CompactDialogue && ix.spec.Name == MessageIndexSpec().Name
++	if compact {
++		full = true
++	}
+ 	journal, hasJournal := src.(sessionJournalSource)
+ 	var (
+@@ -302,5 +308,12 @@
+ 		return nil
+ 	}
++	selector := compactDialogue{emit: visitUnit}
++	if compact {
++		visitUnit = selector.visit
++	}
+ 	nextWatermark, err := src.ScanEmbeddableUnits(ctx, since, includeAutomated, visitUnit)
++	if err == nil && compact {
++		err = selector.finish()
++	}
+ 	if err != nil {
+ 		return RefreshStats{}, fmt.Errorf("scanning embeddable units: %w", err)
+@@ -429,4 +442,10 @@
+ 				return false, evicted, err
+ 			}
++			// Only a one-window document has input_hash == content_hash.
++			if ix.CompactDialogue {
++				if err := reuse.carryInput(ctx, hash); err != nil {
++					return false, evicted, err
++				}
++			}
+ 		}
+ 	}
+@@ -448,5 +467,8 @@
+     offsets = excluded.offsets,
+     content = excluded.content,
+-    content_hash = excluded.content_hash`,
++    content_hash = excluded.content_hash
++WHERE content_hash <> excluded.content_hash OR ordinal <> excluded.ordinal
++   OR ordinal_end <> excluded.ordinal_end OR offsets <> excluded.offsets
++   OR subordinate <> excluded.subordinate OR session_id <> excluded.session_id`,
+ 		key, u.SessionID, u.SourceUUID, u.Ordinal, u.OrdinalEnd,
+ 		u.Subordinate, offsets, u.Content, hash,
+--- a/internal/vector/chunk_reuse.go
++++ b/internal/vector/chunk_reuse.go
+@@ -33,11 +33,14 @@
+ // of every streamed revision. Prepared-page references are released on save.
+ type chunkReuse struct {
+-	ix          *Index
+-	fingerprint string
+-	dimensions  int
+-	encode      kitvec.EncodeFunc
+-	bypass      bool
+-	seedLegacy  bool
+-	mu          sync.Mutex
++	// Populated before Fill starts, immutable during parallel encoding.
++	carried      map[string][]float32
++	carriedSpace string
++	ix           *Index
++	fingerprint  string
++	dimensions   int
++	encode       kitvec.EncodeFunc
++	bypass       bool
++	seedLegacy   bool
++	mu           sync.Mutex
+ 	// Serialize cache checkpoints with Fill's read-then-write save transaction;
+ 	// concurrent SQLite WAL writers cannot safely upgrade its read snapshot.
+@@ -127,4 +130,7 @@
+ 		return nil, false, nil
+ 	}
++	if v, ok := c.carried[hash]; ok && c.carriedSpace == c.fingerprint {
++		return append([]float32(nil), v...), true, nil
++	}
+ 	var blob []byte
+ 	err := c.ix.db.QueryRowContext(ctx, `SELECT embedding FROM `+c.ix.spec.chunkCacheTable()+`
+@@ -164,6 +170,11 @@
+ 	result := make([][]float32, len(texts))
+ 	var missing []string
+-	var positions []int
++	positions := make(map[string][]int)
+ 	for i, text := range texts {
++		if group := positions[text]; len(group) > 0 {
++			positions[text] = append(group, i)
++			c.reused.Add(1)
++			continue
++		}
+ 		vector, hit, err := c.cachedVector(ctx, contentHash(text))
+ 		if err != nil {
+@@ -175,5 +186,5 @@
+ 		} else {
+ 			missing = append(missing, text)
+-			positions = append(positions, i)
++			positions[text] = []int{i}
+ 		}
+ 	}
+@@ -187,6 +198,8 @@
+ 			return nil, fmt.Errorf("chunk encoder returned %d vectors for %d inputs", len(vectors), len(missing))
+ 		}
+-		for i, position := range positions {
+-			result[position] = vectors[i]
++		for i, text := range missing {
++			for _, position := range positions[text] {
++				result[position] = vectors[i]
++			}
+ 		}
+ 	}
+--- a/internal/db/db.go
++++ b/internal/db/db.go
+@@ -780,4 +780,6 @@
+ // Reopen/CloseConnections swap the underlying *sql.DB.
+ type DB struct {
++	dialogueSearch atomic.Bool
++
+ 	path                 string
+ 	writer               atomic.Pointer[sql.DB]
+--- a/internal/db/search_content.go
++++ b/internal/db/search_content.go
+@@ -284,5 +284,5 @@
+ 		return db.searchContentSemantic(ctx, f)
+ 	case "hybrid":
+-		return db.searchContentHybrid(ctx, f)
++		return db.withDialogueSearch(ctx, f, db.searchContentHybrid)
+ 	case "terms":
+ 		return db.searchContentTerms(ctx, f)
+@@ -303,5 +303,5 @@
+ 		return db.searchContentRegex(ctx, f)
+ 	case "fts":
+-		return db.searchContentFTS(ctx, f)
++		return db.withDialogueSearch(ctx, f, db.searchContentFTS)
+ 	default:
+ 		return ContentSearchPage{}, searchInputErrorf(
