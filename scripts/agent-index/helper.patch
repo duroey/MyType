@@ -226,17 +226,49 @@
  	writer               atomic.Pointer[sql.DB]
 --- a/internal/db/search_content.go
 +++ b/internal/db/search_content.go
-@@ -284,5 +284,5 @@
+@@ -69,4 +69,5 @@
+ // window). The CLI sanitizes it for terminal display.
+ type ContentMatch struct {
++	sessionUserTurns int // session length for on-device ranking, never sent over HTTP
+ 	// WebURL is a client-derived browser link, never persisted.
+ 	WebURL      string  `json:"web_url,omitempty"`
+@@ -284,5 +285,5 @@
  		return db.searchContentSemantic(ctx, f)
  	case "hybrid":
 -		return db.searchContentHybrid(ctx, f)
 +		return db.withDialogueSearch(ctx, f, db.searchContentHybrid)
  	case "terms":
  		return db.searchContentTerms(ctx, f)
-@@ -303,5 +303,5 @@
+@@ -303,5 +304,5 @@
  		return db.searchContentRegex(ctx, f)
  	case "fts":
 -		return db.searchContentFTS(ctx, f)
 +		return db.withDialogueSearch(ctx, f, db.searchContentFTS)
  	default:
  		return ContentSearchPage{}, searchInputErrorf(
+@@ -1468,4 +1469,5 @@
+ 		score := m.Score
+ 		out = append(out, ContentMatch{
++			sessionUserTurns:   info.userTurns,
+ 			SessionID:          d.sessionID,
+ 			Project:            info.project,
+@@ -1575,4 +1577,5 @@
+ // store lineage per hit); isSidechain is the ANCHOR ordinal's message flag.
+ type semanticHitInfo struct {
++	userTurns                                int
+ 	project, agent, role, timestamp, content string
+ 	machine                                  string
+@@ -1615,5 +1618,5 @@
+ 				"COALESCE(s.transcript_revision, ''), " +
+ 				"COALESCE(s.relationship_type, ''), " +
+-				"COALESCE(s.parent_session_id, ''), m.is_sidechain " +
++				"COALESCE(s.parent_session_id, ''), m.is_sidechain, s.user_message_count " +
+ 				"FROM hits h " +
+ 				"JOIN messages m ON m.session_id = h.session_id AND m.ordinal = h.ordinal " +
+@@ -1632,5 +1635,5 @@
+ 					&info.transcriptRevision,
+ 					&info.relationshipType, &info.parentSessionID,
+-					&info.isSidechain); err != nil {
++					&info.isSidechain, &info.userTurns); err != nil {
+ 					rows.Close()
+ 					return fmt.Errorf("scan semantic hit: %w", err)

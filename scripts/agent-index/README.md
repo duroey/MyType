@@ -41,3 +41,9 @@ sessions with BM25 length normalization, extra weight for user turns, co-occurre
 and recency. The optional pass respects source, message time and session scope.
 It falls back to the normal result on timeout or if the scan exceeds 100,000
 rows or 48 MiB. No additional model or service is required.
+
+For hybrid searches without message time bounds, preserve the main search's
+unit ranks. Count at most two further hits per session at reduced weight and
+limit the influence of partial matches. Apply a capped length correction for
+conversations with more than 16 user turns. The existing session metadata
+join supplies the count without fetching additional messages.

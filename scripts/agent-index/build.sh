@@ -26,7 +26,7 @@ export CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 MACOSX_DEPLOYMENT_TARGET=14.0
 export GOMAXPROCS="${GOMAXPROCS:-4}"
 flags=(-mod=readonly -trimpath -buildvcs=false -tags fts5,kit_posthog_disabled)
 go run "${flags[@]}" ./cmd/compactprobe
-go build "${flags[@]}" -ldflags="-s -w -X main.version=2e0de4ad-compact-v2 -X main.commit=$revision" \
+go build "${flags[@]}" -ldflags="-s -w -X main.version=2e0de4ad-compact-v3 -X main.commit=$revision" \
     -o "$output/agentsview" ./cmd/agentsview
 cp LICENSE "$output/AGENTSVIEW_LICENSE"
 "$output/agentsview" version

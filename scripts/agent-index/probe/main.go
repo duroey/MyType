@@ -23,6 +23,51 @@ func must(err error) {
 	}
 }
 
+type fixedHits []db.VectorHit
+
+func (hits fixedHits) SemanticSearch(context.Context, string, int) ([]db.VectorHit, error) {
+	return hits, nil
+}
+
+func (fixedHits) ResolveMessageUnits(_ context.Context, refs []db.MessageRef) ([]db.UnitRef, error) {
+	return make([]db.UnitRef, len(refs)), nil
+}
+
+// A focused conversation must compete with many incidental matches in a long
+// thread, while a partial keyword hit should remain available as a fallback.
+func checkHybrid(ctx context.Context, d *db.DB, stamp string) {
+	const large, small, partial = "codex:long", "codex:focused", "codex:partial"
+	for _, id := range []string{large, small, partial} {
+		size, text := 1, "upcoming journey plans"
+		if id == large {
+			size = 100
+		} else if id == partial {
+			text = "交通方式的讨论"
+		}
+		must(d.UpsertSession(ctx, db.Session{ID: id, Project: "sample", Machine: "local", Agent: "codex", UserMessageCount: size, MessageCount: size, EndedAt: &stamp}))
+		var messages []db.Message
+		for i := 0; i < size; i++ {
+			messages = append(messages, db.Message{SessionID: id, Ordinal: i, Role: "user", Content: text, Timestamp: stamp})
+		}
+		must(d.ReplaceSessionMessages(ctx, id, messages))
+	}
+	var hits fixedHits
+	for i := 0; i < 15; i++ {
+		if i == 1 {
+			hits = append(hits, db.VectorHit{SessionID: small, Score: .95})
+		}
+		hits = append(hits, db.VectorHit{SessionID: large, Ordinal: i, OrdinalStart: i, OrdinalEnd: i, Score: 1 - float32(i)/20})
+	}
+	d.SetVectorSearcher(hits)
+	f := db.ContentSearchFilter{Mode: "hybrid", Scope: "top", Agent: "codex", Pattern: "交通和出行", Sources: []string{"messages"}, ExcludeSystem: true, IncludeOneShot: true, Limit: 20}
+	page, err := d.SearchContent(ctx, f)
+	must(err)
+	if len(page.Matches) != 3 || page.Matches[0].SessionID != small || page.Matches[1].SessionID != large || page.Matches[2].SessionID != partial {
+		panic(fmt.Sprintf("unexpected hybrid order: %+v", page.Matches))
+	}
+	fmt.Println("hybrid focused session, bounded repeats and lexical fallback OK")
+}
+
 func main() {
 	ctx := context.Background()
 	root, err := os.MkdirTemp("", "compact-dialogue-*")
@@ -138,4 +183,5 @@ func main() {
 		panic("stale hits after removal")
 	}
 	fmt.Println("archive search, date and agent filters, cleanup OK")
+	checkHybrid(ctx, d, stamp)
 }

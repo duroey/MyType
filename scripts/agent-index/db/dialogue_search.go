@@ -53,7 +53,9 @@ func (db *DB) withDialogueSearch(ctx context.Context, f ContentSearchFilter, pri
 		default:
 		}
 	}
-	if len(matches) > 0 {
+	if f.Mode == "hybrid" && f.MessageFrom == "" && f.MessageTo == "" {
+		page.Matches = rankDialogueHybrid(page.Matches, matches, f.Limit)
+	} else if len(matches) > 0 {
 		page.Matches = fuseDialogue(page.Matches, matches, f.Limit)
 	}
 	return page, ctx.Err()
@@ -289,6 +291,49 @@ func (db *DB) dialogueMatches(ctx context.Context, f ContentSearchFilter, terms 
 		return nil
 	}
 	return matches
+}
+
+// Hybrid already includes exact text. Keep its unit ranks as the main signal,
+// with two diminishing corroborating hits at most. Very long threads have more
+// chances to match, so discount them by at most half. Never use whole-thread
+// length for a search restricted to a particular message interval.
+func rankDialogueHybrid(primary, extra []ContentMatch, limit int) []ContentMatch {
+	const offset = 8
+	scores := make(map[string]float64)
+	seen := make(map[string]int)
+	var out []ContentMatch
+	for i, m := range primary {
+		id := m.SessionID
+		if m.Subordinate || seen[id] >= 3 {
+			continue
+		}
+		weight := math.Max(.5, math.Sqrt(16/float64(max(16, m.sessionUserTurns))))
+		if seen[id] == 0 {
+			out = append(out, m)
+		} else {
+			weight /= 6
+		}
+		seen[id]++
+		scores[id] += weight / float64(offset+i+1)
+	}
+	// The supplemental pass emits one lead per session. A partial match
+	// alone should not crowd out a more relevant semantic result.
+	for i, m := range extra {
+		if m.Subordinate {
+			continue
+		}
+		if scores[m.SessionID] == 0 {
+			out = append(out, m)
+		}
+		scores[m.SessionID] += .2 / float64(offset+i+1)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return scores[out[i].SessionID] > scores[out[j].SessionID] })
+	out = out[:min(len(out), limit)]
+	for i := range out {
+		score := scores[out[i].SessionID]
+		out[i].Score = &score
+	}
+	return out
 }
 
 // Reciprocal-rank fusion by session, with one vote per list. Keep the primary

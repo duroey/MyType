@@ -139,7 +139,7 @@ def main() -> int:
                                  require_workbuddy_account_scope=args.require_workbuddy_account_scope)
         if args.require_compact_dialogue:
             version = run_tool([result["binary"], "version"])
-            if not version.split(" (", 1)[0].endswith("-compact-v2"):
+            if not version.split(" (", 1)[0].endswith("-compact-v3"):
                 raise HelperValidationError(
                     "Rebuild the compact dialogue helper with scripts/agent-index/build.sh"
                 )
