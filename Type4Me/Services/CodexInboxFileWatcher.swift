@@ -10,6 +10,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
         var titles = false
         var database = false
         var rescan = false
+        var registry = false
 
         mutating func formUnion(_ other: Self) {
             transcripts.formUnion(other.transcripts)
@@ -17,6 +18,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
             titles = titles || other.titles
             database = database || other.database
             rescan = rescan || other.rescan
+            registry = registry || other.registry
         }
     }
 
@@ -59,17 +61,19 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
         }
     }
 
-    /// The activity reader already knows the active transcripts, including older sessions.
-    /// Never enumerate the history tree or keep a descriptor for every previously seen file.
-    func watchTranscripts(_ paths: Set<String>) {
+    /// Codex may keep a file open across many turns. A directory stream alone can miss those
+    /// appends. Keep vnode subscriptions for registered writers, even between turns.
+    @discardableResult
+    func watchTranscripts(_ paths: Set<String>) -> Set<String> {
         serialized {
-            guard stream != nil || ancestor != nil else { return }
-            let active = Set(paths.filter { $0.hasPrefix(home.path + "/sessions/") && $0.hasSuffix(".jsonl") })
-            for path in transcripts.subtracting(active) { files.removeValue(forKey: path)?.cancel() }
-            transcripts = active
+            guard stream != nil || ancestor != nil else { return [] }
+            let wanted = Set(paths.filter { $0.hasPrefix(home.path + "/sessions/") && $0.hasSuffix(".jsonl") })
+            for path in transcripts.subtracting(wanted) { files.removeValue(forKey: path)?.cancel() }
+            transcripts = wanted
             if stream != nil {
-                for path in active where files[path] == nil { watchFile(path) }
+                for path in wanted where files[path] == nil { watchFile(path) }
             }
+            return wanted.filter { files[$0] == nil }
         }
     }
 
@@ -164,6 +168,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
             return false
         }
         stream = created
+        watchFile(registryPath)
         for name in (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? [] {
             let path = home.appendingPathComponent(name).path
             let item = change(for: path, flags: Self.mutation)
@@ -210,14 +215,18 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
         files.removeAll()
     }
 
+    private var registryPath: String { home.path + "/thread-writer-locks" }
+
     private func watchFile(_ path: String) {
         // Closing another descriptor for the database can release SQLite's process-wide locks.
         guard !path.hasSuffix(".sqlite"), files[path] == nil, files.count < 128,
               URL(fileURLWithPath: path).resolvingSymlinksInPath().path == path else { return }
-        let fd = Darwin.open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        let registry = path == registryPath
+        let fd = Darwin.open(path, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (registry ? O_DIRECTORY : 0))
         guard fd >= 0 else { return }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == (registry ? S_IFDIR : S_IFREG),
+              info.st_uid == getuid() else {
             Darwin.close(fd)
             return
         }
@@ -234,7 +243,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
                 self.watchFile(path)
             } else if current.st_size == initial.st_size && current.st_mtimespec.tv_sec == initial.st_mtimespec.tv_sec
                         && current.st_mtimespec.tv_nsec == initial.st_mtimespec.tv_nsec { return }
-            self.enqueue(self.change(for: path, flags: Self.mutation))
+            self.enqueue(registry ? Change(registry: true) : self.change(for: path, flags: Self.mutation))
         }
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source, self.files[path] === source else { return }
@@ -242,7 +251,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
                 self.files.removeValue(forKey: path)?.cancel()
                 self.watchFile(path)
             }
-            self.enqueue(self.change(for: path, flags: Self.mutation))
+            self.enqueue(registry ? Change(registry: true) : self.change(for: path, flags: Self.mutation))
         }
         source.setCancelHandler { Darwin.close(fd) }
         files[path] = source

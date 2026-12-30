@@ -138,6 +138,7 @@ struct CodexRolloutActivity {
     private let isAgentExec: @Sendable (CodexExecLauncher.Invocation) -> Bool
     private var sessions: [UUID: AgentSessionDescriptor] = [:]
     private var paths: [String: UUID] = [:]
+    private var registered: Set<UUID> = []
     private var awaitingMetadata: [UUID: TimeInterval] = [:]
     private var ignored: Set<UUID> = []
     private var paused: [UUID: CodexInboxTurn] = [:]
@@ -174,6 +175,7 @@ struct CodexRolloutActivity {
             }
             events.changed(.init(rescan: true))
             var previousTargets: [String: String] = [:]
+            var uncovered: Set<String> = []
             var activityRetry: Task<Void, Never>?
             var retryCount = 0
             var receiptRetry: Task<Void, Never>?
@@ -198,12 +200,19 @@ struct CodexRolloutActivity {
                 if batch.checkRunning {
                     files.writers.formUnion(activity.stoppedWriterIDs())
                 }
+                if files.database, !uncovered.isEmpty {
+                    // A writer can register before creating its file. Use the next commit to
+                    // re-arm that path, without probing the locks of idle conversations.
+                    files.transcripts.formUnion(uncovered)
+                }
                 var targets: [String: String]?
                 if files.database || files.rescan { invalidations.invalidateReceipts() }
-                if files.rescan || files.titles || !files.transcripts.isEmpty || !files.writers.isEmpty
+                if files.rescan || files.registry || files.titles || !files.transcripts.isEmpty || !files.writers.isEmpty
                     || (files.database && !activity.awaitingMetadata.isEmpty) {
                     let previous = activity.running.mapValues(\.turn)
-                    let snapshot = activity.snapshot(changes: files, eligibility: catalog.inboxEligibility) {
+                    let snapshot = activity.snapshot(changes: files, eligibility: catalog.inboxEligibility, subscribe: {
+                        uncovered = watcher.watchTranscripts($0)
+                    }) {
                         let sessions = try catalog.loadSessions()
                         guard !Task.isCancelled, isAllowed() else { throw CancellationError() }
                         invalidations.publishSessions(sessions)
@@ -236,7 +245,6 @@ struct CodexRolloutActivity {
                     } else if timer == nil {
                         timer = events.runningTimer(interval: configuration.codexReadReconcileIntervalSeconds)
                     }
-                    watcher.watchTranscripts(Set(snapshot.running.values.compactMap { $0.session.transcriptPath }))
                     targets = await applySnapshot(snapshot)
                 }
                 guard !Task.isCancelled, isAllowed() else { return }
@@ -280,6 +288,13 @@ struct CodexRolloutActivity {
         eligibility: ((Set<UUID>) throws -> [UUID: Bool])?,
         loadSessions: () throws -> [AgentSessionDescriptor]) -> Set<UUID> {
         var affected = changes.writers
+        if changes.rescan || changes.registry {
+            // Names indicate which transcripts to subscribe to, not which tasks are running.
+            // Directory writes discover files kept open without any close notification.
+            let present = registryIDs()
+            affected.formUnion(present.symmetricDifference(registered))
+            registered = present
+        }
         for path in changes.transcripts {
             let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             if let id = paths[path] ?? UUID(uuidString: String(name.suffix(36))) {
@@ -310,7 +325,7 @@ struct CodexRolloutActivity {
         }
         if changes.rescan {
             // The activity timer never reaches this bootstrap/recovery path.
-            affected.formUnion(registryIDs())
+            affected.formUnion(registered)
             affected.formUnion(running.keys)
             affected.formUnion(delegated.keys)
         }
@@ -349,8 +364,11 @@ struct CodexRolloutActivity {
     /// turns even when an event concerns just one transcript.
     mutating func snapshot(changes: CodexInboxFileWatcher.Change = .init(rescan: true),
                            eligibility: ((Set<UUID>) throws -> [UUID: Bool])? = nil,
+                           subscribe: (Set<String>) -> Void = { _ in },
                            loadSessions: () throws -> [AgentSessionDescriptor]) -> Snapshot {
         let affected = affectedSessions(changes, eligibility: eligibility, loadSessions: loadSessions)
+        // Subscribe before reading the first bytes so a write during bootstrap is not lost.
+        subscribe(Set(registered.compactMap { sessions[$0]?.transcriptPath }))
         var result = Snapshot()
         for id in affected where !Task.isCancelled {
             let prior = running.removeValue(forKey: id)
@@ -403,7 +421,7 @@ struct CodexRolloutActivity {
         let startedAt: Date
     }
 
-    /// List candidate names only at bootstrap or after an event-stream gap. File existence
+    /// List candidate names only on bootstrap, a registry event or a stream gap. File existence
     /// alone is never evidence of activity. Closed turns do not need a kernel lock query.
     private func registryIDs() -> Set<UUID> {
         let directory = home.appendingPathComponent("thread-writer-locks", isDirectory: true)

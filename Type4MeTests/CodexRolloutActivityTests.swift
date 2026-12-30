@@ -6,6 +6,42 @@ import XCTest
 final class CodexRolloutActivityTests: XCTestCase {
     private let sessionID = "11111111-1111-4111-8111-111111111111"
 
+    func testRegisteredTranscriptRemainsSubscribedBetweenTurnsWithoutPollingItsLock() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let id = try XCTUnwrap(UUID(uuidString: sessionID))
+        var activity = CodexRolloutActivity(home: fixture.home)
+        var subscriptions: Set<String> = []
+        var loads = 0
+        func observe(_ changes: CodexInboxFileWatcher.Change) -> CodexRolloutActivity.Snapshot {
+            activity.snapshot(changes: changes, subscribe: { subscriptions = $0 }) {
+                loads += 1
+                return [fixture.session]
+            }
+        }
+        XCTAssertTrue(observe(.init(rescan: true)).running.isEmpty)
+        XCTAssertEqual(subscriptions, [fixture.transcript.path])
+        let log = try FileHandle(forWritingTo: fixture.transcript)
+        defer { try? log.close() }
+        try log.seekToEnd()
+        let changed = CodexInboxFileWatcher.Change(transcripts: [fixture.transcript.path])
+        for turn in ["first", "next"] {
+            try log.write(contentsOf: Data(event("task_started", id: turn).utf8))
+            XCTAssertEqual(observe(changed).running[fixture.session.id]?.turn.id, turn)
+            try log.write(contentsOf: Data(event("task_complete", id: turn).utf8))
+            let done = observe(changed)
+            XCTAssertEqual(done.terminalUpdates.first?.completionID, turn)
+            XCTAssertTrue(done.running.isEmpty)
+            XCTAssertEqual(subscriptions, [fixture.transcript.path])
+        }
+        try fixture.writer.close()
+        XCTAssertTrue(activity.stoppedWriterIDs().isEmpty)
+        try FileManager.default.removeItem(at: fixture.home.appendingPathComponent("thread-writer-locks/\(id.uuidString).lock"))
+        XCTAssertTrue(observe(.init(registry: true)).terminalUpdates.isEmpty)
+        XCTAssertTrue(subscriptions.isEmpty)
+        XCTAssertEqual(loads, 1)
+    }
+
     func testOnlyChangedTranscriptsAreConsumedAndLockChecksNeverReloadTheCatalog() throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.home) }

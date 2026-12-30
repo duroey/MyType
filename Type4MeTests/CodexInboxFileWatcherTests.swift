@@ -1,4 +1,5 @@
 import CoreServices
+import Darwin
 import XCTest
 @testable import Type4Me
 
@@ -80,7 +81,7 @@ final class CodexInboxFileWatcherTests: XCTestCase {
         // Callbacks are serialized by the watcher and a single write burst can span multiple batches.
         final class Recorder: @unchecked Sendable { var batch = Change() }
         let recorder = Recorder()
-        let expected = Change(transcripts: [path], writers: [id], titles: true, database: true)
+        let expected = Change(transcripts: [path], writers: [id], titles: true, database: true, registry: true)
         let watcher = CodexInboxFileWatcher(home: root) { change in
             guard recorder.batch != expected else { return }
             recorder.batch.formUnion(change)
@@ -97,6 +98,27 @@ final class CodexInboxFileWatcherTests: XCTestCase {
         writer.waitUntilExit()
         XCTAssertEqual(writer.terminationStatus, 0)
         wait(for: [observed], timeout: 5)
+    }
+
+    /// The writer holds the lock file open. The directory vnode must discover it even
+    /// when self-generated FSEvents are filtered, without waiting for a close.
+    func testOpenRegistrationIsDiscoveredAndLaterRemoved() throws {
+        let root = try temporaryHome()
+        let registry = root.appendingPathComponent("thread-writer-locks", isDirectory: true)
+        try FileManager.default.createDirectory(at: registry, withIntermediateDirectories: true)
+        let lock = registry.appendingPathComponent(UUID().uuidString + ".lock")
+        let signal = DispatchSemaphore(value: 0)
+        let watcher = CodexInboxFileWatcher(home: root) { change in
+            if change.registry { signal.signal() }
+        }
+        defer { watcher.stop() }
+        XCTAssertTrue(watcher.start())
+        let fd = Darwin.open(lock.path, O_CREAT | O_RDWR | O_EXCL, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        defer { Darwin.close(fd) }
+        XCTAssertEqual(signal.wait(timeout: .now() + 3), .success)
+        try FileManager.default.removeItem(at: lock)
+        XCTAssertEqual(signal.wait(timeout: .now() + 3), .success)
     }
 
     func testOpenTranscriptAppendsReplacementAndCancellation() throws {
