@@ -175,6 +175,7 @@ struct CodexRolloutActivity {
             }
             events.changed(.init(rescan: true))
             var previousTargets: [String: String] = [:]
+            var sidebar = CodexSidebarReadReceipts()
             var uncovered: Set<String> = []
             var activityRetry: Task<Void, Never>?
             var retryCount = 0
@@ -248,22 +249,48 @@ struct CodexRolloutActivity {
                     targets = await applySnapshot(snapshot)
                 }
                 guard !Task.isCancelled, isAllowed() else { return }
-                if targets == nil, batch.completion || (files.database && !previousTargets.isEmpty) {
+                if targets == nil, batch.completion || ((files.database || files.desktopReads) && !previousTargets.isEmpty) {
                     targets = await pendingReads()
                 }
                 guard !Task.isCancelled, isAllowed() else { return }
                 guard let pending = targets else { continue }
                 let changed = pending != previousTargets
                 previousTargets = pending
-                guard !pending.isEmpty, changed || files.database || files.rescan || batch.completion else { continue }
-                do {
-                    let read = try catalog.readCompletionReceipts(for: pending)
-                    if !read.isEmpty, !Task.isCancelled, isAllowed() { await acknowledgeReads(read) }
+                if changed { sidebar.retain(pending) }
+                if pending.isEmpty {
                     receiptFailures = 0
                     receiptRetry?.cancel()
-                } catch is CancellationError {
-                    return
-                } catch {
+                    continue
+                }
+                let refresh = changed || files.rescan || batch.completion
+                guard refresh || files.database || files.desktopReads else { continue }
+                // The desktop unread list and per-turn receipts are independent. A busy
+                // database must not hide evidence from the other source.
+                var read: [String: String] = [:]
+                var failed = false
+                if refresh || files.database {
+                    do { read = try catalog.readCompletionReceipts(for: pending) }
+                    catch is CancellationError { return }
+                    catch { failed = true }
+                }
+                let unresolved = pending.filter { read[$0.key] == nil }
+                if !unresolved.isEmpty, refresh || files.desktopReads {
+                    do {
+                        let state = try catalog.sidebarUnreadSnapshot()
+                        read.merge(sidebar.consume(state, pending: unresolved)) { exact, _ in exact }
+                    } catch is CancellationError { return }
+                    catch { failed = true }
+                }
+                guard !Task.isCancelled, isAllowed() else { return }
+                if !read.isEmpty {
+                    await acknowledgeReads(read)
+                    previousTargets = pending.filter { read[$0.key] == nil }
+                    sidebar.retain(previousTargets)
+                }
+                if !failed, refresh || previousTargets.isEmpty {
+                    receiptFailures = 0
+                    receiptRetry?.cancel()
+                } else if failed, !previousTargets.isEmpty {
                     if receiptFailures == 0 {
                         DebugFileLogger.log("[AgentInbox] source=codex stage=readReceipts database=unavailable")
                     }

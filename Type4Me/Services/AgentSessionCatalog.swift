@@ -509,6 +509,46 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
         }
     }
 
+    /// Read only the sidebar's unread setting. An absent row, a different database
+    /// generation or an unsupported format cannot establish a read transition.
+    func sidebarUnreadSnapshot() throws -> CodexSidebarReadReceipts.Snapshot? {
+        try Task.checkCancellation()
+        // SQLite's NOFOLLOW checks every path component, including macOS's /var alias.
+        // Resolve the directory only. The settings file itself must never be a link.
+        guard let parent = realpath(metadataDirectory.path, nil) else { return nil }
+        defer { free(parent) }
+        let url = URL(fileURLWithPath: String(cString: parent), isDirectory: true)
+            .appendingPathComponent(".codex-global-state.sqlite")
+        var source = stat()
+        guard lstat(url.path, &source) == 0, source.st_mode & S_IFMT == S_IFREG,
+              source.st_uid == getuid() else { return nil }
+        return try withReadOnlyDatabase(at: url, noFollow: true) { database in
+            let sql = """
+                SELECT value FROM settings
+                WHERE scope = 'global' COLLATE BINARY AND key = 'electron-thread-read-state-v1' COLLATE BINARY
+                  AND typeof(value) = 'text' LIMIT 2
+                """
+            var query: OpaquePointer?
+            let prepared = sqlite3_prepare_v2(database, sql, -1, &query, nil)
+            if prepared == SQLITE_ERROR { return nil } // Earlier versions may lack this table.
+            guard prepared == SQLITE_OK, let query else {
+                throw SQLiteReadFailure(database, stage: "sidebar_prepare")
+            }
+            defer { sqlite3_finalize(query) }
+            let result = sqlite3_step(query)
+            if result == SQLITE_DONE { return nil }
+            guard result == SQLITE_ROW else { throw SQLiteReadFailure(database, stage: "sidebar_read") }
+            let size = Int(sqlite3_column_bytes(query, 0))
+            guard size > 0, size <= configuration.maximumIndexBytes,
+                  let bytes = sqlite3_column_text(query, 0) else { return nil }
+            let data = Data(bytes: bytes, count: size)
+            var current = stat()
+            guard sqlite3_step(query) == SQLITE_DONE, lstat(url.path, &current) == 0,
+                  source.st_dev == current.st_dev, source.st_ino == current.st_ino else { return nil }
+            return CodexSidebarReadReceipts.Snapshot(data: data, device: source.st_dev, inode: source.st_ino)
+        }
+    }
+
     /// Finds the newest versioned database using bounded, shallow enumeration.
     ///
     /// Args:
@@ -752,11 +792,12 @@ final class CodexMetadataSessionCatalog: @unchecked Sendable {
     ///   AgentSessionCatalogError: SQLite cannot safely read the expected metadata schema.
     ///   CancellationError: The routing task was cancelled.
     private func withReadOnlyDatabase<Result>(
-        at url: URL, immutableSnapshot: Bool = false, _ query: (OpaquePointer) throws -> Result
+        at url: URL, immutableSnapshot: Bool = false, noFollow: Bool = false, _ query: (OpaquePointer) throws -> Result
     ) throws -> Result {
         var database: OpaquePointer?
         let location = immutableSnapshot ? url.absoluteString + "?mode=ro&immutable=1" : url.path
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | (immutableSnapshot ? SQLITE_OPEN_URI : 0)
+            | (noFollow ? SQLITE_OPEN_NOFOLLOW : 0)
         guard sqlite3_open_v2(location, &database, flags, nil) == SQLITE_OK,
               let database else {
             let failure = SQLiteReadFailure(database, stage: "open")

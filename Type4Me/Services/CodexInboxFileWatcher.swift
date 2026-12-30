@@ -9,6 +9,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
         var writers: Set<UUID> = []
         var titles = false
         var database = false
+        var desktopReads = false
         var rescan = false
         var registry = false
 
@@ -17,6 +18,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
             writers.formUnion(other.writers)
             titles = titles || other.titles
             database = database || other.database
+            desktopReads = desktopReads || other.desktopReads
             rescan = rescan || other.rescan
             registry = registry || other.registry
         }
@@ -103,6 +105,12 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
             return Change(writers: [id])
         }
         if name == "session_index.jsonl" { return Change(titles: true) }
+        // The desktop sidebar also persists local unread membership independently of state_N.
+        switch name {
+        case ".codex-global-state.sqlite", ".codex-global-state.sqlite-journal", ".codex-global-state.sqlite-wal":
+            return Change(desktopReads: true)
+        default: break
+        }
         if name.hasPrefix("state_"), let dot = name.firstIndex(of: ".") {
             let version = name[..<dot].dropFirst(6)
             let ext = name[dot...]
@@ -131,7 +139,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
                 path = owner.home.path + path.dropFirst(owner.physicalRoot.count)
             }
             let change = owner.change(for: path, flags: flags[i])
-            if change.titles || change.database || !change.transcripts.isEmpty { owner.watchFile(path) }
+            if change.titles || change.database || change.desktopReads || !change.transcripts.isEmpty { owner.watchFile(path) }
             owner.enqueue(change)
         }
     }
@@ -172,7 +180,7 @@ final class CodexInboxFileWatcher: @unchecked Sendable {
         for name in (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? [] {
             let path = home.appendingPathComponent(name).path
             let item = change(for: path, flags: Self.mutation)
-            if item.titles || item.database { watchFile(path) }
+            if item.titles || item.database || item.desktopReads { watchFile(path) }
         }
         for path in transcripts { watchFile(path) }
         return true
