@@ -43,6 +43,11 @@ struct AgentInboxItem: Codable, Equatable, Identifiable, Sendable {
         (status == .completed || status == .failed) && pendingRequests.isEmpty
     }
 
+    var hasOnlyOptionalQuestions: Bool {
+        session.application == .codex && !pendingRequests.isEmpty
+            && pendingRequests.allSatisfy(CodexAsyncInput.isQuestion)
+    }
+
     /// Whether the row still needs attention, independently of its execution state.
     var needsAttention: Bool {
         if !pendingRequests.isEmpty { return true }

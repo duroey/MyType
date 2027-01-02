@@ -36,13 +36,18 @@ final class AgentInboxStore: ObservableObject {
     private var dismissed: [String: AgentInboxItem] = [:]
     private var lastObserved: [String: Date] = [:]
     private var completionAlerts: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private let questionNoticeDuration: Duration
+    private var announcedQuestions: [String: [String]] = [:]
+    private var questionTimers: [String: Task<Void, Never>] = [:]
 
     /// Creates an empty, memory-only inbox for this application lifetime.
     ///
     /// Args:
     ///   configuration: Bounds for visible messages and in-memory completion receipts.
-    init(configuration: AgentNotificationConfiguration = .init()) {
+    ///   questionNoticeDuration: How long to highlight an optional Codex question.
+    init(configuration: AgentNotificationConfiguration = .init(), questionNoticeDuration: Duration = .seconds(10)) {
         self.configuration = configuration
+        self.questionNoticeDuration = questionNoticeDuration
     }
 
     /// Updates one source's health without creating messages or changing read state.
@@ -83,7 +88,7 @@ final class AgentInboxStore: ObservableObject {
             lastObserved[update.session.id] = update.observedAt
             return
         }
-        let pending = update.pendingRequests ?? old?.pendingRequests ?? []
+        let pending = visibleRequests(for: update, previous: old)
         if update.status == .idle || update.status == .interrupted, pending.isEmpty {
             // A completion is a notification, not the agent's availability. Keep it unread
             // across idle heartbeats; an explicit interruption ends the current work.
@@ -141,15 +146,17 @@ final class AgentInboxStore: ObservableObject {
         let previousRequestIDs = Set((old?.pendingRequests ?? []).map { $0.kind.rawValue + ":" + $0.id })
         let newRequests = next.pendingRequests.filter { request in
             guard !previousRequestIDs.contains(request.kind.rawValue + ":" + request.id) else { return false }
-            if request.kind == .input, old?.session.application == .codex, old?.previewTurn?.id == next.previewTurn?.id {
+            if request.kind == .input, !CodexAsyncInput.isQuestion(request),
+               old?.session.application == .codex, old?.previewTurn?.id == next.previewTurn?.id {
                 // The runtime flag and its subsequent detailed card describe the same pending input.
-                let previousInputs = old?.pendingRequests.filter { $0.kind == .input } ?? []
+                let previousInputs = old?.pendingRequests.filter { $0.kind == .input && !CodexAsyncInput.isQuestion($0) } ?? []
                 if previousInputs.contains(where: { $0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) })
                     || (request.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) && !previousInputs.isEmpty) { return false }
             }
             return true
         }
         let newRequest = !newRequests.isEmpty
+        if old?.hasOnlyOptionalQuestions == true, pending.isEmpty { next.isUnread = false }
         next.isUnread = update.nativeHasUnreadTurn != false && (next.isUnread || newCompletion || newRequest)
         // Streaming text and reconnects must not promote an already outstanding question.
         if let old, !newCompletion, !newRequest,
@@ -204,6 +211,56 @@ final class AgentInboxStore: ObservableObject {
         else if newCompletion { scheduleCompletionAlert(next) }
         else if let old, old.status != .failed, next.status == .failed,
                 items.contains(where: { $0.id == next.id }) { onFailure?(next) }
+    }
+
+    /// Skipping a Codex async question can be local to the desktop UI. Give each
+    /// question one bounded notice, leaving the native answer state untouched.
+    private func visibleRequests(for update: AgentInboxUpdate, previous: AgentInboxItem?) -> [AgentInboxRequest] {
+        guard let requests = update.pendingRequests else { return previous?.pendingRequests ?? [] }
+        guard update.session.application == .codex else { return requests }
+        let id = update.session.id
+        let questions = requests.filter(CodexAsyncInput.isQuestion).map(\.id)
+        guard !questions.isEmpty else {
+            questionTimers.removeValue(forKey: id)?.cancel()
+            return requests
+        }
+        let known = announcedQuestions[id] ?? []
+        let fresh = Set(questions).subtracting(known)
+        let visible: Set<String>
+        if fresh.isEmpty {
+            // Heartbeats, partial answers and history replays never extend a notice.
+            visible = Set(previous?.pendingRequests.map(\.id) ?? [])
+        } else {
+            // A later prompt takes the place of earlier optional prompts in this row.
+            visible = fresh
+            let current = Set(questions)
+            announcedQuestions[id] = Array((known.filter { !current.contains($0) } + questions)
+                .suffix(configuration.maximumPendingRequests * 2))
+            questionTimers[id]?.cancel()
+            let deadline = ContinuousClock.now + questionNoticeDuration
+            questionTimers[id] = Task { [weak self] in
+                do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.quietQuestions(in: id, matching: fresh)
+            }
+        }
+        return requests.filter { !CodexAsyncInput.isQuestion($0) || visible.contains($0.id) }
+    }
+
+    /// Drop just the local reminder. A new question, approval, failure or result
+    /// may have arrived during navigation or while the timer was sleeping.
+    func quietQuestions(in id: String, matching ids: Set<String>) {
+        guard let index = items.firstIndex(where: { $0.id == id && $0.session.application == .codex }) else { return }
+        var item = items[index]
+        item.pendingRequests.removeAll { CodexAsyncInput.isQuestion($0) && ids.contains($0.id) }
+        guard item.pendingRequests != items[index].pendingRequests else { return }
+        if !item.pendingRequests.contains(where: CodexAsyncInput.isQuestion) {
+            questionTimers.removeValue(forKey: id)?.cancel()
+        }
+        if item.pendingRequests.isEmpty, item.status != .completed, item.status != .failed { item.isUnread = false }
+        items[index] = item
+        sortItems()
+        companionChanges.send(.init(state: CompanionActivity.Agent.resolve(items), events: []))
     }
 
     /// Consumes only a completed Claude result corroborated after its latest state update.
@@ -294,6 +351,10 @@ final class AgentInboxStore: ObservableObject {
     /// Args:
     ///   selected: Exact row snapshot whose native conversation was successfully opened.
     func acknowledgeOpened(_ selected: AgentInboxItem) {
+        if selected.hasOnlyOptionalQuestions {
+            quietQuestions(in: selected.id, matching: Set(selected.pendingRequests.map(\.id)))
+            return
+        }
         guard items.first(where: { $0.id == selected.id }) == selected else { return }
         if selected.canAcknowledge || (selected.status == .idle && selected.pendingRequests.isEmpty) {
             dismiss(selected.id, asRead: true)
@@ -324,6 +385,10 @@ final class AgentInboxStore: ObservableObject {
         cancelCompletionAlert(id)
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         var hidden = items.remove(at: index)
+        if hidden.session.application == .codex {
+            if hidden.hasOnlyOptionalQuestions { hidden.isUnread = false }
+            hidden.pendingRequests.removeAll(where: CodexAsyncInput.isQuestion)
+        }
         if asRead {
             hidden.isUnread = false
             if hidden.status == .completed { hidden.codexCompletion?.acknowledged = true }
@@ -451,7 +516,11 @@ final class AgentInboxStore: ObservableObject {
             .prefix(configuration.maximumInboxItems).map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let retained = Set(items.map(\.id)).union(dismissed.keys)
         lastObserved = lastObserved.filter { retained.contains($0.key) }
+        announcedQuestions = announcedQuestions.filter { retained.contains($0.key) }
         let visible = Set(items.map(\.id))
+        for id in Array(questionTimers.keys) where !visible.contains(id) {
+            questionTimers.removeValue(forKey: id)?.cancel()
+        }
         for id in Array(completionAlerts.keys) where !visible.contains(id) { cancelCompletionAlert(id) }
     }
 

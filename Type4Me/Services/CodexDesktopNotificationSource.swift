@@ -843,9 +843,6 @@ struct CodexInboxStateReducer {
                          text: String(text.prefix(configuration.maximumPreviewCharacters)))
         }
         let hasBlockingRequest = !requests.isEmpty
-        requests += outstanding.sorted {
-            $0.value.position == $1.value.position ? $0.key < $1.key : $0.value.position < $1.value.position
-        }.map(\.value.request)
         let runtime = state["threadRuntimeStatus"] as? [String: Any] ?? [:]
         let runtimeType = runtime["type"] as? String
         let hasKnownRuntime = runtimeType == "active" || runtimeType == "idle"
@@ -860,6 +857,10 @@ struct CodexInboxStateReducer {
            !requests.contains(where: { $0.kind == .input }) {
             requests.append(.init(id: CodexAsyncInput.waitingFlagPrefix + (latestTurnID ?? ""), kind: .input, text: ""))
         }
+        // Optional questions cannot stand in for the runtime's blocking input flag.
+        requests += outstanding.sorted {
+            $0.value.position == $1.value.position ? $0.key < $1.key : $0.value.position < $1.value.position
+        }.map(\.value.request)
         let hasKnownTurnLifecycle = latestTurnID != nil && latest != nil && latest != "unknown"
         let hasPendingTurnSubmission = CodexInboxProtocolCompatibility.hasPendingTurnSubmission(in: state)
         let completedWithoutRequests = hasKnownRuntime && latest == "completed" && requests.isEmpty
@@ -919,18 +920,25 @@ struct CodexInboxStateReducer {
         let latestItems = turns.last?["items"] as? [[String: Any]] ?? []
         let canonical = latestTurnID.flatMap { history[$0] as? [String: Any] }
         let canonicalItems = canonical?["items"] as? [[String: Any]] ?? []
-        let canonicalPreview = canonicalItems.last { Self.visibleAgentText($0) != nil }
+        let canonicalPreview = canonicalItems.last { Self.previewText($0) != nil }
         let canonicalPreviewID = canonicalPreview?["id"] as? String
         // A card merged solely for request tracking doesn't replace an existing canonical preview.
         let visibleItem = latestItems.last { item in
             (canonicalPreview == nil || item["delivery"] as? String != "async" || item["id"] as? String == canonicalPreviewID)
-                && Self.visibleAgentText(item) != nil
+                && Self.previewText(item) != nil
         } ?? canonicalPreview
         let text = visibleItem.flatMap(Self.visibleAgentText) ?? ""
         return .init(session: session, status: status, pendingRequests: Array(requests.prefix(configuration.maximumPendingRequests)),
                      preview: String(text.prefix(configuration.maximumPreviewCharacters)),
                      previewMessageID: visibleItem?["id"] as? String, completionID: completion,
                      nativeHasUnreadTurn: resolvedReadState, codexTurn: latestTurn)
+    }
+
+    /// Questions have their own detail. Keep the progress preview usable after a notice closes.
+    private static func previewText(_ item: [String: Any]) -> String? {
+        if item["delivery"] as? String == "async", let questions = item["questions"] as? [[String: Any]],
+           !questions.isEmpty { return nil }
+        return visibleAgentText(item)
     }
 
     /// Projects a public assistant message and supports older native items without a phase field.

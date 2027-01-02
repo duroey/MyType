@@ -828,7 +828,9 @@ struct CodexInboxActivity {
     private func requests(for active: CodexRolloutActivity.Running) -> [AgentInboxRequest] {
         var seen = Set(active.answered)
         let requests = ((ownerRequests[active.session.id] ?? []) + active.questions).filter { seen.insert($0.id).inserted }
-        if requests.contains(where: { $0.kind == .input && !$0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) }) {
+        if requests.contains(where: {
+            $0.kind == .input && !CodexAsyncInput.isQuestion($0) && !$0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix)
+        }) {
             return requests.filter { !$0.id.hasPrefix(CodexAsyncInput.waitingFlagPrefix) }
         }
         return requests

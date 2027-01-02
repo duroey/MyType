@@ -7,6 +7,58 @@ final class CodexDesktopNotificationTests: XCTestCase {
     private let ownerID = "22222222-2222-4222-8222-222222222222"
 
     @MainActor
+    func testNewOptionalPromptSupersedesSkippedQuestionsAcrossBothSources() throws {
+        var reducer = CodexInboxStateReducer()
+        var sources = CodexInboxActivity()
+        let inbox = AgentInboxStore()
+        let progress: [String: Any] = ["type": "agentMessage", "id": "progress", "text": "Working"]
+        let first = asyncQuestion(id: "first")
+        let second = asyncQuestion(id: "second")
+        func observe(_ items: [[String: Any]], revision: Int) throws {
+            let packet = snapshot(turns: [turn(status: "inProgress", items: items)], active: true, revision: revision)
+            inbox.apply(sources.receiveNative(try reducer.accept(packet: packet, ownerID: ownerID, session: session())))
+        }
+        try observe([progress, first], revision: 1)
+        let previous = try XCTUnwrap(inbox.items.first)
+        let active = CodexRolloutActivity.Running(session: session(), turn: try XCTUnwrap(previous.previewTurn),
+                                                 preview: nil, questions: previous.pendingRequests)
+        sources.receiveRollouts(.init(running: [previous.id: active])).forEach(inbox.apply)
+        try observe([progress, first, second], revision: 2)
+        XCTAssertEqual(inbox.items.first?.pendingRequests.map(\.id), ["async:second:0"])
+        let reply: [String: Any] = ["type": "userMessage", "id": "reply",
+                                    "content": try questionReply(sourceID: "second", indexes: [0])]
+        try observe([progress, first, second, reply], revision: 3)
+        XCTAssertEqual(inbox.items.first?.pendingRequests, [])
+        XCTAssertEqual(inbox.items.first?.preview, "Working")
+        XCTAssertEqual(inbox.items.first?.needsAttention, false)
+    }
+
+    @MainActor
+    func testOptionalQuestionExpiryPreservesBlockingFlagAndApproval() throws {
+        var reducer = CodexInboxStateReducer()
+        var sources = CodexInboxActivity()
+        let inbox = AgentInboxStore()
+        let approval: [String: Any] = ["id": 7, "method": "item/commandExecution/requestApproval",
+                                       "params": ["threadId": sessionID, "reason": "Allow?"]]
+        let initial = snapshot(turns: [turn(status: "inProgress", items: [asyncQuestion()])],
+                               requests: [approval], active: true)
+        inbox.apply(sources.receiveNative(try reducer.accept(packet: initial, ownerID: ownerID, session: session())))
+        let row = try XCTUnwrap(inbox.items.first)
+        let active = CodexRolloutActivity.Running(session: session(), turn: try XCTUnwrap(row.previewTurn),
+            preview: nil, questions: row.pendingRequests.filter(CodexAsyncInput.isQuestion))
+        sources.receiveRollouts(.init(running: [row.id: active])).forEach(inbox.apply)
+        let flag = patches(base: 1, next: 2, values: [
+            ["op": "add", "path": ["threadRuntimeStatus", "activeFlags"], "value": ["waitingOnUserInput"]],
+        ])
+        inbox.apply(sources.receiveNative(try reducer.accept(packet: flag, ownerID: ownerID, session: session())))
+        inbox.quietQuestions(in: row.id, matching: ["async:question-1:0"])
+        let current = try XCTUnwrap(inbox.items.first)
+        XCTAssertEqual(current.pendingRequests.map(\.id), ["request:7", CodexAsyncInput.waitingFlagPrefix + "turn-1"])
+        XCTAssertEqual(AgentInboxCopy.statusLabels(for: current), [.approval, .input])
+        XCTAssertTrue(current.needsAttention)
+    }
+
+    @MainActor
     func testNativeWaitingOnUserInputFlagSurfacesBeforeThePromptAndAlertsOnce() throws {
         var reducer = CodexInboxStateReducer()
         let inbox = AgentInboxStore()

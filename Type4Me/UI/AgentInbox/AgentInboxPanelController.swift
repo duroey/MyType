@@ -179,8 +179,15 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         present(.taskFailed)
     }
 
-    /// Hides the queue without modifying stored native state or pending requests.
+    /// Hiding the panel also silences the optional prompts currently shown.
+    /// Blocking requests and unread results retain their normal lifecycle.
     func close() {
+        if presentation != nil {
+            let store = storeProvider()
+            for item in store.items.prefix(layout.maximumVisibleItems) where item.hasOnlyOptionalQuestions {
+                store.quietQuestions(in: item.id, matching: Set(item.pendingRequests.map(\.id)))
+            }
+        }
         presentation = nil
         model?.resetPresentation()
         if let dismissOverride { dismissOverride() } else { panel?.orderOut(nil) }
@@ -291,7 +298,7 @@ final class AgentInboxPanelController: NSObject, NSWindowDelegate {
         resizeToContent()
     }
 
-    /// Observes completed queue mutations without polling or reintroducing dismissal timers.
+    /// Observes completed queue mutations without polling.
     private func observeStoreIfNeeded() {
         guard storeObserver == nil else { return }
         storeObserver = storeProvider().objectWillChange

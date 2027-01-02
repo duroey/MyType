@@ -6,7 +6,7 @@ enum AgentInboxCopy {
         case title, close, emptyTitle, emptyDetail, unread, open, opening
         case openFailed, openApplication, openedApplicationOnly, monitoringUnavailable, dismiss, dismissHint, showInbox, entryDetail
         case acknowledge, acknowledgeHint
-        case running, waiting, idle, completed, interrupted, failed, unknown, input, approval
+        case running, waiting, idle, completed, interrupted, failed, unknown, input, optionalInput, approval
     }
 
     /// Renders queue copy without translating conversation titles or native messages.
@@ -46,6 +46,7 @@ enum AgentInboxCopy {
         case .failed: values = ("遇到问题", "Failed")
         case .unknown: values = ("状态暂不可用", "Status unavailable")
         case .input: values = ("需要你回复", "Needs your reply")
+        case .optionalInput: values = ("可选择回复", "Reply optional")
         case .approval: values = ("需要你批准", "Needs approval")
         }
         return language == .zh ? values.0 : values.1
@@ -81,7 +82,11 @@ enum AgentInboxCopy {
     static func statusLabels(for item: AgentInboxItem) -> [Label] {
         var pending: [Label] = []
         if item.pendingRequests.contains(where: { $0.kind == .approval }) { pending.append(.approval) }
-        if item.pendingRequests.contains(where: { $0.kind == .input }) { pending.append(.input) }
+        if item.pendingRequests.contains(where: { $0.kind == .input }) {
+            let required = item.session.application != .codex
+                || item.pendingRequests.contains { $0.kind == .input && !CodexAsyncInput.isQuestion($0) }
+            pending.append(required ? .input : .optionalInput)
+        }
         if !pending.isEmpty { return item.status == .unknown ? [.unknown] + pending : pending }
         switch item.status {
         case .running: return [.running]

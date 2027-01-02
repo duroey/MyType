@@ -62,6 +62,62 @@ final class AgentInboxUITests: XCTestCase {
         XCTAssertEqual(AgentInboxCopy.statusLabels(for: fixture(status: .interrupted)), [.interrupted])
     }
 
+    @MainActor
+    func testUnansweredCodexNoticeClosesWithoutAnotherUpdateAndReplayStaysQuiet() async throws {
+        let store = AgentInboxStore(questionNoticeDuration: .milliseconds(30))
+        let hidden = expectation(description: "Only background work remains")
+        var shows = 0
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in shows += 1 },
+                                                   dismiss: { hidden.fulfill() })
+        store.onRequest = { [weak controller] in controller?.showRequest($0) }
+        let session = fixture(status: .running).session
+        let card = AgentInboxRequest(id: "async:call_A:0", kind: .input, text: "Choose?")
+        store.apply(.init(session: session, status: .running, pendingRequests: [card]))
+        let item = try XCTUnwrap(store.items.first)
+        for language in [AppLanguage.zh, .en, .zh] {
+            let label = AgentInboxCopy.accessibilityLabel(for: item, language: language)
+            XCTAssertTrue(label.contains(language == .zh ? "可选择回复" : "Reply optional"))
+        }
+        XCTAssertEqual(controller.presentation, .needsResponse)
+        await fulfillment(of: [hidden], timeout: 1)
+        XCTAssertNil(controller.presentation)
+        store.apply(.init(session: session, status: .unknown))
+        store.apply(.init(session: session, status: .running, pendingRequests: [card], preview: "Still working"))
+        XCTAssertEqual(shows, 1)
+        let current = try XCTUnwrap(store.items.first)
+        XCTAssertFalse(current.needsAttention)
+        XCTAssertFalse(current.isUnread)
+        XCTAssertEqual(current.preview, "Still working")
+        XCTAssertEqual(AgentInboxCopy.statusLabels(for: current), [.running])
+    }
+
+    @MainActor
+    func testClosingOrVisitingOptionalPromptSilencesOnlyThatNotice() async throws {
+        let store = AgentInboxStore()
+        let controller = AgentInboxPanelController(storeProvider: { store }, present: { _ in })
+        store.onRequest = { [weak controller] in controller?.showRequest($0) }
+        let session = fixture(status: .running).session
+        let first = AgentInboxRequest(id: "async:a:0", kind: .input, text: "First?")
+        let second = AgentInboxRequest(id: "async:b:0", kind: .input, text: "Second?")
+        store.apply(.init(session: session, status: .running, pendingRequests: [first]))
+        let initial = try XCTUnwrap(store.items.first)
+        controller.close()
+        store.apply(.init(session: session, status: .running, pendingRequests: [first]))
+        XCTAssertNil(controller.presentation)
+        XCTAssertEqual(store.items.first?.pendingRequests, [])
+        store.apply(.init(session: session, status: .running, pendingRequests: [first, second]))
+        controller.acknowledgeOpened(initial)
+        XCTAssertEqual(controller.presentation, .needsResponse)
+        XCTAssertEqual(store.items.first?.pendingRequests, [second])
+        let selected = try XCTUnwrap(store.items.first)
+        store.apply(.init(session: session, status: .running, preview: "Next step"))
+        controller.acknowledgeOpened(selected)
+        await settlePublishedUpdates()
+        XCTAssertNil(controller.presentation)
+        XCTAssertEqual(store.items.first?.pendingRequests, [])
+        XCTAssertEqual(store.items.first?.preview, "Next step")
+    }
+
     /// Opens each exact provider-qualified session and marks it read after acceptance only.
     @MainActor
     func testNavigationPreservesNativeIdentityForBothProviders() async {

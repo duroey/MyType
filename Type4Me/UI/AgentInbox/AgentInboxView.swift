@@ -280,7 +280,7 @@ private struct AgentInboxRow: View {
     private func color(_ label: AgentInboxCopy.Label) -> Color {
         switch label {
         case .completed: TF.settingsAccentGreen
-        case .input, .approval, .waiting: TF.settingsAccentAmber
+        case .input, .optionalInput, .approval, .waiting: TF.settingsAccentAmber
         case .failed: TF.settingsAccentRed
         default: TF.settingsTextSecondary
         }
@@ -296,7 +296,7 @@ private struct AgentInboxRow: View {
     private func icon(_ label: AgentInboxCopy.Label) -> String {
         switch label {
         case .completed: "checkmark.circle.fill"
-        case .input: "bubble.left"
+        case .input, .optionalInput: "bubble.left"
         case .approval: "hand.raised"
         case .running: "circle.dotted"
         case .waiting: "clock"

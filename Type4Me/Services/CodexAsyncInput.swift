@@ -3,6 +3,7 @@ import Foundation
 /// Common identities for questions delivered by Codex desktop and its local event log.
 enum CodexAsyncInput {
     static let waitingFlagPrefix = "codex:waitingOnUserInput:"
+    private static let requestPrefix = "async:"
 
     private struct QuestionReply: Decodable {
         let questionItemId: String
@@ -24,7 +25,12 @@ enum CodexAsyncInput {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    static func requestID(sourceID: String, index: Int) -> String { "async:\(sourceID):\(index)" }
+    static func requestID(sourceID: String, index: Int) -> String { "\(requestPrefix)\(sourceID):\(index)" }
+
+    /// Only the asynchronous tool and its desktop card share this namespace.
+    static func isQuestion(_ request: AgentInboxRequest) -> Bool {
+        request.kind == .input && request.id.hasPrefix(requestPrefix)
+    }
 
     static func requestID(for identity: String) -> String? {
         guard let components = try? JSONSerialization.jsonObject(with: Data(identity.utf8)) as? [Any],
